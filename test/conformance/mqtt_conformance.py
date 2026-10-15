@@ -168,6 +168,32 @@ else:
           len(sn.msgs) == 10 and len(sg.msgs) == 10,
           "normal=%d group=%d" % (len(sn.msgs), len(sg.msgs)))
 
+    # a group spread over several members (=> several shards under --shards N),
+    # QoS 1, with a member leaving mid-stream: still exactly once, no loss. A
+    # per-shard round-robin once delivered one copy PER SHARD holding a member.
+    sinks, mems = [], []
+    for i in range(4):
+        m = v5_client("shareM%d" % i)
+        sk = Sink(); m.on_message = sk.on_message
+        m.connect("127.0.0.1", PORT, 30)
+        m.subscribe("$share/g3/conf/share3", qos=1); m.loop_start()
+        sinks.append(sk); mems.append(m)
+    time.sleep(0.8)
+    N3 = 200
+    for i in range(N3):
+        sp.publish("conf/share3", b"m%03d" % i, qos=1)
+        if i == N3 // 2:
+            time.sleep(0.4)
+            mems[0].unsubscribe("$share/g3/conf/share3")
+            time.sleep(0.4)
+    time.sleep(2.0)
+    allm = [x for sk in sinks for x in sk.msgs]
+    check("a multi-member group with churn delivers each message exactly once",
+          len(allm) == N3 and len(set(allm)) == N3,
+          "total=%d distinct=%d of %d" % (len(allm), len(set(allm)), N3))
+    for m in mems:
+        m.disconnect(); m.loop_stop()
+
     # NOT covered here: malformed $share filters (empty group, empty filter,
     # wildcard in the group). The skin answers them with SUBACK 0x80, but paho
     # rejects such filters CLIENT-side with ValueError, so they never reach the

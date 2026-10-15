@@ -45,7 +45,8 @@ import vibe.core.sync : LocalManualEvent, TaskMutex, createManualEvent;
 
 import dreads.mem : ByteBuffer;
 import dreads.acl : AclUser, aclUser, aclCheckPassword, aclCanAccessChannel;
-import dreads.shard : tShard, ShardMsg;
+import dreads.shard : tShard, ShardMsg, gShardCount;
+import dreads.alloc : MAX_SHARDS;
 
 // ---------------------------------------------------------------------------
 // Global gate: total MQTT subscriptions across every thread's trie. A publish
@@ -391,8 +392,9 @@ private struct SubEntry
     ubyte qos; // granted qos (v1: always 0 on delivery)
     ubyte opts; // v5 subscription options: bit2 no-local, bit3 retain-as-published,
     // bits4-5 retain-handling (v3 subs: 0 = deliver-all, clear-retain, send-retained)
-    string shareGroup; // v5 shared subscription ($share/<group>/...): one member
-    // of the group gets each message (round-robin). Empty = a normal subscription.
+    ShareSlot slot; // v5 shared subscription ($share/<group>/...): one member
+    // of the group gets each message. null = a normal subscription. (A ref, not
+    // the group string: keeps the entry — and Match — no bigger than before.)
     uint subId; // v5 subscription-identifier (0x0B): echoed on every PUBLISH this
     // subscription delivers, so the client can correlate. 0 = none.
 }
@@ -440,27 +442,190 @@ private TrieNode trieRoot() nothrow @trusted
     return gTrieRoot;
 }
 
+// ---------------------------------------------------------------------------
+// Shared subscriptions across shards. Each shard has its own trie and delivers
+// only to its own conns, and every PUBLISH reaches every shard — so a per-shard
+// round-robin delivered ONE COPY PER SHARD holding a member (a group split over
+// two shards got every message twice). The fix: a GLOBAL registry counting each
+// shared subscription's (group, filter) members PER SHARD. For a message, every
+// shard computes the SAME weighted pick of one shard from (message id, slot) and
+// only that shard delivers (its local round-robin + fall-through, unchanged).
+// The id travels in the cross-shard mqttPub frame (the `seq` field, which only
+// retained publishes used). Counts only change on SUBSCRIBE / UNSUBSCRIBE /
+// teardown, so shards agree except inside a membership change in flight.
+
+private final class ShareSlot
+{
+    string key; // group ~ '\0' ~ filter (local mode: just the group)
+    string group; // the $share group name (subscription identity)
+    bool local; // registry was full: not registered, per-shard round-robin
+    ulong h; // hash of key, mixed with the message id for the pick
+    shared uint[MAX_SHARDS] n; // live member entries per shard
+    uint total; // sum of n — written under gShareLock only
+}
+
+private __gshared ShareSlot[string] gShareSlots; // guarded by gShareLock
+private shared bool gShareLock;
+/// Global bound on distinct (group, filter) slots. Past it a new shared sub is
+/// served in LOCAL mode (per-shard round-robin, the old behaviour) rather than
+/// refused — attacker-churned names can't grow the registry without bound.
+private enum size_t MQTT_MAX_SHARE_SLOTS = 16384;
+
+private void shareLock() @trusted nothrow @nogc
+{
+    import core.atomic : cas;
+
+    while (!cas(&gShareLock, false, true))
+        cpuPause();
+}
+
+private void shareUnlock() @trusted nothrow @nogc
+{
+    atomicStore!(MemoryOrder.rel)(gShareLock, false);
+}
+
+private ulong mix64(ulong x) @safe pure nothrow @nogc
+{
+    x += 0x9E3779B97F4A7C15UL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9UL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBUL;
+    return x ^ (x >> 31);
+}
+
+/// Count one new member entry of (group, filter) on THIS shard; returns its slot
+/// (a private LOCAL-mode slot when the registry is full; null only on OOM).
+/// Lookup + increment happen in ONE critical section, so a registered slot
+/// reachable from an entry always has n >= 1.
+private ShareSlot shareAcquire(string group, scope const(char)[] filter) @trusted nothrow
+{
+    import dreads.shard : tShard;
+
+    ShareSlot s;
+    try
+    {
+        auto key = group ~ "\0" ~ filter.idup;
+        shareLock();
+        scope (exit)
+            shareUnlock();
+        if (auto p = key in gShareSlots)
+            s = *p;
+        else if (gShareSlots.length < MQTT_MAX_SHARE_SLOTS)
+        {
+            s = new ShareSlot;
+            s.key = key;
+            s.group = group;
+            ulong h = 1469598103934665603UL; // FNV-1a
+            foreach (ch; key)
+                h = (h ^ cast(ubyte) ch) * 1099511628211UL;
+            s.h = h;
+            gShareSlots[key] = s;
+        }
+        else
+        {
+            s = new ShareSlot; // full: local mode, per-shard round-robin
+            s.key = group;
+            s.group = group;
+            s.local = true;
+            return s;
+        }
+        atomicOp!"+="(s.n[tShard], 1);
+        s.total++;
+    }
+    catch (Exception)
+        return null;
+    return s;
+}
+
+/// Uncount one member entry on THIS shard; the slot leaves the registry when no
+/// shard has members left (no entry references it any more).
+private void shareRelease(ShareSlot s) @trusted nothrow
+{
+    import dreads.shard : tShard;
+
+    if (s is null || s.local)
+        return;
+    shareLock();
+    scope (exit)
+        shareUnlock();
+    atomicOp!"-="(s.n[tShard], 1);
+    if (--s.total == 0)
+        try
+            gShareSlots.remove(s.key);
+        catch (Exception)
+        {
+        }
+}
+
+/// Is THIS shard the one that delivers message `msgId` to shared slot `s`?
+/// Every shard evaluates the same function over the same counts, so exactly one
+/// answers true. msgId 0 (shard-local publishes, e.g. $SYS) or a single shard
+/// => local mode (true).
+private bool shareOwnsDelivery(ShareSlot s, ulong msgId) @trusted nothrow @nogc
+{
+    import dreads.shard : tShard, gShardCount;
+
+    if (s is null || s.local || msgId == 0 || gShardCount <= 1)
+        return true;
+    ulong total = 0;
+    uint[MAX_SHARDS] snap = void;
+    foreach (i; 0 .. gShardCount)
+    {
+        snap[i] = atomicLoad!(MemoryOrder.acq)(s.n[i]);
+        total += snap[i];
+    }
+    if (total == 0)
+        return true;
+    ulong pick = mix64(msgId ^ s.h) % total;
+    foreach (i; 0 .. gShardCount)
+    {
+        if (pick < snap[i])
+            return i == tShard;
+        pick -= snap[i];
+    }
+    return true;
+}
+
+/// Per-shard publish id (never 0, unique across shards: shard in the top bits).
+private ulong tPubCtr;
+private ulong nextPubId() @trusted nothrow @nogc
+{
+    import dreads.shard : tShard;
+
+    return (cast(ulong)(tShard + 1) << 52) | (++tPubCtr & ((1UL << 52) - 1));
+}
+
 // [MQTT-3.8.4-3] an identical re-subscribe REPLACES the existing entry (same
 // conn, same terminal): update qos in place, no second entry, no recount —
 // appending instead was both a spec violation (duplicate deliveries) and an
 // amplification DoS. Returns true when a NEW entry was created.
 private bool upsertEntry(ref SubEntry[] a, MqttConn c, ubyte qos, ubyte opts,
-        string shareGroup = null, uint subId = 0) @trusted nothrow
+        string shareGroup = null, uint subId = 0, scope const(char)[] filter = null) @trusted nothrow
 {
     // identity is (conn, gen, shareGroup): a normal sub and a shared sub (or two
     // different groups) to the same filter are DISTINCT subscriptions.
     foreach (ref e; a)
-        if (e.c is c && e.gen == c.gen && e.shareGroup == shareGroup)
+        if (e.c is c && e.gen == c.gen
+                && (e.slot is null ? shareGroup.length == 0 : e.slot.group == shareGroup))
         {
             e.qos = qos;
             e.opts = opts;
             e.subId = subId; // a re-subscribe updates the identifier
             return false;
         }
+    ShareSlot slot = null;
+    if (shareGroup.length != 0)
+    {
+        slot = shareAcquire(shareGroup, filter);
+        if (slot is null)
+            return false; // OOM: refuse rather than silently make it a normal sub
+    }
     try
-        a ~= SubEntry(c, c.gen, qos, opts, shareGroup, subId);
+        a ~= SubEntry(c, c.gen, qos, opts, slot, subId);
     catch (Exception)
+    {
+        shareRelease(slot);
         return false;
+    }
     atomicOp!"+="(gMqttSubTotal, 1);
     return true;
 }
@@ -482,7 +647,7 @@ private bool trieSubscribe(scope const(char)[] filter, MqttConn c, ubyte qos,
                 e++;
             auto seg = filter[i .. e];
             if (seg == "#")
-                return upsertEntry(n.hash, c, qos, opts, shareGroup, subId);
+                return upsertEntry(n.hash, c, qos, opts, shareGroup, subId, filter);
             TrieNode next;
             if (seg == "+")
             {
@@ -502,7 +667,7 @@ private bool trieSubscribe(scope const(char)[] filter, MqttConn c, ubyte qos,
                 }
             }
             if (e >= filter.length)
-                return upsertEntry(next.subs, c, qos, opts, shareGroup, subId);
+                return upsertEntry(next.subs, c, qos, opts, shareGroup, subId, filter);
             n = next;
             i = e + 1;
         }
@@ -560,8 +725,11 @@ private void dropConn(ref SubEntry[] a, MqttConn c, bool matchGroup = false,
 {
     size_t w = 0;
     foreach (ref e; a)
-        if (e.c !is c || (matchGroup && e.shareGroup != group))
+        if (e.c !is c || (matchGroup
+                && !(e.slot is null ? group.length == 0 : e.slot.group == group)))
             a[w++] = e; // keep
+        else
+            shareRelease(e.slot); // dropped: uncount it from the global registry
     if (w != a.length)
     {
         atomicOp!"-="(gMqttSubTotal, cast(long)(a.length - w));
@@ -578,7 +746,7 @@ private struct Match // one matched subscriber + its granted qos (fused so the
     ubyte qos;
     bool noLocal; // v5 no-local: don't echo the publisher's own message back
     bool rap; // v5 retain-as-published: keep the publisher's retain flag
-    string shareGroup; // v5 shared sub group ("" = normal, deliver to all)
+    ShareSlot slot; // v5 shared sub (null = normal, deliver to all)
     uint subId; // v5 subscription-identifier to echo on delivery (0 = none)
 }
 
@@ -659,7 +827,7 @@ private void addLive(ref SubEntry e) @trusted nothrow
             return;
     }
     tMatchBuf[tMatchLen++] = Match(e.c, e.qos, (e.opts & 0x04) != 0,
-            (e.opts & 0x08) != 0, e.shareGroup, e.subId);
+            (e.opts & 0x08) != 0, e.slot, e.subId);
 }
 
 /// Does `filter` match `topic`? (retained-message delivery at SUBSCRIBE time.)
@@ -1076,6 +1244,10 @@ public void mqttTakeover(scope const(char)[] clientId, ulong gen) nothrow @trust
 /// Deliver `topic`/`payload` to THIS thread's matching subscribers, and update
 /// this thread's retained map when asked. Called for local publishes AND for
 /// fan-in from other shards (the drain's mqttPub case).
+/// `seq` is the message's cross-shard id: the retained sequence for a retained
+/// publish, else a per-shard publish id (nextPubId) — every shard sees the same
+/// value, which is what lets them agree on ONE shard per shared subscription.
+/// 0 = shard-local publish (no fan-out): shared subs use local round-robin.
 public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payload,
         bool retain, ulong seq, ubyte pubQos = 0, MqttConn publisher = null,
         scope const(char)[] props = null) nothrow @trusted
@@ -1459,14 +1631,19 @@ public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payl
     }
     foreach (i, ref m; tMatchBuf[0 .. tMatchLen])
     {
-        if (m.shareGroup.length != 0)
+        if (m.slot !is null)
         {
             anyShared = true;
             try
                 // cap distinct groups: a known group keeps working; a NEW group
                 // past the cap is skipped for this delivery (bounded map growth)
-                if (m.shareGroup in groupIdx || groupIdx.length < MQTT_MAX_SHARE_GROUPS)
-                    groupIdx.require(m.shareGroup, null) ~= i;
+                // keyed by the (group, filter) slot — a shared subscription is
+                // identified by BOTH [MQTT-4.8.2]; a local-mode slot by group
+            {
+                immutable gk = m.slot.key;
+                if (gk in groupIdx || groupIdx.length < MQTT_MAX_SHARE_GROUPS)
+                    groupIdx.require(gk, null) ~= i;
+            }
             catch (Exception)
             {
             }
@@ -1478,7 +1655,7 @@ public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payl
         // match for this client; later matches for it are skipped.
         bool firstForClient = true;
         foreach (j; 0 .. i)
-            if (tMatchBuf[j].shareGroup.length == 0 && tMatchBuf[j].c is m.c)
+            if (tMatchBuf[j].slot is null && tMatchBuf[j].c is m.c)
             {
                 firstForClient = false;
                 break;
@@ -1491,7 +1668,7 @@ public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payl
         foreach (j; i .. tMatchLen)
         {
             auto pm = tMatchBuf[j];
-            if (pm.shareGroup.length != 0 || pm.c !is m.c)
+            if (pm.slot !is null || pm.c !is m.c)
                 continue;
             if (pm.noLocal && pm.c is publisher)
                 continue; // this subscription is no-local-suppressed for its owner
@@ -1534,6 +1711,9 @@ public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payl
             {
                 immutable cnt = idxs.length;
                 if (cnt == 0)
+                    continue;
+                // cross-shard: only the shard picked for this message delivers
+                if (!shareOwnsDelivery(tMatchBuf[idxs[0]].slot, seq))
                     continue;
                 immutable rr = gShareRR.get(g, 0);
                 foreach (k; 0 .. cnt)
@@ -1923,7 +2103,8 @@ private void fireWill(MqttConn c) nothrow @trusted
         c.willTopic = null;
         return;
     }
-    immutable rseq = c.willRetain ? atomicOp!"+="(gMqttRetainSeq, 1) : 0;
+    immutable rseq = c.willRetain ? atomicOp!"+="(gMqttRetainSeq, 1)
+        : (gShardCount > 1 ? nextPubId() : 0);
     mqttDeliverLocal(c.willTopic, cast(const(char)[]) c.willPayload, c.willRetain,
             rseq, 0, null, c.willProps);
     if (gMqttFanout !is null)
@@ -3785,7 +3966,8 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                     if (!clientReserved)
                     {
                         atomicOp!"+="(gMqttMessages, 1);
-                        immutable rseq = retain ? atomicOp!"+="(gMqttRetainSeq, 1) : 0;
+                        immutable rseq = retain ? atomicOp!"+="(gMqttRetainSeq, 1)
+                    : (gShardCount > 1 ? nextPubId() : 0); // id only matters with a fan-out
                         mqttDeliverLocal(topic, payload, retain, rseq, qos, c, props);
                         if (gMqttFanout !is null)
                             gMqttFanout(topic, payload, retain, rseq, qos, props);
@@ -3804,7 +3986,8 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             if (!clientReserved)
             {
                 atomicOp!"+="(gMqttMessages, 1);
-                immutable rseq = retain ? atomicOp!"+="(gMqttRetainSeq, 1) : 0;
+                immutable rseq = retain ? atomicOp!"+="(gMqttRetainSeq, 1)
+                    : (gShardCount > 1 ? nextPubId() : 0); // id only matters with a fan-out
                 mqttDeliverLocal(topic, payload, retain, rseq, qos, c, props);
                 if (gMqttFanout !is null)
                     gMqttFanout(topic, payload, retain, rseq, qos, props);
