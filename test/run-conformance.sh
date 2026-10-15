@@ -43,7 +43,9 @@ fi
 # --- unit tests -------------------------------------------------------------
 if [ "$DO_UNIT" = 1 ]; then
   say "dub test (unit, DMD)"
-  if dub test 2>&1 | tail -3 | grep -q "0 failed"; then
+  # match the summary line itself, not a fixed tail window: dub's trailer
+  # (blank lines around "OK!") shifts between versions
+  if dub test 2>&1 | grep -qE "test\(s\) run, 0 failed"; then
     RESULT[unit]=PASS
   else
     RESULT[unit]=FAIL; FAILED=1
