@@ -100,6 +100,10 @@ GROUPS = [
     ["SET k v", "LPUSH k x", "INCR k", "GET k"],
     ["INCR nope", "GET nope", "STRLEN nope", "TYPE nope", "TTL nope", "LLEN nope"],
     ["HSET h f v", "GET h", "SADD h x"],
+    # MULTI: a command that fails at QUEUE time (arity / unknown) must poison the
+    # transaction -> EXEC answers EXECABORT and NOTHING runs (GET x stays nil).
+    ["MULTI", "GET", "SET x 1", "EXEC", "GET x"],
+    ["MULTI", "NOSUCHCMD a", "SET x 1", "EXEC", "GET x"],
     # scan family (cursor semantics differ — expect drift; here just shape)
     ["MSET x1 1 x2 2 x3 3", "DBSIZE", "KEYS *"],
 ]

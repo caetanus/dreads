@@ -5952,6 +5952,37 @@ private void postCommand(ref Conn c, ref ByteBuffer o, size_t replyPre) @nogc no
     }
 }
 
+/// MULTI queue-time check: true if the command may be QUEUED; otherwise writes
+/// the same error a plain call would get (unknown command / wrong arity) and
+/// returns false. Arity comes from dreads.cmdarity (0 = unchecked).
+private bool multiQueueable(int opcode, scope const(char)[] uname, scope const(char)[] name,
+        scope const(char)[] lname, size_t argc, ref ByteBuffer o) @nogc nothrow
+{
+    import dreads.cmdarity : gCmdArity, UNIMPL;
+    import dreads.commands : arityErr, unknownCmd;
+
+    if (opcode < 0)
+    {
+        // dreads-native top-level commands that are not in the Valkey table
+        if (uname == "RAFT" || uname == "TAP")
+            return true;
+        unknownCmd(o, name);
+        return false;
+    }
+    immutable a = gCmdArity[opcode];
+    if (a == UNIMPL)
+    {
+        unknownCmd(o, name);
+        return false;
+    }
+    if ((a > 0 && argc != a) || (a < 0 && argc < -a))
+    {
+        arityErr(o, lname);
+        return false;
+    }
+    return true;
+}
+
 private bool handleCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd,
         ref ByteBuffer o, ref Arena arena) nothrow
 {
@@ -6731,6 +6762,14 @@ private bool handleCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] 
 
     if (c.inMulti)
     {
+        // Queue-time validation (Redis/Valkey parity): an unknown command or a
+        // wrong argument count is rejected NOW and poisons the transaction, so
+        // EXEC answers EXECABORT and nothing in it runs.
+        if (!multiQueueable(opcode, uname, cmd.arr[0].str, lname, cmd.arr.length, o))
+        {
+            c.multiDirty = true;
+            return true;
+        }
         c.multiQueue.append(rawCmd);
         c.multiCount++;
         if (heldByWritePause(uname, cmd)) // remember so EXEC can be held by a WRITE pause

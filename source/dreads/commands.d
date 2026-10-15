@@ -6617,14 +6617,14 @@ private void repStrVal(ref ByteBuffer o, ref StrVal v) @nogc nothrow @trusted
     repBulk(o, v.bytes(sb));
 }
 
-private void arityErr(ref ByteBuffer o, scope const(char)[] cmdLower) @nogc nothrow
+package void arityErr(ref ByteBuffer o, scope const(char)[] cmdLower) @nogc nothrow
 {
     o.append("-ERR wrong number of arguments for '");
     o.append(cmdLower);
     o.append("' command\r\n");
 }
 
-private void unknownCmd(ref ByteBuffer o, scope const(char)[] name) @nogc nothrow
+package void unknownCmd(ref ByteBuffer o, scope const(char)[] name) @nogc nothrow
 {
     o.append("-ERR unknown command '");
     appendSanitized(o, name);
