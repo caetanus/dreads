@@ -215,6 +215,12 @@ public void vadd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
             haveQuant = true;
             i++;
         }
+        else if (eqICKeyword(opt, "F16"))
+        {
+            q = VQuant.f16; // dreads extension (D4): half precision rows
+            haveQuant = true;
+            i++;
+        }
         else if (eqICKeyword(opt, "EF") && i + 1 < args.length)
         {
             if (!parseLong(args[i + 1].str, ef) || ef < 1 || ef > 1_000_000)
@@ -991,6 +997,8 @@ private bool parseQuantName(scope const(char)[] s, out VQuant q) @nogc nothrow
         q = VQuant.f32;
     else if (s == "bin")
         q = VQuant.bin;
+    else if (s == "f16")
+        q = VQuant.f16;
     else
         return false;
     return true;

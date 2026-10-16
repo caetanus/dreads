@@ -155,6 +155,16 @@ Só campos de topo. `FILTER-EF` default `COUNT * 100`.
   forjado ⇒ rebuild, nunca memória inválida). Follower que instala snapshot
   fica byte-idêntico e continua idêntico sob escritas (sem o D3: DIFFER).
   O teste do D3 expôs 3 bugs de perda de dados no raft (`89db1a4`).
+- **D4 FECHADO (2026-10-16) como `F16`, não re-rank:** re-rank do q8 exigiria
+  guardar o vetor f32 completo — MAIS memória que o próprio NOQUANT, que aqui
+  já faz recall 1.0 a 2× o QPS do Redis. Em vez disso, extensão `VADD … F16`
+  (meia precisão IEEE, 2 B/dim; `quant-type f16`): produto escalar com
+  `vcvtph2ps` (F16C) via `fpext` em IR, conversão de escrita por software RNE
+  (todos os builds idênticos). 100k×384: recall 0.995, 4725 QPS, 108 MB —
+  vs NOQUANT do Redis (1.000, 2148 QPS, 222 MB). Nome escolhido para não
+  confundir com `FP32` (formato de entrada).
+- **VRANGE** com índice ordenado preguiçoso (`c679f97`): paginação 61× mais
+  rápida em 100k.
 - Custo zero no RESP: o V0 expôs que o lookup do nome de comando ficava mais
   caro a cada nome novo (memcmp em busca binária) — trocado por switch de
   inteiros (`29d3f84`: −5..−10% instr/op em SET/GET/INCR). Com o V0 por cima:
@@ -192,10 +202,8 @@ Conformance: 53/53.
   erro). Padrão proposto: seguir o **wire** (drop-in).
 - **D2 — COPY**: o Redis recusa em vectorset; nós temos `deepDup` de graça.
   Suportar = extensão (a suíte aceita os dois).
-- **D3 — snapshot**: v1 por re-inserção (simples, grafo das réplicas pode
-  diferir após snapshot) ou já ir direto para grafo nativo serializado.
-- **D4 — extensões além do Redis** (ex.: re-rank q8 com vetor completo;
-  nome de opção novo pode colidir com futuras opções do Redis).
+- ~~D3~~ fechado (grafo nativo). ~~D4~~ fechado (F16; risco residual: um
+  futuro Redis pode definir uma opção `F16` com outra semântica).
 - **D5 — diferencial com o `redis-server` como caixa-preta**: permitido só
   rodar e comparar respostas (já usado para escrever a suíte).
 

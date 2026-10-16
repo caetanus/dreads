@@ -204,7 +204,7 @@ version (unittest)
     {
         import std.conv : to;
 
-        foreach (q; ["Q8", "NOQUANT", "BIN"])
+        foreach (q; ["Q8", "NOQUANT", "BIN", "F16"])
         {
             Keyspace ks;
             scope (exit)
@@ -617,5 +617,62 @@ version (unittest)
             (e2 is null ? "" : e2).expect.to.equal("");
             dst.run("VCARD", "g").expect.to.equal(":" ~ (src.run("VCARD", "g")[1 .. $ - 2].to!int + 60).to!string ~ "\r\n");
         }
+    }
+
+    @("vset.f16_conversions")
+    unittest
+    {
+        import dreads.vectorset : toHalf, fromHalf;
+
+        // every finite half survives half -> float -> half exactly
+        foreach (uint h; 0 .. 0x10000)
+        {
+            immutable e = (h >> 10) & 0x1F;
+            if (e == 31)
+                continue; // inf / nan
+            assert(toHalf(fromHalf(cast(ushort) h)) == h);
+        }
+        // round-to-nearest-even at the half-ulp boundary: 1 + 2^-11 ties to 1,
+        // 1 + 3*2^-11 ties up to 1 + 2^-9
+        assert(toHalf(1.0f) == 0x3C00);
+        assert(toHalf(1.0f + 1.0f / 2048) == 0x3C00);
+        assert(toHalf(1.0f + 3.0f / 2048) == 0x3C02);
+        assert(toHalf(-0.5f) == 0xB800);
+        assert(toHalf(0.0f) == 0 && toHalf(-0.0f) == 0x8000);
+        assert(toHalf(1e-8f) == 0); // below the smallest subnormal
+        assert(fromHalf(0x0001) == 5.9604644775390625e-8f); // smallest subnormal
+    }
+
+    @("vset.f16_set")
+    unittest
+    {
+        import std.conv : to;
+
+        Keyspace ks, dst;
+        scope (exit)
+        {
+            ks.d.free();
+            dst.d.free();
+        }
+        foreach (i; 0 .. 200)
+            ks.run(["VADD", "h", "VALUES", "16"] ~ vecArgs(31, i, 16) ~ ["e" ~ i.to!string, "F16"]);
+        import std.algorithm.searching : canFind;
+
+        ks.run("VINFO", "h").canFind("+f16").expect.to.equal(true);
+        ks.run("VEMB", "h", "e0", "RAW").canFind("+f16").expect.to.equal(true);
+        // a quantization mismatch on an existing f16 set is refused
+        ks.run(["VADD", "h", "VALUES", "16"] ~ vecArgs(31, 0, 16) ~ ["x", "Q8"]).expect.to.startWith("-ERR");
+        // exact native restore keeps rows and graph
+        dumpInto(ks, "h", dst);
+        foreach (i; 0 .. 200)
+        {
+            auto e = "e" ~ i.to!string;
+            dst.run("VEMB", "h", e, "RAW").expect.to.equal(ks.run("VEMB", "h", e, "RAW"));
+            dst.run("VLINKS", "h", e).expect.to.equal(ks.run("VLINKS", "h", e));
+        }
+        // TRUTH (exact scan) over f16 still finds the element itself first
+        foreach (i; 0 .. 20)
+            ks.run("VSIM", "h", "ELE", "e" ~ i.to!string, "COUNT", "1", "TRUTH")
+                .expect.to.equal("*1\r\n$" ~ ("e" ~ i.to!string).length.to!string ~ "\r\ne" ~ i.to!string ~ "\r\n");
     }
 }

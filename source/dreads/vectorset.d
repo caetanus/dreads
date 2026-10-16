@@ -31,7 +31,11 @@ enum VQuant : ubyte
 {
     q8,
     f32,
-    bin
+    bin,
+    /// dreads extension (D4): IEEE half precision, 2 bytes/dim — near-NOQUANT
+    /// recall at half its memory (the "q8 + full-vector re-rank" idea would have
+    /// cost MORE than NOQUANT). Not a Redis 8 option: VADD ... F16.
+    f16
 }
 
 /// Wire name of a quantization (VINFO quant-type / VEMB RAW type).
@@ -45,6 +49,8 @@ const(char)[] quantName(VQuant q) @nogc nothrow pure @safe
         return "f32";
     case VQuant.bin:
         return "bin";
+    case VQuant.f16:
+        return "f16";
     }
 }
 
@@ -198,6 +204,122 @@ int dotI8(const(byte)* a, const(byte)* b, size_t n) @nogc nothrow pure @system
     return acc;
 }
 
+/// float -> IEEE half, round-to-nearest-even (software: the store path is not
+/// hot, and one exact algorithm keeps every build bit-identical).
+ushort toHalf(float f) @nogc nothrow pure @trusted
+{
+    immutable uint x = *cast(uint*)&f;
+    immutable uint sign = (x >> 16) & 0x8000;
+    immutable int e = cast(int)((x >> 23) & 0xFF) - 127 + 15;
+    uint m = x & 0x7F_FFFF;
+    if (((x >> 23) & 0xFF) == 0xFF) // inf / nan (VADD rejects them; keep total)
+        return cast(ushort)(sign | 0x7C00 | (m ? 0x200 : 0));
+    if (e >= 31)
+        return cast(ushort)(sign | 0x7C00); // overflow -> inf (|u| <= 1: unreachable)
+    if (e <= 0)
+    {
+        if (e < -10)
+            return cast(ushort) sign; // underflow -> signed zero
+        m |= 0x80_0000; // subnormal: shift in the implicit bit, round to nearest even
+        immutable uint shift = cast(uint)(14 - e);
+        uint hm = m >> shift;
+        immutable uint rem = m & ((1u << shift) - 1), half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (hm & 1)))
+            hm++;
+        return cast(ushort)(sign | hm);
+    }
+    uint h = sign | (cast(uint) e << 10) | (m >> 13);
+    immutable uint rem = m & 0x1FFF;
+    if (rem > 0x1000 || (rem == 0x1000 && (h & 1)))
+        h++; // may carry into the exponent: correct (rounds up to the next binade)
+    return cast(ushort) h;
+}
+
+/// IEEE half -> float (exact).
+float fromHalf(ushort h) @nogc nothrow pure @trusted
+{
+    immutable uint sign = (cast(uint) h & 0x8000) << 16;
+    uint e = (h >> 10) & 0x1F, m = h & 0x3FF;
+    uint x;
+    if (e == 0)
+    {
+        if (m == 0)
+            x = sign;
+        else
+        {
+            // subnormal: normalize
+            int ee = -1;
+            do
+            {
+                ee++;
+                m <<= 1;
+            }
+            while ((m & 0x400) == 0);
+            x = sign | ((127 - 15 - ee) << 23) | ((m & 0x3FF) << 13);
+        }
+    }
+    else if (e == 31)
+        x = sign | 0x7F80_0000 | (m << 13);
+    else
+        x = sign | ((e + 127 - 15) << 23) | (m << 13);
+    return *cast(float*)&x;
+}
+
+version (LDC)
+{
+    private alias f8v = __vector(float[8]);
+    private alias s8v = __vector(short[8]);
+
+    /// 8 halves -> 8 floats in hardware (F16C vcvtph2ps under -mcpu=x86-64-v3).
+    pragma(inline, true) private f8v halves8(const(ushort)* p) @nogc nothrow @trusted
+    {
+        import ldc.llvmasm : __ir;
+        import ldc.simd : loadUnaligned;
+
+        immutable s8v v = loadUnaligned!s8v(cast(const(short)*) p);
+        return __ir!(`%a = bitcast <8 x i16> %0 to <8 x half>
+                      %r = fpext <8 x half> %a to <8 x float>
+                      ret <8 x float> %r`, f8v)(v);
+    }
+}
+
+/// float query x f16 row. Under LDC: explicit 8-lane fpext + multiply-add with a
+/// FIXED lane/reduction order (deterministic per binary, like the other dots).
+float dotF32F16(const(float)* a, const(ushort)* b, size_t n) @nogc nothrow @system
+{
+    size_t i = 0;
+    float s = 0;
+    version (LDC)
+    {
+        import ldc.simd : loadUnaligned;
+
+        f8v acc = 0;
+        for (; i + 8 <= n; i += 8)
+            acc += loadUnaligned!f8v(a + i) * halves8(b + i);
+        s = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    }
+    for (; i < n; i++)
+        s += a[i] * fromHalf(b[i]);
+    return s;
+}
+
+/// f16 x f16 (graph build).
+float dotF16(const(ushort)* a, const(ushort)* b, size_t n) @nogc nothrow @system
+{
+    size_t i = 0;
+    float s = 0;
+    version (LDC)
+    {
+        f8v acc = 0;
+        for (; i + 8 <= n; i += 8)
+            acc += halves8(a + i) * halves8(b + i);
+        s = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    }
+    for (; i < n; i++)
+        s += fromHalf(a[i]) * fromHalf(b[i]);
+    return s;
+}
+
 /// Hint the row at `p` into cache (the HNSW walk jumps between random rows: a
 /// miss per row dominated the build profile).
 pragma(inline, true) void prefetchRow(const(void)* p) @nogc nothrow @trusted
@@ -232,6 +354,8 @@ size_t strideOf(VQuant q, uint dim) @nogc nothrow pure @safe
         return 4 * cast(size_t) dim;
     case VQuant.bin:
         return ((dim + 63) / 64) * 8;
+    case VQuant.f16:
+        return 2 * cast(size_t) dim;
     }
 }
 
@@ -908,6 +1032,11 @@ struct VectorSet
         case VQuant.bin:
             binarize(u, (cast(ulong*) dst)[0 .. st / 8]);
             break;
+        case VQuant.f16:
+            auto hw = cast(ushort*) dst;
+            foreach (i; 0 .. c.dim)
+                hw[i] = toHalf(u[i]);
+            break;
         }
     }
 
@@ -1044,6 +1173,11 @@ struct VectorSet
             foreach (i; 0 .. c.dim)
                 outv[i] = (w[i >> 6] >> (i & 63)) & 1 ? 1.0f : -1.0f;
             break;
+        case VQuant.f16:
+            auto hw = cast(const(ushort)*) r.ptr;
+            foreach (i; 0 .. c.dim)
+                outv[i] = fromHalf(hw[i]) * n.norm;
+            break;
         }
     }
 
@@ -1072,6 +1206,11 @@ struct VectorSet
             foreach (i; 0 .. c.dim)
                 u[i] = (w[i >> 6] >> (i & 63)) & 1 ? v : -v;
             break;
+        case VQuant.f16:
+            auto hw = cast(const(ushort)*) r.ptr;
+            foreach (i; 0 .. c.dim)
+                u[i] = fromHalf(hw[i]);
+            break;
         }
     }
 
@@ -1093,6 +1232,8 @@ struct VectorSet
             foreach (k; 0 .. q.bits.length)
                 ham += popcnt(q.bits[k] ^ w[k]);
             return 1.0f - 2.0f * cast(float) ham / cast(float) c.dim;
+        case VQuant.f16:
+            return dotF32F16(q.u.ptr, cast(const(ushort)*) r.ptr, c.dim);
         }
     }
 
@@ -1171,6 +1312,8 @@ struct VectorSet
             foreach (k; 0 .. stride / 8)
                 ham += popcnt(wa[k] ^ wb[k]);
             return 1.0f - 2.0f * cast(float) ham / cast(float) c.dim;
+        case VQuant.f16:
+            return dotF16(cast(const(ushort)*) ra.ptr, cast(const(ushort)*) rb.ptr, c.dim);
         }
     }
 

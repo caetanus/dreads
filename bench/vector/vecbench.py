@@ -106,9 +106,9 @@ def resp_engine(label, port, variants):
         try:
             r.execute_command("VADD", key, "FP32", X[0].tobytes(), "0", *add_opts)
         except Exception as e:
-            print("[%s] VADD failed: %s — skipped" % (label, e))
+            print("[%s] %s: VADD failed: %s — variant skipped" % (label, vname, e))
             RESULTS.append(dict(engine=label, variant=vname, error=str(e)))
-            return
+            continue
         mem0 = r.info("memory")["used_memory"]
         t0 = time.perf_counter()
         B = 1000
@@ -146,6 +146,7 @@ RESP_VARIANTS = [
     ("q8 EF=500", [], ["EF", 500]),
     ("noquant", ["NOQUANT"], []),
     ("bin", ["BIN"], []),
+    ("f16 (dreads ext)", ["F16"], []),
 ]
 
 
