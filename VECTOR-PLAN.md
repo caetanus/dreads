@@ -144,6 +144,14 @@ Só campos de topo. `FILTER-EF` default `COUNT * 100`.
   `gatherBlocks` espelha `free()` (vectorset ≥512 elementos sai do loop);
   `test/lazyfree_sharded.py` cobre vectorsets em s1/s4/s8 com memória
   voltando exatamente. **Conformance 53/53 em s1 e s4.**
+- **V4 FEITO (2026-10-15)** — `test/vector_raft_determinism.py`: cluster raft de
+  3 nós, carga mista (q8/f32/bin/REDUCE, updates, VREM, VSETATTR) no líder; as
+  3 réplicas ficam BYTE-IDÊNTICAS (linhas, VLINKS WITHSCORES, atributos, VSIM)
+  em `--shards 1` e `4`, build debug (DMD) e release (LDC @fastmath).
+  **D3 continua aberto:** um follower que instala SNAPSHOT (em vez de reaplicar
+  o log) reconstrói o grafo por re-inserção — dados idênticos, mas o grafo (e
+  portanto respostas aproximadas do VSIM) pode divergir das outras réplicas.
+  Fecha com serialização nativa do grafo no dumpKey (ids + blocos de links).
 - Custo zero no RESP: o V0 expôs que o lookup do nome de comando ficava mais
   caro a cada nome novo (memcmp em busca binária) — trocado por switch de
   inteiros (`29d3f84`: −5..−10% instr/op em SET/GET/INCR). Com o V0 por cima:
