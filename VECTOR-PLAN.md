@@ -124,6 +124,19 @@ Só campos de topo. `FILTER-EF` default `COUNT * 100`.
   27.6 vs 37.1s, 180 vs 222MB; BIN 6788 vs 2630, 39 vs 80MB. D3 continua
   aberto: o rewrite reconstrói o grafo por re-inserção (pode diferir do
   incremental; resultados de busca conferem no teste de persistência).
+- **V2 FEITO (2026-10-15)** — `vfilter.d`: JSON `@nogc` próprio (só os campos
+  de topo citados, uma passada) + compilador recursive-descent → bytecode +
+  avaliador de pilha. Semântica levantada no wire (caixa-preta) e travada por
+  `test/conformance/vfilter_diff.py` (151 expressões + 15 escapes, 0 diferenças
+  vs redis:8). Peculiaridades seguidas (D1): sem `true`/`false` literais; `-`
+  só em literal; expoente sem sinal; `not` uma vez só; `in`/comparações no mesmo
+  nível; campo ausente ou objeto ⇒ falso sem curto-circuito; array vale 0 em
+  comparação (`[1,2]==[2,1]`); string→número só se TODA numérica; no JSON só
+  `\n \t \r` são escapes de controle (`\u0041` → `u0041`); na expressão a barra
+  fica literal. Busca filtrada: o filtro não guia a navegação; FILTER-EF conta
+  nós EXPANDIDOS (contar avaliações dava recall 0.62 a 1%). vecbench 100k×384,
+  recall igual ao Redis: q8 10% 960 vs 526 QPS, 1% 741 vs 428; NOQUANT 1% 592 vs
+  377; BIN 1% 741 vs 387. Conformance 52/53 (falta DUMP → V3).
 - Custo zero no RESP: o V0 expôs que o lookup do nome de comando ficava mais
   caro a cada nome novo (memcmp em busca binária) — trocado por switch de
   inteiros (`29d3f84`: −5..−10% instr/op em SET/GET/INCR). Com o V0 por cima:

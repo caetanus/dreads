@@ -5,8 +5,8 @@ module dreads.vectorsetops;
 // options and error texts follow the public redis.io docs and what a stock
 // redis:8 answers on the wire (black box); no Redis source was read.
 //
-// V1 (VECTOR-PLAN.md): VSIM searches the HNSW graph (vectorset.d); TRUTH forces
-// the exact linear scan. FILTER (V2) is next.
+// VSIM searches the HNSW graph (vectorset.d); TRUTH forces the exact linear
+// scan. FILTER expressions compile once per call (vfilter.d).
 
 import dreads.commands : eqICKeyword, parseDouble, parseLong;
 import dreads.mem : Arena, ByteBuffer;
@@ -345,6 +345,7 @@ public void vsim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
     bool withScores, withAttribs, truth;
     long count = 10;
     long efSearch = 0; // 0 = default
+    long filterEf = 0; // 0 = default (COUNT * 100)
     double epsilon = -1;
     const(char)[] filter;
     bool haveFilter;
@@ -397,8 +398,8 @@ public void vsim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
         }
         else if (eqICKeyword(opt, "FILTER-EF") && i + 1 < args.length)
         {
-            long fef;
-            if (!parseLong(args[i + 1].str, fef) || fef <= 0)
+            // redis:8 refuses 0 (the docs say "0 = unlimited": wire wins, D1)
+            if (!parseLong(args[i + 1].str, filterEf) || filterEf <= 0)
             {
                 repError(o, "ERR invalid FILTER-EF");
                 return;
@@ -430,13 +431,37 @@ public void vsim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
         return;
     }
     auto vs = &obj.vset;
+    import dreads.vfilter : Filter, FVal, compileFilter, evalFilter;
+
+    Filter flt;
     if (haveFilter)
     {
-        // V2 (VECTOR-PLAN.md): the filter expression language is not in yet.
-        // Refuse loudly rather than silently return unfiltered results.
-        repError(o, "ERR FILTER is not supported yet");
-        return;
+        size_t errAt;
+        if (!compileFilter(filter, arena, flt, errAt))
+        {
+            import core.stdc.stdio : snprintf;
+
+            ByteBuffer msg;
+            msg.append("ERR syntax error in FILTER expression near: ");
+            msg.append(filter[errAt <= filter.length ? errAt : filter.length .. $]);
+            repError(o, cast(const(char)[]) msg.data);
+            return;
+        }
     }
+    // the per-element filter test (scratch from the arena, sized by the compiler)
+    struct Pred
+    {
+        const(Filter)* f;
+        const(VectorSet)* vs;
+        FVal[] stack, fields;
+        bool pass(uint id) @nogc nothrow
+        {
+            return evalFilter(*f, vs.c.nodes[id].attr, stack, fields);
+        }
+    }
+
+    Pred pred = Pred(&flt, vs, arena.allocArray!FVal(flt.maxDepth + 1),
+            arena.allocArray!FVal(flt.fields.length));
     auto u = arena.allocArray!float(vs.dim);
     if (byEle)
     {
@@ -477,7 +502,7 @@ public void vsim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
         hits = arena.allocArray!Hit(vs.length);
         foreach (id; 0 .. vs.c.top)
         {
-            if (!vs.c.nodes[id].live)
+            if (!vs.c.nodes[id].live || (haveFilter && !pred.pass(cast(uint) id)))
                 continue;
             immutable sc = scoreOf(vs.cosine(qy, cast(uint) id));
             if (epsilon >= 0 && (1.0 - sc) > epsilon)
@@ -491,7 +516,10 @@ public void vsim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
         size_t ef = efSearch > 0 ? cast(size_t) efSearch : VSIM_DEFAULT_EF;
         if (ef < cast(size_t) count)
             ef = cast(size_t) count;
-        immutable got = vs.annSearch(qy, ef);
+        immutable got = haveFilter
+            ? vs.annSearchFiltered(qy, ef, filterEf > 0 ? cast(size_t) filterEf
+                    : cast(size_t) count * 100, pred)
+            : vs.annSearch(qy, ef);
         auto cands = VectorSet.lastResults(got);
         hits = arena.allocArray!Hit(got);
         foreach (cnd; cands)

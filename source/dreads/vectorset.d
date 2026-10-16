@@ -1182,6 +1182,73 @@ struct VectorSet
         return self.searchLayer(simV, cur, ef, 0, uint.max);
     }
 
+    /// FILTERED approximate search. The filter must NOT steer the walk — a
+    /// rejected node is still a bridge to its neighbours — so every visited node
+    /// is expanded by similarity, and only nodes `pred.pass(id)` accepts enter the
+    /// result heap. Stops on the usual HNSW bound once `ef` results are held, or
+    /// after `maxExpand` candidate nodes were EXPANDED (FILTER-EF, "how many
+    /// candidate nodes the engine inspects"; 0 = unbounded). Counting filter
+    /// evaluations instead stopped a 1%-selective search after ~10 hits
+    /// (recall 0.62 where redis:8 gets 0.95).
+    size_t annSearchFiltered(P)(ref const VQuery q, size_t ef, size_t maxExpand, ref P pred) const @nogc nothrow @trusted
+    {
+        if (!c.hasEp)
+            return 0;
+        auto self = cast(VectorSet*)&this;
+        const simV = QuerySim(&this, &q);
+        uint cur = c.ep;
+        for (uint l = c.maxLevel; l > 0; l--)
+            cur = greedy(simV, cur, l);
+        auto sc = &tScratch;
+        growTo(sc.visit, c.top);
+        if (++sc.epoch == 0)
+        {
+            sc.visit[] = 0;
+            sc.epoch = 1;
+        }
+        immutable ep = sc.epoch;
+        Heap!true C = Heap!true(&sc.cands, 0);
+        Heap!false W = Heap!false(&sc.res, 0);
+        size_t expanded = 0;
+        sc.visit[cur] = ep;
+        {
+            immutable x = Cand(simV.at(cur), cur);
+            C.push(x);
+            if (pred.pass(cur))
+                W.push(x);
+        }
+        while (C.n)
+        {
+            immutable cn = C.pop();
+            if (W.n >= ef && better(W.top(), cn))
+                break;
+            if (maxExpand != 0 && expanded++ >= maxExpand)
+                break;
+            auto nbs = self.links(cn.id, 0);
+            foreach (nb; nbs)
+                if (sc.visit[nb] != ep)
+                    prefetchRow(rowPtr(nb));
+            foreach (nb; nbs)
+            {
+                if (sc.visit[nb] == ep)
+                    continue;
+                sc.visit[nb] = ep;
+                immutable x = Cand(simV.at(nb), nb);
+                if (W.n < ef || better(x, W.top()))
+                {
+                    C.push(x);
+                    if (pred.pass(nb))
+                    {
+                        W.push(x);
+                        if (W.n > ef)
+                            cast(void) W.pop();
+                    }
+                }
+            }
+        }
+        return W.n;
+    }
+
     /// The candidates left by annSearch (unsorted).
     static const(Cand)[] lastResults(size_t n) @nogc nothrow @trusted
     {

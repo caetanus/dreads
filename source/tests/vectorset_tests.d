@@ -294,4 +294,57 @@ version (unittest)
         (e2 is null ? "" : e2).expect.to.equal("");
         ks.run("VCARD", "s").expect.to.equal(":200\r\n");
     }
+
+    @("vset.filter_compile_eval")
+    unittest
+    {
+        import dreads.vfilter;
+
+        Arena arena;
+        bool check(string expr, string json)
+        {
+            Filter f;
+            size_t at;
+            if (!compileFilter(expr, arena, f, at))
+                assert(false, "compile: " ~ expr);
+            auto st = new FVal[f.maxDepth + 1];
+            auto fl = new FVal[f.fields.length];
+            return evalFilter(f, json, st, fl);
+        }
+
+        bool bad(string expr)
+        {
+            Filter f;
+            size_t at;
+            return !compileFilter(expr, arena, f, at);
+        }
+
+        immutable j = `{"n": 5, "s": "abc", "b": true, "arr": [1, "x"], "z": null, "q": "a\"b"}`;
+        assert(check(".n == 5", j));
+        assert(check("2 ** 3 ** 2 == 512", j)); // right-assoc
+        assert(!check("not .n == 5", j)); // not binds tighter than ==
+        assert(check(".n > 1 or .n > 100 and .n < 0", j)); // and before or
+        assert(check(".n in [5] == 1", j)); // in / == same level, left-assoc
+        assert(!check("5 > 3 > 1", j)); // (5>3)=1 > 1
+        assert(check(".b == 1", j)); // JSON booleans are 1/0
+        assert(check(`"x" in .arr`, j));
+        assert(check(`"ab" in .s`, j)); // substring
+        assert(check(".z == null", j));
+        assert(!check(".z == 0", j)); // null equals only null
+        assert(check(".s < 1", j)); // non-numeric string is 0
+        assert(check(`.q == 'a"b'`, j)); // JSON \" decoded
+        assert(check("[1,2] == [2,1]", j)); // arrays compare as numbers (0)
+        assert(!check(".n or .missing", j)); // a missing field fails the whole expr
+        assert(!check("1", "")); // no attributes: never matches
+        assert(check("1", "not json")); // constants still evaluate on bad JSON
+        assert(!check(".n == 5", "not json"));
+        assert(!check(".n == 1", `{"n": {"k": 1}}`)); // object value: skipped
+        assert(bad("-.n == -5"));
+        assert(bad("!!.n"));
+        assert(bad("true"));
+        assert(bad(".n in [[1], 2]"));
+        assert(bad(".f == 25e-1"));
+        assert(bad("(.n > 1"));
+        assert(bad(""));
+    }
 }
