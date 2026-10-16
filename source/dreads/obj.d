@@ -149,9 +149,14 @@ shared static this()
         d.db = i;
 }
 
-/// Global off-loop free worker (UNLINK / lazyfree-lazy-server-del). Null unless the
-/// server enabled it at startup; when null, deletes free inline.
-__gshared LazyFree gLazyFree;
+/// THIS shard's off-loop free worker (UNLINK / lazyfree-lazy-server-del). Null
+/// unless the server enabled it at startup; when null, deletes free inline.
+/// THREAD-LOCAL, one per shard: its rings are SPSC (this shard is the only
+/// producer and the only reclaim consumer) and the gathered blocks must go back
+/// to THIS shard's KeyspaceAllocator. A single __gshared instance let shards 1..N
+/// push into shard 0's ring and had shard 0 deallocate their blocks into its own
+/// allocator — an AllocatorList ownership assert under --shards>1.
+LazyFree gLazyFree;
 
 /// Only offload a value this big or bigger — below it the scattered chase fits in
 /// cache and the thread-handoff fixed cost isn't worth it (bench: the win grows with

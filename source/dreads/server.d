@@ -494,7 +494,8 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             import dreads.lazyfree : LazyFree;
             import dreads.obj : gLazyFree;
 
-            gLazyFree = new LazyFree(); // spawns the off-loop free-thread (UNLINK)
+            gLazyFree = new LazyFree(); // shard 0's off-loop free-thread (UNLINK);
+            // shards 1..N create their own in shardThreadEntry
         }
         lruClock = cast(uint)(nowMs() / 1000);
         seedRand(nowMs()); // shuffle the random-pick commands per boot
@@ -5180,7 +5181,21 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
     // and evicts from its OWN partition, on its own event loop
     try
     {
-        cast(void) setTimer(200.msecs, () @trusted nothrow { maintExpireTick(); }, true);
+        if (gConfig.lazyfreeLazyServerDel)
+        {
+            import dreads.lazyfree : LazyFree;
+            import dreads.obj : gLazyFree;
+
+            gLazyFree = new LazyFree(); // THIS shard's free-thread (TLS, see obj.d)
+        }
+        cast(void) setTimer(200.msecs, () @trusted nothrow {
+            import dreads.obj : gLazyFree;
+
+            // reclaim THIS shard's off-loop UNLINK blocks into ITS allocator
+            if (gLazyFree !is null)
+                gLazyFree.drainReclaimed(100_000);
+            maintExpireTick();
+        }, true);
         cast(void) setTimer(1.seconds, () @trusted nothrow { maintEvictionTick(); }, true);
         if (gConfig.amqpPort != 0)
             cast(void) setTimer(50.msecs, () @trusted nothrow { amqpTtlTick(); }, true);
