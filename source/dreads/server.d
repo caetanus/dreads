@@ -132,7 +132,7 @@ private bool setupAof(const(char)[] path) nothrow
 
     import dreads.alloc : gAllocShard;
     import dreads.aof : aofLoadSharded, aofRewrite;
-    import dreads.shard : gShardCount, gShardKs;
+    import dreads.shard : gShardCount, gShardKs, tShard;
 
     immutable uint n = gShardCount > 1 ? gShardCount : 1;
     Keyspace[] slice(uint i) @trusted nothrow
@@ -156,9 +156,18 @@ private bool setupAof(const(char)[] path) nothrow
     long total = 0;
     foreach (uint i; 0 .. n)
     {
-        gAllocShard = i; // this pass's values belong to shard i's allocator
+        // IMPERSONATE shard i for this pass (the gracefulDrain pattern): its
+        // values belong to shard i's allocator, AND shard-relative commands
+        // replayed here must act on shard i. FLUSHALL clears siblingDb(), i.e.
+        // the tShard's dbs — with tShard left at 0, replaying shard i's FLUSHALL
+        // wiped the keys shard 0 had already loaded (data loss on restart).
+        gAllocShard = i;
+        tShard = i;
         scope (exit)
+        {
             gAllocShard = 0;
+            tShard = 0;
+        }
         if (!relayout)
         {
             // layout matches: file i holds exactly shard i's commands
@@ -177,8 +186,9 @@ private bool setupAof(const(char)[] path) nothrow
             // (ACL) apply once, on the shard-0 pass.
             foreach (uint fsrc; 0 .. span)
             {
+                // fsrc's flushes cover only old shard fsrc's keys (relayoutFlush)
                 immutable r = aofLoadSharded(aofFileFor(path, fsrc, nb[]), slice(i),
-                        i, n, i == 0);
+                        i, n, i == 0, fsrc, storedN);
                 if (r < 0)
                 {
                     printf("dreads: cannot read AOF (%u)\n", fsrc);

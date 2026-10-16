@@ -1034,8 +1034,51 @@ private bool aofRouteApplies(const ref RVal cmd, int ci, scope const(char)[] lna
     return applyGlobals;
 }
 
+/// Relayout FLUSHALL / FLUSHDB: a flush recorded in old shard `srcShard`'s file
+/// (of `srcCount`) only ever covered THAT shard's keys. Replaying it as a plain
+/// flush into a new shard — which also holds keys from the OTHER old files,
+/// replayed before it — erased them (data loss on a shard-count change). Delete
+/// only the keys whose OLD owner was `srcShard`.
+private void relayoutFlush(Keyspace[] dbs, size_t onlyDb, bool all, uint srcShard,
+        uint srcCount) nothrow @trusted
+{
+    import dreads.slots : keyToSlot, SLOTS;
+    import dreads.obj : RESP_DBS;
+
+    immutable per = SLOTS / srcCount;
+    foreach (dbi, ref ks; dbs)
+    {
+        if (all ? dbi >= RESP_DBS : dbi != onlyDb)
+            continue;
+        // collect first, delete after: deleting reshapes the table mid-scan
+        ByteBuffer names;
+        size_t[] ends;
+        foreach (i; 0 .. ks.d.capacity)
+        {
+            if (!ks.d.slotLive(i))
+                continue;
+            auto k = ks.d.keyAt(i);
+            immutable s = keyToSlot(k) / (per == 0 ? 1 : per);
+            if ((s >= srcCount ? srcCount - 1 : s) != srcShard)
+                continue;
+            names.append(k);
+            try
+                ends ~= names.length;
+            catch (Exception)
+                return;
+        }
+        size_t from = 0;
+        foreach (e; ends)
+        {
+            ks.del(cast(const(char)[]) names.data[from .. e]);
+            from = e;
+        }
+    }
+}
+
 public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
-        uint ownerShard, uint shardCount, bool applyGlobals = true) nothrow
+        uint ownerShard, uint shardCount, bool applyGlobals = true,
+        uint srcShard = 0, uint srcCount = 0) nothrow
 {
     import dreads.acl : aclCmdIndex, commandRouteKeyIx;
     import dreads.slots : keyToSlot;
@@ -1097,7 +1140,13 @@ public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
                         apply = applyGlobals;
                 }
             }
-            if (apply && db < dbs.length)
+            if (apply && db < dbs.length && srcCount > 1
+                    && (ki == cmdIx!"flushall" || ki == cmdIx!"flushdb"))
+            {
+                relayoutFlush(dbs, db, ki == cmdIx!"flushall", srcShard, srcCount);
+                count++;
+            }
+            else if (apply && db < dbs.length)
             {
                 replayCommand(cmd, dbs[db], sink, arena, ki);
                 sink.clear();
@@ -1196,6 +1245,7 @@ public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
             }
             // route: does this command belong to ownerShard?
             bool apply = true;
+            int lci = -1; // resolved opcode (relayout flush needs it)
             if (shardCount > 1 && cmd.type == RType.Array && cmd.arr.length > 0)
             {
                 auto name = cmd.arr[0].str;
@@ -1206,6 +1256,7 @@ public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
                         lb[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
                     auto lname = cast(const(char)[]) lb[0 .. name.length];
                     immutable ci = aclCmdIndex(lname);
+                    lci = ci;
                     auto k = commandRouteKeyIx(ci, cast(string) lname, cmd.arr);
                     if (k !is null)
                         apply = shardOfSlot(keyToSlot(k)) == ownerShard;
@@ -1217,7 +1268,13 @@ public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
                 else
                     apply = applyGlobals;
             }
-            if (apply && curDb < dbs.length)
+            if (apply && curDb < dbs.length && srcCount > 1
+                    && (lci == cmdIx!"flushall" || lci == cmdIx!"flushdb"))
+            {
+                relayoutFlush(dbs, curDb, lci == cmdIx!"flushall", srcShard, srcCount);
+                count++;
+            }
+            else if (apply && curDb < dbs.length)
             {
                 replayCommand(cmd, dbs[curDb], sink, arena);
                 sink.clear();
