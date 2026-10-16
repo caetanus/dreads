@@ -137,6 +137,13 @@ Só campos de topo. `FILTER-EF` default `COUNT * 100`.
   nós EXPANDIDOS (contar avaliações dava recall 0.62 a 1%). vecbench 100k×384,
   recall igual ao Redis: q8 10% 960 vs 526 QPS, 1% 741 vs 428; NOQUANT 1% 592 vs
   377; BIN 1% 741 vs 387. Conformance 52/53 (falta DUMP → V3).
+- **V3 FEITO (2026-10-15)** — DUMP/RESTORE via tipo RDB PRIVADO 0x40 (a lista
+  de comandos de restauração exata; o decoder aceita SÓ `DREADS.VINIT` +
+  `DREADS.VADDRAW`, então um payload forjado não injeta comandos). DUMP de
+  Redis real não cruza (lá é tipo de módulo opaco) — documentado. Lazyfree:
+  `gatherBlocks` espelha `free()` (vectorset ≥512 elementos sai do loop);
+  `test/lazyfree_sharded.py` cobre vectorsets em s1/s4/s8 com memória
+  voltando exatamente. **Conformance 53/53 em s1 e s4.**
 - Custo zero no RESP: o V0 expôs que o lookup do nome de comando ficava mais
   caro a cada nome novo (memcmp em busca binária) — trocado por switch de
   inteiros (`29d3f84`: −5..−10% instr/op em SET/GET/INCR). Com o V0 por cima:

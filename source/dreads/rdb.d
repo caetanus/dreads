@@ -50,6 +50,11 @@ enum ubyte RDB_TYPE_STREAM_LISTPACKS = 15; // rax(id->listpack) + meta + cgroups
 enum ubyte RDB_TYPE_STREAM_LISTPACKS_2 = 19; // + first_id/max_deleted_id/entries_added
 enum ubyte RDB_TYPE_STREAM_LISTPACKS_3 = 21; // + consumer active_time
 enum ubyte RDB_TYPE_HASH_2 = 22; // len + N (field, value, expiry-ms 8B); 0 = no TTL
+/// dreads-PRIVATE: a vector set, as its exact-restore command list
+/// (DREADS.VINIT + DREADS.VADDRAW, the aof dumpKey form). Redis keeps vector
+/// sets as an opaque module type, so DUMP payloads do not cross between the two;
+/// 0x40 sits clear of every Redis/Valkey type byte.
+enum ubyte RDB_TYPE_DREADS_VSET = 0x40;
 
 // length-encoding prefixes (top 2 bits of the first byte)
 private enum ubyte RDB_6BITLEN = 0;
@@ -490,10 +495,15 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
         set,
         hash,
         zset,
-        stream
+        stream,
+        vset
     }
 
     Kind kind = Kind.none;
+    // vector set: the restore commands, flattened (verb, argc, args after the key)
+    Vector!(const(char)[]) vVerb;
+    Vector!size_t vArgc;
+    Vector!(const(char)[]) vArgs;
     const(char)[] strVal;
     Vector!(const(char)[]) members; // list or set elements (in order)
     Vector!(const(char)[]) hf, hv; // hash fields / values (parallel)
@@ -634,6 +644,16 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
                     kind = Kind.stream;
             }
         }
+        else if (verb == "DREADS.VINIT" || verb == "DREADS.VADDRAW")
+        {
+            if (kind != Kind.none && kind != Kind.vset)
+                return false;
+            kind = Kind.vset;
+            vVerb.put(verb);
+            vArgc.put(cmd.arr.length - 2);
+            foreach (ref a; cmd.arr[2 .. $])
+                vArgs.put(a.str);
+        }
         else
             return false; // unknown compactor verb
     }
@@ -643,6 +663,20 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
     {
     case Kind.none:
         return false;
+    case Kind.vset:
+        {
+            w.u8(RDB_TYPE_DREADS_VSET);
+            w.saveLen(vVerb.length);
+            size_t ai = 0;
+            foreach (j; 0 .. vVerb.length)
+            {
+                w.saveRawString(vVerb[j]);
+                w.saveLen(vArgc[j]);
+                foreach (_; 0 .. vArgc[j])
+                    w.saveRawString(vArgs[ai++]);
+            }
+            break;
+        }
     case Kind.str:
         w.u8(RDB_TYPE_STRING);
         w.saveRawString(strVal);
@@ -809,9 +843,42 @@ bool rdbToCommands(scope const(char)[] key, scope const(ubyte)[] body_, ref Byte
     case RDB_TYPE_STREAM_LISTPACKS_2:
     case RDB_TYPE_STREAM_LISTPACKS_3:
         return decodeStream(r, key, type == RDB_TYPE_STREAM_LISTPACKS_3, sink);
+    case RDB_TYPE_DREADS_VSET:
+        return decodeVset(r, key, sink);
     default:
         return false; // ziplist/zipmap/quicklist-v1 / ZSET(3 ascii) / LZF: phase 2b
     }
+}
+
+// RDB_TYPE_DREADS_VSET -> its restore commands, re-keyed to `key`. ONLY the two
+// internal restore verbs are accepted: a crafted RESTORE payload must not be able
+// to smuggle any other command through (the CRC footer is not a security check).
+private bool decodeVset(ref RdbReader r, scope const(char)[] key, ref ByteBuffer sink) @nogc nothrow
+{
+    ulong ncmd;
+    bool e;
+    if (!r.loadLen(ncmd, e) || e || ncmd == 0)
+        return false;
+    foreach (j; 0 .. ncmd)
+    {
+        const(char)[] verb;
+        ulong argc;
+        if (!r.loadString(verb) || !r.loadLen(argc, e) || e || argc > 16)
+            return false;
+        if (j == 0 ? verb != "DREADS.VINIT" : verb != "DREADS.VADDRAW")
+            return false; // exactly one VINIT, then rows
+        repArrayHeader(sink, cast(size_t)(2 + argc));
+        repBulk(sink, verb);
+        repBulk(sink, key);
+        foreach (_; 0 .. argc)
+        {
+            const(char)[] a;
+            if (!r.loadString(a))
+                return false;
+            repBulk(sink, a);
+        }
+    }
+    return true;
 }
 
 // A flat "len + N strings" body -> one RPUSH/SADD command.

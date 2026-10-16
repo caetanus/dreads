@@ -441,6 +441,37 @@ struct VectorSet
         c = null;
     }
 
+    /// Lazyfree (off-loop free): record every backing block via `add`, freeing
+    /// NOTHING — mirrors free() exactly (a miss leaks, a double-add double-frees).
+    /// Runs on the free-thread over a DETACHED set: touches only this core.
+    void gatherBlocks(scope void delegate(void*, size_t) @nogc nothrow add) @nogc nothrow @trusted
+    {
+        if (c is null)
+            return;
+        foreach (ref n; c.nodes[0 .. c.top])
+            if (n.live)
+            {
+                if (n.name.length)
+                    add(cast(void*) n.name.ptr, n.name.length);
+                if (n.attr.length)
+                    add(cast(void*) n.attr.ptr, n.attr.length);
+                if (n.links !is null)
+                    add(cast(void*) n.links, linkWords(n.level) * uint.sizeof);
+            }
+        if (c.nodes.length)
+            add(cast(void*) c.nodes.ptr, c.nodes.length * VNode.sizeof);
+        foreach (k; 0 .. c.nchunks)
+            add(cast(void*) c.chunks[k], chunkRows(k) * stride);
+        if (c.chunks.length)
+            add(cast(void*) c.chunks.ptr, c.chunks.length * (ubyte*).sizeof);
+        if (c.freeIds.length)
+            add(cast(void*) c.freeIds.ptr, c.freeIds.length * uint.sizeof);
+        if (c.proj.length)
+            add(cast(void*) c.proj.ptr, c.proj.length * float.sizeof);
+        c.byName.gatherBlocks(add);
+        add(cast(void*) c, VSetCore.sizeof);
+    }
+
     /// Project (REDUCE, when `project`) + L2-normalize `input` into `u` (length
     /// dim); returns the norm before normalization. `input` length is inDim when
     /// projecting, else dim (a vector already in the reduced space).

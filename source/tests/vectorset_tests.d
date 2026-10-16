@@ -347,4 +347,70 @@ version (unittest)
         assert(bad("(.n > 1"));
         assert(bad(""));
     }
+
+    @("vset.dump_restore_exact")
+    unittest
+    {
+        import std.conv : to;
+
+        Keyspace ks;
+        scope (exit)
+            ks.d.free();
+        foreach (i; 0 .. 60)
+            ks.run(["VADD", "src", "REDUCE", "4", "VALUES", "12"] ~ vecArgs(9, i, 12)
+                    ~ ["e" ~ i.to!string, "SETATTR", `{"i":` ~ i.to!string ~ "}"]);
+        foreach (i; 0 .. 60)
+            if (i % 7 == 0)
+                ks.run("VREM", "src", "e" ~ i.to!string);
+        // DUMP -> RESTORE under a new name: byte-identical rows, same attributes,
+        // and the REDUCE projection carried (a new original-space vector projects
+        // to the same raw row in both)
+        auto dump = ks.run("DUMP", "src");
+        dump[0].expect.to.equal('$');
+        import std.string : indexOf;
+
+        auto blob = dump[dump.indexOf("\r\n") + 2 .. $ - 2];
+        ks.run("RESTORE", "dst", "0", blob).expect.to.equal("+OK\r\n");
+        ks.run("VCARD", "dst").expect.to.equal(ks.run("VCARD", "src"));
+        foreach (i; 0 .. 60)
+        {
+            auto e = "e" ~ i.to!string;
+            ks.run("VEMB", "dst", e, "RAW").expect.to.equal(ks.run("VEMB", "src", e, "RAW"));
+            ks.run("VGETATTR", "dst", e).expect.to.equal(ks.run("VGETATTR", "src", e));
+        }
+        string[] v = vecArgs(10, 0, 12);
+        ks.run(["VADD", "src", "REDUCE", "4", "VALUES", "12"] ~ v ~ ["late"]);
+        ks.run(["VADD", "dst", "REDUCE", "4", "VALUES", "12"] ~ v ~ ["late"]);
+        ks.run("VEMB", "dst", "late", "RAW").expect.to.equal(ks.run("VEMB", "src", "late", "RAW"));
+        ks.run("RESTORE", "dst", "0", blob).expect.to.startWith("-BUSYKEY");
+        ks.run("RESTORE", "dst", "0", blob, "REPLACE").expect.to.equal("+OK\r\n");
+    }
+
+    @("vset.rdb_payload_cannot_smuggle_commands")
+    unittest
+    {
+        import dreads.rdb : rdbToCommands, RdbWriter, RDB_TYPE_DREADS_VSET;
+        import dreads.mem : ByteBuffer;
+
+        // a well-formed private vector-set body whose first command is SET:
+        // the decoder must refuse it (only DREADS.VINIT, then DREADS.VADDRAW)
+        ByteBuffer body_;
+        auto w = RdbWriter(&body_);
+        w.u8(RDB_TYPE_DREADS_VSET);
+        w.saveLen(1);
+        w.saveRawString("SET");
+        w.saveLen(1);
+        w.saveRawString("pwned");
+        ByteBuffer cmds;
+        rdbToCommands("k", body_.data, cmds).expect.to.equal(false);
+        // and a VADDRAW before any VINIT is refused too
+        ByteBuffer b2;
+        auto w2 = RdbWriter(&b2);
+        w2.u8(RDB_TYPE_DREADS_VSET);
+        w2.saveLen(1);
+        w2.saveRawString("DREADS.VADDRAW");
+        w2.saveLen(0);
+        ByteBuffer c2;
+        rdbToCommands("k", b2.data, c2).expect.to.equal(false);
+    }
 }

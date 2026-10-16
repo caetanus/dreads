@@ -9,9 +9,10 @@
 #   ./bin/dreads --port 7396 --shards 4 --lazyfree-lazy-server-del yes &
 #   test/lazyfree_sharded.py 7396
 #
-# Big lists (>= LAZYFREE_MIN_ELEMS) on keys spread over every shard, UNLINKed
-# from 8 concurrent connections. Passes iff the server survives and used_memory
-# returns to its starting level. No dependencies (raw RESP).
+# Big lists — and big vector sets (HNSW link blocks are a pointer chase too) —
+# (>= LAZYFREE_MIN_ELEMS) on keys spread over every shard, UNLINKed from 8
+# concurrent connections. Passes iff the server survives and used_memory returns
+# to its starting level. No dependencies (raw RESP).
 import socket, sys, threading, time
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 7396
@@ -70,6 +71,16 @@ def worker(t):
             s.sendall(enc("RPUSH", k, *vals) + enc("UNLINK", k))
             read_line(s, buf)
             read_line(s, buf)
+        # vector sets: 600 elements (> the 512 offload gate), pipelined
+        for i in range(ROUNDS // 20):
+            k = "lzv:%d:%d" % (t, i % 3)
+            out = b"".join(enc("VADD", k, "VALUES", 4, (j % 7) + 1, j % 5, t + 1, i + 1,
+                               "e%d" % j) for j in range(600))
+            s.sendall(out + enc("UNLINK", k))
+            for _ in range(601):
+                r = read_line(s, buf)
+                if r.startswith(b"-"):
+                    raise RuntimeError(r.decode())
         s.close()
     except Exception as e:  # noqa: BLE001 — any failure is the finding
         errors.append(repr(e))

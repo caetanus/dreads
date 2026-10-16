@@ -286,7 +286,8 @@ public struct RObj
     /// the chase is long enough to beat the thread-handoff fixed cost.
     bool lazyFreeable() const @nogc nothrow
     {
-        return type == ObjType.list || type == ObjType.zset;
+        // a vector set is per-node blocks (names, HNSW link lists): a chase too
+        return type == ObjType.list || type == ObjType.zset || type == ObjType.vectorset;
     }
 
     /// Record every backing block of this value via `add`, freeing NOTHING (mirrors
@@ -301,6 +302,9 @@ public struct RObj
             break;
         case ObjType.zset:
             zset.gatherBlocks(add); // skiplist nodes (the chase) + scores dict
+            break;
+        case ObjType.vectorset:
+            vset.gatherBlocks(add); // node names / attrs / link blocks + rows
             break;
         default:
             break; // not offloaded; gated out in the caller (lazyFreeable())
