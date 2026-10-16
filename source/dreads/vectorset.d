@@ -23,7 +23,7 @@ module dreads.vectorset;
 // Determinism (raft re-executes every write on every replica): nothing here
 // draws randomness — the projection matrix comes from a caller-supplied seed.
 
-import core.stdc.string : memcpy, memset;
+import core.stdc.string : memcmp, memcpy, memset;
 import dreads.alloc : KeyspaceAllocator;
 import emplace.hashmap : HashMap;
 
@@ -57,6 +57,7 @@ struct VNode
     uint* links; // HNSW adjacency, one block: per layer [count][ids..] (see linkOff)
     ubyte level; // top HNSW layer of this node
     bool live;
+    bool inOrder; // present in VSetCore.order (the lexicographic VRANGE index)
 }
 
 /// A prepared query: the normalized vector, and (bin sets) its sign bits.
@@ -140,6 +141,15 @@ struct VSetCore
     uint ep; // entry point: a node at maxLevel
     uint maxLevel; // top layer of the graph
     uint[MAX_LEVEL + 1] levelCount; // live nodes per TOP level (entry-point upkeep)
+    // VRANGE index, maintained LAZILY so writes pay nothing: `order` holds ids
+    // sorted by name; inserts append to `pend`, removals only count `orderDead`.
+    // A VRANGE folds them in — O(n + k log k) — and is then O(log n + M) until
+    // the next write (pagination over a stable set no longer re-sorts it).
+    uint[] order;
+    uint nOrder;
+    uint[] pend;
+    uint nPend;
+    uint orderDead;
 }
 
 /// Highest HNSW layer a node may get (geometric levels: P(level >= L) = M^-L,
@@ -196,6 +206,16 @@ pragma(inline, true) void prefetchRow(const(void)* p) @nogc nothrow @trusted
         llvm_prefetch(cast(void*) p, 0, 3, 1);
         llvm_prefetch(cast(void*)(p + 64), 0, 3, 1);
     }
+}
+
+/// Byte-wise (memcmp) order of element names — VRANGE's total order.
+int cmpName(scope const(char)[] a, scope const(char)[] b) @nogc nothrow pure @trusted
+{
+    immutable n = a.length < b.length ? a.length : b.length;
+    immutable r = n ? memcmp(a.ptr, b.ptr, n) : 0;
+    if (r != 0)
+        return r;
+    return a.length < b.length ? -1 : (a.length > b.length ? 1 : 0);
 }
 
 /// Bytes of one stored vector row.
@@ -436,9 +456,71 @@ struct VectorSet
         kaFree(c.chunks);
         kaFree(c.freeIds);
         kaFree(c.proj);
+        kaFree(c.order);
+        kaFree(c.pend);
         c.byName.free();
         KeyspaceAllocator.instance.deallocate((cast(void*) c)[0 .. VSetCore.sizeof]);
         c = null;
+    }
+
+    private void pendOrder(uint id) @nogc nothrow
+    {
+        kaGrow(c.pend, c.nPend + 1);
+        c.pend[c.nPend++] = id;
+    }
+
+    /// The live ids in name (memcmp) order — folds pending inserts / removals
+    /// into the index first (see VSetCore.order).
+    const(uint)[] sortedIds() @nogc nothrow @trusted
+    {
+        import std.algorithm.sorting : sort;
+
+        if (c.orderDead)
+        {
+            uint w = 0;
+            foreach (k; 0 .. c.nOrder)
+            {
+                immutable id = c.order[k];
+                if (c.nodes[id].live && c.nodes[id].inOrder)
+                    c.order[w++] = id;
+            }
+            c.nOrder = w;
+            c.orderDead = 0;
+        }
+        if (c.nPend)
+        {
+            // pend may hold ids that died before ever being folded, and a
+            // recycled id twice (removed, then reused): keep each LIVE, not yet
+            // indexed id once (marking inOrder as we go dedups it)
+            auto nd = c.nodes;
+            uint w0 = 0;
+            foreach (k; 0 .. c.nPend)
+            {
+                immutable id = c.pend[k];
+                if (nd[id].live && !nd[id].inOrder)
+                {
+                    nd[id].inOrder = true;
+                    c.pend[w0++] = id;
+                }
+            }
+            auto p = c.pend[0 .. w0];
+            sort!((a, b) => cmpName(nd[a].name, nd[b].name) < 0)(p);
+            // merge order[0 .. nOrder] and p into a fresh array
+            auto merged = kaAlloc!uint(c.nOrder + w0 > 0 ? c.nOrder + w0 : 1);
+            size_t i = 0, j = 0, w = 0;
+            while (i < c.nOrder || j < p.length)
+            {
+                if (j >= p.length || (i < c.nOrder && cmpName(nd[c.order[i]].name, nd[p[j]].name) <= 0))
+                    merged[w++] = c.order[i++];
+                else
+                    merged[w++] = p[j++];
+            }
+            kaFree(c.order);
+            c.order = merged;
+            c.nOrder = cast(uint) w;
+            c.nPend = 0;
+        }
+        return c.order[0 .. c.nOrder];
     }
 
     /// Lazyfree (off-loop free): record every backing block via `add`, freeing
@@ -468,6 +550,10 @@ struct VectorSet
             add(cast(void*) c.freeIds.ptr, c.freeIds.length * uint.sizeof);
         if (c.proj.length)
             add(cast(void*) c.proj.ptr, c.proj.length * float.sizeof);
+        if (c.order.length)
+            add(cast(void*) c.order.ptr, c.order.length * uint.sizeof);
+        if (c.pend.length)
+            add(cast(void*) c.pend.ptr, c.pend.length * uint.sizeof);
         c.byName.gatherBlocks(add);
         add(cast(void*) c, VSetCore.sizeof);
     }
@@ -655,6 +741,7 @@ struct VectorSet
         c.byName.set(name, id);
         c.count++;
         c.nodeUid++;
+        pendOrder(id);
         graphInsert(id, efc);
         idOut = id;
         return true;
@@ -679,6 +766,7 @@ struct VectorSet
         c.byName.set(name, id);
         c.count++;
         c.nodeUid++;
+        pendOrder(id);
         graphInsert(id, 200);
         return true;
     }
@@ -692,6 +780,11 @@ struct VectorSet
         immutable uint id = cast(uint) ex;
         graphDelete(id); // exact unlink (symmetric graph) before the row goes
         auto n = &c.nodes[id];
+        if (n.inOrder)
+        {
+            n.inOrder = false; // its order[] slot is dropped at the next fold
+            c.orderDead++;
+        }
         if (n.attr.length)
             c.nattrs--;
         kaFreeStr(n.name);
@@ -1377,6 +1470,7 @@ struct VectorSet
             dn.norm = n.norm;
             dn.range = n.range;
             dn.level = n.level;
+            dn.inOrder = n.inOrder;
             dn.live = true;
             if (n.links !is null)
             {
@@ -1400,6 +1494,19 @@ struct VectorSet
         d.c.ep = c.ep;
         d.c.maxLevel = c.maxLevel;
         d.c.levelCount = c.levelCount;
+        if (c.nOrder)
+        {
+            d.c.order = kaAlloc!uint(c.nOrder);
+            d.c.order[] = c.order[0 .. c.nOrder];
+        }
+        d.c.nOrder = c.nOrder;
+        if (c.nPend)
+        {
+            d.c.pend = kaAlloc!uint(c.nPend);
+            d.c.pend[] = c.pend[0 .. c.nPend];
+        }
+        d.c.nPend = c.nPend;
+        d.c.orderDead = c.orderDead;
         return d;
     }
 }

@@ -905,29 +905,32 @@ public void vrange(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Ar
         repArrayHeader(o, 0);
         return;
     }
-    // V0: sort the live names on demand (an ordered index comes with V1+)
-    auto names = arena.allocArray!(const(char)[])(vs.length);
-    size_t k = 0;
-    foreach (id; 0 .. vs.c.top)
-        if (vs.c.nodes[id].live)
-            names[k++] = vs.c.nodes[id].name;
-    import std.algorithm.sorting : sort;
-
-    sort!((a, b) => cmpBytes(a, b) < 0)(names[0 .. k]);
-    size_t from = 0;
+    // the lazily-maintained name index: binary-search the start, walk M
+    auto ids = vs.sortedIds();
+    const nodes = vs.c.nodes;
+    size_t lo_ = 0, hi_ = ids.length;
     if (!lo.inf)
-        while (from < k && (lo.excl ? cmpBytes(names[from], lo.v) <= 0 : cmpBytes(names[from], lo.v) < 0))
-            from++;
+        while (lo_ < hi_)
+        {
+            immutable mid = (lo_ + hi_) / 2;
+            immutable r = cmpBytes(nodes[ids[mid]].name, lo.v);
+            if (lo.excl ? r <= 0 : r < 0)
+                lo_ = mid + 1;
+            else
+                hi_ = mid;
+        }
+    immutable size_t from = lo_;
     size_t to = from;
-    while (to < k && (hi.inf || (hi.excl ? cmpBytes(names[to], hi.v) < 0 : cmpBytes(names[to], hi.v) <= 0)))
+    while (to < ids.length && (hi.inf || (hi.excl ? cmpBytes(nodes[ids[to]].name, hi.v) < 0
+            : cmpBytes(nodes[ids[to]].name, hi.v) <= 0)))
     {
         if (cnt > 0 && to - from >= cast(size_t) cnt)
             break;
         to++;
     }
     repArrayHeader(o, to - from);
-    foreach (nm; names[from .. to])
-        repBulk(o, nm);
+    foreach (id; ids[from .. to])
+        repBulk(o, nodes[id].name);
 }
 
 public void vsetattr(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc nothrow

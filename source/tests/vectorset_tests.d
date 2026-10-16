@@ -413,4 +413,82 @@ version (unittest)
         ByteBuffer c2;
         rdbToCommands("k", b2.data, c2).expect.to.equal(false);
     }
+
+    @("vset.vrange_index_under_churn")
+    unittest
+    {
+        import std.algorithm : sort, filter;
+        import std.array : array;
+        import std.conv : to;
+        import std.format : format;
+
+        Keyspace ks;
+        scope (exit)
+            ks.d.free();
+        bool[string] live;
+        ulong s = 12345;
+        uint rnd(uint n)
+        {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            return cast(uint)(s % n);
+        }
+
+        // reply "*N\r\n$len\r\nname\r\n..." -> names
+        string[] names(string r)
+        {
+            import std.string : splitLines;
+
+            string[] o;
+            auto ls = r.splitLines;
+            for (size_t i = 1; i + 1 < ls.length; i += 2)
+                o ~= ls[i + 1];
+            return o;
+        }
+
+        foreach (round; 0 .. 60)
+        {
+            // a burst of writes: new names, removals (ids get recycled), updates
+            foreach (_; 0 .. 40)
+            {
+                auto nm = format("k%03d", rnd(400));
+                if (rnd(3) == 0 && nm in live)
+                {
+                    ks.run("VREM", "r", nm);
+                    live.remove(nm);
+                }
+                else
+                {
+                    ks.run("VADD", "r", "VALUES", "2", rnd(9).to!string, "1", nm);
+                    live[nm] = true;
+                }
+            }
+            auto want = live.keys.sort.array;
+            // full listing
+            names(ks.run("VRANGE", "r", "-", "+", "-1")).expect.to.equal(want);
+            // paginate with exclusive continuation, page size 7
+            string[] got;
+            string cur = "-";
+            for (;;)
+            {
+                auto page = names(ks.run("VRANGE", "r", cur, "+", "7"));
+                got ~= page;
+                if (page.length < 7)
+                    break;
+                cur = "(" ~ page[$ - 1];
+            }
+            got.expect.to.equal(want);
+            // an inclusive bounded window
+            auto lo = format("k%03d", rnd(400)), hi = format("k%03d", rnd(400));
+            if (lo > hi)
+            {
+                auto t2 = lo;
+                lo = hi;
+                hi = t2;
+            }
+            names(ks.run("VRANGE", "r", "[" ~ lo, "[" ~ hi))
+                .expect.to.equal(want.filter!(x => x >= lo && x <= hi).array);
+        }
+    }
 }
