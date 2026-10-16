@@ -306,24 +306,125 @@ import dreads.dict : Dict;
 
 /// Command name (lowercase) -> its index in gCmdCats, or -1.
 ///
-/// A compile-time `static foreach` string switch, NOT a runtime hash table: the
-/// command names are known at build time, so LDC lowers this to a length-bucketed
-/// comparison tree that lives in the instruction stream (stays hot in i-cache).
-/// A Dict here cost ~11% on the enforcement hot path — its bucket array is touched
-/// ONLY by ACL, so it fell cold between commands and every lookup ate a data-cache
-/// miss. The switch has no cold data to miss.
+/// Compile-time generated, NOT a runtime hash table: a Dict here cost ~11% on the
+/// enforcement hot path — its bucket array is touched ONLY by ACL, so it fell cold
+/// between commands and every lookup ate a data-cache miss. Everything below
+/// lives in the instruction stream (no cold data to miss).
+///
+/// It was a `static foreach` string switch; druntime lowers that to a binary
+/// search of memcmp calls over a length-sorted table, so EVERY command paid
+/// ~log2(bucket) libc memcmp calls, and adding a name made its whole length
+/// bucket slower (appending the 4-letter vector commands cost INCR +77 instr/op).
+/// Now: switch on the LENGTH, then on the name packed into integers. A name of
+/// <= 8 bytes packed little-endian into a ulong is exact, so one integer switch
+/// decides it with no memcmp at all. Longer names (9..24) switch on a mix of
+/// their three packed words — distinct per length, asserted at compile time —
+/// then confirm with one comparison.
 int aclCmdIndex(scope const(char)[] lower) @trusted nothrow @nogc
 {
-    switch (lower)
-    {
-        static foreach (i, c; gCmdCats)
-        {
-    case c.name:
-            return cast(int) i;
-        }
-    default:
+    immutable len = lower.length;
+    if (len == 0 || len > 24)
         return -1;
+    immutable ulong w0 = cmdPackWord(lower, 0);
+    mixin(genCmdIndexSwitch());
+}
+
+/// Little-endian pack of lower[off .. off+8] (zero-padded past the end).
+private ulong cmdPackWord(scope const(char)[] s, size_t off) @trusted nothrow @nogc pure
+{
+    if (off >= s.length)
+        return 0;
+    immutable n = s.length - off;
+    if (n >= 8 && !__ctfe)
+        return *cast(const(ulong)*)(s.ptr + off); // x86-64: unaligned load is fine
+    ulong w = 0;
+    foreach (k; 0 .. (n < 8 ? n : 8))
+        w |= cast(ulong) cast(ubyte) s[off + k] << (8 * k);
+    return w;
+}
+
+private ulong cmdMixWords(ulong w0, ulong w1, ulong w2) @safe nothrow @nogc pure
+{
+    return w0 ^ (w1 * 0x9E3779B97F4A7C15UL) ^ (w2 * 0xC2B2AE3D27D4EB4FUL);
+}
+
+// CTFE: the nested length / packed-word switch body for aclCmdIndex.
+private string genCmdIndexSwitch()
+{
+    import std.conv : to;
+
+    string s = "switch (len)\n{\n";
+    foreach (L; 1 .. 25)
+    {
+        bool any = false;
+        foreach (c; gCmdCats)
+            if (c.name.length == L)
+                any = true;
+        if (!any)
+            continue;
+        s ~= "case " ~ L.to!string ~ ":\n{\n";
+        if (L <= 8)
+        {
+            s ~= "switch (w0)\n{\n";
+            foreach (i, c; gCmdCats)
+                if (c.name.length == L)
+                    s ~= "case " ~ cmdPackWord(c.name, 0).to!string ~ "UL: return "
+                        ~ i.to!string ~ ";\n";
+        }
+        else
+        {
+            ulong[] seen;
+            foreach (i, c; gCmdCats)
+                if (c.name.length == L)
+                {
+                    immutable h = cmdMixWords(cmdPackWord(c.name, 0),
+                            cmdPackWord(c.name, 8), cmdPackWord(c.name, 16));
+                    foreach (x; seen)
+                        assert(x != h, "aclCmdIndex: packed-word mix collision at " ~ c.name);
+                    seen ~= h;
+                }
+            s ~= "immutable ulong h = cmdMixWords(w0, cmdPackWord(lower, 8), cmdPackWord(lower, 16));\n";
+            s ~= "switch (h)\n{\n";
+            foreach (i, c; gCmdCats)
+                if (c.name.length == L)
+                    s ~= "case " ~ cmdMixWords(cmdPackWord(c.name, 0), cmdPackWord(c.name, 8),
+                            cmdPackWord(c.name, 16)).to!string ~ "UL: return lower == gCmdCats["
+                        ~ i.to!string ~ "].name ? " ~ i.to!string ~ " : -1;\n";
+        }
+        s ~= "default: return -1;\n}\n}\n";
     }
+    s ~= "default: return -1;\n}\n";
+    return s;
+}
+
+unittest
+{
+    // exhaustive: every table name maps to its own index ...
+    foreach (i, c; gCmdCats)
+        assert(aclCmdIndex(c.name) == cast(int) i, c.name);
+    // ... and near-misses of every name map to -1 or to ANOTHER exact name
+    foreach (i, c; gCmdCats)
+    {
+        char[32] b = void;
+        b[0 .. c.name.length] = c.name;
+        immutable n = c.name.length;
+        int probe(scope const(char)[] s)
+        {
+            immutable r = aclCmdIndex(s);
+            assert(r == -1 || gCmdCats[r].name == s, s);
+            return r;
+        }
+        probe(b[0 .. n - 1]); // prefix
+        b[n] = 'x';
+        probe(b[0 .. n + 1]); // extended
+        b[n - 1] = cast(char)(b[n - 1] ^ 1);
+        probe(b[0 .. n]); // last byte flipped
+        b[n - 1] = c.name[n - 1];
+        b[0] = cast(char)(b[0] ^ 0x20); // uppercased first letter: contract is lowercase
+        assert(probe(b[0 .. n]) == -1);
+    }
+    assert(aclCmdIndex("") == -1);
+    assert(aclCmdIndex("averyveryveryverylongcommandname") == -1);
 }
 
 private void allowCategory(ref AclPerm p, uint catBit, bool allow) @nogc nothrow @safe
