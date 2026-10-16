@@ -66,6 +66,12 @@ public __gshared Replicator gReplicator;
 public __gshared int function(scope const(ubyte)[] raw, ushort db, ulong clock,
         uint reqShard, void* clientPend, ref ByteBuffer reply) nothrow gShardedApply;
 
+/// Sharded snapshot dump / install (server.d): under --shards the keyspace lives
+/// in the per-shard partitions, which only their own threads may touch — gDbs is
+/// not it. Null when shards == 1 (the gDbs path below is then exact).
+public __gshared void function(ref ByteBuffer outBuf) nothrow gShardedSnapshotDump;
+public __gshared void function(scope const(ubyte)[] data) nothrow gShardedSnapshotLoad;
+
 // In-flight proposals keyed by log index on the raft thread (idx % RING).
 // Bounded by concurrent in-flight writes (connections x pipeline depth), far
 // below RING; a stale wrap-around is impossible because the slot travels with
@@ -593,6 +599,11 @@ final class Replicator
     /// Replaces the keyspace with a snapshot (a canonical command dump).
     private void loadSnapshot(scope const(ubyte)[] data, ref Arena arena, ref ByteBuffer sink) nothrow
     {
+        if (gShardedSnapshotLoad !is null)
+        {
+            gShardedSnapshotLoad(data);
+            return;
+        }
         try
         {
             foreach (ref d; gDbs) // a snapshot is authoritative for EVERY db
@@ -648,7 +659,10 @@ final class Replicator
 
         static ByteBuffer dump;
         dump.clear();
-        dumpAllKeyspaces(dump); // every non-empty db, SELECT-framed
+        if (gShardedSnapshotDump !is null)
+            gShardedSnapshotDump(dump); // every shard's partition, dumped on its own thread
+        else
+            dumpAllKeyspaces(dump); // every non-empty db, SELECT-framed
         aclDumpUsers(dump); // global ACL registry rides in the snapshot too
         {
             // script cache too (persist-scripts): a learner catching up from a
@@ -707,6 +721,13 @@ private final class RaftWorker
         log = RaftLog.open(rep.logBase);
         assert(log !is null, "cannot open raft log");
         log.enableAsyncDurability();
+        // A stored snapshot is "committed and applied state" to the raft node
+        // (lastApplied = snapshotIndex) — but the KEYSPACE starts empty: hand it
+        // to the applier first, before any later entry, or everything it covered
+        // was lost on restart (only post-compaction entries were re-applied).
+        if (log.snapshotData.length)
+            rep.commitQ.put(log.snapshotData, null, cast(ulong) log.snapshotIndex,
+                    CommitKind.snapshot);
         node = new RaftNode(rep.bootCfg, log);
         transport = new VibeTransport(rep.bootCfg.self, rep.bootPeers);
         transport.setHandler(&onWire);

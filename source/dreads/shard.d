@@ -250,6 +250,20 @@ public enum ShardMsg : uint
     /// bulk of the cross-shard publish hop cost, so hopped publishes get cheap.
     /// tag = the requester's ShardPending (durability ack), meta = requester shard.
     amqpPush = 12,
+
+    /// Raft snapshot, sharded: shard 0 asks every shard to DUMP its own keyspace
+    /// partition on its own thread (a cross-thread read would race the owner).
+    /// The rings are FIFO, so the dump reflects every apply fired before it.
+    /// Payload: empty; tag = the requester's ShardPending; meta = requester shard.
+    /// The dump can be far larger than a ring slot, so it travels by POINTER:
+    /// the reply is 16 bytes [u64 malloc'd ptr][u64 len]; the requester frees it.
+    snapDump = 13,
+
+    /// Raft snapshot install, sharded: [u64 malloc'd ptr][u64 len] of this
+    /// shard's share of the snapshot (SELECT-framed RESP). The owner clears ALL
+    /// its dbs (a snapshot is authoritative), replays the share, frees it.
+    /// FIFO-ordered before any later raftApply from the same lane.
+    snapLoad = 14,
 }
 
 // A reply slot owned by the REQUESTER thread. Passed by pointer to the owner (which

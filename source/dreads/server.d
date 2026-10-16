@@ -478,6 +478,19 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
 
             if (gShardCount > 1)
                 gShardedApply = &raftShardedApply; // raft apply routes to shards
+                {
+                    import dreads.replicator : gShardedSnapshotDump, gShardedSnapshotLoad;
+
+                    import dreads.shard : sharded;
+
+                    // snapshots must see/feed every shard's partition, not gDbs
+                    // (with one shard gDbs IS the keyspace: keep that path)
+                    if (sharded())
+                    {
+                        gShardedSnapshotDump = &shardedSnapshotDump;
+                        gShardedSnapshotLoad = &shardedSnapshotLoad;
+                    }
+                }
         }
         if (gShardCount > 1)
             printf("dreads: %u shards\n", gShardCount);
@@ -2481,6 +2494,39 @@ private void shardDrainLoop() nothrow
                 }
             }
         }
+        else if (cast(ShardMsg) kind == ShardMsg.snapDump)
+        {
+            // dump THIS shard's partition, hand it back by pointer (see shard.d)
+            import core.stdc.stdlib : malloc;
+            import core.stdc.string : memcpy;
+            import dreads.aof : dumpKeyspaces;
+
+            ByteBuffer d;
+            dumpKeyspaces(d, mySlice());
+            ubyte* mem = null;
+            if (d.data.length)
+            {
+                mem = cast(ubyte*) malloc(d.data.length);
+                if (mem !is null)
+                    memcpy(mem, d.data.ptr, d.data.length);
+            }
+            ulong[2] r = [cast(ulong) cast(size_t) mem, mem is null ? 0 : d.data.length];
+            shardEnqueue(cast(uint) meta, (cast(ubyte*) r.ptr)[0 .. 16], tag, 0, ShardMsg.reply);
+            shardWake(cast(uint) meta);
+        }
+        else if (cast(ShardMsg) kind == ShardMsg.snapLoad)
+        {
+            import core.stdc.stdlib : free;
+
+            if (p.length >= 16)
+            {
+                auto mem = cast(ubyte*) cast(size_t)*cast(const(ulong)*) p.ptr;
+                immutable len = cast(size_t)*cast(const(ulong)*)(p.ptr + 8);
+                snapshotApplyLocal(mem is null ? null : mem[0 .. len]);
+                if (mem !is null)
+                    free(mem);
+            }
+        }
         else if (cast(ShardMsg) kind == ShardMsg.raftApply)
         {
             // Owner: apply a raft-committed command on THIS shard's keyspace with
@@ -3778,6 +3824,208 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
     shardEnqueue(cast(uint) owner, hb.data, clientPend, reqShard, ShardMsg.raftApply);
     shardWake(cast(uint) owner);
     return 1; // handled (reply, if any, is delivered by the owner)
+}
+
+/// THIS shard's 16-db keyspace partition (sharded mode).
+private Keyspace[] mySlice() nothrow @trusted
+{
+    import dreads.shard : gShardKs, tShard;
+    import dreads.obj : NUM_DBS;
+
+    return gShardKs[tShard * NUM_DBS .. (tShard + 1) * NUM_DBS];
+}
+
+/// Clear ALL of this shard's dbs and replay a SELECT-framed RESP command stream
+/// into them (raft snapshot install, sharded). Runs on the owning shard.
+private void snapshotApplyLocal(scope const(ubyte)[] data) nothrow
+{
+    import dreads.obj : gApplying;
+    import dreads.aof : aofIsSelect;
+
+    foreach (ref k; mySlice())
+        k.clear(); // a snapshot is authoritative for every db
+    if (data.length == 0)
+        return;
+    Arena ar;
+    ByteBuffer sink;
+    size_t pos = 0, db = 0;
+    gApplying = true;
+    scope (exit)
+        gApplying = false;
+    while (pos < data.length)
+    {
+        RVal cmd;
+        if (parseValue(data, pos, ar, cmd) != ParseStatus.ok)
+            break;
+        int sel;
+        if (aofIsSelect(cmd, sel))
+        {
+            db = cast(size_t) sel;
+            continue;
+        }
+        sink.clear();
+        if (db < mySlice().length)
+            cast(void) dispatch(cmd, *myKeyspace(cast(uint) db), sink, ar);
+        ar.reset();
+    }
+}
+
+/// Raft snapshot, sharded (replicator.gShardedSnapshotDump): every shard dumps
+/// its own partition on its own thread; shard 0 concatenates. Must run in a
+/// fiber on shard 0 (it waits for the N replies, like broadcastCommand).
+private void shardedSnapshotDump(ref ByteBuffer outBuf) nothrow
+{
+    import core.stdc.stdlib : free;
+    import dreads.aof : dumpKeyspaces;
+    import dreads.shard : tShard, gShardCount, shardEnqueue, shardWake, ShardMsg,
+        ShardPending, acquireShardPending, releaseShardPending;
+
+    immutable n = gShardCount;
+    ShardPending*[64] pend = void;
+    assert(n <= pend.length);
+    foreach (uint s; 0 .. n)
+    {
+        pend[s] = null;
+        if (s == tShard)
+            continue;
+        pend[s] = acquireShardPending();
+        shardEnqueue(s, null, cast(void*) pend[s], tShard, ShardMsg.snapDump);
+        shardWake(s);
+    }
+    dumpKeyspaces(outBuf, mySlice()); // our own partition, inline
+    foreach (uint s; 0 .. n)
+    {
+        auto p = pend[s];
+        if (p is null)
+            continue;
+        while (!p.ready)
+        {
+            auto ec = p.done.emitCount;
+            if (p.ready)
+                break;
+            try
+                p.done.wait(ec);
+            catch (Exception)
+            {
+            }
+        }
+        auto r = p.reply.data;
+        if (r.length == 16)
+        {
+            auto mem = cast(ubyte*) cast(size_t)*cast(const(ulong)*) r.ptr;
+            immutable len = cast(size_t)*cast(const(ulong)*)(r.ptr + 8);
+            if (mem !is null)
+            {
+                outBuf.append(mem[0 .. len]);
+                free(mem);
+            }
+        }
+        releaseShardPending(p);
+    }
+}
+
+/// Raft snapshot install, sharded (replicator.gShardedSnapshotLoad): route each
+/// command to its owning shard's share (SELECT-framed), apply shard 0's share
+/// inline, ship the others by pointer (ShardMsg.snapLoad — every shard gets one,
+/// even an empty share, so every shard clears). Keyless commands (ACL users,
+/// script cache) are global state: applied here. Runs on shard 0.
+private void shardedSnapshotLoad(scope const(ubyte)[] data) nothrow
+{
+    import core.stdc.stdlib : malloc;
+    import core.stdc.string : memcpy;
+    import dreads.aof : aofIsSelect;
+    import dreads.acl : aclCmdIndex, commandRouteSlot, ROUTE_CROSSSLOT;
+    import dreads.shard : tShard, gShardCount, shardOfSlot, shardEnqueue, shardWake, ShardMsg;
+    import dreads.obj : gApplying;
+
+    immutable n = gShardCount;
+    ByteBuffer[64] share;
+    long[64] shareDb;
+    ByteBuffer globals;
+    shareDb[] = -1;
+    Arena ar;
+    size_t pos = 0;
+    long db = 0;
+    while (pos < data.length)
+    {
+        immutable st = pos;
+        RVal cmd;
+        if (parseValue(data, pos, ar, cmd) != ParseStatus.ok || cmd.type != RType.Array
+                || cmd.arr.length == 0)
+            break;
+        int sel;
+        if (aofIsSelect(cmd, sel))
+        {
+            db = sel;
+            ar.reset();
+            continue;
+        }
+        auto name = cmd.arr[0].str;
+        char[32] lb = void;
+        int owner = -1;
+        if (name.length <= lb.length)
+        {
+            foreach (i, ch; name)
+                lb[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
+            auto lname = cast(const(char)[]) lb[0 .. name.length];
+            immutable op = aclCmdIndex(lname);
+            immutable slot = commandRouteSlot(op, cast(string) lname, cmd.arr);
+            if (slot >= 0 && slot != ROUTE_CROSSSLOT)
+                owner = cast(int) shardOfSlot(cast(ushort) slot);
+        }
+        if (owner < 0)
+        {
+            globals.append(data[st .. pos]); // keyless: global state, applied here
+        }
+        else
+        {
+            if (shareDb[owner] != db)
+            {
+                char[24] b = void;
+                import core.stdc.stdio : snprintf;
+
+                immutable m = snprintf(b.ptr, b.length, "%lld", db);
+                repArrayHeader(share[owner], 2);
+                repBulk(share[owner], "SELECT");
+                repBulk(share[owner], b[0 .. m]);
+                shareDb[owner] = db;
+            }
+            share[owner].append(data[st .. pos]);
+        }
+        ar.reset();
+    }
+    foreach (uint s; 0 .. n)
+    {
+        if (s == tShard)
+            continue;
+        ubyte* mem = null;
+        immutable len = share[s].data.length;
+        if (len)
+        {
+            mem = cast(ubyte*) malloc(len);
+            if (mem !is null)
+                memcpy(mem, share[s].data.ptr, len);
+        }
+        ulong[2] r = [cast(ulong) cast(size_t) mem, mem is null ? 0 : len];
+        shardEnqueue(s, (cast(ubyte*) r.ptr)[0 .. 16], null, tShard, ShardMsg.snapLoad);
+        shardWake(s);
+    }
+    snapshotApplyLocal(share[tShard].data);
+    // global commands (ACL SETUSER, SCRIPT LOAD, ...) once, on shard 0
+    pos = 0;
+    gApplying = true;
+    scope (exit)
+        gApplying = false;
+    ByteBuffer sink;
+    while (pos < globals.data.length)
+    {
+        RVal cmd;
+        if (parseValue(globals.data, pos, ar, cmd) != ParseStatus.ok)
+            break;
+        sink.clear();
+        cast(void) dispatch(cmd, *myKeyspace(0), sink, ar);
+        ar.reset();
+    }
 }
 
 private int shardOwnerOf(const ref RVal cmd, int opcode, scope const(char)[] lname) nothrow
