@@ -285,6 +285,7 @@ public void vadd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
 
     obj = ks.getOrCreate(key, ObjType.vectorset, wrong);
     auto vs = &obj.vset;
+    vs.ensureReady(); // a restore that never got its VGRAPH: rebuild first
     if (vs.c is null)
     {
         immutable uint d = reduce != 0 ? cast(uint) reduce : cast(uint) vec.length;
@@ -431,6 +432,7 @@ public void vsim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
         return;
     }
     auto vs = &obj.vset;
+    vs.ensureReady();
     import dreads.vfilter : Filter, FVal, compileFilter, evalFilter;
 
     Filter flt;
@@ -579,6 +581,7 @@ private VectorSet* openRO(ref Keyspace ks, scope const(char)[] key, ref ByteBuff
     }
     if (obj is null || obj.vset.c is null)
         return null;
+    obj.vset.ensureReady();
     return &obj.vset;
 }
 
@@ -592,6 +595,8 @@ public void vrem(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc no
         repWrongTypeV(o);
         return;
     }
+    if (obj !is null)
+        obj.vset.ensureReady();
     if (obj is null || obj.vset.c is null || !obj.vset.remove(args[1].str))
     {
         repBool(o, false);
@@ -1038,5 +1043,99 @@ public void vaddRaw(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc
     }
     if (args.length == 6)
         obj.vset.setAttr(cast(uint) obj.vset.idOf(args[1].str), args[5].str);
+    repSimple(o, "OK");
+}
+
+// ---------------------------------------------------------------------------
+// dreads-internal NATIVE restore (D3): the graph itself, not a re-insertion.
+//   DREADS.VINIT2 key <int8|f32|bin> dim inDim m projSeed top nodeUid <free ids>
+//   DREADS.VNODE  key id level element <raw row> norm range <attrs|""> <links>
+//   DREADS.VGRAPH key ep maxLevel hasEp
+// Untrusted until VGRAPH validates (vectorset.d finishRestore).
+// ---------------------------------------------------------------------------
+public void vinit2Raw(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc nothrow
+{
+    VQuant q;
+    long dim, inDim, m, seed, top, nodeUid;
+    if (args.length != 9 || !parseQuantName(args[1].str, q) || !parseLong(args[2].str, dim)
+            || !parseLong(args[3].str, inDim) || !parseLong(args[4].str, m)
+            || !parseLong(args[5].str, seed) || !parseLong(args[6].str, top)
+            || !parseLong(args[7].str, nodeUid) || dim <= 0 || dim > 1_000_000 || inDim < 0
+            || inDim > 1_000_000 || m < 4 || m > 4096 || top < 0)
+    {
+        repError(o, "ERR syntax error");
+        return;
+    }
+    if (ks.lookup(args[0].str) !is null)
+    {
+        repError(o, "ERR target key exists");
+        return;
+    }
+    bool wrong;
+    auto obj = ks.getOrCreate(args[0].str, ObjType.vectorset, wrong);
+    obj.vset.initCore(cast(uint) dim, cast(uint) inDim, q, cast(ushort) m, cast(ulong) seed, ++tVsetUid);
+    if (!obj.vset.beginRestore(cast(uint) top, cast(ulong) nodeUid, cast(const(ubyte)[]) args[8].str))
+    {
+        ks.del(args[0].str);
+        repError(o, "ERR invalid vector set restore header");
+        return;
+    }
+    repSimple(o, "OK");
+}
+
+public void vnodeRaw(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc nothrow
+{
+    long id, level;
+    double nrm, rng;
+    if (args.length != 9 || !parseLong(args[1].str, id) || !parseLong(args[2].str, level)
+            || !parseDouble(args[5].str, nrm) || !parseDouble(args[6].str, rng) || id < 0
+            || level < 0 || id > uint.max)
+    {
+        repError(o, "ERR syntax error");
+        return;
+    }
+    bool wrong;
+    auto obj = ks.lookupTyped(args[0].str, ObjType.vectorset, wrong);
+    if (wrong)
+    {
+        repWrongTypeV(o);
+        return;
+    }
+    if (obj is null || obj.vset.c is null || !obj.vset.restoreNode(cast(uint) id,
+            cast(uint) level, args[3].str, cast(const(ubyte)[]) args[4].str, cast(float) nrm,
+            cast(float) rng, args[7].str, cast(const(ubyte)[]) args[8].str))
+    {
+        repError(o, "ERR invalid raw vector node");
+        return;
+    }
+    repSimple(o, "OK");
+}
+
+public void vgraphRaw(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc nothrow
+{
+    long ep, maxLevel, hasEp;
+    if (args.length != 4 || !parseLong(args[1].str, ep) || !parseLong(args[2].str, maxLevel)
+            || !parseLong(args[3].str, hasEp) || ep < 0 || ep > uint.max || maxLevel < 0
+            || maxLevel > uint.max)
+    {
+        repError(o, "ERR syntax error");
+        return;
+    }
+    bool wrong;
+    auto obj = ks.lookupTyped(args[0].str, ObjType.vectorset, wrong);
+    if (wrong)
+    {
+        repWrongTypeV(o);
+        return;
+    }
+    if (obj is null || obj.vset.c is null || !obj.vset.c.restoring)
+    {
+        repError(o, "ERR no vector set restore in progress");
+        return;
+    }
+    // hasEp=0 with live nodes (or any inconsistency) => rebuilt, never trusted
+    obj.vset.finishRestore(hasEp != 0, cast(uint) ep, cast(uint) maxLevel);
+    if (obj.vset.length == 0)
+        ks.delIfEmpty(args[0].str, obj);
     repSimple(o, "OK");
 }

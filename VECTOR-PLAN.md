@@ -148,10 +148,13 @@ Só campos de topo. `FILTER-EF` default `COUNT * 100`.
   3 nós, carga mista (q8/f32/bin/REDUCE, updates, VREM, VSETATTR) no líder; as
   3 réplicas ficam BYTE-IDÊNTICAS (linhas, VLINKS WITHSCORES, atributos, VSIM)
   em `--shards 1` e `4`, build debug (DMD) e release (LDC @fastmath).
-  **D3 continua aberto:** um follower que instala SNAPSHOT (em vez de reaplicar
-  o log) reconstrói o grafo por re-inserção — dados idênticos, mas o grafo (e
-  portanto respostas aproximadas do VSIM) pode divergir das outras réplicas.
-  Fecha com serialização nativa do grafo no dumpKey (ids + blocos de links).
+  **D3 FECHADO (2026-10-16):** dumpKey (rewrite do AOF, snapshot do raft, DUMP)
+  emite o GRAFO NATIVO — `DREADS.VINIT2` (ids, pilha de ids livres na ordem,
+  nodeUid) + `DREADS.VNODE` por nó (linha crua + bloco de links) +
+  `DREADS.VGRAPH` (entry point) — validado inteiro antes de valer (payload
+  forjado ⇒ rebuild, nunca memória inválida). Follower que instala snapshot
+  fica byte-idêntico e continua idêntico sob escritas (sem o D3: DIFFER).
+  O teste do D3 expôs 3 bugs de perda de dados no raft (`89db1a4`).
 - Custo zero no RESP: o V0 expôs que o lookup do nome de comando ficava mais
   caro a cada nome novo (memcmp em busca binária) — trocado por switch de
   inteiros (`29d3f84`: −5..−10% instr/op em SET/GET/INCR). Com o V0 por cima:

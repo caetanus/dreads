@@ -644,7 +644,8 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
                     kind = Kind.stream;
             }
         }
-        else if (verb == "DREADS.VINIT" || verb == "DREADS.VADDRAW")
+        else if (verb == "DREADS.VINIT" || verb == "DREADS.VADDRAW" || verb == "DREADS.VINIT2"
+                || verb == "DREADS.VNODE" || verb == "DREADS.VGRAPH")
         {
             if (kind != Kind.none && kind != Kind.vset)
                 return false;
@@ -857,6 +858,7 @@ private bool decodeVset(ref RdbReader r, scope const(char)[] key, ref ByteBuffer
 {
     ulong ncmd;
     bool e;
+    bool native;
     if (!r.loadLen(ncmd, e) || e || ncmd == 0)
         return false;
     foreach (j; 0 .. ncmd)
@@ -865,8 +867,21 @@ private bool decodeVset(ref RdbReader r, scope const(char)[] key, ref ByteBuffer
         ulong argc;
         if (!r.loadString(verb) || !r.loadLen(argc, e) || e || argc > 16)
             return false;
-        if (j == 0 ? verb != "DREADS.VINIT" : verb != "DREADS.VADDRAW")
-            return false; // exactly one VINIT, then rows
+        // two accepted shapes, nothing else:
+        //   VINIT, VADDRAW*                (re-insertion form, V0-V3)
+        //   VINIT2, VNODE*, VGRAPH (last)  (native graph form, D3)
+        if (j == 0)
+        {
+            if (verb == "DREADS.VINIT")
+                native = false;
+            else if (verb == "DREADS.VINIT2")
+                native = true;
+            else
+                return false;
+        }
+        else if (!native ? verb != "DREADS.VADDRAW"
+                : (j + 1 == ncmd ? verb != "DREADS.VGRAPH" : verb != "DREADS.VNODE"))
+            return false;
         repArrayHeader(sink, cast(size_t)(2 + argc));
         repBulk(sink, verb);
         repBulk(sink, key);

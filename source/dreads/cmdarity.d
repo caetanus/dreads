@@ -289,6 +289,9 @@ private immutable CmdArity[] gAritySrc = [
     {"vgetattr", 3},
     {"dreads.vinit", 7},
     {"dreads.vaddraw", -6},
+    {"dreads.vinit2", 10},
+    {"dreads.vnode", 10},
+    {"dreads.vgraph", 5},
 ];
 
 /// gCmdArity[i] is the arity of gCmdCats[i] (built at compile time; a command

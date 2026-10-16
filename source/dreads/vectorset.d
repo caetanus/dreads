@@ -150,6 +150,9 @@ struct VSetCore
     uint[] pend;
     uint nPend;
     uint orderDead;
+    // Native restore (DREADS.VINIT2 / VNODE / VGRAPH) in progress: nodes carry
+    // UNVALIDATED raw link blocks until finishRestore checks (or rebuilds) them.
+    bool restoring;
 }
 
 /// Highest HNSW layer a node may get (geometric levels: P(level >= L) = M^-L,
@@ -521,6 +524,212 @@ struct VectorSet
             c.nPend = 0;
         }
         return c.order[0 .. c.nOrder];
+    }
+
+    // =======================================================================
+    // Native restore (decision D3): the AOF rewrite, the raft snapshot and DUMP
+    // carry the graph ITSELF — ids, the free-id stack in order, every node's raw
+    // link block, the entry point — so a restored replica is byte-identical to
+    // its source, and so are all its future writes (re-insertion built a
+    // different graph and made a snapshot-installed follower drift). The input
+    // can be a crafted RESTORE payload: nothing in it is trusted until
+    // finishRestore validates the whole graph; any inconsistency discards the
+    // links and rebuilds them by insertion (correct data, never unsafe memory).
+    // =======================================================================
+
+    /// Restore step 1 (after initCore): the id space and the free-id stack.
+    bool beginRestore(uint top, ulong nodeUid, scope const(ubyte)[] freeBlob) @nogc nothrow @trusted
+    {
+        if (freeBlob.length % 4 != 0 || top > 1_000_000_000)
+            return false;
+        c.restoring = true;
+        c.nodeUid = nodeUid;
+        if (top)
+        {
+            kaGrow(c.nodes, top);
+            ensureRow(top - 1);
+        }
+        c.top = top;
+        immutable nf = freeBlob.length / 4;
+        if (nf)
+        {
+            kaGrow(c.freeIds, nf);
+            foreach (k; 0 .. nf)
+            {
+                immutable uint id = freeBlob[4 * k] | (cast(uint) freeBlob[4 * k + 1] << 8)
+                    | (cast(uint) freeBlob[4 * k + 2] << 16) | (cast(uint) freeBlob[4 * k + 3] << 24);
+                if (id >= top)
+                    return false;
+                c.freeIds[k] = id;
+            }
+        }
+        c.nfree = cast(uint) nf;
+        return true;
+    }
+
+    /// Restore step 2: one node at its exact id, with its raw link block.
+    bool restoreNode(uint id, uint level, scope const(char)[] name, scope const(ubyte)[] row_,
+            float nrm, float rng, scope const(char)[] attr, scope const(ubyte)[] linkBlob) @nogc nothrow @trusted
+    {
+        if (!c.restoring || id >= c.top || c.nodes[id].live || level > MAX_LEVEL
+                || row_.length != stride || linkBlob.length != linkWords(level) * uint.sizeof
+                || idOf(name) >= 0)
+            return false;
+        auto n = &c.nodes[id];
+        *n = VNode.init;
+        n.name = kaDup(name);
+        n.level = cast(ubyte) level;
+        n.norm = nrm;
+        n.range = c.quant == VQuant.q8 ? rng : 0;
+        n.live = true;
+        memcpy(rowPtr(id), row_.ptr, stride);
+        n.links = kaAlloc!uint(linkWords(level)).ptr;
+        memcpy(n.links, linkBlob.ptr, linkBlob.length);
+        if (attr.length)
+        {
+            n.attr = kaDup(attr);
+            c.nattrs++;
+        }
+        c.byName.set(name, id);
+        c.count++;
+        pendOrder(id);
+        return true;
+    }
+
+    /// Restore step 3: validate everything; on any inconsistency rebuild the
+    /// graph by insertion. `haveGraph` false = no native graph was given.
+    void finishRestore(bool haveGraph, uint ep, uint maxLevel) @nogc nothrow @trusted
+    {
+        if (c is null || !c.restoring)
+            return;
+        c.restoring = false;
+        sanitizeFreeIds();
+        if (haveGraph && validRestoredGraph(ep, maxLevel))
+            return;
+        // rebuild: drop every (untrusted) link block, re-insert in id order
+        foreach (id; 0 .. c.top)
+        {
+            auto n = &c.nodes[id];
+            if (n.links !is null)
+            {
+                // the block was allocated for n.level by restoreNode
+                KeyspaceAllocator.instance.deallocate((cast(void*) n.links)[0 .. linkWords(n.level) * uint.sizeof]);
+                n.links = null;
+            }
+        }
+        c.hasEp = false;
+        c.maxLevel = 0;
+        c.levelCount[] = 0;
+        foreach (id; 0 .. c.top)
+            if (c.nodes[id].live)
+                graphInsert(cast(uint) id, 200);
+    }
+
+    /// Finish a restore that never got its DREADS.VGRAPH (rebuilds the graph).
+    void ensureReady() @nogc nothrow
+    {
+        if (c !is null && c.restoring)
+            finishRestore(false, 0, 0);
+    }
+
+    /// The free-id stack may only hold DEAD, distinct, in-range ids (a live id
+    /// there would be handed out again and overwrite a node). Rebuild it from the
+    /// holes if the given one is not exactly that.
+    private void sanitizeFreeIds() @nogc nothrow @trusted
+    {
+        bool ok = true;
+        foreach (k; 0 .. c.nfree)
+        {
+            immutable id = c.freeIds[k];
+            if (id >= c.top || c.nodes[id].live || c.nodes[id].inOrder)
+            {
+                ok = false;
+                break;
+            }
+            c.nodes[id].inOrder = true; // temporary "seen" mark on a dead node
+        }
+        foreach (k; 0 .. c.nfree)
+            if (c.freeIds[k] < c.top && !c.nodes[c.freeIds[k]].live)
+                c.nodes[c.freeIds[k]].inOrder = false;
+        size_t holes = 0;
+        foreach (id; 0 .. c.top)
+            if (!c.nodes[id].live)
+                holes++;
+        if (ok && holes == c.nfree)
+            return;
+        c.nfree = 0;
+        foreach_reverse (id; 0 .. c.top)
+            if (!c.nodes[id].live)
+            {
+                kaGrow(c.freeIds, c.nfree + 1);
+                c.freeIds[c.nfree++] = cast(uint) id;
+            }
+    }
+
+    /// Every invariant checkGraph() asserts, checked defensively on raw input
+    /// (bounds BEFORE any dereference). Sets ep / maxLevel / levelCount if sound.
+    private bool validRestoredGraph(uint ep, uint maxLevel) @nogc nothrow @trusted
+    {
+        uint[MAX_LEVEL + 1] lc;
+        if (maxLevel > MAX_LEVEL)
+            return false;
+        foreach (id; 0 .. c.top)
+        {
+            auto n = &c.nodes[id];
+            if (!n.live)
+                continue;
+            if (n.links is null)
+                return false;
+            lc[n.level]++;
+            foreach (l; 0 .. n.level + 1)
+            {
+                auto p = n.links + linkOff(l);
+                if (p[0] > mmax(l))
+                    return false;
+                foreach (k; 0 .. p[0])
+                {
+                    immutable x = p[1 + k];
+                    if (x >= c.top || x == id || !c.nodes[x].live || c.nodes[x].level < l
+                            || c.nodes[x].links is null)
+                        return false;
+                    foreach (k2; 0 .. k)
+                        if (p[1 + k2] == x)
+                            return false;
+                    if (!hasLink(x, l, cast(uint) id))
+                        return false; // asymmetric
+                }
+            }
+        }
+        if (c.count == 0)
+        {
+            c.hasEp = false;
+            c.maxLevel = 0;
+            c.levelCount = lc;
+            return true;
+        }
+        if (ep >= c.top || !c.nodes[ep].live || c.nodes[ep].level != maxLevel)
+            return false;
+        foreach (l; maxLevel + 1 .. MAX_LEVEL + 1)
+            if (lc[l] != 0)
+                return false;
+        c.levelCount = lc;
+        c.hasEp = true;
+        c.ep = ep;
+        c.maxLevel = maxLevel;
+        return true;
+    }
+
+    /// The free-id stack, bottom to top (dumpKey).
+    const(uint)[] freeStack() const @nogc nothrow
+    {
+        return c.freeIds[0 .. c.nfree];
+    }
+
+    /// A node's raw link block (dumpKey).
+    const(ubyte)[] linkBlock(uint id) const @nogc nothrow @trusted
+    {
+        const n = &c.nodes[id];
+        return (cast(const(ubyte)*) n.links)[0 .. linkWords(n.level) * uint.sizeof];
     }
 
     /// Lazyfree (off-loop free): record every backing block via `add`, freeing
@@ -1507,6 +1716,7 @@ struct VectorSet
         }
         d.c.nPend = c.nPend;
         d.c.orderDead = c.orderDead;
+        d.c.restoring = c.restoring;
         return d;
     }
 }

@@ -2992,6 +2992,27 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             vaddRaw(ks, args, o);
             break;
         }
+    case cmdIx!"dreads.vinit2":
+        {
+            import dreads.vectorsetops : vinit2Raw;
+
+            vinit2Raw(ks, args, o);
+            break;
+        }
+    case cmdIx!"dreads.vnode":
+        {
+            import dreads.vectorsetops : vnodeRaw;
+
+            vnodeRaw(ks, args, o);
+            break;
+        }
+    case cmdIx!"dreads.vgraph":
+        {
+            import dreads.vectorsetops : vgraphRaw;
+
+            vgraphRaw(ks, args, o);
+            break;
+        }
     case cmdIx!"zrandmember":
         {
             import dreads.zsetops : zrandmember;
@@ -6841,6 +6862,7 @@ public bool isWriteCommand(scope const(char)[] uname) @nogc nothrow
     case "SETBIT", "BITOP", "BITFIELD":
     case "LMPOP", "SORT", "PFADD", "PFMERGE":
     case "VADD", "VREM", "VSETATTR", "DREADS.VINIT", "DREADS.VADDRAW":
+    case "DREADS.VINIT2", "DREADS.VNODE", "DREADS.VGRAPH":
         return true;
     default:
         return false;

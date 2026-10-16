@@ -491,4 +491,131 @@ version (unittest)
                 .expect.to.equal(want.filter!(x => x >= lo && x <= hi).array);
         }
     }
+
+    // dumpKey(key) of `src`'s set -> replayed into `dst` (optionally mutated)
+    private void dumpInto(ref Keyspace src, string key, ref Keyspace dst,
+            scope void delegate(ref string[][] cmds) mutate = null)
+    {
+        import dreads.aof : dumpKey;
+        import dreads.mem : ByteBuffer;
+
+        ByteBuffer buf;
+        dumpKey(buf, key, src.lookup(key), false);
+        // decode into arg lists so a test can tamper with them
+        string[][] cmds;
+        {
+            Arena arena;
+            size_t pos = 0;
+            auto d = buf.data;
+            while (pos < d.length)
+            {
+                RVal v;
+                parseValue(d, pos, arena, v).expect.to.equal(ParseStatus.ok);
+                string[] a;
+                foreach (ref x; v.arr)
+                    a ~= x.str.idup;
+                cmds ~= a;
+            }
+        }
+        if (mutate !is null)
+            mutate(cmds);
+        foreach (c; cmds)
+            dst.run(c);
+    }
+
+    @("vset.native_restore_is_graph_exact")
+    unittest
+    {
+        import std.conv : to;
+
+        Keyspace src, dst;
+        scope (exit)
+        {
+            src.d.free();
+            dst.d.free();
+        }
+        foreach (i; 0 .. 400)
+        {
+            src.run(["VADD", "g", "VALUES", "10"] ~ vecArgs(21, i, 10) ~ ["e" ~ (i % 300).to!string, "M", "6"]);
+            if (i % 4 == 0)
+                src.run("VREM", "g", "e" ~ ((i * 7) % 300).to!string);
+        }
+        dumpInto(src, "g", dst);
+        auto e = graphOf(dst, "g");
+        (e is null ? "" : e).expect.to.equal("");
+        foreach (i; 0 .. 300)
+            dst.run("VLINKS", "g", "e" ~ i.to!string, "WITHSCORES")
+                .expect.to.equal(src.run("VLINKS", "g", "e" ~ i.to!string, "WITHSCORES"));
+        // the SAME future writes keep both byte-identical (ids + free stack too)
+        foreach (i; 400 .. 600)
+            foreach (ks; [&src, &dst])
+            {
+                (*ks).run(["VADD", "g", "VALUES", "10"] ~ vecArgs(21, i, 10) ~ ["n" ~ i.to!string]);
+                if (i % 3 == 0)
+                    (*ks).run("VREM", "g", "e" ~ (i % 300).to!string);
+            }
+        foreach (i; 400 .. 600)
+            dst.run("VLINKS", "g", "n" ~ i.to!string, "WITHSCORES")
+                .expect.to.equal(src.run("VLINKS", "g", "n" ~ i.to!string, "WITHSCORES"));
+        dst.run("VINFO", "g").length.expect.to.equal(src.run("VINFO", "g").length);
+    }
+
+    @("vset.native_restore_rejects_corrupt_graph")
+    unittest
+    {
+        import std.conv : to;
+
+        Keyspace src;
+        scope (exit)
+            src.d.free();
+        foreach (i; 0 .. 120)
+            src.run(["VADD", "g", "VALUES", "6"] ~ vecArgs(5, i, 6) ~ ["e" ~ i.to!string, "M", "4"]);
+        foreach (i; 0 .. 120)
+            if (i % 5 == 0)
+                src.run("VREM", "g", "e" ~ i.to!string);
+
+        // patch one u32 word of the first VNODE's link block
+        void patchLink(ref string[][] c, uint word, uint val)
+        {
+            foreach (ref a; c)
+                if (a[0] == "DREADS.VNODE")
+                {
+                    auto b = cast(ubyte[]) a[9].dup;
+                    b[4 * word .. 4 * word + 4] = [cast(ubyte) val, cast(ubyte)(val >> 8),
+                        cast(ubyte)(val >> 16), cast(ubyte)(val >> 24)];
+                    a[9] = cast(string) b;
+                    return;
+                }
+        }
+
+        void delegate(ref string[][])[] attacks = [
+            (ref string[][] c) { patchLink(c, 1, 0xFFFF_FF00); }, // neighbour id out of range
+            (ref string[][] c) { patchLink(c, 0, 5000); }, // count beyond mmax
+            (ref string[][] c) { patchLink(c, 1, 0); }, // likely asymmetric / self
+            (ref string[][] c) { c[$ - 1][2] = "999999"; }, // bad entry point
+            (ref string[][] c) { c[$ - 1][4] = "0"; }, // hasEp=0 with nodes
+            (ref string[][] c) { c = c[0 .. $ - 1]; }, // VGRAPH never arrives
+            (ref string[][] c) { c[0][9] = "\x01\x00\x00\x00"; }, // free stack names a LIVE id
+        ];
+        foreach (ai, atk; attacks)
+        {
+            Keyspace dst;
+            scope (exit)
+                dst.d.free();
+            dumpInto(src, "g", dst, atk);
+            // whatever was tampered with: a sound graph, all data, working search
+            dst.run("VCARD", "g").expect.to.equal(src.run("VCARD", "g"));
+            dst.run(["VSIM", "g", "VALUES", "6"] ~ vecArgs(5, 7, 6) ~ ["COUNT", "3"]).expect.to.startWith("*3");
+            auto e = graphOf(dst, "g");
+            (e is null ? "" : e).expect.to.equal("");
+            foreach (i; 0 .. 120)
+                dst.run("VEMB", "g", "e" ~ i.to!string, "RAW").expect.to.equal(src.run("VEMB", "g", "e" ~ i.to!string, "RAW"));
+            // and it keeps working under writes (free stack sane: no live id reused)
+            foreach (i; 200 .. 260)
+                dst.run(["VADD", "g", "VALUES", "6"] ~ vecArgs(6, i, 6) ~ ["x" ~ i.to!string]);
+            auto e2 = graphOf(dst, "g");
+            (e2 is null ? "" : e2).expect.to.equal("");
+            dst.run("VCARD", "g").expect.to.equal(":" ~ (src.run("VCARD", "g")[1 .. $ - 2].to!int + 60).to!string ~ "\r\n");
+        }
+    }
 }

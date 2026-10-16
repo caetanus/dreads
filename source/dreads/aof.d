@@ -489,40 +489,52 @@ public void dumpKey(ref ByteBuffer buf, scope const(char)[] key, RObj* obj, bool
             }
         case ObjType.vectorset:
             {
-                // EXACT restore via the dreads-internal pair (vectorsetops.d):
-                // re-running VADD would re-quantize (q8 is not idempotent) and
-                // could not rebuild a REDUCE matrix. float32 values print with
-                // %.9g, which round-trips a float exactly.
+                // NATIVE restore (D3): ids, the free-id stack in order, every
+                // node's raw row and link block, the entry point. The restored set
+                // is byte-identical — so are its future writes (a snapshot-installed
+                // raft follower no longer drifts). float32 prints with %.9g (exact).
                 import dreads.vectorset : quantName;
 
                 auto vs = &obj.vset;
                 if (vs.c is null)
                     break;
+                vs.ensureReady();
                 char[24] nb = void;
-                repArrayHeader(buf, 7);
-                repBulk(buf, "DREADS.VINIT");
+                repArrayHeader(buf, 10);
+                repBulk(buf, "DREADS.VINIT2");
                 repBulk(buf, key);
                 repBulk(buf, quantName(vs.quant));
                 repBulk(buf, nb[0 .. snprintf(nb.ptr, nb.length, "%u", vs.dim)]);
                 repBulk(buf, nb[0 .. snprintf(nb.ptr, nb.length, "%u", vs.inDim)]);
                 repBulk(buf, nb[0 .. snprintf(nb.ptr, nb.length, "%u", cast(uint) vs.c.m)]);
                 repBulk(buf, nb[0 .. snprintf(nb.ptr, nb.length, "%lld", cast(long) vs.c.projSeed)]);
+                repBulk(buf, nb[0 .. snprintf(nb.ptr, nb.length, "%u", vs.c.top)]);
+                repBulk(buf, nb[0 .. snprintf(nb.ptr, nb.length, "%llu", vs.c.nodeUid)]);
+                repBulk(buf, cast(const(char)[]) cast(const(ubyte)[]) vs.freeStack());
                 foreach (id; 0 .. vs.c.top)
                 {
                     const n = &vs.c.nodes[id];
                     if (!n.live)
                         continue;
-                    repArrayHeader(buf, n.attr.length ? 7 : 6);
-                    repBulk(buf, "DREADS.VADDRAW");
+                    repArrayHeader(buf, 10);
+                    repBulk(buf, "DREADS.VNODE");
                     repBulk(buf, key);
+                    repBulk(buf, nb[0 .. snprintf(nb.ptr, nb.length, "%u", cast(uint) id)]);
+                    repBulk(buf, nb[0 .. snprintf(nb.ptr, nb.length, "%u", cast(uint) n.level)]);
                     repBulk(buf, n.name);
                     repBulk(buf, cast(const(char)[]) vs.row(cast(uint) id));
                     char[32] fb = void;
                     repBulk(buf, fb[0 .. snprintf(fb.ptr, fb.length, "%.9g", cast(double) n.norm)]);
                     repBulk(buf, fb[0 .. snprintf(fb.ptr, fb.length, "%.9g", cast(double) n.range)]);
-                    if (n.attr.length)
-                        repBulk(buf, n.attr);
+                    repBulk(buf, n.attr);
+                    repBulk(buf, cast(const(char)[]) vs.linkBlock(cast(uint) id));
                 }
+                repArrayHeader(buf, 5);
+                repBulk(buf, "DREADS.VGRAPH");
+                repBulk(buf, key);
+                repBulk(buf, nb[0 .. snprintf(nb.ptr, nb.length, "%u", vs.c.ep)]);
+                repBulk(buf, nb[0 .. snprintf(nb.ptr, nb.length, "%u", vs.c.maxLevel)]);
+                repBulk(buf, vs.c.hasEp ? "1" : "0");
                 break;
             }
         }

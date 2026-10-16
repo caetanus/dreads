@@ -9,7 +9,11 @@
 # Boots a 3-node cluster, drives a mixed workload (q8 / f32 / bin / REDUCE,
 # updates, removals, attributes) at the leader, waits for the followers, then
 # compares VINFO (minus vset-uid), VEMB RAW, VLINKS WITHSCORES, VGETATTR and VSIM
-# answers on every node. No dependencies (raw RESP).
+# answers on every node. Phase 2 (decision D3): one follower is killed and wiped,
+# the leader writes more and compacts its log (RAFT COMPACT), the follower comes
+# back and must catch up by InstallSnapshot — the snapshot carries the native
+# graph, so it must again be byte-identical, and stay so under further writes.
+# No dependencies (raw RESP).
 import os, random, shutil, socket, struct, subprocess, sys, time
 
 BIN, BASE = sys.argv[1], sys.argv[2]
@@ -70,6 +74,13 @@ def fp32(v):
 
 
 procs = []
+conf_of = {}
+
+
+def start(nid):
+    d = os.path.join(BASE, "vraft", "n%d" % nid)
+    return subprocess.Popen([BIN, conf_of[nid]], stdout=open(os.path.join(d, "out.log"), "a"),
+                            stderr=subprocess.STDOUT)
 
 
 def boot():
@@ -78,12 +89,12 @@ def boot():
         d = os.path.join(BASE, "vraft", "n%d" % nid)
         os.makedirs(d)
         peers = ",".join("%d@127.0.0.1:%d" % (p, RPORTS[p]) for p in (1, 2, 3) if p != nid)
-        conf = os.path.join(d, "n.conf")
+        conf = os.path.join(BASE, "vraft", "n%d.conf" % nid)
         with open(conf, "w") as f:
             f.write("port %d\ndir %s\nraft-node-id %d\nraft-peers %s\nraft-port %d\n"
                     "shards %d\n" % (PORTS[nid], d, nid, peers, RPORTS[nid], SHARDS))
-        procs.append(subprocess.Popen([BIN, conf], stdout=open(os.path.join(d, "out.log"), "w"),
-                                      stderr=subprocess.STDOUT))
+        conf_of[nid] = conf
+        procs.append(start(nid))
     deadline = time.time() + 20
     while time.time() < deadline:
         for nid in (1, 2, 3):
@@ -97,11 +108,11 @@ def boot():
     raise RuntimeError("no leader")
 
 
-def workload(c):
-    rnd = random.Random(42)
+def workload(c, seed=42, rounds=1500):
+    rnd = random.Random(seed)
     keys = [("{v}q8", []), ("{v}f32", ["NOQUANT"]), ("{v}bin", ["BIN"]), ("{v}red", None)]
     sent = 0
-    for i in range(1500):
+    for i in range(rounds):
         for key, opt in keys:
             v = [rnd.gauss(0, 1) for _ in range(24)]
             e = "e%d" % (i % 900)  # ~40% are updates of a live element
@@ -148,15 +159,15 @@ def snapshot(port, keys):
     return out
 
 
-try:
-    leader = boot()
-    keys = workload(C(PORTS[leader]))
-    # wait until every follower reports the leader's cardinalities
+def converge_and_compare(leader, keys, label):
     want = [C(PORTS[leader]).cmd("VCARD", k) for k in keys]
-    deadline = time.time() + 30
+    deadline = time.time() + 40
     while time.time() < deadline:
-        if all([C(PORTS[n]).cmd("VCARD", k) for k in keys] == want for n in (1, 2, 3)):
-            break
+        try:
+            if all([C(PORTS[n]).cmd("VCARD", k) for k in keys] == want for n in (1, 2, 3)):
+                break
+        except OSError:
+            pass
         time.sleep(0.5)
     time.sleep(1.0)
     ref = snapshot(PORTS[leader], keys)
@@ -169,9 +180,43 @@ try:
             ok = False
             for (a, b) in zip(ref, got):
                 if a != b:
-                    print("  node %d differs on %s" % (nid, a[0]))
-    print("shards=%d leader=n%d cards=%s" % (SHARDS, leader, [int(w[1:]) for w in want]))
-    print("vector raft determinism: %s" % ("PASS (3 replicas byte-identical: rows, graph, attrs, VSIM)"
+                    what = []
+                    if a[1] != b[1]:
+                        what.append("VINFO %s vs %s" % (a[1], b[1]))
+                    for ra, rb in zip(a[2], b[2]):
+                        if ra != rb:
+                            fields = ["VEMB" if ra[1] != rb[1] else "", "VLINKS" if ra[2] != rb[2] else "",
+                                      "ATTR" if ra[3] != rb[3] else ""]
+                            what.append("first elem %s: %s" % (ra[0], ",".join(f for f in fields if f)))
+                            break
+                    if a[3] != b[3]:
+                        what.append("VSIM")
+                    print("  [%s] node %d differs on %s: %s" % (label, nid, a[0], "; ".join(what)[:300]))
+    print("  %-34s %s  cards=%s" % (label, "identical" if ok else "DIFFER",
+                                     [int(w[1:]) for w in want]))
+    return ok
+
+
+try:
+    leader = boot()
+    keys = workload(C(PORTS[leader]))
+    ok = converge_and_compare(leader, keys, "log replay")
+    # phase 2: a wiped follower catches up by InstallSnapshot
+    victim = [n for n in (1, 2, 3) if n != leader][0]
+    procs[victim - 1].kill()
+    procs[victim - 1].wait()
+    shutil.rmtree(os.path.join(BASE, "vraft", "n%d" % victim))
+    os.makedirs(os.path.join(BASE, "vraft", "n%d" % victim))
+    workload(C(PORTS[leader]), seed=7, rounds=600)
+    r = C(PORTS[leader]).cmd("RAFT", "COMPACT")
+    if r != b"+OK":
+        raise RuntimeError("RAFT COMPACT: %r" % r)
+    procs[victim - 1] = start(victim)
+    ok &= converge_and_compare(leader, keys, "after snapshot install (n%d)" % victim)
+    workload(C(PORTS[leader]), seed=99, rounds=400)
+    ok &= converge_and_compare(leader, keys, "writes after the snapshot")
+    print("shards=%d leader=n%d" % (SHARDS, leader))
+    print("vector raft determinism: %s" % ("PASS (replicas byte-identical incl. snapshot install)"
                                            if ok else "FAIL"))
     sys.exit(0 if ok else 1)
 finally:

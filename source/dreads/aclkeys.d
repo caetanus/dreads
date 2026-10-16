@@ -231,6 +231,9 @@ immutable CmdKeySpec[] gCmdKeySpecs = [
     {"vgetattr", 1, 0, 1, true, false},
     {"dreads.vinit", 1, 0, 1, false, true},
     {"dreads.vaddraw", 1, 0, 1, true, true},
+    {"dreads.vinit2", 1, 0, 1, false, true},
+    {"dreads.vnode", 1, 0, 1, true, true},
+    {"dreads.vgraph", 1, 0, 1, true, true},
 ];
 
 /// numkeys spec: N = arr[pos+keynumidx]; first key at arr[pos+firstkey], step.
