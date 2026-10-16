@@ -1,0 +1,151 @@
+# Vector Sets — plano (2026-10-15)
+
+Tipo novo no core: o **vectorset** do Redis 8 (`VADD`/`VSIM`/…), com o mesmo
+wire, para drop-in de clientes existentes (redis-py, Jedis, go-redis…).
+Extend-only: tipo + comandos novos, nada muda no comportamento RESP existente.
+
+**CLEAN-ROOM ESTRITO.** Nenhum código do Redis é aberto — nem implementação
+nem testes. Fontes permitidas: docs públicas do redis.io (semântica/sintaxe/
+respostas), paper do HNSW (Malkov & Yashunin 2016), literatura de quantização,
+e o `redis:8` como **caixa-preta** no wire (diferencial). Tudo inhouse.
+
+Critério de aceite já existe: `test/conformance/vector_conformance.py`
+(53 testes, 53/53 no redis 8.10.2, hoje 2/53 no dreads) e
+`bench/vector/vecbench.py` (Redis / pgvector / sqlite-vec / dreads).
+
+## Por que (resumo da pesquisa)
+
+Vetor virou item obrigatório no mundo Redis (Redis 8 core, valkey-search,
+Dragonfly). Não é diferencial sozinho; o diferencial é (a) o ingest pelas
+outras faces (Kafka/MQTT → vectorset → VSIM por RESP) e (b) ganhar onde o
+bench mostrou fraqueza do Redis: teto de recall do q8 (0.926 a 100k×384, EF
+não ajuda) e busca filtrada (QPS cai 4–5×).
+
+## Modelo de dados — `source/dreads/vectorset.d` (container, `@nogc`)
+
+- Um vectorset = **um grafo HNSW por chave**. Uma chave mora num shard →
+  zero cross-shard; paralelismo vem de chaves diferentes em shards diferentes.
+- Memória TODA via `KeyspaceAllocator` (conta em used_memory/maxmemory/
+  eviction; liberada pelo próprio shard). Nunca ponteiro GC dentro.
+- Nós num array contíguo indexado por **id u32**; vizinhos são listas de ids
+  u32 (não ponteiros de 8B) → metade da memória de links. Free-list de ids.
+- `element → id`: `HashMap!(…, KeyspaceAllocator)`; ordem lexicográfica para
+  `VRANGE` mantida à parte (estrutura ordenada; decidir na implementação).
+- Por nó: vetor quantizado + metadados de reconstrução (norma L2 pré-
+  normalização; range do q8), nível, listas por camada (camada 0 = 2·M,
+  demais = M), atributos JSON crus (string, sem validação — como a doc diz).
+- Quantização por set (fixada no 1º VADD): **q8** (default), **f32**
+  (NOQUANT), **bin**. Vetores normalizados na inserção (cosseno = produto
+  interno). Score do wire = (1 + cos) / 2 (bate com os exemplos da doc).
+- `REDUCE dim`: projeção aleatória por set, matriz persistida com o set.
+
+## Determinismo (raft) — requisito de design, não detalhe
+
+Raft loga o comando cru ANTES de executar e toda réplica re-executa via
+`dispatch` (`replicator.d`). Logo o VADD tem que ser função pura de
+(estado, args, `det.now()`):
+
+- **Nível do nó** = derivado de `hash(chave, elemento)` (distribuição
+  geométrica pelos bits do hash) — nunca `rand.d`.
+- Seleção de vizinhos e desempates por **id** — ordem total, sem dependência
+  de endereço/iteração de hash map.
+- **Matriz do REDUCE** semeada por um seed determinístico guardado no set.
+- Ponto flutuante: mesmo binário (`-mcpu=x86-64-v3`) ⇒ bit-idêntico entre
+  réplicas. Cluster misto de arquitetura (x86/ARM) pode divergir no grafo —
+  documentar (afeta só qual vizinho aproximado, nunca o conjunto de elementos).
+- Leituras (`VSIM`, `VRANDMEMBER`, `VLINKS`) podem usar aleatoriedade.
+- Teste: 3 nós, mesma carga → `VLINKS` idêntico em todas as réplicas.
+
+## Comandos (wire do Redis 8, 13)
+
+`VADD VSIM VREM VCARD VDIM VEMB VINFO VLINKS VRANDMEMBER VRANGE VISMEMBER
+VSETATTR VGETATTR` — RESP2 e RESP3 conforme a doc (bool/map/double em RESP3).
+`TYPE` → `vectorset`; WRONGTYPE nos dois sentidos; último VREM apaga a chave.
+`CAS` e `NOTHREAD` aceitos (execução síncrona no shard é semanticamente igual).
+
+## Filtro — `.campo`, aritmética, comparação, `and/or/not`, `in`
+
+Parser de JSON `@nogc` próprio (não existe um no repo; os extratores do
+`sqs.d` são só flat) + compilador da expressão para bytecode pequeno,
+avaliado por candidato. Campo ausente/JSON inválido ⇒ não casa, sem erro.
+Só campos de topo. `FILTER-EF` default `COUNT * 100`.
+
+## Integração no core (pontos exatos)
+
+- `obj.d`: `ObjType.vectorset`, payload no union do `RObj`, e os `final
+  switch`: `free`, `containerLen`, `deepDup`, `typeName`, sub-expire,
+  `delIfEmpty` (apaga vazio, como o Redis), `lazyFreeable`/`gatherBlocks`
+  (o grafo qualifica para lazyfree).
+- `commands.d`: `case cmdIx!"v…"` → `vectorsetops.d`; `isWriteCommand`
+  (VADD/VREM/VSETATTR), `isDenyOomCommand` (VREM libera), `typeNameKnown`
+  (SCAN TYPE), `MEMORY USAGE`, `OBJECT ENCODING`.
+- Tabelas: `aclcat.d` (append no fim — índices acima não mudam; categorias
+  iguais às que o redis:8 reporta no `COMMAND INFO`), `cmdarity.d`,
+  `aclkeys.d` (key spec → roteamento por shard e ACL de chave).
+- `aof.d dumpKey`: rewrite / snapshot do raft. `rdb.d`: DUMP/RESTORE.
+
+## Persistência
+
+- **AOF**: é log de comando — VADD/VREM/VSETATTR já entram de graça
+  (determinismo acima garante replay idêntico).
+- **Rewrite / snapshot raft (`dumpKey`)**: v1 emite VADD por elemento com o
+  vetor armazenado (FP32 blob) + opções (quantização, M, SETATTR). Exige
+  teste de **idempotência da requantização** (q8 de um vetor dequantizado
+  tem que dar os mesmos bytes). Problema conhecido do v1: o grafo
+  reconstruído por re-inserção não é o mesmo grafo incremental (VREMs
+  passados, ordem) e rebuild de milhões é CPU-pesado no boot → **v2:
+  serialização nativa do grafo** (record privado). Ver decisão D3.
+- **DUMP/RESTORE**: tipo RDB privado do dreads (o Redis usa tipo de módulo
+  com payload interno — clean-room não reproduz). DUMP de Redis real não
+  restaura no dreads e vice-versa — documentar.
+
+## Incrementos (cada um: testes + bateria verde + A/B sem regressão RESP)
+
+1. **V0 esqueleto correto** — tipo, VADD NOQUANT/VALUES/FP32, VCARD, VDIM,
+   VEMB, VREM, VISMEMBER, VRANDMEMBER, VRANGE, VGETATTR/VSETATTR, TYPE/
+   WRONGTYPE; `VSIM` por força bruta (o caminho TRUTH). Correção antes de
+   velocidade.
+2. **V1 HNSW** — inserção/remoção com reparo de vizinhos (VREM devolve a
+   memória na hora, sem tombstone, como a doc), EF/M, VSIM aproximado,
+   EPSILON, VLINKS, VINFO, q8/bin + VEMB RAW, REDUCE.
+3. **V2 filtro** — JSON `@nogc`, expressão, FILTER / FILTER-EF.
+4. **V3 persistência** — dumpKey, DUMP/RESTORE, lazyfree, MEMORY USAGE,
+   deepDup, testes de recovery (AOF round-trip byte-idêntico).
+5. **V4 raft** — determinismo provado em 3 nós; snapshot.
+6. **V5 desempenho** — distância SIMD (AVX2: int8 dot para q8, popcount
+   para bin), layout de cache; metas abaixo.
+7. **V6 além da paridade** (extensões, decisão D4) — q8 + re-rank,
+   filtro mais eficiente, ingest cross-skin.
+
+## Metas (vecbench, 100k×384, mesmo hardware)
+
+Recall@10 ≥ Redis em cada variante (q8 0.926, NOQUANT 1.000); QPS
+single-client ≥ Redis; memória ≤ Redis (links u32 devem dar folga); build
+comparável. RESP existente: instr/op idêntico (critério de sempre).
+Conformance: 53/53.
+
+## Decisões pendentes (do user)
+
+- **D1 — divergências doc × wire do Redis 8**: `NOQUANT BIN` juntos (doc:
+  exclusivos; wire: último vence), `FILTER-EF 0` (doc: ilimitado; wire:
+  erro). Padrão proposto: seguir o **wire** (drop-in).
+- **D2 — COPY**: o Redis recusa em vectorset; nós temos `deepDup` de graça.
+  Suportar = extensão (a suíte aceita os dois).
+- **D3 — snapshot**: v1 por re-inserção (simples, grafo das réplicas pode
+  diferir após snapshot) ou já ir direto para grafo nativo serializado.
+- **D4 — extensões além do Redis** (ex.: re-rank q8 com vetor completo;
+  nome de opção novo pode colidir com futuras opções do Redis).
+- **D5 — diferencial com o `redis-server` como caixa-preta**: permitido só
+  rodar e comparar respostas (já usado para escrever a suíte).
+
+## Fora de escopo
+
+`FT.*` (RediSearch / valkey-search: índices sobre hashes, scatter-gather
+entre shards) — fase separada, se houver demanda. Vetores esparsos, métricas
+além de cosseno (o Vector Sets do Redis só tem cosseno).
+
+## Bateria
+
+`dub test` (incl. `source/tests/vectorset_tests.d`), `vector_conformance.py`
+contra dreads s1 e s4, `test/run-conformance.sh` (todas as skins), `diff.py`,
+vecbench vs redis:8, A/B RESP intercalado (instr/op), `pkill -9 -x dreads`.
