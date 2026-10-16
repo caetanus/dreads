@@ -215,6 +215,22 @@ immutable CmdKeySpec[] gCmdKeySpecs = [
     {"zscan", 1, 0, 1, true, false},
     {"zscore", 1, 0, 1, true, false},
     {"zunionstore", 1, 0, 1, false, true},
+    // vector sets (appended; key = arr[1])
+    {"vadd", 1, 0, 1, true, true},
+    {"vsim", 1, 0, 1, true, false},
+    {"vrem", 1, 0, 1, true, true},
+    {"vcard", 1, 0, 1, true, false},
+    {"vdim", 1, 0, 1, true, false},
+    {"vemb", 1, 0, 1, true, false},
+    {"vinfo", 1, 0, 1, true, false},
+    {"vlinks", 1, 0, 1, true, false},
+    {"vrandmember", 1, 0, 1, true, false},
+    {"vrange", 1, 0, 1, true, false},
+    {"vismember", 1, 0, 1, true, false},
+    {"vsetattr", 1, 0, 1, true, true},
+    {"vgetattr", 1, 0, 1, true, false},
+    {"dreads.vinit", 1, 0, 1, false, true},
+    {"dreads.vaddraw", 1, 0, 1, true, true},
 ];
 
 /// numkeys spec: N = arr[pos+keynumidx]; first key at arr[pos+firstkey], step.

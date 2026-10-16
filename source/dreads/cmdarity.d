@@ -273,6 +273,22 @@ private immutable CmdArity[] gAritySrc = [
     {"zunionstore", -4},
     {"qstats", 0},  // dreads-native / not in Valkey
     {"qbytes", 0},  // dreads-native / not in Valkey
+    // vector sets: arity from redis 8.10 COMMAND INFO (dreads.* are internal)
+    {"vadd", -5},
+    {"vsim", -4},
+    {"vrem", 3},
+    {"vcard", 2},
+    {"vdim", 2},
+    {"vemb", -3},
+    {"vinfo", 2},
+    {"vlinks", -3},
+    {"vrandmember", -2},
+    {"vrange", -4},
+    {"vismember", 3},
+    {"vsetattr", 4},
+    {"vgetattr", 3},
+    {"dreads.vinit", 7},
+    {"dreads.vaddraw", -6},
 ];
 
 /// gCmdArity[i] is the arity of gCmdCats[i] (built at compile time; a command

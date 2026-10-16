@@ -2832,6 +2832,166 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             zlexRange(ks, args, o, arena, name.length == 14);
             break;
         }
+    case cmdIx!"vadd":
+        {
+            import dreads.vectorsetops : vadd;
+
+            vadd(ks, args, o, arena);
+            break;
+        }
+    case cmdIx!"vsim":
+        {
+            import dreads.vectorsetops : vsim;
+
+            vsim(ks, args, o, arena);
+            break;
+        }
+    case cmdIx!"vrem":
+        {
+            import dreads.vectorsetops : vrem;
+
+            if (args.length != 2)
+            {
+                repError(o, "ERR wrong number of arguments for 'VREM' command");
+                break;
+            }
+            vrem(ks, args, o);
+            break;
+        }
+    case cmdIx!"vcard":
+        {
+            import dreads.vectorsetops : vcard;
+
+            if (args.length != 1)
+            {
+                repError(o, "ERR wrong number of arguments for 'VCARD' command");
+                break;
+            }
+            vcard(ks, args, o);
+            break;
+        }
+    case cmdIx!"vdim":
+        {
+            import dreads.vectorsetops : vdim;
+
+            if (args.length != 1)
+            {
+                repError(o, "ERR wrong number of arguments for 'VDIM' command");
+                break;
+            }
+            vdim(ks, args, o);
+            break;
+        }
+    case cmdIx!"vemb":
+        {
+            import dreads.vectorsetops : vemb;
+
+            if (args.length < 2)
+            {
+                repError(o, "ERR wrong number of arguments for 'VEMB' command");
+                break;
+            }
+            vemb(ks, args, o, arena);
+            break;
+        }
+    case cmdIx!"vinfo":
+        {
+            import dreads.vectorsetops : vinfo;
+
+            if (args.length != 1)
+            {
+                repError(o, "ERR wrong number of arguments for 'VINFO' command");
+                break;
+            }
+            vinfo(ks, args, o);
+            break;
+        }
+    case cmdIx!"vlinks":
+        {
+            import dreads.vectorsetops : vlinks;
+
+            if (args.length < 2)
+            {
+                repError(o, "ERR wrong number of arguments for 'VLINKS' command");
+                break;
+            }
+            vlinks(ks, args, o);
+            break;
+        }
+    case cmdIx!"vrandmember":
+        {
+            import dreads.vectorsetops : vrandmember;
+
+            if (args.length < 1)
+            {
+                repError(o, "ERR wrong number of arguments for 'VRANDMEMBER' command");
+                break;
+            }
+            vrandmember(ks, args, o);
+            break;
+        }
+    case cmdIx!"vrange":
+        {
+            import dreads.vectorsetops : vrange;
+
+            if (args.length < 3)
+            {
+                repError(o, "ERR wrong number of arguments for 'VRANGE' command");
+                break;
+            }
+            vrange(ks, args, o, arena);
+            break;
+        }
+    case cmdIx!"vismember":
+        {
+            import dreads.vectorsetops : vismember;
+
+            if (args.length != 2)
+            {
+                repError(o, "ERR wrong number of arguments for 'VISMEMBER' command");
+                break;
+            }
+            vismember(ks, args, o);
+            break;
+        }
+    case cmdIx!"vsetattr":
+        {
+            import dreads.vectorsetops : vsetattr;
+
+            if (args.length != 3)
+            {
+                repError(o, "ERR wrong number of arguments for 'VSETATTR' command");
+                break;
+            }
+            vsetattr(ks, args, o);
+            break;
+        }
+    case cmdIx!"vgetattr":
+        {
+            import dreads.vectorsetops : vgetattr;
+
+            if (args.length != 2)
+            {
+                repError(o, "ERR wrong number of arguments for 'VGETATTR' command");
+                break;
+            }
+            vgetattr(ks, args, o);
+            break;
+        }
+    case cmdIx!"dreads.vinit":
+        {
+            import dreads.vectorsetops : vinitRaw;
+
+            vinitRaw(ks, args, o);
+            break;
+        }
+    case cmdIx!"dreads.vaddraw":
+        {
+            import dreads.vectorsetops : vaddRaw;
+
+            vaddRaw(ks, args, o);
+            break;
+        }
     case cmdIx!"zrandmember":
         {
             import dreads.zsetops : zrandmember;
@@ -5824,6 +5984,7 @@ private bool typeNameKnown(scope const(char)[] name, out ObjType t) @nogc nothro
     if (eqICKeyword(name, "ZSET")) { t = ObjType.zset; return true; }
     if (eqICKeyword(name, "HASH")) { t = ObjType.hash; return true; }
     if (eqICKeyword(name, "STREAM")) { t = ObjType.stream; return true; }
+    if (eqICKeyword(name, "VECTORSET")) { t = ObjType.vectorset; return true; }
     return false;
 }
 
@@ -6084,6 +6245,20 @@ private void memoryCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @n
                 return 0;
             });
             break;
+        case ObjType.vectorset:
+            if (auto c = obj.vset.c)
+            {
+                import dreads.vectorset : VNode;
+
+                // rows + node table at capacity, the projection matrix, and the
+                // live names/attributes plus a name->id map slot each
+                bytes += cast(long)(c.vecs.length + c.nodes.length * VNode.sizeof
+                        + c.proj.length * float.sizeof + c.freeIds.length * uint.sizeof);
+                foreach (ref n; c.nodes[0 .. c.top])
+                    if (n.live)
+                        bytes += cast(long)(n.name.length + n.attr.length + 48);
+            }
+            break;
         }
         repInt(o, bytes);
         return;
@@ -6168,6 +6343,8 @@ public const(char)[] objEncoding(const RObj* obj) @nogc nothrow
         return obj.zset.encoding(); // listpack | skiplist (real state)
     case ObjType.stream:
         return "stream";
+    case ObjType.vectorset:
+        return "vectorset";
     }
 }
 
@@ -6663,6 +6840,7 @@ public bool isWriteCommand(scope const(char)[] uname) @nogc nothrow
     case "GEOADD", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER":
     case "SETBIT", "BITOP", "BITFIELD":
     case "LMPOP", "SORT", "PFADD", "PFMERGE":
+    case "VADD", "VREM", "VSETATTR", "DREADS.VINIT", "DREADS.VADDRAW":
         return true;
     default:
         return false;
@@ -6688,6 +6866,7 @@ public bool isDenyOomCommand(scope const(char)[] uname) @nogc nothrow
     case "ZREM", "ZPOPMIN", "ZPOPMAX", "ZMPOP",
         "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZREMRANGEBYLEX":
     case "XDEL", "XTRIM", "XSETID", "XGROUP", "XREADGROUP", "XACK", "XCLAIM", "XAUTOCLAIM":
+    case "VREM", "VSETATTR": // redis:8 flags neither denyoom (VSETATTR: Redis's call)
         return false; // frees / neutral — allowed under OOM
     default:
         return true; // allocating write — denied under OOM

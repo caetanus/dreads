@@ -487,6 +487,44 @@ public void dumpKey(ref ByteBuffer buf, scope const(char)[] key, RObj* obj, bool
                 }
                 break;
             }
+        case ObjType.vectorset:
+            {
+                // EXACT restore via the dreads-internal pair (vectorsetops.d):
+                // re-running VADD would re-quantize (q8 is not idempotent) and
+                // could not rebuild a REDUCE matrix. float32 values print with
+                // %.9g, which round-trips a float exactly.
+                import dreads.vectorset : quantName;
+
+                auto vs = &obj.vset;
+                if (vs.c is null)
+                    break;
+                char[24] nb = void;
+                repArrayHeader(buf, 7);
+                repBulk(buf, "DREADS.VINIT");
+                repBulk(buf, key);
+                repBulk(buf, quantName(vs.quant));
+                repBulk(buf, nb[0 .. snprintf(nb.ptr, nb.length, "%u", vs.dim)]);
+                repBulk(buf, nb[0 .. snprintf(nb.ptr, nb.length, "%u", vs.inDim)]);
+                repBulk(buf, nb[0 .. snprintf(nb.ptr, nb.length, "%u", cast(uint) vs.c.m)]);
+                repBulk(buf, nb[0 .. snprintf(nb.ptr, nb.length, "%lld", cast(long) vs.c.projSeed)]);
+                foreach (id; 0 .. vs.c.top)
+                {
+                    const n = &vs.c.nodes[id];
+                    if (!n.live)
+                        continue;
+                    repArrayHeader(buf, n.attr.length ? 7 : 6);
+                    repBulk(buf, "DREADS.VADDRAW");
+                    repBulk(buf, key);
+                    repBulk(buf, n.name);
+                    repBulk(buf, cast(const(char)[]) vs.row(cast(uint) id));
+                    char[32] fb = void;
+                    repBulk(buf, fb[0 .. snprintf(fb.ptr, fb.length, "%.9g", cast(double) n.norm)]);
+                    repBulk(buf, fb[0 .. snprintf(fb.ptr, fb.length, "%.9g", cast(double) n.range)]);
+                    if (n.attr.length)
+                        repBulk(buf, n.attr);
+                }
+                break;
+            }
         }
     if (!valueOnly && obj.expireAtMs != 0)
     {

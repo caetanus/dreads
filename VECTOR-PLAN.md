@@ -99,6 +99,23 @@ Só campos de topo. `FILTER-EF` default `COUNT * 100`.
   com payload interno — clean-room não reproduz). DUMP de Redis real não
   restaura no dreads e vice-versa — documentar.
 
+## Estado
+
+- **V0 FEITO (2026-10-15)** — `vectorset.d` (container) + `vectorsetops.d`
+  (13 comandos). Conformance 43/53 em s1 e s4 (faltam só FILTER ×8 → V2,
+  VLINKS real → V1, DUMP → V3). Recall@10 0.996 (scan exato sobre q8).
+  AOF replay e rewrite com restauração EXATA (fingerprint idêntico s1/s4/4→2).
+  Adiantado do V3: `dumpKey` emite os comandos internos `DREADS.VINIT` +
+  `DREADS.VADDRAW` (linha crua + norma + range) — re-rodar VADD não é exato
+  (re-quantização q8) e não recria a matriz do REDUCE. Ainda falta DUMP/RESTORE.
+  Decidido: D1 = seguir o wire do Redis 8; D5 = redis-server como caixa-preta.
+  Wire do REDUCE (observado): VADD **sem** REDUCE num set reduzido espera o
+  vetor JÁ reduzido; VSIM aceita as duas dimensões.
+- Custo zero no RESP: o V0 expôs que o lookup do nome de comando ficava mais
+  caro a cada nome novo (memcmp em busca binária) — trocado por switch de
+  inteiros (`29d3f84`: −5..−10% instr/op em SET/GET/INCR). Com o V0 por cima:
+  instr/op idêntico.
+
 ## Incrementos (cada um: testes + bateria verde + A/B sem regressão RESP)
 
 1. **V0 esqueleto correto** — tipo, VADD NOQUANT/VALUES/FP32, VCARD, VDIM,

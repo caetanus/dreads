@@ -753,21 +753,22 @@ def last_vrem_deletes_key(c):
 
 @test("OBS")
 def generic_key_commands(c):
+    # one hashtag so the multi-key commands stay in one slot (sharded/cluster)
     fresh(c)
-    points(c)
-    eq(c.cmd("RENAME", "points", "p2"), "OK", "RENAME")
-    eq(c.cmd("VCARD", "p2"), 5, "card after rename")
+    points(c, "{p}points")
+    eq(c.cmd("RENAME", "{p}points", "{p}p2"), "OK", "RENAME")
+    eq(c.cmd("VCARD", "{p}p2"), 5, "card after rename")
     # OBS: redis:8 answers "ERR not supported for this module key" to COPY.
     # Accept that OR a working, independent copy (an extension is fine).
-    r = c.cmd("COPY", "p2", "p3")
+    r = c.cmd("COPY", "{p}p2", "{p}p3")
     if not isinstance(r, RespError):
         eq(r, 1, "COPY")
-        eq(c.cmd("VREM", "p3", "pt:A"), 1, "copy is independent")
-        eq(c.cmd("VCARD", "p2"), 5, "original untouched by copy")
-    eq(c.cmd("EXPIRE", "p2", 100), 1, "EXPIRE")
-    ok(0 < c.cmd("TTL", "p2") <= 100, "TTL")
-    eq(c.cmd("DEL", "p2"), 1, "DEL")
-    eq(c.cmd("VCARD", "p2"), 0, "VCARD missing key = 0")
+        eq(c.cmd("VREM", "{p}p3", "pt:A"), 1, "copy is independent")
+        eq(c.cmd("VCARD", "{p}p2"), 5, "original untouched by copy")
+    eq(c.cmd("EXPIRE", "{p}p2", 100), 1, "EXPIRE")
+    ok(0 < c.cmd("TTL", "{p}p2") <= 100, "TTL")
+    eq(c.cmd("DEL", "{p}p2"), 1, "DEL")
+    eq(c.cmd("VCARD", "{p}p2"), 0, "VCARD missing key = 0")
 
 
 @test("OBS")

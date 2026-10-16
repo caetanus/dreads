@@ -310,6 +310,24 @@ immutable CmdCats[] gCmdCats = [
     {"zunionstore", AclCat.slow | AclCat.sortedset | AclCat.write},
     {"qstats", AclCat.fast | AclCat.server}, // dreads-internal (appended: indices above must not move)
     {"qbytes", AclCat.fast | AclCat.server}, // dreads-internal (appended)
+    // Vector sets (Redis 8 wire; appended). Redis lists no ACL categories for them
+    // (module commands) — these follow its COMMAND INFO flags: write/readonly,
+    // fast, else slow.
+    {"vadd", AclCat.slow | AclCat.write},
+    {"vsim", AclCat.read | AclCat.slow},
+    {"vrem", AclCat.slow | AclCat.write},
+    {"vcard", AclCat.fast | AclCat.read},
+    {"vdim", AclCat.fast | AclCat.read},
+    {"vemb", AclCat.fast | AclCat.read},
+    {"vinfo", AclCat.fast | AclCat.read},
+    {"vlinks", AclCat.fast | AclCat.read},
+    {"vrandmember", AclCat.read | AclCat.slow},
+    {"vrange", AclCat.read | AclCat.slow},
+    {"vismember", AclCat.read | AclCat.slow},
+    {"vsetattr", AclCat.fast | AclCat.write},
+    {"vgetattr", AclCat.fast | AclCat.read},
+    {"dreads.vinit", AclCat.admin | AclCat.dangerous | AclCat.slow | AclCat.write}, // dreads-internal exact restore (aof dumpKey)
+    {"dreads.vaddraw", AclCat.admin | AclCat.dangerous | AclCat.slow | AclCat.write}, // dreads-internal exact restore (aof dumpKey)
 
 ];
 

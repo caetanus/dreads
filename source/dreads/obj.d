@@ -12,6 +12,7 @@ import dreads.zset : ZSet;
 import dreads.smallset : SmallSet;
 import dreads.smallhash : SmallHash;
 import dreads.smallzset : SmallZSet;
+import dreads.vectorset : VectorSet;
 import emplace.map : Map;
 import emplace.hashmap : HashMap;
 import dreads.alloc : KeyspaceAllocator;
@@ -26,7 +27,8 @@ public enum ObjType : ubyte
     hash,
     set,
     zset,
-    stream
+    stream,
+    vectorset // Redis 8 vector set (dreads.vectorset); appended — tags above don't move
 }
 
 /// Coarse LRU clock in seconds, refreshed by the server's 1s timer — keeps
@@ -190,6 +192,7 @@ public struct RObj
         SmallSet set;
         SmallZSet zset;
         Stream stream;
+        VectorSet vset; // one pointer: the union does not grow
     }
 
     void free() @nogc nothrow
@@ -213,6 +216,9 @@ public struct RObj
             break;
         case ObjType.stream:
             stream.free();
+            break;
+        case ObjType.vectorset:
+            vset.free();
             break;
         }
     }
@@ -265,6 +271,8 @@ public struct RObj
             return zset.length;
         case ObjType.stream:
             return stream.length;
+        case ObjType.vectorset:
+            return vset.length;
         }
     }
 
@@ -342,6 +350,9 @@ public struct RObj
         case ObjType.stream:
             c.stream = stream.dup(); // deep copy: entries + metadata + groups/PEL
             break;
+        case ObjType.vectorset:
+            c.vset = vset.dup(); // fresh nodes / rows / names / attributes
+            break;
         }
         return c;
     }
@@ -362,6 +373,8 @@ public struct RObj
             return "zset";
         case ObjType.stream:
             return "stream";
+        case ObjType.vectorset:
+            return "vectorset";
         }
     }
 }
@@ -672,6 +685,7 @@ public struct Keyspace
                 case ObjType.set:
                 case ObjType.zset:
                 case ObjType.stream:
+                case ObjType.vectorset:
                     break; // only hashes carry internal TTLs today
                 }
             }
