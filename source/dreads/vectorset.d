@@ -7,8 +7,11 @@ module dreads.vectorset;
 // grow; null = the empty set (a zeroed union is a valid empty container). The
 // core owns, all through KeyspaceAllocator (counted in used_memory / maxmemory):
 //   * nodes[]  — per-element metadata, indexed by a u32 id (ids are recycled);
-//   * vecs     — the quantized vectors, one fixed-size row per id (contiguous:
-//                a scan is a linear walk, and HNSW (V1) will index by id);
+//   * chunks   — the quantized vectors, one fixed-size row per id, in a
+//                SEGMENTED array: geometric chunks (16, 32, 64.. rows) up to ~1MB,
+//                then fixed ~1MB chunks. Growth never copies a row, a small set
+//                stays small, and a big one wastes at most ~1MB (plain doubling
+//                held 131k rows for 100k f32 vectors and copied all on each step);
 //   * byName   — element name -> id;
 //   * proj     — the REDUCE random-projection matrix (dim x inDim), if any.
 //
@@ -51,6 +54,8 @@ struct VNode
     const(char)[] attr; // owned JSON text, null = no attributes
     float norm; // L2 norm of the (projected) input before normalization
     float range; // q8: max |u_i| of the normalized vector (0 for others)
+    uint* links; // HNSW adjacency, one block: per layer [count][ids..] (see linkOff)
+    ubyte level; // top HNSW layer of this node
     bool live;
 }
 
@@ -120,13 +125,77 @@ struct VSetCore
     ulong nodeUid; // monotonic per insert (hnsw-max-node-uid)
     float[] proj; // dim * inDim, row-major
     VNode[] nodes; // capacity; [0 .. top) are ids ever handed out
-    ubyte[] vecs; // nodes.length * stride
+    ubyte*[] chunks; // segmented row storage (see rowPtr)
+    uint nchunks;
+    uint rowCap; // rows available across the allocated chunks
+    ubyte rmaxLog; // log2 of the fixed chunk's row count (>= 4)
     uint[] freeIds; // recycled ids (stack)
     uint nfree;
     uint top; // high-water id
     uint count; // live elements
     uint nattrs; // elements carrying attributes
     HashMap!(uint, KeyspaceAllocator) byName;
+    // HNSW graph (V1)
+    bool hasEp; // the graph has an entry point (count > 0)
+    uint ep; // entry point: a node at maxLevel
+    uint maxLevel; // top layer of the graph
+    uint[MAX_LEVEL + 1] levelCount; // live nodes per TOP level (entry-point upkeep)
+}
+
+/// Highest HNSW layer a node may get (geometric levels: P(level >= L) = M^-L,
+/// so 32 is unreachable in practice; the cap only bounds the per-node block).
+enum uint MAX_LEVEL = 32;
+
+// Dot products — the whole cost of a build or a search. Under LDC they are
+// @fastmath LEAF functions: that lets LLVM reassociate the float reduction into
+// full-width AVX2 FMA lanes (a plain `acc += a*b` chain is a strict dependency it
+// may not reorder, so it stays scalar; hand-split accumulators came out as
+// 128-bit shuffles). The reassociation is fixed at compile time, so every replica
+// running this binary computes bit-identical sums — raft determinism needs that,
+// not any particular order. fastmath assumes no NaN/inf: VADD/VSIM reject them.
+version (LDC)
+    import ldc.attributes : fastmath;
+else
+    private enum fastmath = 0; // DMD (unit-test builds): plain loops, same results class
+
+@fastmath float dotF32(const(float)* a, const(float)* b, size_t n) @nogc nothrow pure @system
+{
+    float acc = 0;
+    foreach (i; 0 .. n)
+        acc += a[i] * b[i];
+    return acc;
+}
+
+/// float query x int8 row (asymmetric q8 search: the query keeps full precision).
+@fastmath float dotF32I8(const(float)* a, const(byte)* b, size_t n) @nogc nothrow pure @system
+{
+    float acc = 0;
+    foreach (i; 0 .. n)
+        acc += a[i] * cast(float) b[i];
+    return acc;
+}
+
+/// int8 x int8 (graph build: both sides quantized). Integer sums are exact and
+/// associative, so this vectorizes as written.
+int dotI8(const(byte)* a, const(byte)* b, size_t n) @nogc nothrow pure @system
+{
+    int acc = 0;
+    foreach (i; 0 .. n)
+        acc += a[i] * b[i];
+    return acc;
+}
+
+/// Hint the row at `p` into cache (the HNSW walk jumps between random rows: a
+/// miss per row dominated the build profile).
+pragma(inline, true) void prefetchRow(const(void)* p) @nogc nothrow @trusted
+{
+    version (LDC)
+    {
+        import ldc.intrinsics : llvm_prefetch;
+
+        llvm_prefetch(cast(void*) p, 0, 3, 1);
+        llvm_prefetch(cast(void*)(p + 64), 0, 3, 1);
+    }
 }
 
 /// Bytes of one stored vector row.
@@ -149,6 +218,137 @@ private ulong splitmix(ref ulong s) @nogc nothrow pure @safe
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
     return z ^ (z >> 31);
+}
+
+// ---------------------------------------------------------------------------
+// HNSW search scratch (THREAD-LOCAL, reused across searches; Mallocator-backed so
+// it is NOT counted as keyspace memory and costs no per-command allocation).
+// Visited marks use an epoch per search, so the array is never cleared.
+// ---------------------------------------------------------------------------
+struct Cand
+{
+    float s; // similarity to the query (higher = closer)
+    uint id;
+}
+
+/// Total order on candidates: higher similarity first, ties by LOWER id — so the
+/// graph built on every raft replica is identical (no address/iteration order).
+bool better(Cand a, Cand b) @nogc nothrow pure @safe
+{
+    return a.s > b.s || (a.s == b.s && a.id < b.id);
+}
+
+private struct Scratch
+{
+    uint[] visit;
+    uint epoch;
+    Cand[] cands; // max-heap (best on top)
+    Cand[] res; // min-heap (worst on top), capacity ef
+    Cand[] tmp; // selection / repair work
+    Cand[] tmp2;
+    uint[] ids; // graphInsert: the chosen neighbours / graphDelete: x's neighbours
+    uint[] ids2; // connect: b's candidate ids BEFORE selection (to find the dropped)
+}
+
+private Scratch tScratch;
+
+private void growTo(T)(ref T[] a, size_t n) @nogc nothrow @trusted
+{
+    import core.stdc.stdlib : realloc;
+
+    if (a.length >= n)
+        return;
+    size_t cap = a.length ? a.length : 64;
+    while (cap < n)
+        cap *= 2;
+    auto p = cast(T*) realloc(a.ptr, cap * T.sizeof);
+    assert(p !is null, "vectorset: scratch OOM");
+    // zero the new tail: visit[] relies on it (a garbage word could equal the
+    // current epoch and mark an unseen node as visited)
+    memset(cast(void*)(p + a.length), 0, (cap - a.length) * T.sizeof);
+    a = p[0 .. cap];
+}
+
+/// Binary heap over a scratch slice: `top` is the best (`maxHeap`) or the worst
+/// (min-heap) element under `better`.
+private struct Heap(bool maxHeap)
+{
+    Cand[]* buf;
+    size_t n;
+
+    private static bool above(Cand a, Cand b) @nogc nothrow pure @safe
+    {
+        static if (maxHeap)
+            return better(a, b);
+        else
+            return better(b, a);
+    }
+
+    void push(Cand x) @nogc nothrow @trusted
+    {
+        growTo(*buf, n + 1);
+        auto a = (*buf).ptr;
+        size_t i = n++;
+        while (i > 0)
+        {
+            immutable p = (i - 1) / 2;
+            if (!above(x, a[p]))
+                break;
+            a[i] = a[p];
+            i = p;
+        }
+        a[i] = x;
+    }
+
+    Cand top() const @nogc nothrow @trusted
+    {
+        return (*buf).ptr[0];
+    }
+
+    Cand pop() @nogc nothrow @trusted
+    {
+        auto a = (*buf).ptr;
+        auto r = a[0];
+        auto x = a[--n];
+        size_t i = 0;
+        for (;;)
+        {
+            size_t l = 2 * i + 1;
+            if (l >= n)
+                break;
+            size_t b = l;
+            if (l + 1 < n && above(a[l + 1], a[l]))
+                b = l + 1;
+            if (!above(a[b], x))
+                break;
+            a[i] = a[b];
+            i = b;
+        }
+        if (n)
+            a[i] = x;
+        return r;
+    }
+}
+
+/// Similarity functors (plain structs, not closures: @nogc, no allocation).
+private struct NodeSim
+{
+    const(VectorSet)* vs;
+    uint q;
+    float at(uint x) const @nogc nothrow
+    {
+        return vs.nodeCos(q, x);
+    }
+}
+
+private struct QuerySim
+{
+    const(VectorSet)* vs;
+    const(VQuery)* q;
+    float at(uint x) const @nogc nothrow
+    {
+        return vs.cosine(*q, x);
+    }
 }
 
 struct VectorSet
@@ -195,6 +395,17 @@ struct VectorSet
         c.m = m;
         c.uid = uid;
         c.projSeed = projSeed;
+        {
+            // fixed chunk = the largest power-of-two row count within ~1MB (>= 16)
+            immutable st = strideOf(q, dim);
+            size_t r = 16;
+            while (r * 2 * st <= (1 << 20))
+                r *= 2;
+            ubyte lg = 0;
+            while ((size_t(1) << lg) < r)
+                lg++;
+            c.rmaxLog = lg;
+        }
         if (inDim != 0)
         {
             // Random projection (Johnson–Lindenstrauss): Rademacher ±1/sqrt(dim).
@@ -217,9 +428,12 @@ struct VectorSet
             {
                 kaFreeStr(n.name);
                 kaFreeStr(n.attr);
+                freeLinks(n);
             }
         kaFree(c.nodes);
-        kaFree(c.vecs);
+        foreach (k; 0 .. c.nchunks)
+            KeyspaceAllocator.instance.deallocate(c.chunks[k][0 .. chunkRows(k) * stride]);
+        kaFree(c.chunks);
         kaFree(c.freeIds);
         kaFree(c.proj);
         c.byName.free();
@@ -238,19 +452,12 @@ struct VectorSet
         {
             foreach (j; 0 .. c.dim)
             {
-                const(float)* row = c.proj.ptr + cast(size_t) j * c.inDim;
-                float acc = 0;
-                foreach (i; 0 .. c.inDim)
-                    acc += row[i] * input[i];
-                u[j] = acc;
+                u[j] = dotF32(c.proj.ptr + cast(size_t) j * c.inDim, input.ptr, c.inDim);
             }
         }
         else
             u[0 .. c.dim] = input[0 .. c.dim];
-        float ss = 0;
-        foreach (x; u[0 .. c.dim])
-            ss += x * x;
-        immutable float nrm = sqrtf(ss);
+        immutable float nrm = sqrtf(dotF32(u.ptr, u.ptr, c.dim));
         if (nrm > 0)
         {
             immutable float inv = 1.0f / nrm;
@@ -287,11 +494,55 @@ struct VectorSet
         return c.nodes[id];
     }
 
+    /// Rows in chunk k: geometric 16 << k until the fixed size, then fixed.
+    private size_t chunkRows(size_t k) const @nogc nothrow
+    {
+        immutable geoK = c.rmaxLog - 4u;
+        return k < geoK ? (size_t(16) << k) : (size_t(1) << c.rmaxLog);
+    }
+
+    /// Address of id's row: chunk + offset from the id alone (bsr in the
+    /// geometric prefix, a shift after it) — no per-row table.
+    private inout(ubyte)* rowPtr(uint id) inout @nogc nothrow @trusted
+    {
+        import core.bitop : bsr;
+
+        immutable size_t geoCap = (size_t(1) << c.rmaxLog) - 16; // rows of the prefix
+        size_t k, off;
+        if (id < geoCap)
+        {
+            immutable size_t x = cast(size_t) id + 16;
+            k = bsr(x) - 4;
+            off = x - (size_t(16) << k);
+        }
+        else
+        {
+            immutable size_t y = id - geoCap;
+            k = (c.rmaxLog - 4u) + (y >> c.rmaxLog);
+            off = y & ((size_t(1) << c.rmaxLog) - 1);
+        }
+        return c.chunks[k] + off * stride;
+    }
+
+    /// Make row `id` addressable (append chunks; never moves existing rows).
+    private void ensureRow(uint id) @nogc nothrow @trusted
+    {
+        while (id >= c.rowCap)
+        {
+            immutable rows = chunkRows(c.nchunks);
+            auto blk = KeyspaceAllocator.instance.allocate(rows * stride);
+            assert(blk.ptr !is null, "vectorset: out of memory");
+            memset(blk.ptr, 0, blk.length);
+            kaGrow(c.chunks, c.nchunks + 1);
+            c.chunks[c.nchunks++] = cast(ubyte*) blk.ptr;
+            c.rowCap += cast(uint) rows;
+        }
+    }
+
     /// Raw stored row of `id`.
     const(ubyte)[] row(uint id) const @nogc nothrow @trusted
     {
-        immutable st = stride;
-        return c.vecs[cast(size_t) id * st .. cast(size_t) id * st + st];
+        return rowPtr(id)[0 .. stride];
     }
 
     private void store(uint id, scope const(float)[] u, float nrm) @nogc nothrow @trusted
@@ -299,7 +550,7 @@ struct VectorSet
         import core.stdc.math : fabsf, roundf;
 
         immutable st = stride;
-        ubyte* dst = c.vecs.ptr + cast(size_t) id * st;
+        ubyte* dst = rowPtr(id);
         auto n = &c.nodes[id];
         n.norm = nrm;
         n.range = 0;
@@ -335,45 +586,45 @@ struct VectorSet
     }
 
     /// A fresh id: a recycled one, else the next high-water id (growing nodes[]
-    /// and the vector rows together — vecs always follows nodes' capacity).
+    /// and making its row addressable).
     private uint allocId() @nogc nothrow @trusted
     {
         if (c.nfree > 0)
             return c.freeIds[--c.nfree];
         immutable uint id = c.top++;
         if (c.top > c.nodes.length)
-        {
-            immutable oldCap = c.nodes.length;
             kaGrow(c.nodes, c.top);
-            auto nv = kaAlloc!ubyte(c.nodes.length * stride);
-            if (oldCap)
-                memcpy(nv.ptr, c.vecs.ptr, oldCap * stride);
-            kaFree(c.vecs);
-            c.vecs = nv;
-        }
+        ensureRow(id);
         return id;
     }
 
     /// Insert or update `name` with the PREPARED (normalized) vector. Returns true
     /// for a new element. `idOut` receives its id.
-    bool upsert(scope const(char)[] name, scope const(float)[] u, float nrm, out uint idOut) @nogc nothrow @trusted
+    bool upsert(scope const(char)[] name, scope const(float)[] u, float nrm, out uint idOut,
+            size_t efc = 200) @nogc nothrow @trusted
     {
         int ex = idOf(name);
         if (ex >= 0)
         {
+            // a new vector for an existing element: unlink, re-store, re-insert
+            // (same id, same deterministic level)
             idOut = cast(uint) ex;
+            graphDelete(idOut);
             store(idOut, u, nrm);
+            graphInsert(idOut, efc);
             return false;
         }
         immutable uint id = allocId();
         auto n = &c.nodes[id];
         *n = VNode.init;
         n.name = kaDup(name);
+        n.level = levelFor(name);
         n.live = true;
         store(id, u, nrm);
         c.byName.set(name, id);
         c.count++;
         c.nodeUid++;
+        graphInsert(id, efc);
         idOut = id;
         return true;
     }
@@ -392,10 +643,12 @@ struct VectorSet
         n.live = true;
         n.norm = nrm;
         n.range = c.quant == VQuant.q8 ? rng : 0;
-        memcpy(c.vecs.ptr + cast(size_t) id * stride, blob.ptr, stride);
+        n.level = levelFor(name);
+        memcpy(rowPtr(id), blob.ptr, stride);
         c.byName.set(name, id);
         c.count++;
         c.nodeUid++;
+        graphInsert(id, 200);
         return true;
     }
 
@@ -406,6 +659,7 @@ struct VectorSet
         if (ex < 0)
             return false;
         immutable uint id = cast(uint) ex;
+        graphDelete(id); // exact unlink (symmetric graph) before the row goes
         auto n = &c.nodes[id];
         if (n.attr.length)
             c.nattrs--;
@@ -495,17 +749,9 @@ struct VectorSet
         final switch (c.quant)
         {
         case VQuant.f32:
-            auto f = cast(const(float)*) r.ptr;
-            float acc = 0;
-            foreach (i; 0 .. c.dim)
-                acc += q.u[i] * f[i];
-            return acc;
+            return dotF32(q.u.ptr, cast(const(float)*) r.ptr, c.dim);
         case VQuant.q8:
-            auto b = cast(const(byte)*) r.ptr;
-            float acc = 0;
-            foreach (i; 0 .. c.dim)
-                acc += q.u[i] * b[i];
-            return acc * (c.nodes[id].range / 127.0f);
+            return dotF32I8(q.u.ptr, cast(const(byte)*) r.ptr, c.dim) * (c.nodes[id].range / 127.0f);
         case VQuant.bin:
             import core.bitop : popcnt;
 
@@ -515,6 +761,491 @@ struct VectorSet
                 ham += popcnt(q.bits[k] ^ w[k]);
             return 1.0f - 2.0f * cast(float) ham / cast(float) c.dim;
         }
+    }
+
+    // =======================================================================
+    // HNSW graph (V1) — in-house, from the paper (Malkov & Yashunin 2016).
+    // The graph is kept SYMMETRIC: every edge exists in both endpoints' lists
+    // (a shrink that drops a neighbour also drops the reverse edge). So a node's
+    // in-edges are exactly its out-edges, and VREM can unlink a node exactly —
+    // no tombstones, memory back at once, as the Redis docs promise.
+    // =======================================================================
+
+    private uint mmax(uint l) const @nogc nothrow
+    {
+        return l == 0 ? 2u * c.m : c.m;
+    }
+
+    /// Word offset of layer `l`'s [count][ids..] run inside a node's block.
+    private size_t linkOff(uint l) const @nogc nothrow
+    {
+        return l == 0 ? 0 : (2 * cast(size_t) c.m + 1) + (l - 1) * (cast(size_t) c.m + 1);
+    }
+
+    private size_t linkWords(uint level) const @nogc nothrow
+    {
+        return (2 * cast(size_t) c.m + 1) + level * (cast(size_t) c.m + 1);
+    }
+
+    /// Neighbour ids of `id` at layer `l` (empty above its level).
+    const(uint)[] links(uint id, uint l) const @nogc nothrow @trusted
+    {
+        const n = &c.nodes[id];
+        if (n.links is null || l > n.level)
+            return null;
+        auto p = n.links + linkOff(l);
+        return p[1 .. 1 + p[0]];
+    }
+
+    private void freeLinks(ref VNode n) @nogc nothrow @trusted
+    {
+        if (n.links is null)
+            return;
+        KeyspaceAllocator.instance.deallocate((cast(void*) n.links)[0 .. linkWords(n.level) * uint.sizeof]);
+        n.links = null;
+    }
+
+    /// Deterministic level: a geometric draw from hash(set salt, element name).
+    private ubyte levelFor(scope const(char)[] name) const @nogc nothrow
+    {
+        import core.stdc.math : log;
+
+        ulong h = c.projSeed ^ 0xA0761D6478BD642FUL;
+        foreach (ch; name)
+            h = (h ^ cast(ubyte) ch) * 0x100000001B3UL;
+        h = splitmix(h);
+        immutable double u = ((h >> 11) + 1) * (1.0 / 9007199254740992.0); // (0, 1]
+        immutable double lv = -log(u) / log(cast(double) c.m);
+        return cast(ubyte)(lv >= MAX_LEVEL ? MAX_LEVEL : cast(uint) lv);
+    }
+
+    /// Cosine between two STORED nodes (graph construction / repair / VLINKS).
+    float nodeCos(uint a, uint b) const @nogc nothrow @trusted
+    {
+        auto ra = row(a), rb = row(b);
+        final switch (c.quant)
+        {
+        case VQuant.f32:
+            return dotF32(cast(const(float)*) ra.ptr, cast(const(float)*) rb.ptr, c.dim);
+        case VQuant.q8:
+            return dotI8(cast(const(byte)*) ra.ptr, cast(const(byte)*) rb.ptr, c.dim)
+                * (c.nodes[a].range / 127.0f) * (c.nodes[b].range / 127.0f);
+        case VQuant.bin:
+            import core.bitop : popcnt;
+
+            auto wa = cast(const(ulong)*) ra.ptr, wb = cast(const(ulong)*) rb.ptr;
+            size_t ham = 0;
+            foreach (k; 0 .. stride / 8)
+                ham += popcnt(wa[k] ^ wb[k]);
+            return 1.0f - 2.0f * cast(float) ham / cast(float) c.dim;
+        }
+    }
+
+    private bool hasLink(uint a, uint l, uint b) const @nogc nothrow
+    {
+        foreach (x; links(a, l))
+            if (x == b)
+                return true;
+        return false;
+    }
+
+    private void addLink(uint a, uint l, uint b) @nogc nothrow @trusted
+    {
+        auto p = c.nodes[a].links + linkOff(l);
+        assert(p[0] < mmax(l));
+        p[1 + p[0]] = b;
+        p[0]++;
+    }
+
+    private void delLink(uint a, uint l, uint b) @nogc nothrow @trusted
+    {
+        auto p = c.nodes[a].links + linkOff(l);
+        foreach (k; 0 .. p[0])
+            if (p[1 + k] == b)
+            {
+                p[1 + k] = p[p[0]]; // order is irrelevant: selection re-sorts
+                p[0]--;
+                return;
+            }
+    }
+
+    private uint linkCount(uint a, uint l) const @nogc nothrow @trusted
+    {
+        return c.nodes[a].links[linkOff(l)];
+    }
+
+    /// Best-first search of layer `l` from `entry` (Alg. 2). `sim(id)` scores a
+    /// node against the query; `skip` (or uint.max) is never returned. Leaves the
+    /// best `ef` in tScratch.res, returns how many (unsorted min-heap order).
+    private size_t searchLayer(S)(ref const S sim, uint entry, size_t ef, uint l, uint skip) @nogc nothrow @trusted
+    {
+        auto sc = &tScratch;
+        growTo(sc.visit, c.top);
+        if (++sc.epoch == 0)
+        {
+            sc.visit[] = 0; // wrapped: clear once every 2^32 searches
+            sc.epoch = 1;
+        }
+        immutable ep = sc.epoch;
+        Heap!true C = Heap!true(&sc.cands, 0);
+        Heap!false W = Heap!false(&sc.res, 0);
+        sc.visit[entry] = ep;
+        if (skip != uint.max)
+            sc.visit[skip] = ep;
+        if (entry != skip)
+        {
+            immutable s0 = Cand(sim.at(entry), entry);
+            C.push(s0);
+            W.push(s0);
+        }
+        while (C.n)
+        {
+            immutable cur = C.pop();
+            if (W.n >= ef && better(W.top(), cur))
+                break; // the closest unexpanded candidate can't improve the result
+            auto nbs = links(cur.id, l);
+            // issue every unvisited neighbour's row fetch BEFORE scoring any of
+            // them, so the cache misses overlap instead of serializing
+            foreach (nb; nbs)
+                if (sc.visit[nb] != ep)
+                    prefetchRow(rowPtr(nb));
+            foreach (nb; nbs)
+            {
+                if (sc.visit[nb] == ep)
+                    continue;
+                sc.visit[nb] = ep;
+                immutable x = Cand(sim.at(nb), nb);
+                if (W.n < ef || better(x, W.top()))
+                {
+                    C.push(x);
+                    W.push(x);
+                    if (W.n > ef)
+                        cast(void) W.pop();
+                }
+            }
+        }
+        return W.n;
+    }
+
+    /// Greedy descent on layer `l` (ef = 1): the local best from `cur`.
+    private uint greedy(S)(ref const S sim, uint cur, uint l) const @nogc nothrow
+    {
+        Cand best = Cand(sim.at(cur), cur);
+        for (bool moved = true; moved;)
+        {
+            moved = false;
+            foreach (nb; links(best.id, l))
+            {
+                immutable x = Cand(sim.at(nb), nb);
+                if (better(x, best))
+                {
+                    best = x;
+                    moved = true;
+                }
+            }
+        }
+        return best.id;
+    }
+
+    /// Neighbour-selection heuristic (Alg. 4) with keepPrunedConnections: from
+    /// `cands` (sims to `base`), keep a candidate if it is closer to `base` than
+    /// to every already-kept one — spreading links across directions — then top
+    /// up with the best pruned ones. Result: cands[0 .. return], best first.
+    private size_t selectNeighbors(uint base, Cand[] cands, size_t m) @nogc nothrow @trusted
+    {
+        import std.algorithm.sorting : sort;
+
+        sort!((a, b) => better(a, b))(cands);
+        auto sc = &tScratch;
+        growTo(sc.tmp2, cands.length);
+        auto pruned = sc.tmp2;
+        size_t kept = 0, np = 0;
+        foreach (i; 0 .. cands.length)
+        {
+            if (kept >= m)
+                break;
+            auto x = cands[i];
+            bool good = true;
+            foreach (k; 0 .. kept)
+                if (nodeCos(x.id, cands[k].id) > x.s)
+                {
+                    good = false;
+                    break;
+                }
+            if (good)
+                cands[kept++] = x;
+            else
+                pruned[np++] = x;
+        }
+        foreach (k; 0 .. np)
+        {
+            if (kept >= m)
+                break;
+            cands[kept++] = pruned[k];
+        }
+        return kept;
+    }
+
+    /// Symmetric link a<->b at layer l; if b overflows, re-select b's list and
+    /// drop the reverse edge of every neighbour b lets go (symmetry invariant).
+    private void connect(uint a, uint b, uint l) @nogc nothrow @trusted
+    {
+        if (hasLink(a, l, b))
+            return;
+        addLink(a, l, b);
+        if (linkCount(b, l) < mmax(l))
+        {
+            addLink(b, l, a);
+            return;
+        }
+        auto sc = &tScratch;
+        auto cur = links(b, l);
+        growTo(sc.tmp, cur.length + 1);
+        auto cs = sc.tmp[0 .. cur.length + 1];
+        immutable Cand na = Cand(nodeCos(b, a), a);
+        bool aBeatsOne = false;
+        foreach (k, x; cur)
+        {
+            cs[k] = Cand(nodeCos(b, x), x);
+            if (better(na, cs[k]))
+                aBeatsOne = true;
+        }
+        if (!aBeatsOne)
+        {
+            // a is farther from b than every current neighbour: b keeps its list
+            // and refuses a — skips the O(mmax^2) re-selection, the dominant cost
+            // of a build (most overflows end here)
+            delLink(a, l, b);
+            return;
+        }
+        cs[cur.length] = na;
+        // remember the candidate set: selectNeighbors rewrites cs IN PLACE, so its
+        // tail past `kept` is NOT the dropped set (it holds duplicates and misses
+        // some) — reading it there left asymmetric edges behind
+        growTo(sc.ids2, cs.length);
+        auto orig = sc.ids2[0 .. cs.length];
+        foreach (k; 0 .. cs.length)
+            orig[k] = cs[k].id;
+        immutable kept = selectNeighbors(b, cs, mmax(l));
+        auto p = c.nodes[b].links + linkOff(l);
+        p[0] = cast(uint) kept;
+        foreach (k; 0 .. kept)
+            p[1 + k] = cs[k].id;
+        // every candidate b did not keep loses its edge to b (symmetry)
+        foreach (x; orig)
+        {
+            bool keep = false;
+            foreach (k; 0 .. kept)
+                if (cs[k].id == x)
+                {
+                    keep = true;
+                    break;
+                }
+            if (!keep)
+                delLink(x, l, b); // x == a: b refused the new node, undo a->b
+        }
+    }
+
+    /// Insert the already-stored node `q` into the graph (Alg. 1).
+    private void graphInsert(uint q, size_t efc) @nogc nothrow @trusted
+    {
+        auto nq = &c.nodes[q];
+        immutable uint lvl = nq.level;
+        auto blk = KeyspaceAllocator.instance.allocate(linkWords(lvl) * uint.sizeof);
+        assert(blk.ptr !is null, "vectorset: out of memory");
+        memset(blk.ptr, 0, blk.length);
+        nq.links = cast(uint*) blk.ptr;
+        c.levelCount[lvl]++;
+        if (!c.hasEp)
+        {
+            c.hasEp = true;
+            c.ep = q;
+            c.maxLevel = lvl;
+            return;
+        }
+        const simQ = NodeSim(&this, q);
+        uint cur = c.ep;
+        for (uint l = c.maxLevel; l > lvl; l--)
+            cur = greedy(simQ, cur, l);
+        immutable uint top = lvl < c.maxLevel ? lvl : c.maxLevel;
+        for (int li = cast(int) top; li >= 0; li--)
+        {
+            immutable uint l = cast(uint) li;
+            immutable n = searchLayer(simQ, cur, efc, l, q);
+            auto sc = &tScratch;
+            growTo(sc.tmp, n);
+            auto cs = sc.tmp[0 .. n];
+            cs[] = sc.res[0 .. n];
+            // next layer starts from the best found here
+            Cand best = cs.length ? cs[0] : Cand(-2, cur);
+            foreach (x; cs)
+                if (better(x, best))
+                    best = x;
+            // select into a private copy: connect() reuses tmp for b's re-selection
+            immutable kept = selectNeighbors(q, cs, c.m);
+            growTo(sc.ids, kept);
+            foreach (k; 0 .. kept)
+                sc.ids[k] = cs[k].id;
+            foreach (k; 0 .. kept)
+                connect(q, sc.ids[k], l);
+            cur = best.id;
+        }
+        if (lvl > c.maxLevel)
+        {
+            c.maxLevel = lvl;
+            c.ep = q;
+        }
+    }
+
+    /// Unlink `x` from the graph exactly (symmetric edges), re-wiring each former
+    /// neighbour to the best of x's other neighbours that still has room, so the
+    /// layer stays connected. Fixes the entry point.
+    private void graphDelete(uint x) @nogc nothrow @trusted
+    {
+        auto nx = &c.nodes[x];
+        if (nx.links is null)
+            return;
+        immutable uint lvl = nx.level;
+        foreach (l; 0 .. lvl + 1)
+        {
+            auto own = links(x, l);
+            auto sc = &tScratch;
+            immutable nn = own.length;
+            growTo(sc.ids, nn);
+            auto nbs = sc.ids[0 .. nn];
+            nbs[] = own[];
+            foreach (k; 0 .. nn)
+                delLink(nbs[k], l, x);
+            // repair: each former neighbour gains one edge back if it can
+            growTo(sc.tmp, nn);
+            foreach (k; 0 .. nn)
+            {
+                immutable n = nbs[k];
+                if (linkCount(n, l) >= mmax(l))
+                    continue;
+                size_t m = 0;
+                foreach (j; 0 .. nn)
+                {
+                    immutable cand = nbs[j];
+                    if (cand == n || hasLink(n, l, cand) || linkCount(cand, l) >= mmax(l))
+                        continue;
+                    sc.tmp[m++] = Cand(nodeCos(n, cand), cand);
+                }
+                if (m == 0)
+                    continue;
+                Cand best = sc.tmp[0];
+                foreach (j; 1 .. m)
+                    if (better(sc.tmp[j], best))
+                        best = sc.tmp[j];
+                addLink(n, l, best.id);
+                addLink(best.id, l, n);
+            }
+        }
+        freeLinks(*nx);
+        c.levelCount[lvl]--;
+        if (c.ep != x)
+            return;
+        // the entry point left: another node at its level, else the next level down
+        if (c.levelCount[c.maxLevel] == 0)
+        {
+            while (c.maxLevel > 0 && c.levelCount[c.maxLevel] == 0)
+                c.maxLevel--;
+            if (c.levelCount[c.maxLevel] == 0)
+            {
+                c.hasEp = false; // graph empty
+                c.maxLevel = 0;
+                return;
+            }
+        }
+        foreach (id; 0 .. c.top)
+        {
+            auto n = &c.nodes[id];
+            if (n.live && id != x && n.links !is null && n.level == c.maxLevel)
+            {
+                c.ep = cast(uint) id;
+                return;
+            }
+        }
+    }
+
+    /// Approximate k-NN (Alg. 5): greedy descent to layer 0, then a best-first
+    /// search with `ef`. Leaves the `ef` best in tScratch.res; returns how many.
+    size_t annSearch(ref const VQuery q, size_t ef) const @nogc nothrow @trusted
+    {
+        if (!c.hasEp)
+            return 0;
+        auto self = cast(VectorSet*)&this; // the search mutates only TLS scratch
+        const simV = QuerySim(&this, &q);
+        uint cur = c.ep;
+        for (uint l = c.maxLevel; l > 0; l--)
+            cur = greedy(simV, cur, l);
+        return self.searchLayer(simV, cur, ef, 0, uint.max);
+    }
+
+    /// The candidates left by annSearch (unsorted).
+    static const(Cand)[] lastResults(size_t n) @nogc nothrow @trusted
+    {
+        return tScratch.res[0 .. n];
+    }
+
+    /// Graph invariants (tests): null if sound, else what broke. Checks symmetry,
+    /// degree <= mmax, no self-loop / duplicate / dead / out-of-level neighbour,
+    /// levelCount, and that the entry point is a live node at maxLevel.
+    string checkGraph() const nothrow @trusted
+    {
+        if (c is null)
+            return null;
+        uint[MAX_LEVEL + 1] lc;
+        foreach (id; 0 .. c.top)
+        {
+            const n = &c.nodes[id];
+            if (!n.live)
+            {
+                if (n.links !is null)
+                    return "dead node keeps links";
+                continue;
+            }
+            if (n.links is null)
+                return "live node without links";
+            lc[n.level]++;
+            foreach (l; 0 .. n.level + 1)
+            {
+                auto ls = links(cast(uint) id, l);
+                if (ls.length > mmax(l))
+                    return "degree above mmax";
+                foreach (k, x; ls)
+                {
+                    if (x == id)
+                        return "self-loop";
+                    if (x >= c.top || !c.nodes[x].live)
+                        return "link to a dead node";
+                    if (c.nodes[x].level < l)
+                        return "link above the neighbour's level";
+                    if (!hasLink(x, l, cast(uint) id))
+                        return "asymmetric edge";
+                    foreach (k2; 0 .. k)
+                        if (ls[k2] == x)
+                            return "duplicate edge";
+                }
+            }
+        }
+        if (lc != c.levelCount)
+            return "levelCount drift";
+        if (c.count == 0)
+            return c.hasEp ? "entry point on an empty graph" : null;
+        if (!c.hasEp)
+            return "no entry point";
+        if (!c.nodes[c.ep].live || c.nodes[c.ep].level != c.maxLevel)
+            return "entry point not a live node at maxLevel";
+        foreach (l; c.maxLevel + 1 .. MAX_LEVEL + 1)
+            if (c.levelCount[l] != 0)
+                return "node above maxLevel";
+        return null;
+    }
+
+    @property uint graphMaxLevel() const @nogc nothrow
+    {
+        return c is null || !c.hasEp ? 0 : c.maxLevel;
     }
 
     /// Deep copy (COPY / deepDup): fresh allocations for everything.
@@ -531,9 +1262,11 @@ struct VectorSet
             d.c.proj[] = c.proj[];
         }
         d.c.nodes = kaAlloc!VNode(c.nodes.length);
-        d.c.vecs = kaAlloc!ubyte(c.vecs.length);
-        if (c.vecs.length)
-            memcpy(d.c.vecs.ptr, c.vecs.ptr, c.vecs.length);
+        d.c.rmaxLog = c.rmaxLog;
+        if (c.top)
+            d.ensureRow(c.top - 1);
+        foreach (k; 0 .. c.nchunks)
+            memcpy(d.c.chunks[k], c.chunks[k], chunkRows(k) * stride);
         foreach (id; 0 .. c.top)
         {
             const n = &c.nodes[id];
@@ -545,7 +1278,14 @@ struct VectorSet
             dn.attr = kaDup(n.attr);
             dn.norm = n.norm;
             dn.range = n.range;
+            dn.level = n.level;
             dn.live = true;
+            if (n.links !is null)
+            {
+                immutable w = linkWords(n.level);
+                dn.links = kaAlloc!uint(w).ptr;
+                memcpy(dn.links, n.links, w * uint.sizeof);
+            }
             d.c.byName.set(n.name, cast(uint) id);
         }
         if (c.nfree)
@@ -558,6 +1298,10 @@ struct VectorSet
         d.c.count = c.count;
         d.c.nattrs = c.nattrs;
         d.c.nodeUid = c.nodeUid;
+        d.c.hasEp = c.hasEp;
+        d.c.ep = c.ep;
+        d.c.maxLevel = c.maxLevel;
+        d.c.levelCount = c.levelCount;
         return d;
     }
 }

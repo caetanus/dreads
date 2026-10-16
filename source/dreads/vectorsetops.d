@@ -5,9 +5,8 @@ module dreads.vectorsetops;
 // options and error texts follow the public redis.io docs and what a stock
 // redis:8 answers on the wire (black box); no Redis source was read.
 //
-// V0 (VECTOR-PLAN.md): VSIM is an exact linear scan — the TRUTH path is the only
-// path. The HNSW graph (V1) and FILTER (V2) come next; VLINKS reports a single
-// empty layer until the graph exists.
+// V1 (VECTOR-PLAN.md): VSIM searches the HNSW graph (vectorset.d); TRUTH forces
+// the exact linear scan. FILTER (V2) is next.
 
 import dreads.commands : eqICKeyword, parseDouble, parseLong;
 import dreads.mem : Arena, ByteBuffer;
@@ -92,6 +91,11 @@ private ulong fnv64(scope const(char)[] s) @nogc nothrow pure @safe
 
 private ulong tVsetUid; // vset-uid source (per shard; informational only)
 
+private bool isFiniteF(float x) @nogc nothrow pure @trusted
+{
+    return (*cast(uint*)&x & 0x7F80_0000) != 0x7F80_0000;
+}
+
 /// Parse `FP32 blob` / `VALUES n v1..vn` at args[i]; advances i past it. Returns
 /// the vector in arena memory, or null on a malformed spec.
 private float[] parseVector(const(RVal)[] args, ref size_t i, ref Arena arena) @nogc nothrow @trusted
@@ -113,6 +117,8 @@ private float[] parseVector(const(RVal)[] args, ref size_t i, ref Arena arena) @
             uint w = cast(ubyte) blob[4 * k] | (cast(uint) cast(ubyte) blob[4 * k + 1] << 8)
                 | (cast(uint) cast(ubyte) blob[4 * k + 2] << 16) | (cast(uint) cast(ubyte) blob[4 * k + 3] << 24);
             v[k] = *cast(float*)&w;
+            if (!isFiniteF(v[k]))
+                return null; // NaN/inf: undefined for cosine (and the @fastmath dots)
         }
         i += 2;
         return v;
@@ -130,6 +136,8 @@ private float[] parseVector(const(RVal)[] args, ref size_t i, ref Arena arena) @
             if (!parseDouble(args[i + 2 + k].str, d))
                 return null;
             v[k] = cast(float) d;
+            if (!isFiniteF(v[k]))
+                return null; // NaN/inf (or a double past float range)
         }
         i += 2 + cast(size_t) n;
         return v;
@@ -287,7 +295,7 @@ public void vadd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
     auto u = arena.allocArray!float(vs.dim);
     immutable nrm = vs.prepare(vec, u, reduce != 0);
     uint id;
-    immutable added = vs.upsert(elem, u, nrm, id);
+    immutable added = vs.upsert(elem, u, nrm, id, cast(size_t) ef);
     if (haveAttr)
         vs.setAttr(id, attr);
     notifyKeyspaceEvent(NClass.generic, "vadd", key);
@@ -298,6 +306,9 @@ public void vadd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
 // VSIM key (ELE e | FP32 blob | VALUES n v..) [WITHSCORES] [WITHATTRIBS]
 //      [COUNT n] [EPSILON d] [EF n] [FILTER expr] [FILTER-EF n] [TRUTH] [NOTHREAD]
 // ---------------------------------------------------------------------------
+/// VSIM search effort when EF is not given (the result count raises it).
+private enum size_t VSIM_DEFAULT_EF = 100;
+
 private struct Hit
 {
     float score;
@@ -331,8 +342,9 @@ public void vsim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
             return;
         }
     }
-    bool withScores, withAttribs;
+    bool withScores, withAttribs, truth;
     long count = 10;
+    long efSearch = 0; // 0 = default
     double epsilon = -1;
     const(char)[] filter;
     bool haveFilter;
@@ -349,8 +361,13 @@ public void vsim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
             withAttribs = true;
             i++;
         }
-        else if ((eqICKeyword(opt, "TRUTH") || eqICKeyword(opt, "NOTHREAD")))
-            i++; // V0: every search is the exact scan; threading is moot
+        else if (eqICKeyword(opt, "TRUTH"))
+        {
+            truth = true; // exact linear scan, bypassing the graph
+            i++;
+        }
+        else if (eqICKeyword(opt, "NOTHREAD"))
+            i++; // searches run on the shard thread anyway
         else if (eqICKeyword(opt, "COUNT") && i + 1 < args.length)
         {
             if (!parseLong(args[i + 1].str, count) || count <= 0)
@@ -371,8 +388,7 @@ public void vsim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
         }
         else if (eqICKeyword(opt, "EF") && i + 1 < args.length)
         {
-            long ef;
-            if (!parseLong(args[i + 1].str, ef) || ef < 1 || ef > 1_000_000)
+            if (!parseLong(args[i + 1].str, efSearch) || efSearch < 1 || efSearch > 1_000_000)
             {
                 repError(o, "ERR invalid EF");
                 return;
@@ -453,17 +469,38 @@ public void vsim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
         qy.bits = bits;
     }
 
-    // exact scan (V0): score every live element, keep the best `count`
-    auto hits = arena.allocArray!Hit(vs.length);
+    Hit[] hits;
     size_t nh = 0;
-    foreach (id; 0 .. vs.c.top)
+    if (truth)
     {
-        if (!vs.c.nodes[id].live)
-            continue;
-        immutable sc = scoreOf(vs.cosine(qy, cast(uint) id));
-        if (epsilon >= 0 && (1.0 - sc) > epsilon)
-            continue;
-        hits[nh++] = Hit(sc, cast(uint) id);
+        // exact scan: score every live element
+        hits = arena.allocArray!Hit(vs.length);
+        foreach (id; 0 .. vs.c.top)
+        {
+            if (!vs.c.nodes[id].live)
+                continue;
+            immutable sc = scoreOf(vs.cosine(qy, cast(uint) id));
+            if (epsilon >= 0 && (1.0 - sc) > epsilon)
+                continue;
+            hits[nh++] = Hit(sc, cast(uint) id);
+        }
+    }
+    else
+    {
+        // HNSW: ef >= count (an ef below the result size could not fill it)
+        size_t ef = efSearch > 0 ? cast(size_t) efSearch : VSIM_DEFAULT_EF;
+        if (ef < cast(size_t) count)
+            ef = cast(size_t) count;
+        immutable got = vs.annSearch(qy, ef);
+        auto cands = VectorSet.lastResults(got);
+        hits = arena.allocArray!Hit(got);
+        foreach (cnd; cands)
+        {
+            immutable sc = scoreOf(cnd.s);
+            if (epsilon >= 0 && (1.0 - sc) > epsilon)
+                continue;
+            hits[nh++] = Hit(sc, cnd.id);
+        }
     }
     import std.algorithm.sorting : sort;
 
@@ -629,7 +666,7 @@ public void vinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc n
     repSimple(o, "size");
     repInt(o, cast(long) vs.length);
     repSimple(o, "max-level");
-    repInt(o, 0); // V0: no graph yet
+    repInt(o, vs.graphMaxLevel);
     repSimple(o, "attributes-count");
     repInt(o, vs.c.nattrs);
     repSimple(o, "vset-uid");
@@ -649,17 +686,30 @@ public void vlinks(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
     auto vs = openRO(ks, args[0].str, o, done);
     if (done)
         return;
-    if (vs is null || !vs.contains(args[1].str))
+    immutable id = vs is null ? -1 : vs.idOf(args[1].str);
+    if (id < 0)
     {
         repNullBulk(o);
         return;
     }
-    // V0: no HNSW graph yet — one (layer-0) level with no links
-    repArrayHeader(o, 1);
-    if (args.length == 3 && gRespProto >= 3)
-        repMapHeader(o, 0);
-    else
-        repArrayHeader(o, 0);
+    immutable withScores = args.length == 3;
+    immutable uint lvl = vs.node(cast(uint) id).level;
+    // layers TOP-DOWN (redis:8 lists the highest layer first)
+    repArrayHeader(o, lvl + 1);
+    for (int l = cast(int) lvl; l >= 0; l--)
+    {
+        auto nbs = vs.links(cast(uint) id, cast(uint) l);
+        if (withScores && gRespProto >= 3)
+            repMapHeader(o, nbs.length);
+        else
+            repArrayHeader(o, withScores ? nbs.length * 2 : nbs.length);
+        foreach (nb; nbs)
+        {
+            repBulk(o, vs.node(nb).name);
+            if (withScores)
+                repVDouble(o, cast(double) scoreOf(vs.nodeCos(cast(uint) id, nb)));
+        }
+    }
 }
 
 public void vrandmember(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc nothrow

@@ -111,6 +111,19 @@ Só campos de topo. `FILTER-EF` default `COUNT * 100`.
   Decidido: D1 = seguir o wire do Redis 8; D5 = redis-server como caixa-preta.
   Wire do REDUCE (observado): VADD **sem** REDUCE num set reduzido espera o
   vetor JÁ reduzido; VSIM aceita as duas dimensões.
+- **V1 FEITO (2026-10-15)** — HNSW in-house (paper Malkov & Yashunin):
+  nível determinístico = hash(semente do set, elemento); grafo SIMÉTRICO por
+  construção (VREM exato, sem tombstone, vizinhos religados); heurística
+  Alg. 4 + keepPruned; desempate por id; VLINKS top-down; `TRUTH` = scan exato.
+  Conformance 44/53 (falta FILTER ×8 → V2, DUMP → V3). Invariantes do grafo
+  verificados sob churn (M=4, q8/f32/bin) e determinismo (mesmo fluxo ⇒ VLINKS
+  idêntico). Vetores em array SEGMENTADO (nunca copia ao crescer; folga ≤ ~1MB);
+  produtos escalares `@fastmath` (AVX2 FMA, determinístico por binário) +
+  prefetch das linhas vizinhas. vecbench 100k×384 vs redis:8, recall igual:
+  q8 4928 vs 2400 QPS, build 21.9 vs 27.5s, 70 vs 112MB; NOQUANT 4402 vs 2148,
+  27.6 vs 37.1s, 180 vs 222MB; BIN 6788 vs 2630, 39 vs 80MB. D3 continua
+  aberto: o rewrite reconstrói o grafo por re-inserção (pode diferir do
+  incremental; resultados de busca conferem no teste de persistência).
 - Custo zero no RESP: o V0 expôs que o lookup do nome de comando ficava mais
   caro a cada nome novo (memcmp em busca binária) — trocado por switch de
   inteiros (`29d3f84`: −5..−10% instr/op em SET/GET/INCR). Com o V0 por cima:

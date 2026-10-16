@@ -122,16 +122,21 @@ def resp_engine(label, port, variants):
         r.execute_command("VSETATTR", key, "0", json.dumps({"cat": int(CAT[0])}))
         build = time.perf_counter() - t0
         mem = r.info("memory")["used_memory"] - mem0
+        print("  %-9s %-22s build=%.1fs mem=%.0fMB" % (label, vname, build, mem / 2**20))
         for fname, lim in FILTERS.items():
             res, lat = [], []
-            for q in QV:
-                cmd = ["VSIM", key, "FP32", q.tobytes(), "COUNT", K, *q_opts]
-                if lim is not None:
-                    cmd += ["FILTER", ".cat < %d" % lim]
-                t = time.perf_counter()
-                out = r.execute_command(*cmd)
-                lat.append(time.perf_counter() - t)
-                res.append([int(x) for x in out])
+            try:
+                for q in QV:
+                    cmd = ["VSIM", key, "FP32", q.tobytes(), "COUNT", K, *q_opts]
+                    if lim is not None:
+                        cmd += ["FILTER", ".cat < %d" % lim]
+                    t = time.perf_counter()
+                    out = r.execute_command(*cmd)
+                    lat.append(time.perf_counter() - t)
+                    res.append([int(x) for x in out])
+            except redis.exceptions.ResponseError as e:
+                print("  %-9s %-22s filter=%-4s unsupported: %s" % (label, vname, fname, e))
+                continue
             record(label, vname, build, mem, fname, recall(res, GT[fname]), lat_stats(lat))
         r.delete(key)
 

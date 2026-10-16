@@ -172,4 +172,126 @@ version (unittest)
         dst.run(["VADD", "red", "REDUCE", "4", "VALUES", "16"] ~ v ~ ["late"]);
         dst.run("VEMB", "red", "late", "RAW").expect.to.equal(src.run("VEMB", "red", "late", "RAW"));
     }
+
+    // deterministic pseudo-random vector text for element i of a run
+    private string[] vecArgs(uint seed, uint i, uint dim)
+    {
+        import std.conv : to;
+
+        string[] v;
+        ulong s = seed * 0x9E3779B97F4A7C15UL + i * 0xBF58476D1CE4E5B9UL + 1;
+        foreach (j; 0 .. dim)
+        {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            v ~= ((cast(long)(s % 2001) - 1000) / 1000.0).to!string;
+        }
+        return v;
+    }
+
+    private string graphOf(ref Keyspace ks, string key)
+    {
+        import dreads.obj : ObjType;
+
+        bool wrong;
+        auto o = ks.lookupTyped(key, ObjType.vectorset, wrong);
+        return o is null ? null : o.vset.checkGraph(); // a missing key is an empty graph
+    }
+
+    @("vset.hnsw_invariants_under_churn")
+    unittest
+    {
+        import std.conv : to;
+
+        foreach (q; ["Q8", "NOQUANT", "BIN"])
+        {
+            Keyspace ks;
+            scope (exit)
+                ks.d.free();
+            // small M stresses overflow + re-selection + repair paths
+            foreach (i; 0 .. 1500)
+            {
+                auto e = "e" ~ (i % 700).to!string; // ~half are UPDATES of a live element
+                ks.run(["VADD", "g", "VALUES", "12"] ~ vecArgs(1, i, 12) ~ [e, q, "M", "4"]);
+                if (i % 3 == 0)
+                    ks.run("VREM", "g", "e" ~ ((i * 7) % 700).to!string);
+                if (i % 100 == 0)
+                {
+                    auto err = graphOf(ks, "g");
+                    (err is null ? "" : err).expect.to.equal("");
+                }
+            }
+            auto err = graphOf(ks, "g");
+            (err is null ? "" : err).expect.to.equal("");
+            // drain to empty: the key must disappear with a sound graph all the way
+            foreach (i; 0 .. 700)
+            {
+                ks.run("VREM", "g", "e" ~ i.to!string);
+                if (i % 50 == 0 && ks.run("EXISTS", "g") == ":1\r\n")
+                {
+                    auto e2 = graphOf(ks, "g");
+                    (e2 is null ? "" : e2).expect.to.equal("");
+                }
+            }
+            ks.run("EXISTS", "g").expect.to.equal(":0\r\n");
+        }
+    }
+
+    @("vset.hnsw_deterministic")
+    unittest
+    {
+        import std.conv : to;
+
+        // raft re-executes every write on every replica: the same command stream
+        // must build the SAME graph (VLINKS byte-identical), churn included
+        Keyspace a, b;
+        scope (exit)
+        {
+            a.d.free();
+            b.d.free();
+        }
+        foreach (ks; [&a, &b])
+            foreach (i; 0 .. 600)
+            {
+                (*ks).run(["VADD", "d", "VALUES", "8"] ~ vecArgs(7, i, 8) ~ ["e" ~ (i % 400).to!string]);
+                if (i % 5 == 0)
+                    (*ks).run("VREM", "d", "e" ~ ((i * 3) % 400).to!string);
+            }
+        // VINFO minus vset-uid (a per-process creation counter, informational)
+        string noUid(string s)
+        {
+            import std.string : indexOf;
+
+            auto i = s.indexOf("+vset-uid");
+            auto j = s.indexOf("+hnsw-max-node-uid");
+            return s[0 .. i] ~ s[j .. $];
+        }
+
+        noUid(a.run("VINFO", "d")).expect.to.equal(noUid(b.run("VINFO", "d")));
+        foreach (i; 0 .. 400)
+            a.run("VLINKS", "d", "e" ~ i.to!string, "WITHSCORES")
+                .expect.to.equal(b.run("VLINKS", "d", "e" ~ i.to!string, "WITHSCORES"));
+    }
+
+    @("vset.hnsw_copy_keeps_graph")
+    unittest
+    {
+        import std.conv : to;
+
+        Keyspace ks;
+        scope (exit)
+            ks.d.free();
+        foreach (i; 0 .. 200)
+            ks.run(["VADD", "s", "VALUES", "8"] ~ vecArgs(3, i, 8) ~ ["e" ~ i.to!string]);
+        ks.run("COPY", "s", "t").expect.to.equal(":1\r\n");
+        foreach (i; 0 .. 200)
+            ks.run("VLINKS", "t", "e" ~ i.to!string).expect.to.equal(ks.run("VLINKS", "s", "e" ~ i.to!string));
+        foreach (i; 0 .. 100)
+            ks.run("VREM", "t", "e" ~ i.to!string);
+        auto e1 = graphOf(ks, "s"), e2 = graphOf(ks, "t");
+        (e1 is null ? "" : e1).expect.to.equal("");
+        (e2 is null ? "" : e2).expect.to.equal("");
+        ks.run("VCARD", "s").expect.to.equal(":200\r\n");
+    }
 }

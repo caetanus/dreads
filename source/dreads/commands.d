@@ -6252,7 +6252,7 @@ private void memoryCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @n
 
                 // rows + node table at capacity, the projection matrix, and the
                 // live names/attributes plus a name->id map slot each
-                bytes += cast(long)(c.vecs.length + c.nodes.length * VNode.sizeof
+                bytes += cast(long)(cast(size_t) c.rowCap * obj.vset.stride + c.nodes.length * VNode.sizeof
                         + c.proj.length * float.sizeof + c.freeIds.length * uint.sizeof);
                 foreach (ref n; c.nodes[0 .. c.top])
                     if (n.live)
