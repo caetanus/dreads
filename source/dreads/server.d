@@ -3788,6 +3788,16 @@ private void raftWriteViaHop(scope const(ubyte)[] rawCmd, ushort db, ref ByteBuf
 // awaiting ShardPending (reqShard, clientPend); clientPend is null on a follower
 // / server write → apply only, no reply. Keyless/crossslot apply on shard 0.
 // This IS the AOF's per-shard routing (aofLoadSharded) at runtime.
+// Raft-replicated writes that act on EVERY shard (keyless, keyspace-wide):
+// the sharded apply fires them to all shards rather than to one owner.
+private bool raftFansOut(int opcode) @nogc nothrow pure @safe
+{
+    import dreads.aclcat : cmdIx;
+
+    return opcode == cmdIx!"flushall" || opcode == cmdIx!"flushdb"
+        || opcode == cmdIx!"ft.create" || opcode == cmdIx!"ft.dropindex";
+}
+
 private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
         uint reqShard, void* clientPend, ref ByteBuffer reply) nothrow @trusted
 {
@@ -3826,7 +3836,7 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
         import dreads.aclcat : cmdIx;
         import dreads.shard : gShardCount;
 
-        if (opcode == cmdIx!"ft.create" || opcode == cmdIx!"ft.dropindex")
+        if (raftFansOut(opcode))
             foreach (uint s2; 0 .. gShardCount)
             {
                 if (s2 == tShard)
@@ -7207,10 +7217,11 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             return true;
         }
         immutable bk = broadcastKindOf(shardOpcode);
-        // (under raft a Search definition change is a replicated write: it takes
-        // the raft path — the apply fans it out to every shard — not a broadcast)
-        if (bk != BroadcastKind.none && !(gReplicator !is null
-                && (shardOpcode == cmdIx!"ft.create" || shardOpcode == cmdIx!"ft.dropindex")))
+        // (under raft a keyspace-wide write — FLUSHALL/FLUSHDB, a Search
+        // definition change — is replicated: it takes the raft path and the
+        // apply fans it out to every shard, instead of a local broadcast that
+        // would never reach the followers)
+        if (bk != BroadcastKind.none && !(gReplicator !is null && raftFansOut(shardOpcode)))
         {
             // a scattered FT.SEARCH / FT.INFO hops as its internal partial form
             immutable hopOp = bk == BroadcastKind.ftSearch ? cmdIx!"dreads.ftsearchpart"
