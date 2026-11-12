@@ -4476,34 +4476,66 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
         repError(o, "ERR broadcast: too many shards");
         return;
     }
-    // fire one single-section batch to each shard, carrying its own pending
-    foreach (uint sIdx; 0 .. n)
+    // fire one single-section batch to each shard, carrying its own pending,
+    // and collect (block per pending; the drain fiber delivers while we wait)
+    void scatter(int op, const ref RVal hc, scope const(ubyte)[] hraw) nothrow
     {
-        auto p = acquireShardPending();
-        pend[sIdx] = p;
-        c.shardBc.clear();
-        appendHopCmd(c.shardBc, cmd, rawCmd,
-                cast(int)(cast(uint) opcode | (c.resp3 ? HOP_RESP3 : 0)), db, cast(void*) p);
-        shardEnqueue(sIdx, c.shardBc.data, null, tShard, ShardMsg.cmd);
-    }
-    foreach (uint sIdx; 0 .. n)
-        shardWake(sIdx);
-    // collect (block per pending; the drain fiber delivers while we wait)
-    foreach (uint sIdx; 0 .. n)
-    {
-        auto p = pend[sIdx];
-        while (!p.ready)
+        foreach (uint sIdx; 0 .. n)
         {
-            auto ec = p.done.emitCount;
-            if (p.ready)
-                break;
-            try
-                p.done.wait(ec);
-            catch (Exception)
+            auto p = acquireShardPending();
+            pend[sIdx] = p;
+            c.shardBc.clear();
+            appendHopCmd(c.shardBc, hc, hraw,
+                    cast(int)(cast(uint) op | (c.resp3 ? HOP_RESP3 : 0)), db, cast(void*) p);
+            shardEnqueue(sIdx, c.shardBc.data, null, tShard, ShardMsg.cmd);
+        }
+        foreach (uint sIdx; 0 .. n)
+            shardWake(sIdx);
+        foreach (uint sIdx; 0 .. n)
+        {
+            auto p = pend[sIdx];
+            while (!p.ready)
             {
+                auto ec = p.done.emitCount;
+                if (p.ready)
+                    break;
+                try
+                    p.done.wait(ec);
+                catch (Exception)
+                {
+                }
             }
         }
     }
+
+    // a text FT.SEARCH scores against the whole corpus: phase 1 gathers every
+    // shard's statistics (document count, length, term frequencies), phase 2
+    // hands their sums to the shards with the query
+    if (kind == BroadcastKind.ftSearch)
+    {
+        import dreads.aclcat : cmdIx;
+        import dreads.ftindex : ftNeedsStats, ftMergeStats;
+        import dreads.mem : Arena;
+
+        if (ftNeedsStats(cmd.arr[1 .. $]))
+        {
+            scatter(cmdIx!"dreads.ftstatspart", cmd, rawCmd);
+            const(ubyte)[][64] sreps;
+            foreach (uint sIdx; 0 .. n)
+                sreps[sIdx] = pend[sIdx].reply.data;
+            ByteBuffer raw2;
+            Arena sar;
+            RVal cmd2;
+            ftMergeStats(cmd, sreps[0 .. n], raw2, sar, cmd2);
+            foreach (uint sIdx; 0 .. n)
+                releaseShardPending(pend[sIdx]);
+            scatter(opcode, cmd2, raw2.data);
+            raw2.release();
+            goto merge;
+        }
+    }
+    scatter(opcode, cmd, rawCmd);
+merge:
     // merge
     if (kind == BroadcastKind.ftSearch || kind == BroadcastKind.ftInfo)
     {

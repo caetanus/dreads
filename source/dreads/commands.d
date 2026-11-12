@@ -5204,6 +5204,20 @@ pragma(inline, false) private bool dispatchSearch(int cmdIdx, ref Keyspace ks, c
             ftDropIndex(ks, args, o);
             return true;
         }
+    case cmdIx!"ft.explain", cmdIx!"ft.explaincli":
+        {
+            import dreads.ftindex : ftExplain;
+
+            ftExplain(args, o, arena, cmdIdx == cmdIx!"ft.explaincli");
+            return true;
+        }
+    case cmdIx!"dreads.ftstatspart":
+        {
+            import dreads.ftindex : ftStats;
+
+            ftStats(args, o, arena);
+            return true;
+        }
     case cmdIx!"ft._list":
         {
             import dreads.ftindex : ftList;

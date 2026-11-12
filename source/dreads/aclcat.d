@@ -342,6 +342,10 @@ immutable CmdCats[] gCmdCats = [
     // the internal partial forms a scattered FT.SEARCH / FT.INFO hops as
     {"dreads.ftsearchpart", AclCat.admin | AclCat.dangerous | AclCat.read | AclCat.search},
     {"dreads.ftinfopart", AclCat.admin | AclCat.dangerous | AclCat.search},
+    {"ft.explain", AclCat.read | AclCat.search},
+    {"ft.explaincli", AclCat.read | AclCat.search},
+    // phase 1 of a scattered text FT.SEARCH: each shard's corpus statistics
+    {"dreads.ftstatspart", AclCat.admin | AclCat.dangerous | AclCat.read | AclCat.search},
 
 ];
 

@@ -5,6 +5,11 @@ module dreads.ftindex;
 // FT.INFO / FT.SEARCH (query dialects 1-4 for the TAG/NUMERIC subset).
 // F1: VECTOR fields (FLAT / HNSW over vectorset.d's graph, every TYPE, L2 / IP /
 // COSINE), KNN and VECTOR_RANGE queries, hybrid pre-filters, yielded distances.
+// F2: TEXT fields — an inverted index per shard (TextIx), the query grammar of
+// both dialects for text (dialect 1 as a shift-reduce parser with redis:8's
+// precedences), stem expansion (fttext.d), phrases / slop / patterns / fuzzy,
+// the scorers (BM25STD exact to the last bit), FT.EXPLAIN; a scattered text
+// query runs in two phases (global statistics first: ftStats / ftMergeStats).
 //
 // Clean-room (FT-PLAN.md): semantics from the public redis.io docs; reply
 // shapes, option grammar and error texts pinned by comparing against a stock
@@ -231,6 +236,8 @@ enum : uint
     FF_SUFFIXTRIE = 16,
     FF_INDEXEMPTY = 32,
     FF_INDEXMISSING = 64,
+    FF_NOSTEM = 128,
+    FF_PHONETIC = 256,
 }
 
 enum : uint
@@ -557,6 +564,10 @@ struct FtField
     ulong failures;
     const(char)[] lastErr, lastErrKey; // this field's newest failure
     ulong lastErrSeq;
+    // TEXT
+    double weight = 1;
+    const(char)[] weightText; // WEIGHT as given (FT.INFO echoes it)
+    uint tbit; // this TEXT field's bit in a term entry's field mask
 }
 
 struct FtIndex
@@ -570,6 +581,8 @@ struct FtIndex
     const(char)[][] stopwords;
     bool customStop;
     FtField[] fields;
+    TextIx* txt; // the inverted index (null: no TEXT field)
+    uint textMaskAll; // every TEXT field's bit
 
     // documents (this shard's)
     MVec!(const(char)[]) keyOf; // doc id -> owned key; ptr null = free id
@@ -731,6 +744,8 @@ private void clearDocs(FtIndex* ix) @nogc nothrow @trusted
         if (f.vec !is null)
             f.vec.reset();
     }
+    if (ix.txt !is null)
+        ix.txt.free();
     ix.numDocs = 0;
     ix.numRecords = 0;
 }
@@ -754,9 +769,12 @@ private void freeIndex(FtIndex* ix) @nogc nothrow @trusted
         }
         sfree(f.lastErr);
         sfree(f.lastErrKey);
+        sfree(f.weightText);
         sfree(f.ident);
         sfree(f.attr);
     }
+    if (ix.txt !is null)
+        free(ix.txt);
     if (ix.fields.ptr !is null)
         free(ix.fields.ptr);
     foreach (ref pf; ix.prefixes)
@@ -876,6 +894,474 @@ private void eachTag(scope const(char)[] raw, char sep, bool caseSens,
     }
 }
 
+// ------------------------------------------------------------------ TEXT (F2)
+
+/// One document in a term's posting: its id, the generation it was indexed
+/// under (an entry whose generation is not the doc's current one is dead —
+/// removal is lazy), the term frequency (weighted by the fields' WEIGHT; a
+/// `+stem` entry counts plain occurrences, as redis:8 does) and the mask of
+/// the TEXT fields holding it.
+struct TEnt
+{
+    uint doc, gen;
+    float freq;
+    uint mask;
+}
+
+/// A term's posting: entries[0 .. sorted] ascend by doc id (later appends may
+/// not — recycled ids — and are merged in before a read); `dead` counts the
+/// entries of removed documents still in place (compacted when they reach half).
+struct TPost
+{
+    MVec!TEnt e;
+    uint sorted, dead;
+
+    uint live() const @nogc nothrow
+    {
+        return cast(uint)(e.n - dead);
+    }
+
+    void free() @nogc nothrow
+    {
+        e.free();
+    }
+}
+
+/// The inverted index of one FtIndex (this shard's documents).
+struct TextIx
+{
+    HashMap!uint dict; // term -> term id
+    MVec!TPost posts; // term id -> posting
+    MVec!(const(char)[]) termOf; // term id -> its bytes (owned); null = free
+    MVec!uint freeT;
+    // forward index, by doc id: the doc's terms and positions (see fwdFind)
+    MVec!(ubyte*) fwd;
+    MVec!uint gen; // doc id -> live generation (0 = not indexed)
+    MVec!float dlen; // doc id -> length (tokens weighted by WEIGHT)
+    MVec!float maxf; // doc id -> its largest term frequency (TFIDF's norm)
+    double totalLen = 0;
+    uint genNext = 1;
+    ulong records, offsets;
+
+    void free() @nogc nothrow @trusted
+    {
+        dict.free();
+        foreach (i; 0 .. posts.n)
+            posts[i].free();
+        posts.free();
+        foreach (i; 0 .. termOf.n)
+            if (termOf[i].ptr !is null)
+                sfree(termOf[i]);
+        termOf.free();
+        freeT.free();
+        foreach (i; 0 .. fwd.n)
+            if (fwd[i] !is null)
+                .free(fwd[i]);
+        fwd.free();
+        gen.free();
+        dlen.free();
+        maxf.free();
+        totalLen = 0;
+        records = offsets = 0;
+    }
+
+    /// The live posting of `term`, sorted and compact enough to read.
+    TPost* post(scope const(char)[] term) @nogc nothrow @trusted
+    {
+        auto id = dict.get(term);
+        if (id is null)
+            return null;
+        auto p = &posts[*id];
+        settle(*p);
+        return p;
+    }
+
+    /// Merge out-of-order appends into the sorted prefix.
+    void settle(ref TPost p) @nogc nothrow @trusted
+    {
+        if (p.sorted == p.e.n)
+            return;
+        import std.algorithm.sorting : sort;
+
+        auto a = p.e[];
+        sort!((x, y) => x.doc < y.doc || (x.doc == y.doc && x.gen < y.gen))(a);
+        p.sorted = cast(uint) a.length;
+    }
+
+    bool isLive(ref const TEnt t) const @nogc nothrow
+    {
+        return t.doc < gen.n && gen[t.doc] == t.gen;
+    }
+
+    /// The live entry of `doc` in `p` (sorted), or null.
+    const(TEnt)* find(ref TPost p, uint doc) const @nogc nothrow @trusted
+    {
+        auto a = p.e[];
+        size_t lo = 0, hi = a.length;
+        while (lo < hi)
+        {
+            immutable mid = (lo + hi) / 2;
+            if (a[mid].doc < doc)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        for (; lo < a.length && a[lo].doc == doc; lo++)
+            if (isLive(a[lo]))
+                return &a[lo];
+        return null;
+    }
+
+    uint termId(scope const(char)[] t) @nogc nothrow @trusted
+    {
+        if (auto id = dict.get(t))
+            return *id;
+        uint id;
+        if (freeT.n)
+        {
+            id = freeT[freeT.n - 1];
+            freeT.n--;
+            termOf[id] = sdup(t);
+            posts[id] = TPost.init;
+        }
+        else
+        {
+            id = cast(uint) termOf.n;
+            termOf.put(sdup(t));
+            posts.put(TPost.init);
+        }
+        if (termOf[id].ptr is null)
+            termOf[id] = ""; // (never: terms are not empty)
+        dict.set(t, id);
+        return id;
+    }
+
+    void compact(uint tid) @nogc nothrow @trusted
+    {
+        auto p = &posts[tid];
+        settle(*p);
+        size_t w = 0;
+        foreach (i; 0 .. p.e.n)
+            if (isLive(p.e[i]))
+                p.e[w++] = p.e[i];
+        p.e.n = w;
+        p.sorted = cast(uint) w;
+        p.dead = 0;
+        if (w == 0)
+        {
+            dict.remove(termOf[tid]);
+            sfree(termOf[tid]);
+            termOf[tid] = null;
+            p.free();
+            freeT.put(tid);
+        }
+    }
+}
+
+// forward blob: u32 nterms, then nterms x {u32 tid, u32 npos, u32 off} sorted
+// by tid (off = byte offset of the positions, LEB128 deltas from 0)
+private enum FWD_HDR = 4, FWD_ENT = 12;
+
+/// The positions of term `tid` in doc blob `b` (decoded into `outp`; count).
+private size_t fwdPositions(const(ubyte)* b, uint tid, ref MVec!uint outp) @nogc nothrow @trusted
+{
+    outp.n = 0;
+    if (b is null)
+        return 0;
+    immutable nt = *cast(const(uint)*) b;
+    size_t lo = 0, hi = nt;
+    while (lo < hi)
+    {
+        immutable mid = (lo + hi) / 2;
+        if (*cast(const(uint)*)(b + FWD_HDR + mid * FWD_ENT) < tid)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo >= nt || *cast(const(uint)*)(b + FWD_HDR + lo * FWD_ENT) != tid)
+        return 0;
+    auto ent = b + FWD_HDR + lo * FWD_ENT;
+    immutable np = *cast(const(uint)*)(ent + 4);
+    size_t off = *cast(const(uint)*)(ent + 8);
+    uint cur = 0;
+    foreach (k; 0 .. np)
+    {
+        uint v = 0, sh = 0;
+        for (;;)
+        {
+            immutable c = b[off++];
+            v |= (c & 0x7F) << sh;
+            if (!(c & 0x80))
+                break;
+            sh += 7;
+        }
+        cur += v;
+        outp.put(cur);
+    }
+    return np;
+}
+
+/// Per-document accumulation scratch (reused; this shard's thread only).
+private struct DocAcc
+{
+    HashMap!uint idx; // term -> local slot
+    MVec!(const(char)[]) term; // slot -> term (points into idx's key? no: arena)
+    MVec!float freq;
+    MVec!uint mask;
+    MVec!uint tid;
+    MVec!ulong occ; // (slot << 32) | position
+    ByteBuffer bytes; // term bytes (slots point here by offset)
+    MVec!uint toff, tlen;
+
+    void reset() @nogc nothrow
+    {
+        idx.clear();
+        freq.n = mask.n = tid.n = occ.n = toff.n = tlen.n = 0;
+        bytes.clear();
+    }
+}
+
+private DocAcc* tlsAcc() @nogc nothrow @trusted
+{
+    static DocAcc* a; // TLS
+    if (a is null)
+    {
+        a = cast(DocAcc*) calloc(1, DocAcc.sizeof);
+        assert(a !is null, "out of memory");
+    }
+    return a;
+}
+
+private bool isStopword(FtIndex* ix, scope const(char)[] w) @nogc nothrow
+{
+    import dreads.fttext : isDefaultStopword;
+
+    if (!ix.customStop)
+        return isDefaultStopword(w);
+    foreach (s; ix.stopwords)
+        if (s == w)
+            return true;
+    return false;
+}
+
+/// Index doc `id`'s TEXT fields (the doc is already registered).
+private void textAddDoc(FtIndex* ix, uint id, RObj* o) @nogc nothrow @trusted
+{
+    import dreads.fttext : eachRawToken, lowerUtf8, stemEnglish;
+
+    auto tx = ix.txt;
+    while (tx.gen.n <= id)
+    {
+        tx.gen.put(0);
+        tx.fwd.put(null);
+        tx.dlen.put(0);
+        tx.maxf.put(0);
+    }
+    immutable g = tx.genNext++;
+    if (tx.genNext == 0)
+        tx.genNext = 1;
+    tx.gen[id] = g;
+    auto acc = tlsAcc();
+    acc.reset();
+    uint pos = 0;
+    double dl = 0;
+    char[] scratch;
+    char[] lbuf;
+    scope (exit)
+    {
+        if (scratch.ptr)
+            free(scratch.ptr);
+        if (lbuf.ptr)
+            free(lbuf.ptr);
+    }
+
+    void add(scope const(char)[] t, float w, uint bit, uint p) @nogc nothrow
+    {
+        bool existed;
+        auto slot = acc.idx.upsert(t, existed);
+        if (!existed)
+        {
+            *slot = cast(uint) acc.freq.n;
+            acc.freq.put(0);
+            acc.mask.put(0);
+            acc.toff.put(cast(uint) acc.bytes.length);
+            acc.tlen.put(cast(uint) t.length);
+            acc.bytes.append(t);
+        }
+        immutable s = *slot;
+        acc.freq[s] = acc.freq[s] + w;
+        acc.mask[s] = acc.mask[s] | bit;
+        acc.occ.put((cast(ulong) s << 32) | p);
+    }
+
+    foreach (ref f; ix.fields)
+    {
+        if (f.type != FtType.text || (f.flags & FF_NOINDEX))
+            continue;
+        char[24] sc = void;
+        bool found;
+        auto raw = hashField(o, f.ident, sc, found);
+        if (!found || raw.length == 0)
+            continue;
+        if (scratch.length < raw.length)
+        {
+            scratch = (cast(char*) realloc(scratch.ptr, raw.length))[0 .. raw.length];
+            lbuf = (cast(char*) realloc(lbuf.ptr, raw.length * 2 + 8))[0 .. raw.length * 2 + 8];
+        }
+        immutable nostem = (f.flags & FF_NOSTEM) != 0;
+        // redis:8 applies WEIGHT as a whole number, at least 1 (0.5 -> 1,
+        // 2.5 -> 2) — to the frequencies and to the document length
+        immutable double iw = f.weight >= 2 ? cast(double)(cast(long) f.weight) : 1.0;
+        immutable float w = cast(float) iw;
+        immutable bit = f.tbit;
+        void onTok(scope const(char)[] tok) @nogc nothrow
+        {
+            auto lw = lowerUtf8(tok, lbuf);
+            if (isStopword(ix, lw))
+                return;
+            pos++;
+            dl += iw;
+            add(lw, w, bit, pos);
+            // (redis:8 stems a document token only from 4 bytes up — the
+            // query side always expands)
+            if (!nostem && lw.length >= 4)
+            {
+                char[260] sb = void;
+                if (lw.length + 4 <= sb.length - 1)
+                {
+                    auto st = stemEnglish(lw, sb[1 .. $]);
+                    if (st != lw)
+                    {
+                        sb[0] = '+';
+                        add(sb[0 .. st.length + 1], 1, bit, pos);
+                    }
+                }
+            }
+        }
+
+        eachRawToken(raw, scratch, &onTok);
+    }
+    tx.dlen[id] = cast(float) dl;
+    tx.totalLen += cast(float) dl;
+    immutable nt = acc.freq.n;
+    {
+        float mx = 0;
+        foreach (k; 0 .. nt)
+            if (acc.freq[k] > mx)
+                mx = acc.freq[k];
+        tx.maxf[id] = mx;
+    }
+    if (nt == 0)
+        return;
+    // term ids, then the postings
+    foreach (s; 0 .. nt)
+    {
+        auto t = cast(const(char)[]) acc.bytes.data[acc.toff[s] .. acc.toff[s] + acc.tlen[s]];
+        immutable tid = tx.termId(t);
+        acc.tid.put(tid);
+        auto p = &tx.posts[tid];
+        immutable inOrder = p.sorted == p.e.n && (p.e.n == 0 || p.e[p.e.n - 1].doc < id);
+        p.e.put(TEnt(id, g, acc.freq[s], acc.mask[s]));
+        if (inOrder)
+            p.sorted++;
+    }
+    // forward blob: slots ordered by term id, positions grouped by slot
+    import std.algorithm.sorting : sort;
+
+    auto order = cast(uint*) malloc(nt * uint.sizeof);
+    assert(order !is null, "out of memory");
+    scope (exit)
+        free(order);
+    foreach (s; 0 .. nt)
+        order[s] = cast(uint) s;
+    auto tids = acc.tid[];
+    sort!((a, b) => tids[a] < tids[b])(order[0 .. nt]);
+    sort(acc.occ[]); // by slot, then position
+    // per slot: start index into occ
+    auto start = cast(uint*) calloc(nt + 1, uint.sizeof);
+    assert(start !is null, "out of memory");
+    scope (exit)
+        free(start);
+    foreach (o2; acc.occ[])
+        start[cast(size_t)(o2 >> 32) + 1]++;
+    foreach (s; 0 .. nt)
+        start[s + 1] += start[s];
+    ByteBuffer fb;
+    uint ntu = cast(uint) nt;
+    fb.append((cast(ubyte*)&ntu)[0 .. 4]);
+    fb.reserve(FWD_HDR + nt * FWD_ENT + acc.occ.n * 2);
+    foreach (k; 0 .. nt)
+    {
+        ubyte[FWD_ENT] z = 0;
+        fb.append(z[]);
+    }
+    foreach (k; 0 .. nt)
+    {
+        immutable s = order[k];
+        immutable a = start[s], b = start[s + 1];
+        auto ent = cast(uint*)(fb.data.ptr + FWD_HDR + k * FWD_ENT);
+        ent[0] = tids[s];
+        ent[1] = b - a;
+        ent[2] = cast(uint) fb.length;
+        uint prev = 0;
+        foreach (j; a .. b)
+        {
+            immutable ps = cast(uint)(acc.occ[j] & 0xFFFF_FFFF);
+            uint d = ps - prev;
+            prev = ps;
+            ubyte[5] vb = void;
+            size_t vn = 0;
+            do
+            {
+                ubyte c = d & 0x7F;
+                d >>= 7;
+                if (d)
+                    c |= 0x80;
+                vb[vn++] = c;
+            }
+            while (d);
+            fb.append(vb[0 .. vn]);
+            ent = cast(uint*)(fb.data.ptr + FWD_HDR + k * FWD_ENT); // (may move)
+        }
+    }
+    auto m = cast(ubyte*) malloc(fb.length);
+    assert(m !is null, "out of memory");
+    memcpy(m, fb.data.ptr, fb.length);
+    fb.release();
+    tx.fwd[id] = m;
+    tx.records += nt;
+    tx.offsets += acc.occ.n;
+}
+
+/// Forget doc `id` in the inverted index (entries die lazily).
+private void textRemoveDoc(FtIndex* ix, uint id) @nogc nothrow @trusted
+{
+    auto tx = ix.txt;
+    if (tx is null || id >= tx.gen.n || tx.gen[id] == 0)
+        return;
+    auto b = tx.fwd[id];
+    tx.gen[id] = 0;
+    tx.totalLen -= tx.dlen[id];
+    tx.dlen[id] = 0;
+    if (b !is null)
+    {
+        immutable nt = *cast(uint*) b;
+        foreach (k; 0 .. nt)
+        {
+            auto ent = cast(uint*)(b + FWD_HDR + k * FWD_ENT);
+            immutable tid = ent[0];
+            auto p = &tx.posts[tid];
+            p.dead++;
+            tx.records--;
+            tx.offsets -= ent[1];
+            if (p.dead * 2 >= p.e.n)
+                tx.compact(tid);
+        }
+        free(b);
+        tx.fwd[id] = null;
+    }
+}
+
 private void removeDoc(FtIndex* ix, uint id) @nogc nothrow @trusted
 {
     auto blob = ix.tagsOf[id];
@@ -912,6 +1398,8 @@ private void removeDoc(FtIndex* ix, uint id) @nogc nothrow @trusted
     foreach (ref f; ix.fields)
         if (f.vec !is null)
             vecRemove(f.vec, id);
+    if (ix.txt !is null)
+        textRemoveDoc(ix, id);
     sfree(ix.keyOf[id]);
     ix.freeIds.put(id);
     ix.numDocs--;
@@ -1068,6 +1556,8 @@ private void addDoc(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc nothrow
                 eachTag(raw, f.sep, (f.flags & FF_CASESENS) != 0, &addTag);
         }
     }
+    if (ix.txt !is null)
+        textAddDoc(ix, id, o);
     if (blob.length > 4)
     {
         uint total = cast(uint) blob.length;
@@ -1244,6 +1734,21 @@ private const(char)[][] dupList(const(RVal)[] a) @nogc nothrow @trusted
     return p[0 .. a.length];
 }
 
+/// The LANGUAGE names redis:8 accepts (case-insensitive).
+private bool knownLanguage(scope const(char)[] l) @nogc nothrow
+{
+    static immutable string[29] langs = [
+        "ARABIC", "ARMENIAN", "BASQUE", "CATALAN", "DANISH", "DUTCH", "ENGLISH", "FINNISH",
+        "FRENCH", "GERMAN", "GREEK", "HINDI", "HUNGARIAN", "INDONESIAN", "IRISH", "ITALIAN",
+        "LITHUANIAN", "NEPALI", "NORWEGIAN", "PORTUGUESE", "ROMANIAN", "RUSSIAN", "SERBIAN",
+        "SPANISH", "SWEDISH", "TAMIL", "TURKISH", "YIDDISH", "CHINESE"
+    ];
+    foreach (x; langs)
+        if (eqICKeyword(l, x))
+            return true;
+    return false;
+}
+
 /// FT.CREATE index [ON HASH|JSON] [PREFIX n p...] [FILTER f] [LANGUAGE l]
 ///   [LANGUAGE_FIELD f] [SCORE s] [SCORE_FIELD f] [PAYLOAD_FIELD f]
 ///   [MAXTEXTFIELDS] [TEMPORARY secs] [NOOFFSETS] [NOHL] [NOFIELDS] [NOFREQS]
@@ -1306,6 +1811,10 @@ void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
         else if (eqICKeyword(kw, "LANGUAGE") && need(1))
         {
             lang = args[i + 1].str;
+            if (!knownLanguage(lang))
+                return ftErr(o, "SEARCH_ADD_ARGS", "Invalid language");
+            if (!eqICKeyword(lang, "ENGLISH"))
+                return ftErr(o, "ERR", "dreads: LANGUAGE ", lang, " is not supported yet");
             i += 2;
         }
         else if (eqICKeyword(kw, "LANGUAGE_FIELD") && need(1))
@@ -1428,7 +1937,9 @@ void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
                 f.vec = vd;
             }
         }
-        else if (eqICKeyword(ty, "TEXT") || eqICKeyword(ty, "GEO") || eqICKeyword(ty, "GEOSHAPE"))
+        else if (eqICKeyword(ty, "TEXT"))
+            f.type = FtType.text;
+        else if (eqICKeyword(ty, "GEO") || eqICKeyword(ty, "GEOSHAPE"))
             return ftErr(o, "ERR", "dreads: field type ", ty, " is not supported yet");
         else
             return ftErr(o, "SEARCH_PARSE_ARGS", "Invalid field type for field `", ident, "`");
@@ -1479,7 +1990,34 @@ void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
                 f.flags |= FF_CASESENS;
                 i++;
             }
-            else if (f.type == FtType.tag && eqICKeyword(op, "WITHSUFFIXTRIE"))
+            else if (f.type == FtType.text && eqICKeyword(op, "WEIGHT"))
+            {
+                double w;
+                if (i + 1 >= args.length)
+                    return ftErr(o, "SEARCH_PARSE_ARGS",
+                            "Bad arguments for weight: Expected an argument, but none provided");
+                if (!parseDouble(args[i + 1].str, w))
+                    return ftErr(o, "SEARCH_PARSE_ARGS",
+                            "Bad arguments for weight: Could not convert argument to expected type");
+                f.weight = w;
+                f.weightText = args[i + 1].str;
+                i += 2;
+            }
+            else if (f.type == FtType.text && eqICKeyword(op, "NOSTEM"))
+            {
+                f.flags |= FF_NOSTEM;
+                i++;
+            }
+            else if (f.type == FtType.text && eqICKeyword(op, "PHONETIC"))
+            {
+                auto m = i + 1 < args.length ? args[i + 1].str : null;
+                if (m.length != 5 || m[2] != ':' || !eqICKeyword(m[0 .. 2], "DM")
+                        || !(eqICKeyword(m[3 .. 5], "EN") || eqICKeyword(m[3 .. 5], "FR")
+                            || eqICKeyword(m[3 .. 5], "PT") || eqICKeyword(m[3 .. 5], "ES")))
+                    return ftErr(o, "SEARCH_QUERY_BAD", "Matcher Format: <2 chars algorithm>:<2 chars language>. Support algorithms: double metaphone (dm). Supported languages: English (en), French (fr), Portuguese (pt) and Spanish (es)");
+                return ftErr(o, "ERR", "dreads: PHONETIC is not supported yet");
+            }
+            else if ((f.type == FtType.tag || f.type == FtType.text) && eqICKeyword(op, "WITHSUFFIXTRIE"))
             {
                 f.flags |= FF_SUFFIXTRIE;
                 i++;
@@ -1505,6 +2043,14 @@ void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
             return ftErr(o, "SEARCH_LIMIT", "Schema is limited to 256 fields");
         tmp[nf++] = f;
     }
+    {
+        size_t nt = 0;
+        foreach (k; 0 .. nf)
+            if (tmp[k].type == FtType.text)
+                nt++;
+        if (nt > 32)
+            return ftErr(o, "ERR", "dreads: more than 32 TEXT fields are not supported yet");
+    }
 
     // ---- build
     auto ix = cast(FtIndex*) calloc(1, FtIndex.sizeof);
@@ -1528,8 +2074,22 @@ void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
     ix.opts = opts;
     ix.customStop = hasStop;
     ix.stopwords = dupList(stop);
+    foreach (ref w; ix.stopwords)
+    {
+        // matched against lowercased words: keep them lowercase
+        import dreads.fttext : lowerUtf8;
+
+        auto lb = cast(char*) malloc(w.length * 2 + 4);
+        assert(lb !is null, "out of memory");
+        auto lw = lowerUtf8(w, lb[0 .. w.length * 2 + 4]);
+        auto nw = sdup(lw);
+        free(lb);
+        sfree(w);
+        w = nw;
+    }
     auto fl = cast(FtField*) calloc(nf, FtField.sizeof);
     assert(fl !is null, "out of memory");
+    uint ntext = 0;
     foreach (k; 0 .. nf)
     {
         fl[k] = tmp[k];
@@ -1549,6 +2109,19 @@ void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
         }
         fl[k].lastErr = null;
         fl[k].lastErrKey = null;
+        fl[k].weightText = sdup(tmp[k].weightText);
+        if (fl[k].type == FtType.text)
+        {
+            if (ix.txt is null)
+            {
+                ix.txt = cast(TextIx*) calloc(1, TextIx.sizeof);
+                assert(ix.txt !is null, "out of memory");
+                *ix.txt = TextIx.init;
+            }
+            fl[k].tbit = 1u << ntext;
+            ix.textMaskAll |= fl[k].tbit;
+            ntext++;
+        }
     }
     ix.fields = fl[0 .. nf];
     {
@@ -1847,6 +2420,7 @@ void ftList(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
 struct FtInfoSums
 {
     long numDocs, maxDocId, numRecords, failures;
+    long numTerms;
     const(char)[] lastErr, lastErrKey; // the most recent failure on any shard
     // per field (schema order): failures, newest error + its key, vector bytes
     long[] ffail;
@@ -1857,7 +2431,14 @@ struct FtInfoSums
 
 private void localSums(FtIndex* ix, ref FtInfoSums s, ref Arena ar) @nogc nothrow @trusted
 {
-    s = FtInfoSums(ix.numDocs, ix.maxDocId, ix.numRecords, ix.failures, ix.lastErr, ix.lastErrKey);
+    s = FtInfoSums(ix.numDocs, ix.maxDocId, ix.numRecords, ix.failures);
+    s.lastErr = ix.lastErr;
+    s.lastErrKey = ix.lastErrKey;
+    if (ix.txt !is null)
+    {
+        s.numTerms = cast(long) ix.txt.dict.length;
+        s.numRecords += cast(long) ix.txt.records;
+    }
     immutable n = ix.fields.length;
     s.ffail = ar.allocArray!long(n + 1)[0 .. n];
     s.ferr = ar.allocArray!(const(char)[])(n + 1)[0 .. n];
@@ -1889,14 +2470,16 @@ void ftInfo(const(RVal)[] args, ref ByteBuffer o, bool partial) @nogc nothrow @t
     }
     if (partial)
     {
-        repArrayHeader(o, 7 + 5 * ix.fields.length);
+        repArrayHeader(o, 8 + 5 * ix.fields.length);
         repInt(o, cast(long) ix.numDocs);
         repInt(o, cast(long) ix.maxDocId);
-        repInt(o, cast(long) ix.numRecords);
+        repInt(o, cast(long)(ix.numRecords + (ix.txt !is null ? ix.txt.records : 0)));
         repInt(o, cast(long) ix.failures);
         repInt(o, cast(long) ix.lastErrSeq);
         repBulk(o, ix.lastErr);
         repBulk(o, ix.lastErrKey);
+        // (summed by the router: terms shared by shards count once per shard)
+        repInt(o, ix.txt !is null ? cast(long) ix.txt.dict.length : 0);
         foreach (ref f; ix.fields)
         {
             repInt(o, cast(long) f.failures);
@@ -1952,11 +2535,12 @@ void ftInfoMerge(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteBuf
         RVal v;
         size_t p = 0;
         if (parseValue(r, p, ar, v) != ParseStatus.ok || v.type != RType.Array
-                || v.arr.length != 7 + 5 * nfl)
+                || v.arr.length != 8 + 5 * nfl)
             continue;
+        s.numTerms += v.arr[7].integer;
         foreach (k; 0 .. nfl)
         {
-            auto e = v.arr[7 + 5 * k .. 7 + 5 * k + 5];
+            auto e = v.arr[8 + 5 * k .. 8 + 5 * k + 5];
             s.ffail[k] += e[0].integer;
             if (e[1].integer > s.fseq[k])
             {
@@ -2004,7 +2588,7 @@ private void renderInfo(FtIndex* ix, ref const FtInfoSums s, ref ByteBuffer o) @
             repArrayHeader(o, pairs * 2);
     }
 
-    hdr(34);
+    hdr(ix.customStop ? 35 : 34);
     kv(o, "index_name");
     kv(o, ix.name);
     kv(o, "index_options");
@@ -2097,9 +2681,13 @@ private void renderInfo(FtIndex* ix, ref const FtInfoSums s, ref ByteBuffer o) @
                 fl[nfl++] = "SORTABLE";
             if ((f.flags & FF_SORTABLE) && (f.flags & FF_UNF))
                 fl[nfl++] = "UNF";
+            if (f.type == FtType.text && (f.flags & FF_NOSTEM))
+                fl[nfl++] = "NOSTEM";
         }
         if (f.flags & FF_NOINDEX)
             fl[nfl++] = "NOINDEX";
+        if (f.type == FtType.text && (f.flags & FF_SUFFIXTRIE))
+            fl[nfl++] = "WITHSUFFIXTRIE";
         if (f.flags & FF_INDEXEMPTY)
             fl[nfl++] = "INDEXEMPTY";
         if (f.flags & FF_INDEXMISSING)
@@ -2146,20 +2734,26 @@ private void renderInfo(FtIndex* ix, ref const FtInfoSums s, ref ByteBuffer o) @
                 kv(o, x);
             continue;
         }
+        immutable isText = f.type == FtType.text;
         if (r3)
         {
-            repMapHeader(o, 3 + (isTag ? 1 : 0) + 1);
+            repMapHeader(o, 3 + (isTag || isText ? 1 : 0) + 1);
             kv(o, "identifier");
             kv(o, f.ident);
             kv(o, "attribute");
             kv(o, f.attr);
             kv(o, "type");
-            kv(o, isTag ? "TAG" : "NUMERIC");
+            kv(o, isTag ? "TAG" : isText ? "TEXT" : "NUMERIC");
             if (isTag)
             {
                 kv(o, "SEPARATOR");
                 char[1] sb = [f.sep];
                 kv(o, f.sep ? sb[] : "");
+            }
+            if (isText)
+            {
+                kv(o, "WEIGHT");
+                repNum(o, f.weight);
             }
             kv(o, "flags");
             repArrayHeader(o, nfl);
@@ -2168,18 +2762,23 @@ private void renderInfo(FtIndex* ix, ref const FtInfoSums s, ref ByteBuffer o) @
         }
         else
         {
-            repArrayHeader(o, 6 + (isTag ? 2 : 0) + nfl);
+            repArrayHeader(o, 6 + (isTag || isText ? 2 : 0) + nfl);
             kv(o, "identifier");
             kv(o, f.ident);
             kv(o, "attribute");
             kv(o, f.attr);
             kv(o, "type");
-            kv(o, isTag ? "TAG" : "NUMERIC");
+            kv(o, isTag ? "TAG" : isText ? "TEXT" : "NUMERIC");
             if (isTag)
             {
                 kv(o, "SEPARATOR");
                 char[1] sb = [f.sep];
                 kv(o, f.sep ? sb[] : "");
+            }
+            if (isText)
+            {
+                kv(o, "WEIGHT");
+                repNum(o, f.weight);
             }
             foreach (x; fl[0 .. nfl])
                 kv(o, x);
@@ -2190,7 +2789,7 @@ private void renderInfo(FtIndex* ix, ref const FtInfoSums s, ref ByteBuffer o) @
     kv(o, "max_doc_id");
     repInt(o, s.maxDocId);
     kv(o, "num_terms");
-    repInt(o, 0);
+    repInt(o, s.numTerms);
     kv(o, "num_records");
     repInt(o, s.numRecords);
     // memory figures: derived estimates (the layout is dreads' own)
@@ -2271,6 +2870,29 @@ private void renderInfo(FtIndex* ix, ref const FtInfoSums s, ref ByteBuffer o) @
     repInt(o, 128);
     kv(o, "index_total");
     repInt(o, 0);
+    if (ix.customStop)
+    {
+        // a custom list (also STOPWORDS 0): lowercased, sorted, once each
+        kv(o, "stopwords_list");
+        MVec!(const(char)[]) sw;
+        scope (exit)
+            sw.free();
+        foreach (w; ix.stopwords)
+        {
+            bool dup;
+            foreach (x; sw[])
+                if (x == w)
+                    dup = true;
+            if (!dup)
+                sw.put(w);
+        }
+        import std.algorithm.sorting : sort;
+
+        sort!((a, b) => cmpBytes(a, b) < 0)(sw[]);
+        repArrayHeader(o, sw.n);
+        foreach (w; sw[])
+            repBulk(o, w);
+    }
     kv(o, "dialect_stats");
     hdr(4);
     foreach (d; 0 .. 4)
@@ -2342,6 +2964,16 @@ enum QK : ubyte
     or,
     not,
     vrange, // @v:[VECTOR_RANGE r $blob]
+    // F2 (TEXT)
+    term, // one dictionary term (`s`); `expand` says how it prints
+    tunion, // a query word and its stem expansions (prints as UNION)
+    phrase, // "..." (EXACT): kids are terms, consecutive positions
+    prefix, // s*
+    suffix, // *s
+    infix, // *s*
+    fuzzy, // %s% (lev = 1..3)
+    opt, // ~a
+    empty, // a stopword: vanishes from its parent
 }
 
 enum TagMode : ubyte
@@ -2370,6 +3002,25 @@ struct QNode
     const(char)[] blob;
     double radius;
     VHit[] hits; // filled by evalNode: the matches with their distance, by doc id
+    // F2
+    QNode*[] kids; // and / or / tunion / phrase
+    const(char)[] s; // term / pattern (normalized)
+    ubyte expand; // term: 0 the word, 1 `+stem(expanded)`, 2 `stem(expanded)`
+    bool word; // a query word still to expand (finalize)
+    bool noStem; // never expanded (a number, from dialect 2)
+    const(char)[] raw; // a pattern as written (FT.EXPLAIN prints it)
+    bool paren; // written as ( ... )
+    uint emask; // an explicit field modifier's TEXT mask (0 = none)
+    bool hasMod; // a field modifier applies here (even one naming no TEXT field)
+    uint mask = uint.max; // effective TEXT mask (finalize)
+    double weight = 1;
+    int slop = -1;
+    bool inorder;
+    int lev; // fuzzy distance
+    IdSet set; // what evalNode matched (scoring reads it)
+    double est = 0; // redis:8's size estimate (an intersection sums its kids in that order)
+    const(TPost)*[] posts; // term-ish leaves: the postings matched (scoring)
+    const(char)[][] terms; // ... and their terms (sharded stats)
 }
 
 /// A vector match: doc id + its distance to the query.
@@ -2392,6 +3043,7 @@ struct KnnSpec
     long k;
     int field = -1;
     const(char)[] blob;
+    const(char)[] blobName; // the `$param` (FT.EXPLAIN names it)
     const(char)[] asName, yieldName;
     long efr; // 0 = the field's default
     int policy; // 0 auto, 1 ADHOC_BF, 2 BATCHES
@@ -2416,6 +3068,10 @@ private struct QParser
     // punctuation, which carries no text of its own.
     const(char)[] lastStr;
     bool lastWasTag; // the unary just parsed was a TAG expression (dialect 1 rule)
+    bool nostop; // NOSTOPWORDS: stopwords are searched like any word
+    bool lastNumber; // readTerm's token was a number (dialect 2: not stemmed)
+    int modDepth; // dialect 2: inside a field modifier's operand
+    int textUnion; // dialect 2: inside a text union's member (no field expressions)
     VYield[16] yields;
     size_t ny;
 
@@ -2487,7 +3143,7 @@ private struct QParser
             p++;
     }
 
-    bool atEnd() @nogc nothrow
+    bool atEnd() const @nogc nothrow
     {
         return p >= q.length;
     }
@@ -2504,23 +3160,186 @@ private struct QParser
     // ---- grammar
     QNode* parseTop() @nogc nothrow
     {
-        return dialect >= 2 ? parseUnion() : parseInter1();
+        return dialect >= 2 ? parseUnion() : parseD1();
     }
 
-    // dialect 2+: AND binds tighter than OR
+    /// Two nodes under one AND / OR. Dialect 2+ folds a same-kind operand on
+    /// either side into the other (the right one takes the left one at its
+    /// END — as redis:8 prints it); dialect 1 folds only the left one.
+    QNode* join(QK k, QNode* a, QNode* b) @nogc nothrow @trusted
+    {
+        bool foldable(QNode* x)
+        {
+            return x.kind == k && !x.hasMod;
+        }
+
+        // a stopword vanishes right away (it shapes nothing)
+        if (a.kind == QK.empty)
+            return b;
+        if (b.kind == QK.empty)
+            return a;
+
+        if (foldable(a))
+        {
+            a.kids = appendKid(a.kids, b);
+            return a;
+        }
+        if (dialect >= 2 && foldable(b))
+        {
+            b.kids = appendKid(b.kids, a);
+            return b;
+        }
+        auto n = mk(k);
+        n.kids = appendKid(appendKid(null, a), b);
+        return n;
+    }
+
+    QNode*[] appendKid(QNode*[] ks, QNode* x) @nogc nothrow @trusted
+    {
+        auto nk = cast(QNode**) ar.alloc((ks.length + 1) * (QNode*).sizeof, (QNode*).alignof);
+        nk[0 .. ks.length] = ks[];
+        nk[ks.length] = x;
+        return nk[0 .. ks.length + 1];
+    }
+
+    QNode* wrap(QK k, QNode* x) @nogc nothrow
+    {
+        auto n = mk(k);
+        n.a = x;
+        return n;
+    }
+
+    /// Skip blanks and the punctuation that separates words in a query (but
+    /// not an `=>` arrow, nor `\` before a word character — see readTerm).
+    void skipSep() @nogc nothrow
+    {
+        while (p < q.length)
+        {
+            immutable c = q[p];
+            if (isWs(c))
+            {
+                p++;
+                continue;
+            }
+            if (c == '=' && p + 1 < q.length && q[p + 1] == '>')
+                break;
+            if (isQuerySep(c))
+            {
+                p++;
+                continue;
+            }
+            if (c == '\\' && p + 1 < q.length && isWordChar(q[p + 1]))
+            {
+                p++; // an escaped word character only splits the words
+                continue;
+            }
+            break;
+        }
+    }
+
+    // dialect 2+: AND binds tighter than OR; prefixes bind the next unary
     QNode* parseUnion() @nogc nothrow
     {
+        skipSep();
         auto a = parseInter();
+        bool anyField = hasFieldExpr(a);
+        size_t members = 1;
         while (!failed)
         {
-            skipWs();
+            skipSep();
             if (atEnd() || q[p] != '|')
                 break;
             p++;
+            skipSep();
+            size_t at = p;
+            while (at < q.length && (q[at] == '-' || q[at] == '~'))
+                at++;
+            if (members >= 2 && !anyField)
+            {
+                // (as on the wire) a union of two or more text members takes
+                // no field expression as a member: `a | b | @f...` fails, a
+                // field expression right after the member's words closes the
+                // union instead (`a | b | c @f:{x}` = (a|b|c) @f:{x})
+                if (at < q.length && q[at] == '(' && at == p)
+                {
+                    size_t e = at + 1;
+                    while (e < q.length && isWs(q[e]))
+                        e++;
+                    if (e < q.length && q[e] == '@')
+                    {
+                        size_t f = e + 1;
+                        while (f < q.length && isWordChar(q[f]))
+                            f++;
+                        syntaxAt(at, q[e + 1 .. f]);
+                        break;
+                    }
+                }
+                if (at < q.length && q[at] == '@')
+                {
+                    size_t f = at + 1;
+                    while (f < q.length && isWordChar(q[f]))
+                        f++;
+                    syntaxAt(at, q[at + 1 .. f]);
+                    break;
+                }
+                textUnion++;
+                bool hitField;
+                auto b = parseInterText(hitField);
+                textUnion--;
+                a = join(QK.or, a, b);
+                members++;
+                if (hitField && !failed)
+                {
+                    auto rest = parseInter();
+                    a = join(QK.and, a, rest);
+                }
+                continue;
+            }
             auto b = parseInter();
-            a = bin(QK.or, a, b);
+            if (hasFieldExpr(b))
+                anyField = true;
+            a = join(QK.or, a, b);
+            members++;
         }
         return a;
+    }
+
+    static bool hasFieldExpr(const(QNode)* n) @nogc nothrow
+    {
+        if (n is null)
+            return false;
+        if (n.kind == QK.tag || n.kind == QK.num || n.kind == QK.vrange || n.hasMod)
+            return true;
+        foreach (k; n.kids)
+            if (hasFieldExpr(k))
+                return true;
+        return hasFieldExpr(n.a);
+    }
+
+    /// parseInter for a member of a text union: stops (hitField) before a
+    /// field expression at its top level.
+    QNode* parseInterText(out bool hitField) @nogc nothrow
+    {
+        auto a = parseUnary();
+        while (!failed)
+        {
+            skipSep();
+            if (atEnd() || q[p] == ')' || q[p] == '|')
+                break;
+            if (q[p] == '@')
+            {
+                hitField = true;
+                break;
+            }
+            auto b = parseUnary();
+            a = join(QK.and, a, b);
+        }
+        return a;
+    }
+
+    bool atEndAt(size_t at) const @nogc nothrow
+    {
+        return at >= q.length;
     }
 
     QNode* parseInter() @nogc nothrow
@@ -2528,65 +3347,18 @@ private struct QParser
         auto a = parseUnary();
         while (!failed)
         {
-            skipWs();
+            skipSep();
             if (atEnd() || q[p] == ')' || q[p] == '|')
                 break;
             auto b = parseUnary();
-            a = bin(QK.and, a, b);
-        }
-        return a;
-    }
-
-    // dialect 1: OR binds tighter than AND
-    QNode* parseInter1() @nogc nothrow
-    {
-        auto a = parseOr1();
-        while (!failed)
-        {
-            skipWs();
-            if (atEnd() || q[p] == ')')
-                break;
-            auto b = parseOr1();
-            a = bin(QK.and, a, b);
-        }
-        return a;
-    }
-
-    QNode* parseOr1() @nogc nothrow
-    {
-        auto a = parseUnary();
-        while (!failed)
-        {
-            skipWs();
-            if (atEnd() || q[p] != '|')
-                break;
-            immutable afterTag = lastWasTag;
-            p++;
-            skipWs();
-            // dialect 1 (as on the wire): once a TAG expression is followed by
-            // `|`, only a plain term may come next
-            if (afterTag && !atEnd() && !isWordChar(q[p]))
-            {
-                if (q[p] == '@')
-                {
-                    size_t e = p + 1;
-                    while (e < q.length && isWordChar(q[e]))
-                        e++;
-                    syntaxAt(p, q[p + 1 .. e]);
-                }
-                else
-                    syntaxAt(p, lastStr);
-                break;
-            }
-            auto b = parseUnary();
-            a = bin(QK.or, a, b);
+            a = join(QK.and, a, b);
         }
         return a;
     }
 
     QNode* parseUnary() @nogc nothrow
     {
-        skipWs();
+        skipSep();
         lastWasTag = false;
         if (atEnd())
         {
@@ -2594,26 +3366,22 @@ private struct QParser
             return mk(QK.none);
         }
         immutable c = q[p];
-        if (c == '-')
+        if (c == '-' && numberLen(p) == 0)
         {
             p++;
-            auto n = parseUnary();
-            auto r = mk(QK.not);
-            r.a = n;
-            return r;
+            return wrap(QK.not, parseUnary());
         }
         if (c == '~')
         {
             p++;
-            cast(void) parseUnary();
-            return mk(QK.all); // optional: never narrows the match set
+            return wrap(QK.opt, parseUnary());
         }
         if (c == '(')
         {
             immutable at = p;
             p++;
             auto n = parseTop();
-            skipWs();
+            skipSep();
             if (atEnd() || q[p] != ')')
             {
                 if (!failed)
@@ -2621,35 +3389,545 @@ private struct QParser
                 return n;
             }
             p++;
-            return n;
+            n.paren = true;
+            return attrsAfter(n);
         }
-        if (c == '*')
+        auto n = c == '@' ? parseField() : parseAtom();
+        // dialect 2 (as on the wire): numbers, prefixes, suffixes and fuzzy
+        // terms right after an atom bind to it before any prefix operator
+        // applies (`-aa 3.14` = NOT(aa 3.14)), as one right-nested group:
+        // `a 3.14 b*` = a AND (3.14 b*)
+        QNode* chain;
+        while (!failed && bindsLeft())
         {
-            // `*` stands alone (the whole query; `(*)` from dialect 2) — the
-            // caller takes those; anywhere else it is a syntax error
-            syntaxAt(p, lastStr);
-            return mk(QK.none);
+            skipSep();
+            auto m = parseAtom();
+            chain = chain is null ? m : join(QK.and, chain, m);
+        }
+        if (chain !is null && !failed)
+            n = join(QK.and, n, chain);
+        return n;
+    }
+
+    /// Dialect 2: is the next token one that binds to the atom before it?
+    bool bindsLeft() @nogc nothrow
+    {
+        immutable save = p;
+        skipSep();
+        scope (exit)
+            p = save;
+        if (atEnd())
+            return false;
+        immutable c = q[p];
+        if (c == '%')
+            return true;
+        if (c == '*')
+            return p + 1 < q.length && (isWordChar(q[p + 1]) || q[p + 1] == '\\' || q[p + 1] == '.');
+        immutable nl = numberLen(p), wl = c == '-' ? 0 : wordLen(p);
+        if (patternLen(p) > 0)
+            return true;
+        if (nl > 0 && nl >= wl)
+            return true;
+        return false;
+    }
+
+    /// A prefix pattern at `at` (`[word chars and .]+*`): its length (with
+    /// the `*`), or 0.
+    size_t patternLen(size_t at) const @nogc nothrow
+    {
+        size_t e = at;
+        while (e < q.length)
+        {
+            if (isWordChar(q[e]) || (q[e] == '.' && dialect >= 2))
+                e++;
+            else if (q[e] == '\\' && e + 1 < q.length && !isWordChar(q[e + 1]))
+                e += 2;
+            else
+                break;
+        }
+        return e > at && e < q.length && q[e] == '*' ? e + 1 - at : 0;
+    }
+
+    // ---- dialect 1: shift-reduce over the token stream. The grammar is
+    // ambiguous and redis:8 resolves it by precedence; these levels reproduce
+    // what it does on the wire (lookahead token -> level; a rule reduces when
+    // its level is above the lookahead's, or equal and left-associative):
+    //   ~  5  <  phrase "  10  <  -  20  <  word / ( / @ / prefix  40  <  AND
+    //   (juxtaposition)  45  <  @f: (text modifier)  50  <  |  60
+    // `=>{...}` applies to the operand on top as it is (and ends a term list).
+    // and consecutive plain words always group first (a "term list").
+    enum : ubyte
+    {
+        D1_OPND,
+        D1_MINUS,
+        D1_TILDE,
+        D1_MOD,
+        D1_OR,
+        D1_LP,
+        D1_RP,
+        D1_END,
+        D1_ARROW, // `=>{...}`: attributes for the operand on top
+    }
+
+    static struct D1Item
+    {
+        ubyte k;
+        QNode* n;
+        size_t at;
+        uint mask;
+        bool hasMod;
+        bool isTerm; // a plain word (term-list member)
+        bool isQuote; // a phrase (lowest lookahead level)
+        bool rawTag; // a TAG expression (dialect 1 `|` rule)
+    }
+
+    static int d1Prec(ref const D1Item it) @nogc nothrow pure @safe
+    {
+        final switch (it.k)
+        {
+        case D1_OPND:
+            return it.isQuote ? 10 : 40;
+        case D1_MINUS:
+            return 20;
+        case D1_TILDE:
+            return 5;
+        case D1_MOD, D1_LP:
+            return 40;
+        case D1_OR:
+            return 60;
+        case D1_RP, D1_END, D1_ARROW:
+            return 0;
+        }
+    }
+
+    bool d1Next(ref D1Item it) @nogc nothrow
+    {
+        it = D1Item.init;
+        skipSep();
+        it.at = p;
+        if (atEnd())
+        {
+            it.k = D1_END;
+            return true;
+        }
+        immutable c = q[p];
+        if (c == '-' && numberLen(p) == 0)
+        {
+            p++;
+            it.k = D1_MINUS;
+            return true;
+        }
+        if (c == '~')
+        {
+            p++;
+            it.k = D1_TILDE;
+            return true;
+        }
+        if (c == '|')
+        {
+            p++;
+            it.k = D1_OR;
+            return true;
+        }
+        if (c == '(')
+        {
+            p++;
+            it.k = D1_LP;
+            return true;
+        }
+        if (c == ')')
+        {
+            p++;
+            it.k = D1_RP;
+            return true;
+        }
+        if (c == '=' && p + 1 < q.length && q[p + 1] == '>')
+        {
+            it.k = D1_ARROW; // (consumed by attrsAfter on the operand)
+            return true;
         }
         if (c == '@')
-            return parseField();
-        if (c == '"')
         {
-            // phrase: a TEXT construct — no TEXT field yet, so it matches nothing
-            immutable at = p;
-            p++;
-            while (p < q.length && q[p] != '"')
+            // `@f:{...}` / `@f:[...]` are operands; `@f:` before text is a modifier
+            immutable save = p;
+            FieldHead h;
+            if (!fieldHead(h))
+                return false;
+            skipWs();
+            if (!atEnd() && q[p] == ':')
             {
-                if (q[p] == '\\')
-                    p++;
-                p++;
+                size_t e = p + 1;
+                while (e < q.length && isWs(q[e]))
+                    e++;
+                if (e < q.length && (q[e] == '{' || q[e] == '['))
+                {
+                    p = save;
+                    it.k = D1_OPND;
+                    lastWasTag = false;
+                    it.n = parseField();
+                    it.rawTag = lastWasTag;
+                    return !failed;
+                }
+                if (e >= q.length)
+                {
+                    syntaxAt(h.at, h.name);
+                    return false;
+                }
+                p = e;
+                it.k = D1_MOD;
+                it.mask = h.mask;
+                it.hasMod = true;
+                return true;
             }
-            if (p >= q.length)
+            p = save;
+            it.k = D1_OPND;
+            it.n = parseField();
+            return !failed;
+        }
+        it.k = D1_OPND;
+        immutable atomAt = p;
+        it.isQuote = c == '"';
+        it.n = parseAtom();
+        it.isTerm = !failed && it.n.word && it.n.kind != QK.empty && !it.n.paren && it.n.weight == 1
+            && atomAt < q.length && q[atomAt] != '$';
+        return !failed;
+    }
+
+    QNode* parseD1() @nogc nothrow @trusted
+    {
+        static struct SE
+        {
+            ubyte k;
+            QNode* n;
+            size_t at;
+            uint mask;
+            bool hasMod, termlist, rawTag;
+        }
+
+        SE[64] st = void;
+        size_t sn = 0;
+
+        bool topRule(out int prec) @nogc nothrow
+        {
+            if (sn >= 2 && st[sn - 1].k == D1_OPND)
             {
-                syntaxAt(at, nearAt(at));
+                immutable b = st[sn - 2].k;
+                if (b == D1_OPND)
+                {
+                    prec = 45;
+                    return true;
+                }
+                if (b == D1_OR && sn >= 3 && st[sn - 3].k == D1_OPND)
+                {
+                    prec = 60;
+                    return true;
+                }
+                if (b == D1_MINUS)
+                {
+                    prec = 20;
+                    return true;
+                }
+                if (b == D1_TILDE)
+                {
+                    prec = 5;
+                    return true;
+                }
+                if (b == D1_MOD)
+                {
+                    prec = 50;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void reduce() @nogc nothrow
+        {
+            auto top = st[sn - 1];
+            immutable b = st[sn - 2].k;
+            if (b == D1_OPND)
+            {
+                st[sn - 2].n = join(QK.and, st[sn - 2].n, top.n);
+                st[sn - 2].termlist = false;
+                st[sn - 2].rawTag = false;
+                sn--;
+            }
+            else if (b == D1_OR)
+            {
+                st[sn - 3].n = join(QK.or, st[sn - 3].n, top.n);
+                st[sn - 3].termlist = false;
+                st[sn - 3].rawTag = false;
+                sn -= 2;
+            }
+            else if (b == D1_MOD)
+            {
+                applyMod(top.n, st[sn - 2].mask);
+                st[sn - 2] = SE(D1_OPND, top.n, st[sn - 2].at);
+                sn--;
+            }
+            else
+            {
+                st[sn - 2] = SE(D1_OPND, wrap(b == D1_MINUS ? QK.not : QK.opt, top.n), st[sn - 2].at);
+                sn--;
+            }
+        }
+
+        for (;;)
+        {
+            D1Item it;
+            if (!d1Next(it))
+                return mk(QK.none);
+            if (it.k == D1_ARROW)
+            {
+                if (sn == 0 || st[sn - 1].k != D1_OPND)
+                {
+                    syntaxAt(it.at, lastStr);
+                    return mk(QK.none);
+                }
+                immutable before = p;
+                st[sn - 1].n = attrsAfter(st[sn - 1].n);
+                st[sn - 1].termlist = false;
+                if (failed)
+                    return mk(QK.none);
+                if (p == before)
+                {
+                    syntaxAt(it.at, lastStr); // `=>` without `{`
+                    return mk(QK.none);
+                }
+                continue;
+            }
+            // dialect 1 (as on the wire): once a TAG expression is followed by
+            // `|`, only a plain word may come next — and it joins the tag list
+            if (it.k == D1_OR && sn && st[sn - 1].k == D1_OPND && st[sn - 1].rawTag)
+            {
+                skipWs();
+                if (!atEnd() && !isWordChar(q[p]))
+                {
+                    if (q[p] == '@')
+                    {
+                        size_t e = p + 1;
+                        while (e < q.length && isWordChar(q[e]))
+                            e++;
+                        syntaxAt(p, q[p + 1 .. e]);
+                    }
+                    else
+                        syntaxAt(p, lastStr);
+                    return mk(QK.none);
+                }
+                if (!atEnd())
+                {
+                    auto tg = st[sn - 1].n;
+                    auto t = readTerm();
+                    lastStr = t;
+                    QTag nt;
+                    nt.s = lowerArena(t);
+                    if (!atEnd() && q[p] == '*')
+                    {
+                        p++;
+                        nt.mode = TagMode.prefix;
+                    }
+                    auto arr = cast(QTag*) ar.alloc(QTag.sizeof * (tg.tags.length + 1), QTag.alignof);
+                    arr[0 .. tg.tags.length] = tg.tags[];
+                    arr[tg.tags.length] = nt;
+                    tg.tags = arr[0 .. tg.tags.length + 1];
+                    continue;
+                }
+            }
+            // consecutive plain words group first
+            if (it.k == D1_OPND && it.isTerm && sn && st[sn - 1].k == D1_OPND && st[sn - 1].termlist)
+            {
+                st[sn - 1].n = join(QK.and, st[sn - 1].n, it.n);
+                continue;
+            }
+            immutable la = d1Prec(it);
+            int rp;
+            while (topRule(rp) && rp >= la)
+                reduce();
+            if (it.k == D1_RP)
+            {
+                if (sn >= 2 && st[sn - 1].k == D1_OPND && st[sn - 2].k == D1_LP)
+                {
+                    auto n = st[sn - 1].n;
+                    n.paren = true;
+                    sn -= 2;
+                    st[sn++] = SE(D1_OPND, n, it.at);
+                    continue;
+                }
+                syntaxAt(it.at, lastStr);
                 return mk(QK.none);
             }
+            if (it.k == D1_END)
+            {
+                if (sn == 1 && st[0].k == D1_OPND)
+                    return st[0].n;
+                foreach (k; 0 .. sn)
+                    if (st[k].k == D1_LP)
+                    {
+                        syntaxAt(st[k].at, nearAt(st[k].at));
+                        return mk(QK.none);
+                    }
+                syntaxAt(p, lastStr);
+                return mk(QK.none);
+            }
+            if (it.k != D1_OPND && sn && st[sn - 1].k != D1_OPND && it.k == D1_OR)
+            {
+                syntaxAt(it.at, lastStr);
+                return mk(QK.none);
+            }
+            if (it.k == D1_OR && sn == 0)
+            {
+                syntaxAt(it.at, lastStr);
+                return mk(QK.none);
+            }
+            if (sn == st.length)
+            {
+                fail("SEARCH_SYNTAX", "Query is too complex");
+                return mk(QK.none);
+            }
+            st[sn++] = SE(it.k, it.n, it.at, it.mask, it.hasMod, it.isTerm, it.rawTag);
+        }
+    }
+
+    /// A field modifier over `n` (the effective mask is resolved by finalize).
+    void applyMod(QNode* n, uint m) @nogc nothrow
+    {
+        n.emask = n.hasMod ? (n.emask & m) : m; // nested modifiers intersect
+        n.hasMod = true;
+    }
+
+    // ---- atoms (both dialects)
+
+    /// Length of a number token at `at` (`-?digits[.digits]` or `-?inf`), 0 if none.
+    size_t numberLen(size_t at) const @nogc nothrow
+    {
+        size_t e = at;
+        if (e < q.length && q[e] == '-')
+            e++;
+        immutable ds = e;
+        if (e + 3 <= q.length && eqICKeyword(q[e .. e + 3], "INF")
+                && (e + 3 == q.length || !isWordChar(q[e + 3])))
+            return e + 3 - at;
+        while (e < q.length && q[e] >= '0' && q[e] <= '9')
+            e++;
+        if (e == ds)
+            return 0;
+        if (e + 1 < q.length && q[e] == '.' && q[e + 1] >= '0' && q[e + 1] <= '9')
+        {
+            e++;
+            while (e < q.length && q[e] >= '0' && q[e] <= '9')
+                e++;
+        }
+        return e - at;
+    }
+
+    /// Length of a word at `at` (word chars and `\`-escaped punctuation).
+    size_t wordLen(size_t at) const @nogc nothrow
+    {
+        size_t e = at;
+        while (e < q.length)
+        {
+            if (isWordChar(q[e]))
+                e++;
+            else if (q[e] == '\\' && e + 1 < q.length && !isWordChar(q[e + 1]))
+                e += 2;
+            else
+                break;
+        }
+        return e - at;
+    }
+
+    /// The word or number at p (unescaped, raw case), advancing past it.
+    const(char)[] readTerm() @nogc nothrow
+    {
+        immutable nl = numberLen(p), wl = q[p] == '-' ? 0 : wordLen(p);
+        immutable len = nl > wl ? nl : wl;
+        lastNumber = nl > 0 && nl >= wl; // (a tie lexes as a number)
+        auto raw = q[p .. p + len];
+        p += len;
+        return unescape(raw);
+    }
+
+    /// A pattern's text at p (word chars, '.', escapes), advancing past it.
+    const(char)[] readPatternText() @nogc nothrow
+    {
+        immutable s = p;
+        while (p < q.length)
+        {
+            if (isWordChar(q[p]) || q[p] == '.')
+                p++;
+            else if (q[p] == '\\' && p + 1 < q.length && !isWordChar(q[p + 1]))
+                p += 2;
+            else
+                break;
+        }
+        return unescape(q[s .. p]);
+    }
+
+    bool termAhead() const @nogc nothrow
+    {
+        if (atEnd())
+            return false;
+        immutable c = q[p];
+        return isWordChar(c) || (c == '\\' && p + 1 < q.length && !isWordChar(q[p + 1]))
+            || (c == '-' && numberLen(p) > 0);
+    }
+
+    /// A query word: lowercased; a stopword vanishes. Expanded by finalize.
+    QNode* wordNode(scope const(char)[] raw) @nogc nothrow @trusted
+    {
+        import dreads.fttext : lowerUtf8;
+
+        auto buf = cast(char*) ar.alloc(raw.length * 2 + 4, 1);
+        auto lw = lowerUtf8(raw, buf[0 .. raw.length * 2 + 4]);
+        if (ix.txt !is null && !nostop && isStopword(ix, lw))
+        {
+            auto e = mk(QK.empty);
+            e.word = true; // still a word for dialect 1's term lists
+            return e;
+        }
+        auto n = mk(QK.term);
+        n.s = lw;
+        n.word = true;
+        n.noStem = dialect >= 2 && lastNumber;
+        return n;
+    }
+
+    const(char)[] lowerArena(scope const(char)[] raw) @nogc nothrow @trusted
+    {
+        import dreads.fttext : lowerUtf8;
+
+        auto buf = cast(char*) ar.alloc(raw.length * 2 + 4, 1);
+        return lowerUtf8(raw, buf[0 .. raw.length * 2 + 4]);
+    }
+
+    QNode* parseAtom() @nogc nothrow
+    {
+        immutable c = q[p];
+        if (c == '"')
+            return attrsAfter(parsePhrase());
+        if (c == '%')
+            return attrsAfter(parseFuzzy());
+        if (c == '*')
+        {
+            // *suffix / *infix* (a bare `*` stands alone — the caller takes that)
+            immutable at = p;
             p++;
-            return mk(QK.none);
+            if (!termAhead() && !(p < q.length && q[p] == '.'))
+            {
+                syntaxAt(at, lastStr);
+                return mk(QK.none);
+            }
+            auto t = readPatternText();
+            lastStr = t;
+            auto n = mk(QK.suffix);
+            if (!atEnd() && q[p] == '*')
+            {
+                p++;
+                n.kind = QK.infix;
+            }
+            n.s = lowerArena(t);
+            n.raw = t;
+            return attrsAfter(n);
         }
         if (c == '$')
         {
@@ -2661,28 +3939,228 @@ private struct QParser
                 syntaxAt(at, nm);
                 return mk(QK.none);
             }
-            cast(void) param(nm, at);
+            auto v = param(nm, at);
             lastStr = nm;
-            return mk(QK.none); // a text term
-        }
-        if (isWordChar(c) || c == '%' || c == '\\' || c >= 0x80)
-        {
-            // a TEXT term (also prefix/fuzzy): no TEXT field yet ⇒ no match
-            immutable ws = p;
-            while (p < q.length && (isWordChar(q[p]) || q[p] == '%' || q[p] == '*'
-                    || q[p] >= 0x80 || q[p] == '\\'))
+            if (failed)
+                return mk(QK.none);
+            if (!atEnd() && q[p] == '*')
             {
-                if (q[p] == '\\')
-                    p++;
                 p++;
+                auto n = mk(QK.prefix);
+                n.s = lowerArena(v);
+                n.raw = v;
+                return attrsAfter(n);
             }
-            if (p > q.length)
-                p = q.length;
-            lastStr = q[ws .. p];
-            return mk(QK.none);
+            return attrsAfter(wordNode(v));
+        }
+        if (patternLen(p) > 0)
+        {
+            // a prefix pattern (its text may hold '.': `3.*`)
+            auto t = readPatternText();
+            lastStr = t;
+            p++; // '*'
+            auto n = mk(QK.prefix);
+            n.s = lowerArena(t);
+            n.raw = t;
+            return dialect >= 2 ? attrsAfter(n) : n;
+        }
+        if (termAhead())
+        {
+            auto t = readTerm();
+            lastStr = t;
+            if (!atEnd() && q[p] == '*')
+            {
+                p++;
+                auto n = mk(QK.prefix);
+                n.s = lowerArena(t);
+                n.raw = t;
+                return dialect >= 2 ? attrsAfter(n) : n;
+            }
+            // (dialect 1 attaches `=>{...}` to the whole term list: see parseD1)
+            return dialect >= 2 ? attrsAfter(wordNode(t)) : wordNode(t);
         }
         syntaxAt(p, lastStr);
         return mk(QK.none);
+    }
+
+    /// `"w1 w2 ..."`: exact consecutive words (no stemming). A stopword inside
+    /// is a syntax error (redis:8); dialect 1 reads the words with the query
+    /// grammar's tokens (so `|` or `-` inside fail), dialect 2 skips punctuation.
+    QNode* parsePhrase() @nogc nothrow
+    {
+        immutable open = p;
+        p++;
+        QNode*[64] tmp = void;
+        size_t nt = 0;
+        for (;;)
+        {
+            if (dialect >= 2)
+            {
+                while (p < q.length && q[p] != '"' && !termAhead())
+                    p++;
+            }
+            else
+                skipSep();
+            if (atEnd())
+            {
+                syntaxAt(open, nearAt(open));
+                return mk(QK.none);
+            }
+            if (q[p] == '"')
+            {
+                p++;
+                break;
+            }
+            if (!termAhead())
+            {
+                syntaxAt(p, lastStr);
+                return mk(QK.none);
+            }
+            immutable ts = p;
+            auto t = readTerm();
+            lastStr = t;
+            auto lw = lowerArena(t);
+            if (dialect < 2 && ix.txt !is null && !nostop && isStopword(ix, lw))
+            {
+                // dialect 1: a stopword inside quotes is a syntax error unless
+                // two words precede it (then it is dropped); dialect 2 keeps
+                // any in the phrase
+                if (nt >= 2)
+                    continue; // (after two words it is dropped)
+                syntaxAt(ts, t);
+                return mk(QK.none);
+            }
+            auto n = mk(QK.term);
+            n.s = lw;
+            if (nt < tmp.length)
+                tmp[nt++] = n;
+        }
+        if (nt == 0)
+        {
+            syntaxAt(open + 1, "");
+            return mk(QK.none);
+        }
+        if (nt == 1 && dialect < 2)
+            return tmp[0]; // dialect 1: a lone quoted word is that word, unexpanded
+        auto n = mk(QK.phrase);
+        auto arr = cast(QNode**) ar.alloc(nt * (QNode*).sizeof, (QNode*).alignof);
+        arr[0 .. nt] = tmp[0 .. nt];
+        n.kids = arr[0 .. nt];
+        return n;
+    }
+
+    /// `%w%` / `%%w%%` / `%%%w%%%`: words within Levenshtein distance 1..3.
+    QNode* parseFuzzy() @nogc nothrow
+    {
+        immutable open = p;
+        size_t lev = 0;
+        while (p < q.length && q[p] == '%')
+        {
+            p++;
+            lev++;
+        }
+        if (lev > 3 || !termAhead())
+        {
+            syntaxAt(open + (lev > 3 ? 3 : lev), lev > 3 ? "" : lastStr);
+            return mk(QK.none);
+        }
+        immutable ts = p;
+        auto t = readTerm();
+        lastStr = t;
+        size_t close = 0;
+        while (p < q.length && q[p] == '%' && close < lev)
+        {
+            p++;
+            close++;
+        }
+        if (close != lev)
+        {
+            if (close)
+            {
+                syntaxAt(p - close, t);
+                return mk(QK.none);
+            }
+            skipSep();
+            syntaxAt(atEnd() ? ts : p, atEnd() ? t : nearAt(p));
+            return mk(QK.none);
+        }
+        auto n = mk(QK.fuzzy);
+        n.s = lowerArena(t);
+        n.lev = cast(int) lev;
+        return n;
+    }
+
+    /// Optional `=>{$weight: w; $slop: s; $inorder: b; ...}` after an atom/group.
+    QNode* attrsAfter(QNode* n) @nogc nothrow
+    {
+        if (failed)
+            return n;
+        immutable save = p;
+        skipWs();
+        if (!(p + 1 < q.length && q[p] == '=' && q[p + 1] == '>'))
+        {
+            p = save;
+            return n;
+        }
+        size_t e = p + 2;
+        while (e < q.length && isWs(q[e]))
+            e++;
+        if (e >= q.length || q[e] != '{')
+        {
+            p = save;
+            return n;
+        }
+        p = e;
+        Attr[8] at8 = void;
+        immutable na = parseAttrs(at8);
+        if (failed)
+            return n;
+        foreach (ref a; at8[0 .. na])
+        {
+            if (eqICKeyword(a.name, "WEIGHT"))
+            {
+                double w;
+                if (!parseDouble(a.value, w) || w < 0)
+                {
+                    fail("SEARCH_SYNTAX", "Invalid value (", a.value, ") for `weight`");
+                    return n;
+                }
+                n.weight = w;
+            }
+            else if (eqICKeyword(a.name, "SLOP"))
+            {
+                long v;
+                if (!parseLong(a.value, v) || v < 0)
+                {
+                    fail("SEARCH_SYNTAX", "Invalid value (", a.value, ") for `slop`");
+                    return n;
+                }
+                n.slop = cast(int) v;
+            }
+            else if (eqICKeyword(a.name, "INORDER"))
+            {
+                if (eqICKeyword(a.value, "TRUE") || a.value == "1")
+                    n.inorder = true;
+                else if (eqICKeyword(a.value, "FALSE") || a.value == "0")
+                    n.inorder = false;
+                else
+                {
+                    fail("SEARCH_SYNTAX", "Invalid value (", a.value, ") for `inorder`");
+                    return n;
+                }
+                if (n.slop < 0)
+                    n.slop = int.max; // INORDER alone: any distance
+            }
+            else if (eqICKeyword(a.name, "PHONETIC"))
+            {
+            }
+            else
+            {
+                fail("SEARCH_OPTION_INVALID", "Invalid attribute ", a.name);
+                return n;
+            }
+        }
+        return n;
     }
 
     const(char)[] readWord() @nogc nothrow
@@ -2693,38 +4171,91 @@ private struct QParser
         return q[s .. p];
     }
 
+    static struct FieldHead
+    {
+        size_t at; // the '@'
+        const(char)[] name; // the first (or only) name
+        int fi = -1; // its field (single name)
+        uint mask; // TEXT fields named
+        bool multi;
+    }
+
+    /// `@name` or `@a|b|...` at p (consumed). Dialect 2+ rejects an unknown name.
+    bool fieldHead(ref FieldHead h) @nogc nothrow
+    {
+        h.at = p;
+        p++; // '@'
+        for (;;)
+        {
+            immutable ns = p;
+            while (p < q.length && (isWordChar(q[p]) || q[p] == '\\'))
+            {
+                if (q[p] == '\\')
+                    p++;
+                p++;
+            }
+            if (p > q.length)
+                p = q.length;
+            auto name = unescape(q[ns .. p]);
+            if (name.length == 0)
+            {
+                syntaxAt(h.at, lastStr);
+                return false;
+            }
+            lastStr = name;
+            immutable fi = ix.fieldByAttr(name);
+            if (fi < 0 && dialect >= 2)
+            {
+                char[24] nb = void;
+                import core.stdc.stdio : snprintf;
+
+                immutable n = snprintf(nb.ptr, nb.length, "%d", cast(int)(h.name.length ? ns : h.at));
+                fail("SEARCH_SYNTAX", "Unknown field at offset ", nb[0 .. n], " near ", name);
+                return false;
+            }
+            if (h.name.length == 0)
+            {
+                h.name = name;
+                h.fi = fi;
+            }
+            if (fi >= 0 && ix.fields[fi].type == FtType.text)
+                h.mask |= ix.fields[fi].tbit;
+            else if (fi >= 0 && dialect >= 2 && (h.multi || (p < q.length && q[p] == '|')))
+            {
+                char[24] nb = void;
+                import core.stdc.stdio : snprintf;
+
+                immutable n = snprintf(nb.ptr, nb.length, "%d", cast(int)(h.multi ? ns : h.at));
+                fail("SEARCH_SYNTAX", "Expected a TEXT field at offset ", nb[0 .. n], " near ", name);
+                return false;
+            }
+            if (p < q.length && q[p] == '|')
+            {
+                p++;
+                h.multi = true;
+                continue;
+            }
+            return true;
+        }
+    }
+
     QNode* parseField() @nogc nothrow
     {
-        immutable at = p;
-        p++; // '@'
-        // field name: word chars, backslash escapes
-        immutable ns = p;
-        while (p < q.length && (isWordChar(q[p]) || q[p] == '\\'))
+        if (modDepth > 0 || textUnion > 0)
         {
-            if (q[p] == '\\')
-                p++;
-            p++;
-        }
-        if (p > q.length)
-            p = q.length;
-        auto rawName = q[ns .. p];
-        auto name = unescape(rawName);
-        if (name.length == 0)
-        {
-            syntaxAt(at, lastStr);
+            // dialect 2: a modifier's operand holds no other field expression
+            size_t e = p + 1;
+            while (e < q.length && isWordChar(q[e]))
+                e++;
+            syntaxAt(p, q[p + 1 .. e]);
             return mk(QK.none);
         }
-        lastStr = name;
-        immutable fi = ix.fieldByAttr(name);
-        if (fi < 0 && dialect >= 2)
-        {
-            char[24] nb = void;
-            import core.stdc.stdio : snprintf;
-
-            immutable n = snprintf(nb.ptr, nb.length, "%d", cast(int) at);
-            fail("SEARCH_SYNTAX", "Unknown field at offset ", nb[0 .. n], " near ", name);
+        FieldHead h;
+        if (!fieldHead(h))
             return mk(QK.none);
-        }
+        immutable at = h.at;
+        auto name = h.name;
+        immutable fi = h.multi ? -1 : h.fi;
         skipWs();
         if (atEnd())
         {
@@ -2740,7 +4271,7 @@ private struct QParser
                 syntaxAt(at, name);
                 return mk(QK.none);
             }
-            if (q[p] == '{')
+            if (!h.multi && q[p] == '{')
             {
                 auto n = parseTags(fi);
                 if (!failed)
@@ -2748,20 +4279,30 @@ private struct QParser
                 lastWasTag = true;
                 return n;
             }
-            if (q[p] == '[' && dialect >= 2 && isVectorRange())
+            if (!h.multi && q[p] == '[' && dialect >= 2 && isVectorRange())
                 return parseVRange(fi, at, name);
-            if (q[p] == '[')
+            if (!h.multi && q[p] == '[')
             {
                 auto n = parseRange(fi);
                 if (!failed)
                     typeCheck(fi, FtType.numeric, at, name);
                 return n;
             }
-            // @text:term / @text:(...) — TEXT only: nothing to match yet
+            // `@text:...` — a field modifier over the next unary (dialect 2+)
+            if (dialect >= 2 && fi >= 0 && ix.fields[fi].type != FtType.text)
+            {
+                typeCheck(fi, FtType.text, at, name);
+                return mk(QK.none);
+            }
+            if (dialect >= 2)
+                modDepth++;
             auto n = parseUnary();
+            if (dialect >= 2)
+                modDepth--;
             if (failed)
                 return n;
-            return mk(QK.none);
+            applyMod(n, h.mask);
+            return n;
         }
         if (dialect >= 2)
         {
@@ -2836,7 +4377,7 @@ private struct QParser
                     break;
                 }
                 if (fi >= 0 && ix.fields[fi].type != FtType.numeric)
-                    n.kind = QK.none;
+                    n.kind = dialect < 2 ? QK.empty : QK.none; // dialect 1: the atom vanishes
                 if (op == 6)
                 {
                     auto r = mk(QK.not);
@@ -2862,6 +4403,7 @@ private struct QParser
         immutable n = snprintf(nb.ptr, nb.length, "%d", cast(int) at);
         fail("SEARCH_SYNTAX", want == FtType.tag ? "Expected a TAG field at offset "
                 : want == FtType.vector ? "Expected a VECTOR field at offset "
+                : want == FtType.text ? "Expected a TEXT field at offset "
                 : "Expected a NUMERIC field at offset ", nb[0 .. n], " near ", name);
     }
 
@@ -2994,7 +4536,7 @@ private struct QParser
         arr[0 .. nt] = tmp[0 .. nt];
         n.tags = arr[0 .. nt];
         if (fi < 0 || ix.fields[fi].type != FtType.tag)
-            n.kind = QK.none;
+            n.kind = dialect < 2 ? QK.empty : QK.none; // dialect 1: the atom vanishes
         return n;
     }
 
@@ -3446,6 +4988,7 @@ private struct QParser
         if (failed)
             return;
         ks.blob = blob;
+        ks.blobName = pn;
         // semantics
         bool hasBatch;
         foreach (pass; 0 .. 2)
@@ -3555,7 +5098,7 @@ private struct QParser
             n.lo = n.hi = t1.val;
             n.loEx = n.hiEx = t1.ex;
             if (fi < 0 || ix.fields[fi].type != FtType.numeric)
-                n.kind = QK.none;
+                n.kind = dialect < 2 ? QK.empty : QK.none; // dialect 1: the atom vanishes
             return n;
         }
         auto t2 = readTok(true);
@@ -3592,7 +5135,7 @@ private struct QParser
         n.loEx = t1.ex;
         n.hiEx = t2.ex;
         if (fi < 0 || ix.fields[fi].type != FtType.numeric)
-            n.kind = QK.none;
+            n.kind = dialect < 2 ? QK.empty : QK.none; // dialect 1: the atom vanishes
         return n;
     }
 }
@@ -3618,6 +5161,18 @@ private bool isStarQuery(scope const(char)[] q, int dialect) @nogc nothrow pure 
         return t[i .. j] == "*";
     }
     return false;
+}
+
+/// Punctuation a query treats as a word separator (like a blank).
+private bool isQuerySep(char c) @nogc nothrow pure @safe
+{
+    switch (c)
+    {
+    case '!', '#', '&', '\'', '+', ',', '.', '/', '<', '=', '>', '?', '^', '`':
+        return true;
+    default:
+        return false;
+    }
 }
 
 private bool isWordChar(char c) @nogc nothrow pure @safe
@@ -3780,31 +5335,1231 @@ private IdSet tagSet(FtIndex* ix, ref const QNode nd, ref Arena ar) @nogc nothro
     return acc;
 }
 
-private IdSet evalNode(FtIndex* ix, QNode* nd, ref Arena ar, IdSet universe) @nogc nothrow
+/// Query-wide evaluation context.
+private struct EvalCtx
 {
+    FtIndex* ix;
+    Arena* ar;
+    IdSet universe;
+    int slop = -1; // SLOP (query-wide; -1 = none)
+    bool inorder; // INORDER
+    MVec!uint pa, pb; // position scratch
+    MVec!uint lists; // flattened position lists (window checks)
+    MVec!uint starts;
+
+    void free() @nogc nothrow
+    {
+        pa.free();
+        pb.free();
+        lists.free();
+        starts.free();
+    }
+}
+
+private bool contains(IdSet s, uint id) @nogc nothrow
+{
+    size_t lo = 0, hi = s.length;
+    while (lo < hi)
+    {
+        immutable mid = (lo + hi) / 2;
+        if (s[mid] < id)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < s.length && s[lo] == id;
+}
+
+/// The live docs of posting `p` whose entry carries a field of `mask`.
+private IdSet postingDocs(TextIx* tx, ref TPost p, uint mask, ref Arena ar) @nogc nothrow @trusted
+{
+    tx.settle(p);
+    auto out_ = ar.allocArray!uint(p.e.n + 1);
+    size_t n = 0;
+    foreach (ref e; p.e[])
+        if (tx.isLive(e) && (e.mask & mask) && (n == 0 || out_[n - 1] != e.doc))
+            out_[n++] = e.doc;
+    return out_[0 .. n];
+}
+
+/// Dictionary terms matching a pattern node (prefix/suffix/infix/fuzzy),
+/// lexicographic; prefix expansion stops at 200 terms (MAXEXPANSIONS).
+private const(char)[][] patternTerms(TextIx* tx, QNode* nd, ref Arena ar) @nogc nothrow @trusted
+{
+    auto key = nd.s;
+    MVec!(const(char)[]) hits;
+    scope (exit)
+        hits.free();
+    if (nd.kind == QK.prefix && key.length < 2)
+        return null; // MINPREFIX
+    foreach (t, ref id; tx.dict)
+    {
+        // (`+stem` entries are dictionary terms too: a fuzzy or suffix
+        // pattern reaches them, and they sort first)
+        bool hit;
+        switch (nd.kind)
+        {
+        case QK.prefix:
+            hit = t.length >= key.length && t[0 .. key.length] == key;
+            break;
+        case QK.suffix:
+            hit = t.length >= key.length && t[$ - key.length .. $] == key;
+            break;
+        case QK.infix:
+            if (t.length >= key.length)
+                foreach (st; 0 .. t.length - key.length + 1)
+                    if (t[st .. st + key.length] == key)
+                    {
+                        hit = true;
+                        break;
+                    }
+            break;
+        case QK.fuzzy:
+            hit = levWithin(t, key, nd.lev);
+            break;
+        default:
+            break;
+        }
+        if (hit)
+            hits.put(t);
+    }
+    import std.algorithm.sorting : sort;
+
+    sort!((a, b) => cmpBytes(a, b) < 0)(hits[]);
+    auto n = hits.n;
+    if (nd.kind == QK.prefix && n > 200)
+        n = 200;
+    auto out_ = ar.allocArray!(const(char)[])(n + 1);
+    foreach (k; 0 .. n)
+        out_[k] = ar.dupString(hits[k]);
+    return out_[0 .. n];
+}
+
+private bool toCodePoints(scope const(char)[] s, ref dchar[256] o, out size_t n) @nogc nothrow @trusted
+{
+    size_t i = 0;
+    while (i < s.length)
+    {
+        if (n == o.length)
+            return false;
+        immutable c0 = cast(ubyte) s[i];
+        size_t len = c0 < 0x80 ? 1 : (c0 & 0xE0) == 0xC0 ? 2 : (c0 & 0xF0) == 0xE0 ? 3 : (c0 & 0xF8) == 0xF0 ? 4 : 1;
+        if (i + len > s.length)
+            len = 1;
+        dchar cp = len == 1 ? c0 : len == 2 ? (c0 & 0x1F) : len == 3 ? (c0 & 0x0F) : (c0 & 0x07);
+        foreach (k; 1 .. len)
+            cp = (cp << 6) | (s[i + k] & 0x3F);
+        o[n++] = cp;
+        i += len;
+    }
+    return true;
+}
+
+private int cmpBytes(scope const(char)[] a, scope const(char)[] b) @nogc nothrow pure @safe
+{
+    immutable m = a.length < b.length ? a.length : b.length;
+    foreach (k; 0 .. m)
+        if (a[k] != b[k])
+            return cast(ubyte) a[k] < cast(ubyte) b[k] ? -1 : 1;
+    return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
+}
+
+/// Levenshtein distance of a and b <= d, over code points.
+private bool levWithin(scope const(char)[] sa, scope const(char)[] sb, int d) @nogc nothrow @trusted
+{
+    dchar[256] ab = void, bb = void;
+    size_t la, lb;
+    if (!toCodePoints(sa, ab, la) || !toCodePoints(sb, bb, lb))
+        return false;
+    auto a = ab[0 .. la];
+    auto b = bb[0 .. lb];
+    if ((la > lb ? la - lb : lb - la) > d)
+        return false;
+    if (lb > 255)
+        return false;
+    int[256] prev = void, cur = void;
+    foreach (j; 0 .. lb + 1)
+        prev[j] = cast(int) j;
+    foreach (i; 1 .. la + 1)
+    {
+        cur[0] = cast(int) i;
+        int rowMin = cur[0];
+        foreach (j; 1 .. lb + 1)
+        {
+            immutable cost = a[i - 1] == b[j - 1] ? 0 : 1;
+            int v = prev[j - 1] + cost;
+            if (prev[j] + 1 < v)
+                v = prev[j] + 1;
+            if (cur[j - 1] + 1 < v)
+                v = cur[j - 1] + 1;
+            cur[j] = v;
+            if (v < rowMin)
+                rowMin = v;
+        }
+        if (rowMin > d)
+            return false;
+        prev[0 .. lb + 1] = cur[0 .. lb + 1];
+    }
+    return prev[lb] <= d;
+}
+
+/// Positions in `doc` of every term leaf under `nd` (sorted, unique) into pa.
+private void positionsOf(ref EvalCtx c, QNode* nd, uint doc, ref MVec!uint outp) @nogc nothrow @trusted
+{
+    auto tx = c.ix.txt;
+    void leaf(const(char)[] term, uint mask)
+    {
+        auto id = tx.dict.get(term);
+        if (id is null)
+            return;
+        auto p = &tx.posts[*id];
+        auto e = tx.find(*p, doc);
+        if (e is null || !(e.mask & mask))
+            return;
+        MVec!uint tmp;
+        fwdPositions(tx.fwd[doc], *id, tmp);
+        foreach (x; tmp[])
+            outp.put(x);
+        tmp.free();
+    }
+
+    void walk(QNode* n)
+    {
+        switch (n.kind)
+        {
+        case QK.term:
+            leaf(n.s, n.mask);
+            break;
+        case QK.prefix, QK.suffix, QK.infix, QK.fuzzy:
+            // (an expansion reads its first term holding the document)
+            foreach (t; n.terms)
+            {
+                immutable before = outp.n;
+                leaf(t, n.mask);
+                if (outp.n > before)
+                    break;
+            }
+            break;
+        case QK.tunion, QK.or, QK.and, QK.phrase:
+            foreach (k; n.kids)
+                walk(k);
+            break;
+        default:
+            break;
+        }
+    }
+
+    outp.n = 0;
+    walk(nd);
+    import std.algorithm.sorting : sort;
+
+    sort(outp[]);
+    size_t w = 0;
+    foreach (i; 0 .. outp.n)
+        if (w == 0 || outp[w - 1] != outp[i])
+            outp[w++] = outp[i];
+    outp.n = w;
+}
+
+private bool hasPositions(QNode* n) @nogc nothrow
+{
+    switch (n.kind)
+    {
+    case QK.term, QK.tunion, QK.phrase, QK.prefix, QK.suffix, QK.infix, QK.fuzzy:
+        return true;
+    case QK.and, QK.or:
+        foreach (k; n.kids)
+            if (hasPositions(k))
+                return true;
+        return false;
+    default:
+        return false;
+    }
+}
+
+/// Do the kids' positions in `doc` fit within `slop` intervening words
+/// (in query order when `inorder`)?
+private bool windowOk(ref EvalCtx c, QNode*[] kids, uint doc, int slop, bool inorder) @nogc nothrow @trusted
+{
+    c.lists.n = 0;
+    c.starts.n = 0;
+    foreach (k; kids)
+    {
+        // an optional word takes part when the document has it
+        if (k.kind == QK.opt)
+        {
+            if (!contains(k.a.set, doc))
+                continue;
+            k = k.a;
+        }
+        // (redis:8 lets a TAG / NUMERIC clause through the window when its
+        // iterator is a single one — e.g. a range inside one node of its
+        // numeric tree; a range spanning nodes fails. Not emulated: they pass.)
+        if (k.kind == QK.not || !hasPositions(k))
+            continue;
+        positionsOf(c, k, doc, c.pa);
+        if (c.pa.n == 0)
+            return false;
+        c.starts.put(cast(uint) c.lists.n);
+        foreach (x; c.pa[])
+            c.lists.put(x);
+    }
+    immutable nk = c.starts.n;
+    if (nk <= 1)
+        return true;
+    c.starts.put(cast(uint) c.lists.n);
+    auto L = c.lists[];
+    auto S = c.starts[];
+    long best = long.max;
+    if (inorder)
+    {
+        foreach (i0; S[0] .. S[1])
+        {
+            uint prev = L[i0];
+            bool ok = true;
+            foreach (k; 1 .. nk)
+            {
+                // smallest position >= prev in list k (a repeated word may
+                // reuse one position — redis:8 matches "dog dog" on one dog)
+                size_t lo = S[k], hi = S[k + 1];
+                while (lo < hi)
+                {
+                    immutable mid = (lo + hi) / 2;
+                    if (L[mid] < prev)
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                if (lo >= S[k + 1])
+                {
+                    ok = false;
+                    break;
+                }
+                prev = L[lo];
+            }
+            if (!ok)
+                break;
+            immutable span = cast(long) prev - L[i0];
+            if (span < best)
+                best = span;
+        }
+    }
+    else
+    {
+        // minimal window holding one position of every list
+        MVec!ulong ev; // (pos << 8) | list
+        scope (exit)
+            ev.free();
+        foreach (k; 0 .. nk)
+            foreach (i; S[k] .. S[k + 1])
+                ev.put((cast(ulong) L[i] << 8) | k);
+        import std.algorithm.sorting : sort;
+
+        sort(ev[]);
+        uint[256] cnt = 0;
+        size_t have = 0, lo = 0;
+        foreach (hi; 0 .. ev.n)
+        {
+            immutable kh = cast(size_t)(ev[hi] & 0xFF);
+            if (cnt[kh]++ == 0)
+                have++;
+            while (have == nk)
+            {
+                immutable span = cast(long)(ev[hi] >> 8) - cast(long)(ev[lo] >> 8);
+                if (span < best)
+                    best = span;
+                immutable kl = cast(size_t)(ev[lo] & 0xFF);
+                if (--cnt[kl] == 0)
+                    have--;
+                lo++;
+            }
+        }
+    }
+    if (best == long.max)
+        return false;
+    return best - cast(long)(nk - 1) <= slop;
+}
+
+/// Keep the docs of `s` whose kids' positions satisfy the window.
+private IdSet windowFilter(ref EvalCtx c, IdSet s, QNode*[] kids, int slop, bool inorder) @nogc nothrow @trusted
+{
+    if (c.ix.txt is null)
+        return s;
+    auto out_ = c.ar.allocArray!uint(s.length + 1);
+    size_t n = 0;
+    foreach (d; s)
+        if (windowOk(c, kids, d, slop, inorder))
+            out_[n++] = d;
+    return out_[0 .. n];
+}
+
+private IdSet evalNode(ref EvalCtx c, QNode* nd) @nogc nothrow @trusted
+{
+    auto ix = c.ix;
+    IdSet r;
     final switch (nd.kind)
     {
-    case QK.none:
-        return null;
+    case QK.none, QK.empty:
+        r = null;
+        break;
     case QK.all:
-        return universe;
+        r = c.universe;
+        break;
     case QK.tag:
-        return tagSet(ix, *nd, ar);
+        r = tagSet(ix, *nd, *c.ar);
+        break;
     case QK.num:
-        return numRange(ix, nd.field, nd.lo, nd.hi, nd.loEx, nd.hiEx, ar);
+        r = numRange(ix, nd.field, nd.lo, nd.hi, nd.loEx, nd.hiEx, *c.ar);
+        break;
     case QK.and:
         {
-            auto a = evalNode(ix, nd.a, ar, universe);
-            if (a.length == 0)
-                return null;
-            return intersect(a, evalNode(ix, nd.b, ar, universe), ar);
+            IdSet acc;
+            bool first = true;
+            foreach (k; nd.kids)
+            {
+                auto s = evalNode(c, k);
+                acc = first ? s : intersect(acc, s, *c.ar);
+                first = false;
+            }
+            // positional constraints: the group's own attributes, else SLOP/INORDER
+            immutable sl = nd.slop >= 0 ? nd.slop : c.slop;
+            immutable io = nd.slop >= 0 ? nd.inorder : c.inorder;
+            if (acc.length && (sl >= 0 || io))
+                acc = windowFilter(c, acc, nd.kids, sl >= 0 ? sl : int.max, io);
+            r = acc;
+            break;
         }
-    case QK.or:
-        return unite(evalNode(ix, nd.a, ar, universe), evalNode(ix, nd.b, ar, universe), ar);
+    case QK.or, QK.tunion:
+        foreach (k; nd.kids)
+            r = unite(r, evalNode(c, k), *c.ar);
+        break;
     case QK.not:
-        return minus(universe, evalNode(ix, nd.a, ar, universe), ar);
+        r = minus(c.universe, evalNode(c, nd.a), *c.ar);
+        break;
+    case QK.opt:
+        cast(void) evalNode(c, nd.a);
+        r = c.universe;
+        break;
     case QK.vrange:
-        return vrangeEval(ix, nd, ar);
+        r = vrangeEval(ix, nd, *c.ar);
+        break;
+    case QK.term:
+        if (ix.txt !is null)
+            if (auto p = ix.txt.post(nd.s))
+                r = postingDocs(ix.txt, *p, nd.mask, *c.ar);
+        break;
+    case QK.phrase:
+        {
+            IdSet acc;
+            bool first = true;
+            foreach (k; nd.kids)
+            {
+                auto s = evalNode(c, k);
+                acc = first ? s : intersect(acc, s, *c.ar);
+                first = false;
+            }
+            immutable sl = nd.slop >= 0 ? nd.slop : 0;
+            immutable io = nd.slop >= 0 ? nd.inorder : true;
+            if (acc.length)
+                acc = windowFilter(c, acc, nd.kids, sl, io);
+            r = acc;
+            break;
+        }
+    case QK.prefix, QK.suffix, QK.infix, QK.fuzzy:
+        if (ix.txt !is null)
+        {
+            nd.terms = patternTerms(ix.txt, nd, *c.ar);
+            foreach (t; nd.terms)
+                if (auto p = ix.txt.post(t))
+                    r = unite(r, postingDocs(ix.txt, *p, nd.mask, *c.ar), *c.ar);
+        }
+        break;
+    }
+    nd.set = r;
+    nd.est = estimate(c, nd);
+    return r;
+}
+
+/// The size estimate of an evaluated node: a term's document frequency, a
+/// union's sum, an intersection's minimum.
+private double estimate(ref EvalCtx c, QNode* nd) @nogc nothrow @trusted
+{
+    switch (nd.kind)
+    {
+    case QK.term:
+        if (c.ix.txt !is null)
+            if (auto id = c.ix.txt.dict.get(nd.s))
+                return c.ix.txt.posts[*id].live;
+        return 0;
+    case QK.tunion, QK.or:
+        {
+            double s = 0;
+            foreach (k; nd.kids)
+                s += k.est;
+            return s;
+        }
+    case QK.and, QK.phrase:
+        {
+            double m = double.infinity;
+            foreach (k; nd.kids)
+                if (k.est < m)
+                    m = k.est;
+            return m == double.infinity ? 0 : m;
+        }
+    case QK.prefix, QK.suffix, QK.infix, QK.fuzzy:
+        {
+            double s = 0;
+            if (c.ix.txt !is null)
+                foreach (t; nd.terms)
+                    if (auto id = c.ix.txt.dict.get(t))
+                        s += c.ix.txt.posts[*id].live;
+            return s;
+        }
+    default:
+        return cast(double) nd.set.length;
+    }
+}
+
+// ------------------------------------------------------------------ scoring
+
+/// Corpus statistics a score reads: this shard's, or (scattered query) the
+/// global ones every shard summed (see ftStats / ftMergeStats).
+private struct ScoreCtx
+{
+    FtIndex* ix;
+    double numDocs = 0, totalLen = 0;
+    const(RVal)[] gstats; // name, df, name, df ... (global; empty = local)
+    bool global;
+    bool noWeights; // inside an optional clause
+    Scorer scorer;
+    double docScore = 1; // the index's SCORE (default document score)
+}
+
+/// k1 is a float in redis:8's BM25STD (1.2f, written out exactly: D may fold
+/// a float literal at higher precision); b = 0.75.
+private enum double BM25_K1 = 1.2000000476837158203125, BM25_B = 0.75;
+
+/// Evaluated left to right as redis:8 does — `w·idf·F·(k1+1) / den` — the
+/// last bit of a score depends on it.
+private double bm25std(double w, double idf, double f, double len, double avg) @nogc nothrow pure @safe
+{
+    return w * idf * f * (BM25_K1 + 1) / (f + BM25_K1 * (1 - BM25_B + BM25_B * len / avg));
+}
+
+private double idfStd(double N, double n) @nogc nothrow
+{
+    import core.stdc.math : log;
+
+    if (N < n)
+        N = n;
+    return log(1 + (N - n + 0.5) / (n + 0.5));
+}
+
+/// The document frequency of a stats key ("t" + term, or "g<field>:" + tag).
+private double dfOf(ref ScoreCtx c, scope const(char)[] key, double local) @nogc nothrow
+{
+    if (!c.global)
+        return local;
+    for (size_t i = 0; i + 1 < c.gstats.length; i += 2)
+        if (c.gstats[i].str == key)
+        {
+            long v;
+            cast(void) parseLong(c.gstats[i + 1].str, v);
+            return v;
+        }
+    return local;
+}
+
+private double termScore(ref ScoreCtx c, scope const(char)[] term, uint mask, uint doc,
+        double weight) @nogc nothrow @trusted
+{
+    auto tx = c.ix.txt;
+    auto id = tx.dict.get(term);
+    if (id is null)
+        return 0;
+    auto p = &tx.posts[*id];
+    auto e = tx.find(*p, doc);
+    if (e is null || !(e.mask & mask))
+        return 0;
+    char[256] kb = void;
+    double n = p.live;
+    if (c.global && term.length < kb.length - 1)
+    {
+        kb[0] = 't';
+        kb[1 .. term.length + 1] = term[];
+        n = dfOf(c, kb[0 .. term.length + 1], n);
+    }
+    return leafScore(c, weight, n, e.freq, doc);
+}
+
+/// One matched term (or TAG value) under the query's scorer.
+private double leafScore(ref ScoreCtx c, double weight, double n, double f, uint doc) @nogc nothrow @trusted
+{
+    immutable avg = c.totalLen / c.numDocs;
+    final switch (c.scorer)
+    {
+    case Scorer.bm25std, Scorer.bm25stdNorm, Scorer.bm25stdTanh:
+        return bm25std(weight, idfStd(c.numDocs, n), f, c.ix.txt.dlen[doc], avg);
+    case Scorer.tfidf, Scorer.tfidfDocnorm:
+        return weight * f * idfLogb(c.numDocs, n);
+    case Scorer.bm25:
+        // the old BM25: only the average length takes part, b = 0.5
+        return weight * idfLogb(c.numDocs, n) * f / (f + BM25_K1 * (1 - 0.5 + 0.5 * avg));
+    case Scorer.dismax:
+        return weight * f;
+    case Scorer.docscore, Scorer.hamming:
+        return 0;
+    }
+}
+
+/// TFIDF / BM25's IDF: the binary exponent of 1 + N/n (logb).
+private double idfLogb(double N, double n) @nogc nothrow
+{
+    import core.stdc.math : logb;
+
+    if (n <= 0)
+        return 0;
+    return logb(1 + N / n);
+}
+
+private double scoreNode(ref ScoreCtx c, QNode* nd, uint doc) @nogc nothrow @trusted
+{
+    switch (nd.kind)
+    {
+    case QK.term:
+        return termScore(c, nd.s, nd.mask, doc, c.noWeights ? 1.0 : nd.weight);
+    case QK.tunion, QK.or:
+        {
+            if (!contains(nd.set, doc))
+                return 0;
+            double s = 0;
+            foreach (k; nd.kids)
+            {
+                immutable v = scoreNode(c, k, doc);
+                s = c.scorer == Scorer.dismax ? (v > s ? v : s) : s + v;
+            }
+            return (c.noWeights ? 1.0 : nd.weight) * s;
+        }
+    case QK.and, QK.phrase:
+        {
+            // summed smallest first (redis:8's intersection orders its kids
+            // by their estimated size; the last bit of a score depends on it)
+            if (!contains(nd.set, doc))
+                return 0;
+            QNode*[64] ord = void;
+            immutable n = nd.kids.length < ord.length ? nd.kids.length : ord.length;
+            ord[0 .. n] = nd.kids[0 .. n];
+            foreach (i; 1 .. n) // stable insertion sort by estimate
+            {
+                auto x = ord[i];
+                size_t j = i;
+                while (j > 0 && ord[j - 1].est > x.est)
+                {
+                    ord[j] = ord[j - 1];
+                    j--;
+                }
+                ord[j] = x;
+            }
+            double s = 0;
+            foreach (k; ord[0 .. n])
+                s += scoreNode(c, k, doc);
+            return (c.noWeights ? 1.0 : nd.weight) * s;
+        }
+    case QK.opt:
+        {
+            // redis:8's optional iterator imposes its own weight (1) on its
+            // effective child — the clause after unions left with a single
+            // non-empty child collapse into that child
+            if (!contains(nd.a.set, doc))
+                return 0;
+            auto ch = nd.a;
+            for (;;)
+            {
+                if (ch.kind != QK.tunion && ch.kind != QK.or)
+                    break;
+                QNode* only;
+                size_t live = 0;
+                foreach (k; ch.kids)
+                    if (k.set.length)
+                    {
+                        live++;
+                        only = k;
+                    }
+                if (live != 1)
+                    break;
+                ch = only;
+            }
+            immutable w0 = ch.weight;
+            ch.weight = 1;
+            immutable v = scoreNode(c, nd.a, doc);
+            ch.weight = w0;
+            return v;
+        }
+    case QK.prefix, QK.suffix, QK.infix, QK.fuzzy:
+        {
+            // an expansion scores its FIRST term (dictionary order) holding
+            // the document — not the sum; and an expansion to a single term
+            // drops the pattern's weight (both as redis:8 does; a scattered
+            // query counts the terms every shard expanded)
+            immutable nterms = c.global ? globalExpansions(c, nd) : nd.terms.length;
+            immutable w = nterms > 1 && !c.noWeights ? nd.weight : 1.0;
+            foreach (t; nd.terms)
+            {
+                immutable v = termScore(c, t, nd.mask, doc, 1);
+                if (v != 0)
+                    return w * v;
+            }
+            return 0;
+        }
+    case QK.tag:
+        return tagScore(c, nd, doc);
+    case QK.num:
+        // under the classic scorers a NUMERIC match counts as a frequency-1
+        // record without IDF (BM25STD: "irrelevant", 0)
+        return plainScore(c, c.noWeights ? 1.0 : nd.weight);
+    default:
+        return 0;
+    }
+}
+
+/// A record of frequency 1 without IDF (NUMERIC, `*`) under the scorer.
+private double plainScore(ref ScoreCtx c, double w) @nogc nothrow @trusted
+{
+    final switch (c.scorer)
+    {
+    case Scorer.bm25std, Scorer.bm25stdNorm, Scorer.bm25stdTanh, Scorer.docscore, Scorer.hamming:
+        return 0;
+    case Scorer.tfidf, Scorer.tfidfDocnorm, Scorer.dismax:
+        return w * 1;
+    case Scorer.bm25:
+        return w * 1 / (1 + BM25_K1 * (1 - 0.5 + 0.5 * (c.totalLen / c.numDocs)));
+    }
+}
+
+/// How many distinct terms a pattern expanded to across the shards (the
+/// global statistics list every expanded term once).
+private size_t globalExpansions(ref ScoreCtx c, QNode* nd) @nogc nothrow @trusted
+{
+    size_t n = 0;
+    for (size_t i = 0; i + 1 < c.gstats.length; i += 2)
+    {
+        auto k = c.gstats[i].str;
+        if (k.length < 1 || k[0] != 't')
+            continue;
+        if (patternMatches(nd, k[1 .. $]))
+            n++;
+    }
+    return n;
+}
+
+private bool patternMatches(QNode* nd, scope const(char)[] t) @nogc nothrow
+{
+    auto key = nd.s;
+    switch (nd.kind)
+    {
+    case QK.prefix:
+        return key.length >= 2 && t.length >= key.length && t[0 .. key.length] == key;
+    case QK.suffix:
+        return t.length >= key.length && t[$ - key.length .. $] == key;
+    case QK.infix:
+        return infixOf(t, key);
+    case QK.fuzzy:
+        return levWithin(t, key, nd.lev);
+    default:
+        return false;
+    }
+}
+
+/// A TAG match scores like a term of frequency 1 (its IDF from the tag's docs).
+private double tagScore(ref ScoreCtx c, QNode* nd, uint doc) @nogc nothrow @trusted
+{
+    auto ix = c.ix;
+    if (nd.field < 0 || ix.txt is null)
+        return 0;
+    auto f = &ix.fields[nd.field];
+    immutable cs = (f.flags & FF_CASESENS) != 0;
+    immutable avg = c.totalLen / c.numDocs;
+    double s = 0;
+    void one(scope const(char)[] key, ref Posting ps)
+    {
+        if (!contains(ps.ids[], doc))
+            return;
+        double n = ps.ids.n;
+        if (c.global)
+        {
+            char[300] kb = void;
+            import core.stdc.stdio : snprintf;
+
+            immutable h = snprintf(kb.ptr, 16, "g%d:", nd.field);
+            if (h + key.length <= kb.length)
+            {
+                kb[h .. h + key.length] = key[];
+                n = dfOf(c, kb[0 .. h + key.length], n);
+            }
+        }
+        immutable v = leafScore(c, 1, n, 1, doc);
+        s = c.scorer == Scorer.dismax ? (v > s ? v : s) : s + v;
+    }
+
+    foreach (ref t; nd.tags)
+    {
+        char[256] nb = void;
+        if (t.s.length > nb.length)
+            continue;
+        foreach (k, ch; t.s)
+            nb[k] = cs ? ch : lowerA(ch);
+        auto key = nb[0 .. t.s.length];
+        if (t.mode == TagMode.exact)
+        {
+            if (auto ps = f.tags.get(key))
+                one(key, *ps);
+            continue;
+        }
+        if (t.mode == TagMode.prefix && key.length < 2)
+            continue;
+        foreach (tk, ref ps; *f.tags)
+        {
+            bool hit;
+            final switch (t.mode)
+            {
+            case TagMode.exact:
+                break;
+            case TagMode.prefix:
+                hit = tk.length >= key.length && tk[0 .. key.length] == key;
+                break;
+            case TagMode.suffix:
+                hit = tk.length >= key.length && tk[$ - key.length .. $] == key;
+                break;
+            case TagMode.infix:
+                if (tk.length >= key.length)
+                    foreach (st; 0 .. tk.length - key.length + 1)
+                        if (tk[st .. st + key.length] == key)
+                        {
+                            hit = true;
+                            break;
+                        }
+                break;
+            }
+            if (hit)
+                one(tk, ps);
+        }
+    }
+    return (c.noWeights ? 1.0 : nd.weight) * s;
+}
+
+/// The score of a match-all (`*`) result: a frequency-1 term of IDF 1.
+private double starScore(ref ScoreCtx c, uint doc) @nogc nothrow @trusted
+{
+    immutable avg = c.totalLen / c.numDocs;
+    return bm25std(1, 1, 1, c.ix.txt.dlen[doc], avg);
+}
+
+/// A document's final score under the query's scorer (BM25STD.NORM is
+/// divided by the best one afterwards).
+private double scoreDoc(ref ScoreCtx c, ref EvalCtx ec, QNode* root, uint doc) @nogc nothrow @trusted
+{
+    immutable ds = c.docScore;
+    switch (c.scorer)
+    {
+    case Scorer.docscore:
+        return ds;
+    case Scorer.hamming:
+        return 0; // (no payloads: their distance is not defined)
+    default:
+        break;
+    }
+    immutable star = root.kind == QK.all;
+    double words;
+    if (star)
+        words = c.scorer == Scorer.bm25std || c.scorer == Scorer.bm25stdNorm
+            || c.scorer == Scorer.bm25stdTanh ? starScore(c, doc) : plainScore(c, 1);
+    else
+        words = scoreNode(c, root, doc);
+    final switch (c.scorer)
+    {
+    case Scorer.bm25std, Scorer.bm25stdNorm:
+        return words * ds;
+    case Scorer.bm25stdTanh:
+        {
+            // tanh(score / 4), evaluated the way redis:8's last bit shows:
+            // the classic expm1 form (|y| >= 1: 1 - 2/(e^2y - 1 + 2), else
+            // -(e^-2y - 1)/(e^-2y - 1 + 2))
+            import core.stdc.math : expm1;
+
+            immutable y = 0.25 * (words * ds);
+            immutable ay = y < 0 ? -y : y;
+            double z;
+            if (ay >= 22)
+                z = 1;
+            else if (ay >= 1)
+            {
+                immutable t = expm1(2 * ay);
+                z = 1 - 2 / (t + 2);
+            }
+            else
+            {
+                immutable t = expm1(-2 * ay);
+                z = -t / (t + 2);
+            }
+            return y < 0 ? -z : z;
+        }
+    case Scorer.tfidf:
+        if (c.ix.txt.maxf[doc] == 0)
+            return 0; // ("Document max frequency is 0")
+        return words * ds / c.ix.txt.maxf[doc] / querySlop(ec, root, doc);
+    case Scorer.tfidfDocnorm:
+        if (c.ix.txt.dlen[doc] == 0)
+            return 0; // ("Document length is 0")
+        return words * ds / c.ix.txt.dlen[doc] / querySlop(ec, root, doc);
+    case Scorer.bm25:
+        return words * ds / querySlop(ec, root, doc);
+    case Scorer.dismax:
+        return words;
+    case Scorer.docscore, Scorer.hamming:
+        return 0;
+    }
+}
+
+/// TFIDF / BM25's "slop": how spread the query's words are in the document
+/// (the shortest window holding one of each, less the words beyond the
+/// first two; at least 1). Exact for two words; with three or more redis:8's
+/// figure follows its own record walk (a known divergence).
+private double querySlop(ref EvalCtx c, QNode* root, uint doc) @nogc nothrow @trusted
+{
+    if (root.kind != QK.and && root.kind != QK.phrase)
+        return 1;
+    c.lists.n = 0;
+    c.starts.n = 0;
+    foreach (k; root.kids)
+    {
+        if (k.kind == QK.opt)
+        {
+            if (!contains(k.a.set, doc))
+                continue;
+            k = k.a;
+        }
+        if (k.kind == QK.not || !hasPositions(k))
+            continue;
+        positionsOf(c, k, doc, c.pa);
+        if (c.pa.n == 0)
+            continue;
+        c.starts.put(cast(uint) c.lists.n);
+        foreach (x; c.pa[])
+            c.lists.put(x);
+    }
+    immutable nk = c.starts.n;
+    if (nk < 2)
+        return 1;
+    c.starts.put(cast(uint) c.lists.n);
+    auto L = c.lists[];
+    auto S = c.starts[];
+    MVec!ulong ev;
+    scope (exit)
+        ev.free();
+    foreach (k; 0 .. nk)
+        foreach (i; S[k] .. S[k + 1])
+            ev.put((cast(ulong) L[i] << 8) | k);
+    import std.algorithm.sorting : sort;
+
+    sort(ev[]);
+    uint[256] cnt = 0;
+    size_t have = 0, lo = 0;
+    long best = long.max;
+    foreach (hi; 0 .. ev.n)
+    {
+        immutable kh = cast(size_t)(ev[hi] & 0xFF);
+        if (cnt[kh]++ == 0)
+            have++;
+        while (have == nk)
+        {
+            immutable span = cast(long)(ev[hi] >> 8) - cast(long)(ev[lo] >> 8);
+            if (span < best)
+                best = span;
+            immutable kl = cast(size_t)(ev[lo] & 0xFF);
+            if (--cnt[kl] == 0)
+                have--;
+            lo++;
+        }
+    }
+    if (best == long.max)
+        return 1;
+    immutable sl = best - cast(long) nk + 2;
+    return sl < 1 ? 1 : cast(double) sl;
+}
+
+// ------------------------------------------------------------------ finalize
+
+/// Resolve field modifiers into each node's mask, expand query words into
+/// their stems (unless VERBATIM), drop stopwords.
+private QNode* finalizeNode(FtIndex* ix, ref Arena ar, QNode* n, uint mask, bool hasMod,
+        bool verbatim) @nogc nothrow @trusted
+{
+    if (n.hasMod)
+    {
+        mask = hasMod ? (mask & n.emask) : n.emask;
+        hasMod = true;
+    }
+    n.mask = hasMod ? mask : uint.max;
+    switch (n.kind)
+    {
+    case QK.term:
+        if (!n.word)
+            return n;
+        n.word = false;
+        if (n.noStem)
+            return n;
+        return expandWord(ix, ar, n, mask, hasMod, verbatim);
+    case QK.and, QK.or:
+        {
+            size_t w = 0;
+            foreach (k; n.kids)
+            {
+                auto x = finalizeNode(ix, ar, k, mask, hasMod, verbatim);
+                if (x.kind != QK.empty)
+                    n.kids[w++] = x;
+            }
+            n.kids = n.kids[0 .. w];
+            if (w == 0)
+            {
+                auto e = cast(QNode*) ar.alloc(QNode.sizeof, QNode.alignof);
+                *e = QNode.init;
+                e.kind = QK.empty;
+                return e;
+            }
+            if (w == 1 && n.weight == 1 && n.slop < 0)
+                return n.kids[0];
+            return n;
+        }
+    case QK.not, QK.opt:
+        n.a = finalizeNode(ix, ar, n.a, mask, hasMod, verbatim);
+        if (n.a.kind == QK.empty)
+            return n.a;
+        if (n.kind == QK.not && n.a.kind == QK.not)
+            return n.a.a; // a double negation cancels
+        return n;
+    case QK.phrase:
+        foreach (k; n.kids)
+            k.mask = n.mask;
+        return n;
+    default:
+        return n;
+    }
+}
+
+private QNode* expandWord(FtIndex* ix, ref Arena ar, QNode* n, uint mask, bool hasMod,
+        bool verbatim) @nogc nothrow @trusted
+{
+    import dreads.fttext : stemEnglish;
+
+    if (verbatim || ix.txt is null)
+        return n;
+    uint stemMask = 0;
+    foreach (ref f; ix.fields)
+        if (f.type == FtType.text && !(f.flags & FF_NOSTEM))
+            stemMask |= f.tbit;
+    immutable sm = hasMod ? (mask & stemMask) : stemMask;
+    if (sm == 0)
+        return n;
+    auto sb = cast(char*) ar.alloc(n.s.length + 8, 1);
+    auto st = stemEnglish(n.s, sb[1 .. n.s.length + 8]);
+    sb[0] = '+';
+    QNode* mkT(const(char)[] s, ubyte ex, uint m)
+    {
+        auto t = cast(QNode*) ar.alloc(QNode.sizeof, QNode.alignof);
+        *t = QNode.init;
+        t.kind = QK.term;
+        t.s = s;
+        t.expand = ex;
+        t.mask = m;
+        return t;
+    }
+
+    auto u = cast(QNode*) ar.alloc(QNode.sizeof, QNode.alignof);
+    *u = QNode.init;
+    u.kind = QK.tunion;
+    u.mask = n.mask;
+    immutable same = st == n.s;
+    auto ks = cast(QNode**) ar.alloc(3 * (QNode*).sizeof, (QNode*).alignof);
+    ks[0] = n;
+    ks[1] = mkT(sb[0 .. st.length + 1], 1, hasMod ? sm : uint.max);
+    if (!same)
+        ks[2] = mkT(st, 2, hasMod ? sm : uint.max);
+    u.kids = ks[0 .. same ? 2 : 3];
+    return u;
+}
+
+// ------------------------------------------------------------------ FT.EXPLAIN
+
+private void explainNode(FtIndex* ix, QNode* n, int depth, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    void indent(int d)
+    {
+        foreach (_; 0 .. d)
+            o.append("  ");
+    }
+
+    void pfx(uint mask)
+    {
+        if (mask == uint.max)
+            return;
+        if (mask == 0)
+        {
+            o.append("@NULL:");
+            return;
+        }
+        o.append("@");
+        bool first = true;
+        foreach (ref f; ix.fields)
+            if (f.type == FtType.text && (f.tbit & mask))
+            {
+                if (!first)
+                    o.append("|");
+                o.append(f.attr);
+                first = false;
+            }
+        o.append(":");
+    }
+
+    void attrs(QNode* x)
+    {
+        if (x.weight == 1 && x.slop < 0)
+            return;
+        o.append(" => {");
+        char[48] nb = void;
+        if (x.weight != 1)
+        {
+            o.append(" $weight: ");
+            o.append(ftFmtNum(nb, x.weight));
+            o.append(";");
+        }
+        if (x.slop >= 0)
+        {
+            o.append(" $slop: ");
+            o.append(ftFmtNum(nb, x.slop));
+            o.append("; $inorder: ");
+            o.append(x.inorder ? "true" : "false");
+            o.append(";");
+        }
+        o.append(" }");
+    }
+
+    void block(scope const(char)[] head, QNode*[] kids, QNode* x)
+    {
+        pfx(x.mask);
+        o.append(head);
+        o.append(" {\n");
+        foreach (k; kids)
+            explainNode(ix, k, depth + 1, o);
+        indent(depth);
+        o.append("}");
+        attrs(x);
+        o.append("\n");
+    }
+
+    indent(depth);
+    switch (n.kind)
+    {
+    case QK.term:
+        pfx(n.mask);
+        o.append(n.s);
+        if (n.expand)
+            o.append("(expanded)");
+        if (n.weight != 1)
+        {
+            char[48] nb = void;
+            o.append(" => {$weight: ");
+            o.append(ftFmtNum(nb, n.weight));
+            o.append(";}");
+        }
+        o.append("\n");
+        return;
+    case QK.tunion, QK.or:
+        return block("UNION", n.kids, n);
+    case QK.and:
+        return block("INTERSECT", n.kids, n);
+    case QK.phrase:
+        return block("EXACT", n.kids, n);
+    case QK.not, QK.opt:
+        pfx(n.mask);
+        o.append(n.kind == QK.not ? "NOT{\n" : "OPTIONAL{\n");
+        explainNode(ix, n.a, depth + 1, o);
+        indent(depth);
+        o.append("}\n");
+        return;
+    case QK.prefix, QK.suffix, QK.infix, QK.fuzzy:
+        pfx(n.mask);
+        o.append(n.kind == QK.prefix ? "PREFIX{" : n.kind == QK.suffix ? "SUFFIX{*"
+                : n.kind == QK.infix ? "INFIX{*" : "FUZZY{");
+        o.append(n.raw.length ? n.raw : n.s);
+        o.append(n.kind == QK.prefix || n.kind == QK.infix ? "*}" : "}");
+        attrs(n);
+        o.append("\n");
+        return;
+    case QK.tag:
+        pfx(n.mask);
+        o.append("TAG:@");
+        o.append(n.field >= 0 ? ix.fields[n.field].attr : "");
+        o.append(" {\n");
+        foreach (ref t; n.tags)
+        {
+            indent(depth + 1);
+            pfx(n.mask);
+            final switch (t.mode)
+            {
+            case TagMode.exact:
+                o.append(t.s);
+                break;
+            case TagMode.prefix:
+                o.append("PREFIX{");
+                o.append(t.s);
+                o.append("*}");
+                break;
+            case TagMode.suffix:
+                o.append("SUFFIX{*");
+                o.append(t.s);
+                o.append("}");
+                break;
+            case TagMode.infix:
+                o.append("INFIX{*");
+                o.append(t.s);
+                o.append("*}");
+                break;
+            }
+            o.append("\n");
+        }
+        indent(depth);
+        o.append("}\n");
+        return;
+    case QK.num:
+        {
+            import core.stdc.stdio : snprintf;
+
+            char[64] b1 = void, b2 = void;
+            const(char)[] fmt(ref char[64] b, double v)
+            {
+                if (v == double.infinity)
+                    return "inf";
+                if (v == -double.infinity)
+                    return "-inf";
+                immutable k = snprintf(b.ptr, b.length, "%f", v);
+                return b[0 .. k];
+            }
+
+            o.append("NUMERIC {");
+            o.append(fmt(b1, n.lo));
+            o.append(n.loEx ? " < @" : " <= @");
+            o.append(n.field >= 0 ? ix.fields[n.field].attr : "");
+            o.append(n.hiEx ? " < " : " <= ");
+            o.append(fmt(b2, n.hi));
+            o.append("}\n");
+            return;
+        }
+    case QK.all:
+        o.append("<WILDCARD>\n");
+        return;
+    default:
+        o.append("<empty>\n");
+        return;
     }
 }
 
@@ -4095,6 +6850,11 @@ private const(char)[] fmtDist(return ref char[48] b, double d) @nogc nothrow @tr
 struct SearchOpts
 {
     bool nocontent, withscores, withsortkeys, withpayloads, explainscore;
+    bool verbatim, nostopwords, inorder;
+    int slop = -1;
+    Scorer scorer;
+    const(RVal)[] infields;
+    bool hasInfields;
     long offset = 0, num = 10;
     int dialect = 1;
     const(char)[] sortName;
@@ -4114,6 +6874,23 @@ struct SearchOpts
     Filter[16] filters;
     size_t nfilters;
 }
+
+/// FT.SEARCH SCORER.
+enum Scorer : ubyte
+{
+    bm25std,
+    tfidf,
+    tfidfDocnorm,
+    bm25,
+    bm25stdNorm,
+    bm25stdTanh,
+    dismax,
+    docscore,
+    hamming,
+}
+
+/// Marks the global statistics appended to a scattered FT.SEARCH's partial form.
+enum FT_STATS_MARK = "\x00dreads:ftstats";
 
 /// Default DIALECT (FT.CONFIG SET DEFAULT_DIALECT): 1, as on the wire.
 __gshared int gFtDefaultDialect = 1;
@@ -4177,9 +6954,21 @@ bool parseSearchOpts(const(RVal)[] a, ref SearchOpts so, ref ByteBuffer o) @nogc
             so.nocontent = true;
             i++;
         }
-        else if (eqICKeyword(kw, "VERBATIM") || eqICKeyword(kw, "NOSTOPWORDS")
-                || eqICKeyword(kw, "INORDER"))
+        else if (eqICKeyword(kw, "VERBATIM"))
+        {
+            so.verbatim = true;
             i++;
+        }
+        else if (eqICKeyword(kw, "NOSTOPWORDS"))
+        {
+            so.nostopwords = true;
+            i++;
+        }
+        else if (eqICKeyword(kw, "INORDER"))
+        {
+            so.inorder = true;
+            i++;
+        }
         else if (eqICKeyword(kw, "WITHSCORES"))
         {
             so.withscores = true;
@@ -4232,10 +7021,10 @@ bool parseSearchOpts(const(RVal)[] a, ref SearchOpts so, ref ByteBuffer o) @nogc
         }
         else if (eqICKeyword(kw, "INFIELDS"))
         {
-            const(RVal)[] l;
-            if (!countList(i, l, "INFIELDS"))
+            if (!countList(i, so.infields, "INFIELDS"))
                 return false;
-            i += 2 + l.length;
+            so.hasInfields = true;
+            i += 2 + so.infields.length;
         }
         else if (eqICKeyword(kw, "RETURN"))
         {
@@ -4281,9 +7070,44 @@ bool parseSearchOpts(const(RVal)[] a, ref SearchOpts so, ref ByteBuffer o) @nogc
             if (i > a.length)
                 i = a.length;
         }
-        else if (eqICKeyword(kw, "SLOP") || eqICKeyword(kw, "TIMEOUT")
+        else if (eqICKeyword(kw, "SLOP"))
+        {
+            long v;
+            if (i + 1 >= a.length || !parseLong(a[i + 1].str, v) || v < 0)
+            {
+                ftErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for SLOP");
+                return false;
+            }
+            so.slop = v > int.max ? int.max : cast(int) v;
+            i += 2;
+        }
+        else if (eqICKeyword(kw, "SCORER"))
+        {
+            if (i + 1 >= a.length)
+            {
+                ftErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for SCORER");
+                return false;
+            }
+            auto sc = a[i + 1].str;
+            static immutable string[9] names = ["BM25STD", "TFIDF", "TFIDF.DOCNORM", "BM25",
+                "BM25STD.NORM", "BM25STD.TANH", "DISMAX", "DOCSCORE", "HAMMING"];
+            bool known;
+            foreach (k, nm; names)
+                if (eqICKeyword(sc, nm))
+                {
+                    so.scorer = cast(Scorer) k;
+                    known = true;
+                }
+            if (!known)
+            {
+                ftErr(o, "SEARCH_QUERY_BAD", "No such scorer ", sc);
+                return false;
+            }
+            i += 2;
+        }
+        else if (eqICKeyword(kw, "TIMEOUT")
                 || eqICKeyword(kw, "LANGUAGE") || eqICKeyword(kw, "EXPANDER")
-                || eqICKeyword(kw, "SCORER") || eqICKeyword(kw, "PAYLOAD"))
+                || eqICKeyword(kw, "PAYLOAD"))
         {
             if (i + 1 >= a.length)
             {
@@ -4375,6 +7199,43 @@ private struct Hit
     double num;
     const(char)[] str; // kind 1 with str set: ordered by number, shown as `$str`
     double kd = double.nan; // KNN distance (KNN queries)
+    double score = double.nan; // the scorer's (no TEXT field: nan)
+}
+
+/// BM25STD.NORM: every score over the best one.
+private void normalizeScores(Hit[] hits) @nogc nothrow
+{
+    double mx = 0;
+    foreach (ref h; hits)
+        if (h.score > mx)
+            mx = h.score;
+    if (mx > 0)
+        foreach (ref h; hits)
+            h.score = h.score / mx;
+}
+
+/// Default order: higher score first; equal (or nan) scores by indexing order.
+private bool scoreBefore(ref const Hit a, ref const Hit b) @nogc nothrow pure @safe
+{
+    return scoreBefore2(a.score, a.seq, b.score, b.seq);
+}
+
+private bool scoreBefore2(double as, ulong aq, double bs, ulong bq) @nogc nothrow pure @safe
+{
+    immutable an = as != as, bn = bs != bs;
+    if (!an && !bn && as != bs)
+        return as > bs;
+    if (an != bn)
+        return bn; // a number before a nan
+    return aq < bq;
+}
+
+/// A score as redis:8 prints it (Grisu2 digits, its notation rules).
+const(char)[] fmtScore(return ref char[48] buf, double d) @nogc nothrow @trusted
+{
+    import dreads.dtoa : fmtRedisDouble;
+
+    return fmtRedisDouble(buf, d);
 }
 
 private int cmpHit(ref const Hit x, ref const Hit y, bool desc) @nogc nothrow pure @safe
@@ -4441,11 +7302,42 @@ private void repSortKey(ref ByteBuffer o, ref const Hit h) @nogc nothrow
     }
 }
 
+/// The order redis:8 lists a reply's document fields in: one lookup shared by
+/// the whole reply, each field placed where it was first seen (going through
+/// the documents in reply order, each in its hash's own order).
+private struct FieldOrder
+{
+    MVec!(const(char)[]) names;
+
+    void note(RObj* obj) @nogc nothrow @trusted
+    {
+        foreach (fk, ref fv; obj.hash)
+            if (!has(fk))
+                names.put(fk);
+    }
+
+    bool has(scope const(char)[] k) @nogc nothrow
+    {
+        foreach (x; names[])
+            if (x == k)
+                return true;
+        return false;
+    }
+
+    void free() @nogc nothrow
+    {
+        names.free();
+    }
+}
+
 /// Render one document's reply part (key included) in the client protocol.
 private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, int sortField,
         Keyspace* ks, ref ByteBuffer o, const(VYield)[] ys = null, const(VHit)[] knn = null,
-        bool vecQ = false) @nogc nothrow @trusted
+        bool vecQ = false, FieldOrder* fo = null, ByteBuffer* fieldsOut = null) @nogc nothrow @trusted
 {
+    // (a scattered query's shard leaves the key and the score to the router:
+    // fieldsOut set ⇒ the head starts after them)
+    immutable routerHead = fieldsOut !is null;
     auto key = ix.keyOf[h.id];
     // the distances this document yields (KNN score, $YIELD_DISTANCE_AS): they
     // come first, before any hash field
@@ -4485,29 +7377,29 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
 
     auto obj = liveObj(ks, key);
     immutable r3 = gRespProto >= 3;
-    // the content fields
+    // the content fields: collected as (name, value) pairs — the first
+    // `fixed` stay where they are (yields, the sort field, a RETURN list), the
+    // others follow the reply's field lookup (FieldOrder): here, or at the
+    // router of a scattered query (`fieldsOut`: *(1 + 2n) :fixed pairs...)
     void emitFields()
     {
-        if (obj is null || obj.type != ObjType.hash)
+        ByteBuffer pb;
+        scope (exit)
+            pb.release();
+        size_t pairs = 0, fixed = 0;
+        void pair(scope const(char)[] k, scope const(char)[] v)
         {
-            if (r3)
-                repMapHeader(o, 0);
-            else
-                repArrayHeader(o, 0);
-            return;
+            repBulk(pb, k);
+            repBulk(pb, v);
+            pairs++;
         }
-        if (so.hasReturn)
+
+        if (obj !is null && obj.type == ObjType.hash && so.hasReturn)
         {
             // RETURN name [AS alias] ... (a schema attribute reads its field)
-            size_t pairs = 0;
-            ByteBuffer tmp;
             foreach (k; 0 .. nyv)
                 if (inReturn(yn[k]))
-                {
-                    repBulk(tmp, yn[k]);
-                    repBulk(tmp, yv[k]);
-                    pairs++;
-                }
+                    pair(yn[k], yv[k]);
             for (size_t i = 0; i < so.ret.length; i++)
             {
                 const(char)[] nm = so.ret[i].str;
@@ -4537,66 +7429,83 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
                     if (parseNumField(v, dv))
                         v = ftFmtNum(nb, dv);
                 }
-                repBulk(tmp, outName);
-                repBulk(tmp, v);
-                pairs++;
+                pair(outName, v);
             }
-            if (r3)
-                repMapHeader(o, pairs);
+            fixed = pairs;
+        }
+        else if (obj !is null && obj.type == ObjType.hash)
+        {
+            // every field; the yields and (under SORTBY) the sort field first
+            const(char)[] first;
+            if (sortField >= 0)
+            {
+                char[24] sc = void;
+                bool found;
+                cast(void) hashField(obj, ix.fields[sortField].ident, sc, found);
+                if (found)
+                    first = ix.fields[sortField].ident;
+            }
+            foreach (k; 0 .. nyv)
+                pair(yn[k], yv[k]);
+            if (first.length)
+            {
+                char[24] sc = void;
+                bool found;
+                pair(ix.fields[sortField].attr, hashField(obj, first, sc, found));
+            }
+            fixed = pairs;
+            if (fo !is null)
+            {
+                fo.note(obj);
+                foreach (fk; fo.names[])
+                {
+                    if (first.length && fk == first)
+                        continue;
+                    char[24] sc = void;
+                    bool found;
+                    auto v = hashField(obj, fk, sc, found);
+                    if (found)
+                        pair(fk, v);
+                }
+            }
             else
-                repArrayHeader(o, pairs * 2);
-            o.append(tmp.data);
-            tmp.release();
+                foreach (fk, ref fv; obj.hash)
+                {
+                    if (first.length && fk == first)
+                        continue;
+                    char[24] sc = void;
+                    pair(fk, fv.bytes(sc[]));
+                }
+        }
+        if (fieldsOut !is null)
+        {
+            repArrayHeader(*fieldsOut, 1 + 2 * pairs);
+            repInt(*fieldsOut, cast(long) fixed);
+            fieldsOut.append(pb.data);
             return;
         }
-        // every field, in the hash's own order; under SORTBY the sort field first
-        const(char)[] first;
-        if (sortField >= 0)
-        {
-            char[24] sc = void;
-            bool found;
-            cast(void) hashField(obj, ix.fields[sortField].ident, sc, found);
-            if (found)
-                first = ix.fields[sortField].ident;
-        }
-        immutable n = obj.hash.length + nyv;
         if (r3)
-            repMapHeader(o, n);
+            repMapHeader(o, pairs);
         else
-            repArrayHeader(o, n * 2);
-        foreach (k; 0 .. nyv)
-        {
-            repBulk(o, yn[k]);
-            repBulk(o, yv[k]);
-        }
-        if (first.length)
-        {
-            char[24] sc = void;
-            bool found;
-            repBulk(o, ix.fields[sortField].attr);
-            repBulk(o, hashField(obj, first, sc, found));
-        }
-        foreach (fk, ref fv; obj.hash)
-        {
-            if (first.length && fk == first)
-                continue;
-            char[24] sc = void;
-            repBulk(o, fk);
-            repBulk(o, fv.bytes(sc[]));
-        }
+            repArrayHeader(o, pairs * 2);
+        o.append(pb.data);
     }
 
     if (r3)
     {
-        size_t pairs = 2 + (so.withscores ? 1 : 0) + (so.withsortkeys ? 1 : 0)
-            + (so.withpayloads ? 1 : 0) + (so.nocontent ? 0 : 1);
-        repMapHeader(o, pairs);
-        repSimple(o, "id");
-        repBulk(o, key);
-        if (so.withscores)
+        if (!routerHead)
         {
-            repSimple(o, "score");
-            o.append(vecQ ? ",0\r\n" : ",nan\r\n");
+            repMapHeader(o, docMapPairs(so));
+            repSimple(o, "id");
+            repBulk(o, key);
+            if (so.withscores)
+            {
+                repSimple(o, "score");
+                char[48] sb = void;
+                o.append(",");
+                o.append(fmtScore(sb, h.score));
+                o.append("\r\n");
+            }
         }
         if (so.withpayloads)
         {
@@ -4612,20 +7521,35 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
         {
             repSimple(o, "extra_attributes");
             emitFields();
+            if (fieldsOut !is null)
+                return; // (the router appends the fields, then "values")
         }
         repSimple(o, "values");
         repArrayHeader(o, 0);
         return;
     }
-    repBulk(o, key);
-    if (so.withscores)
-        repBulk(o, vecQ ? "0" : "nan");
+    if (!routerHead)
+    {
+        repBulk(o, key);
+        if (so.withscores)
+        {
+            char[48] sb = void;
+            repBulk(o, fmtScore(sb, h.score));
+        }
+    }
     if (so.withpayloads)
         repNullBulk(o);
     if (so.withsortkeys)
         repSortKey(o, h);
     if (!so.nocontent)
         emitFields();
+}
+
+/// A RESP3 document map's entry count.
+private size_t docMapPairs(ref const SearchOpts so) @nogc nothrow pure @safe
+{
+    return 2 + (so.withscores ? 1 : 0) + (so.withsortkeys ? 1 : 0) + (so.withpayloads ? 1 : 0)
+        + (so.nocontent ? 0 : 1);
 }
 
 private size_t itemsPerDoc(ref const SearchOpts so) @nogc nothrow pure @safe
@@ -4709,36 +7633,18 @@ private size_t knnArrow(scope const(char)[] q) @nogc nothrow pure @safe
 
 /// FT.SEARCH index query [options]. `partial`: this is one shard's share of a
 /// scattered query — answer the internal partial form (see ftMergeSearch).
-void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) @nogc nothrow @trusted
+/// Parse FT.SEARCH's query `q` (KNN split off) and finalize it: field
+/// modifiers resolved, words expanded, stopwords dropped. qp.failed = error.
+private void buildQuery(FtIndex* ix, ref SearchOpts so, const(char)[] q, ref Arena ar,
+        ref QParser qp, ref QNode* root, ref KnnSpec knn, ref bool hasKnn,
+        bool forExplain = false) @nogc nothrow @trusted
 {
-    if (args.length < 2)
-        return ftArity(o, "FT.SEARCH");
-    auto ix = findIndex(args[0].str);
-    if (ix is null)
-        return ftErr(o, "SEARCH_INDEX_NOT_FOUND", "Index not found: ", args[0].str);
-    SearchOpts so;
-    if (!parseSearchOpts(args[2 .. $], so, o))
-        return;
-    int sortField = -1;
-    if (so.sortSet)
-        sortField = ix.fieldByAttr(so.sortName);
-    {
-        // writes of this very command batch (MULTI, scripts) first
-        import dreads.notify : ftTakePendingKeys;
-
-        ftTakePendingKeys();
-        ftFlush();
-    }
-
-    QParser qp;
-    qp.q = args[1].str;
+    qp.q = q;
+    qp.nostop = so.nostopwords;
     qp.dialect = so.dialect;
     qp.ix = ix;
     qp.ar = &ar;
     qp.params = so.params;
-    QNode* root;
-    KnnSpec knn;
-    bool hasKnn;
     immutable arrow = knnArrow(qp.q);
     qp.skipWs();
     if (arrow != size_t.max && so.dialect < 2)
@@ -4777,7 +7683,8 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
         root = qp.mk(QK.none);
     else if (isStarQuery(qp.q, so.dialect))
         root = qp.mk(QK.all);
-    else if (qp.q[qp.p] == '*')
+    else if (qp.q[qp.p] == '*' && !(qp.p + 1 < qp.q.length && (isWordChar(qp.q[qp.p + 1])
+            || qp.q[qp.p + 1] == '\\')))
     {
         // `*` followed by more: the error names the next token
         qp.p++;
@@ -4797,6 +7704,70 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
         if (!qp.failed && !qp.atEnd())
             qp.syntaxAt(qp.p, qp.nearAt(qp.p));
     }
+    if (qp.failed || root is null)
+        return;
+    root = finalizeNode(ix, ar, root, uint.max, false, so.verbatim);
+    if (so.hasInfields && ix.txt !is null && !forExplain)
+    {
+        uint m = 0;
+        foreach (ref f; so.infields)
+        {
+            immutable fi = ix.fieldByAttr(f.str);
+            if (fi >= 0 && ix.fields[fi].type == FtType.text)
+                m |= ix.fields[fi].tbit;
+        }
+        restrictMask(root, m);
+    }
+}
+
+/// INFIELDS: every text leaf is limited to these fields too.
+private void restrictMask(QNode* n, uint m) @nogc nothrow
+{
+    if (n is null)
+        return;
+    n.mask &= m;
+    foreach (k; n.kids)
+        restrictMask(k, m);
+    restrictMask(n.a, m);
+}
+
+void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) @nogc nothrow @trusted
+{
+    if (args.length < 2)
+        return ftArity(o, "FT.SEARCH");
+    auto ix = findIndex(args[0].str);
+    if (ix is null)
+        return ftErr(o, "SEARCH_INDEX_NOT_FOUND", "Index not found: ", args[0].str);
+    // a scattered query's partial form may carry the global corpus statistics
+    // after a marker argument (see ftMergeStats)
+    const(RVal)[] gstats;
+    if (partial)
+        foreach (j; 2 .. args.length)
+            if (args[j].str == FT_STATS_MARK)
+            {
+                gstats = args[j + 1 .. $];
+                args = args[0 .. j];
+                break;
+            }
+    SearchOpts so;
+    if (!parseSearchOpts(args[2 .. $], so, o))
+        return;
+    int sortField = -1;
+    if (so.sortSet)
+        sortField = ix.fieldByAttr(so.sortName);
+    {
+        // writes of this very command batch (MULTI, scripts) first
+        import dreads.notify : ftTakePendingKeys;
+
+        ftTakePendingKeys();
+        ftFlush();
+    }
+
+    QParser qp;
+    QNode* root;
+    KnnSpec knn;
+    bool hasKnn;
+    buildQuery(ix, so, args[1].str, ar, qp, root, knn, hasKnn);
     if (qp.failed)
         return ftErr(o, qp.errCode, qp.emsg[0 .. qp.elen]);
 
@@ -4835,7 +7806,15 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
     ix.dialectUse[so.dialect - 1]++;
 
     auto universe = allIds(ix, ar);
-    IdSet ids = root is null ? null : evalNode(ix, root, ar, universe);
+    EvalCtx ec;
+    ec.ix = ix;
+    ec.ar = &ar;
+    ec.universe = universe;
+    ec.slop = so.slop;
+    ec.inorder = so.inorder;
+    scope (exit)
+        ec.free();
+    IdSet ids = root is null ? null : evalNode(ec, root);
     foreach (ref f; so.filters[0 .. so.nfilters])
     {
         immutable fi = ix.fieldByAttr(f.field);
@@ -4930,7 +7909,15 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
         if (!found)
             continue;
         hits[k].kind = 2;
-        if (f.type == FtType.tag && (f.flags & FF_SORTABLE) && !(f.flags & FF_UNF))
+        if (f.type == FtType.text && (f.flags & FF_SORTABLE) && !(f.flags & FF_UNF))
+        {
+            // a SORTABLE TEXT value sorts (and shows) normalized: lowercased
+            import dreads.fttext : lowerUtf8;
+
+            auto lw = ar.allocArray!char(raw.length * 2 + 4);
+            hits[k].str = lowerUtf8(raw, lw);
+        }
+        else if (f.type == FtType.tag && (f.flags & FF_SORTABLE) && !(f.flags & FF_UNF))
         {
             auto lw = ar.allocArray!char(raw.length + 1);
             foreach (q, ch; raw)
@@ -4940,15 +7927,52 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
         else
             hits[k].str = ar.dupString(raw);
     }
+    // scores (the default scorer, BM25STD): with no TEXT field redis:8's
+    // average document length is 0 and every score is nan
+    if (hasKnn || (vecQ && ix.txt is null))
+        foreach (ref h; hits)
+            h.score = 0;
+    else if (ix.txt !is null && root !is null)
+    {
+        ScoreCtx sc;
+        sc.ix = ix;
+        sc.numDocs = cast(double) ix.numDocs;
+        sc.totalLen = ix.txt.totalLen;
+        if (gstats.length >= 2)
+        {
+            sc.global = true;
+            double v;
+            if (parseDouble(gstats[0].str, v))
+                sc.numDocs = v;
+            if (parseDouble(gstats[1].str, v))
+                sc.totalLen = v;
+            sc.gstats = gstats[2 .. $];
+        }
+        sc.scorer = so.scorer;
+        if (ix.scoreText.length)
+            cast(void) parseDouble(ix.scoreText, sc.docScore);
+        foreach (ref h; hits)
+            h.score = scoreDoc(sc, ec, root, h.id);
+        if (so.scorer == Scorer.bm25stdNorm && !partial)
+            normalizeScores(hits);
+    }
     if (so.sortSet)
         sortHits(hits, so.sortDesc);
-    else if (hasKnn)
+    else
     {
-        // without SORTBY the k nearest come back in indexing order (every
-        // dialect) — not nearest first
-        import std.algorithm.sorting : sort;
+        // best score first, ties (and nan) in indexing order; KNN results
+        // score 0 — the k nearest come back in indexing order, not nearest first
+        import std.algorithm.sorting : sort, partialSort;
 
-        sort!((a, b) => a.seq < b.seq)(hits);
+        alias byScore = (a, b) => scoreBefore(a, b);
+        if (!hasKnn && want <= 0)
+        {
+            // LIMIT 0 0: the count only
+        }
+        else if (!hasKnn && want < cast(long) hits.length)
+            partialSort!byScore(hits, cast(size_t) want);
+        else
+            sort!byScore(hits);
     }
 
     auto ysl = yl[0 .. nyl];
@@ -4959,11 +7983,13 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
         // A KNN shard sends ALL its k hits: the router picks the global k.
         immutable size_t m = hasKnn ? hits.length
             : cast(size_t)(want < cast(long) hits.length ? want : hits.length);
-        repArrayHeader(o, 3 + 4 * m);
+        repArrayHeader(o, 3 + 7 * m);
         repInt(o, total);
         repInt(o, cast(long) m);
         repInt(o, hasKnn ? knn.k : -1);
-        ByteBuffer one;
+        ByteBuffer one, flds;
+        scope (exit)
+            flds.release();
         foreach (k; 0 .. m)
         {
             auto h = &hits[k];
@@ -4994,9 +8020,21 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
             }
             else
                 o.append("$0\r\n\r\n");
+            {
+                double sv = h.score;
+                o.append("$8\r\n");
+                o.append((cast(ubyte*)&sv)[0 .. 8]);
+                o.append("\r\n");
+            }
             one.clear();
-            renderDoc(ix, so, *h, sortField, ks0, one, ysl, knnHits, vecQ);
+            flds.clear();
+            repBulk(o, ix.keyOf[h.id]);
+            renderDoc(ix, so, *h, sortField, ks0, one, ysl, knnHits, vecQ, null, &flds);
             repBulk(o, cast(const(char)[]) one.data);
+            if (flds.length)
+                o.append(flds.data);
+            else
+                o.append("*1\r\n:0\r\n");
         }
         one.release();
         return;
@@ -5005,8 +8043,13 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
     size_t from = cast(size_t)(so.offset < cast(long) hits.length ? so.offset : hits.length);
     size_t to = cast(size_t)(want < cast(long) hits.length ? want : hits.length);
     searchHeader(o, so, total, to - from);
+    FieldOrder fo;
+    scope (exit)
+        fo.free();
+    if (sortField >= 0)
+        fo.names.put(ix.fields[sortField].ident);
     foreach (k; from .. to)
-        renderDoc(ix, so, hits[k], sortField, ks0, o, ysl, knnHits, vecQ);
+        renderDoc(ix, so, hits[k], sortField, ks0, o, ysl, knnHits, vecQ, &fo);
     searchTrailer(o, total);
 }
 
@@ -5016,6 +8059,9 @@ private bool hasVRange(const(QNode)* n) @nogc nothrow
         return false;
     if (n.kind == QK.vrange)
         return true;
+    foreach (k; n.kids)
+        if (hasVRange(k))
+            return true;
     return hasVRange(n.a) || hasVRange(n.b);
 }
 
@@ -5049,6 +8095,9 @@ void ftMergeSearch(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
         const(char)[] doc;
         ulong seq;
         double kd;
+        double score;
+        const(RVal)[] fields; // :fixed, then name, value pairs
+        const(char)[] key;
     }
 
     Arena ar;
@@ -5079,8 +8128,8 @@ void ftMergeSearch(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
         immutable m = cast(size_t) v.arr[1].integer;
         foreach (k; 0 .. m)
         {
-            immutable b = 3 + 4 * k;
-            if (b + 3 >= v.arr.length)
+            immutable b = 3 + 7 * k;
+            if (b + 6 >= v.arr.length)
                 break;
             auto sk = v.arr[b].str;
             MHit h;
@@ -5099,7 +8148,13 @@ void ftMergeSearch(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
             h.kd = double.nan;
             if (kb.length == 8)
                 memcpy(&h.kd, kb.ptr, 8);
-            h.doc = v.arr[b + 3].str;
+            auto sb8 = v.arr[b + 3].str;
+            h.score = double.nan;
+            if (sb8.length == 8)
+                memcpy(&h.score, sb8.ptr, 8);
+            h.key = v.arr[b + 4].str;
+            h.doc = v.arr[b + 5].str;
+            h.fields = v.arr[b + 6].arr;
             hs[n++] = h;
         }
     }
@@ -5119,7 +8174,7 @@ void ftMergeSearch(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
     {
         import std.algorithm.sorting : sort;
 
-        sort!((a, b) => a.seq < b.seq)(hits);
+        sort!((a, b) => scoreBefore2(a.score, a.seq, b.score, b.seq))(hits);
     }
     else
     {
@@ -5138,7 +8193,375 @@ void ftMergeSearch(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
     size_t from = cast(size_t)(so.offset < cast(long) n ? so.offset : n);
     size_t to = cast(size_t)(want < cast(long) n ? want : n);
     searchHeader(o, so, total, to - from);
+    // the documents' fields follow one lookup across the whole reply (as
+    // redis:8 lists them): the router orders what the shards sent
+    MVec!(const(char)[]) look;
+    scope (exit)
+        look.free();
+    immutable r3 = gRespProto >= 3;
+    if (so.scorer == Scorer.bm25stdNorm)
+    {
+        // the best score of the whole result (every shard's)
+        double mx = 0;
+        foreach (ref h; hits)
+            if (h.score > mx)
+                mx = h.score;
+        if (mx > 0)
+            foreach (ref h; hits)
+                h.score = h.score / mx;
+    }
     foreach (k; from .. to)
+    {
+        char[48] sb = void;
+        if (r3)
+        {
+            repMapHeader(o, docMapPairs(so));
+            repSimple(o, "id");
+            repBulk(o, hits[k].key);
+            if (so.withscores)
+            {
+                repSimple(o, "score");
+                o.append(",");
+                o.append(fmtScore(sb, hits[k].score));
+                o.append("\r\n");
+            }
+        }
+        else
+        {
+            repBulk(o, hits[k].key);
+            if (so.withscores)
+                repBulk(o, fmtScore(sb, hits[k].score));
+        }
         o.append(hits[k].doc);
+        if (so.nocontent)
+            continue;
+        auto f = hits[k].fields;
+        immutable fixed = f.length ? cast(size_t) f[0].integer : 0;
+        immutable np = f.length ? (f.length - 1) / 2 : 0;
+        bool hasLook(scope const(char)[] nm)
+        {
+            foreach (x; look[])
+                if (x == nm)
+                    return true;
+            return false;
+        }
+
+        foreach (i; fixed .. np)
+            if (!hasLook(f[1 + 2 * i].str))
+                look.put(f[1 + 2 * i].str);
+        if (r3)
+            repMapHeader(o, np);
+        else
+            repArrayHeader(o, np * 2);
+        foreach (i; 0 .. fixed)
+        {
+            repBulk(o, f[1 + 2 * i].str);
+            repBulk(o, f[2 + 2 * i].str);
+        }
+        foreach (nm; look[])
+            foreach (i; fixed .. np)
+                if (f[1 + 2 * i].str == nm)
+                {
+                    repBulk(o, nm);
+                    repBulk(o, f[2 + 2 * i].str);
+                    break;
+                }
+        if (r3)
+        {
+            repSimple(o, "values");
+            repArrayHeader(o, 0);
+        }
+    }
     searchTrailer(o, total);
+}
+
+// ------------------------------------------------------------------ FT.EXPLAIN
+
+/// FT.EXPLAIN / FT.EXPLAINCLI index query [DIALECT n] [PARAMS ...] [VERBATIM]...
+void ftExplain(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool cli) @nogc nothrow @trusted
+{
+    if (args.length < 2)
+        return ftArity(o, cli ? "FT.EXPLAINCLI" : "FT.EXPLAIN");
+    auto ix = findIndex(args[0].str);
+    if (ix is null)
+        return ftErr(o, "SEARCH_INDEX_NOT_FOUND", "Index not found: ", args[0].str);
+    SearchOpts so;
+    if (!parseSearchOpts(args[2 .. $], so, o))
+        return;
+    QParser qp;
+    QNode* root;
+    KnnSpec knn;
+    bool hasKnn;
+    buildQuery(ix, so, args[1].str, ar, qp, root, knn, hasKnn, true);
+    if (qp.failed)
+        return ftErr(o, qp.errCode, qp.emsg[0 .. qp.elen]);
+    ByteBuffer eb;
+    scope (exit)
+        eb.release();
+    if (hasKnn)
+    {
+        auto f = &ix.fields[knn.field];
+        auto nm = knn.asName.length ? knn.asName : knn.yieldName;
+        eb.append("VECTOR {K=");
+        char[24] nb = void;
+        import core.stdc.stdio : snprintf;
+
+        immutable k = snprintf(nb.ptr, nb.length, "%lld", knn.k);
+        eb.append(nb[0 .. k]);
+        eb.append(" nearest vectors to `$");
+        eb.append(knn.blobName);
+        eb.append("` in vector index associated with field @");
+        eb.append(f.attr);
+        eb.append(", yields distance as `");
+        if (nm.length)
+            eb.append(nm);
+        else
+        {
+            eb.append("__");
+            eb.append(f.attr);
+            eb.append("_score");
+        }
+        eb.append("`}\n");
+        if (root !is null && root.kind != QK.all)
+            explainNode(ix, root, 0, eb);
+    }
+    else if (root is null)
+        eb.append("<empty>\n");
+    else
+        explainNode(ix, root, 0, eb);
+    auto txt = cast(const(char)[]) eb.data;
+    if (!cli)
+        return repBulk(o, txt);
+    // one array element per line
+    size_t n = 0;
+    foreach (ch; txt)
+        if (ch == '\n')
+            n++;
+    repArrayHeader(o, n);
+    size_t st = 0;
+    foreach (i, ch; txt)
+        if (ch == '\n')
+        {
+            repBulk(o, txt[st .. i]);
+            st = i + 1;
+        }
+}
+
+// ------------------------------------------------------------------ scattered scoring
+
+/// Router: does this FT.SEARCH need the global corpus statistics first
+/// (a text index — its scores read every shard's documents)?
+bool ftNeedsStats(const(RVal)[] args) @nogc nothrow @trusted
+{
+    if (args.length < 2)
+        return false;
+    auto ix = findIndex(args[0].str);
+    if (ix is null || ix.txt is null)
+        return false;
+    return knnArrow(args[1].str) == size_t.max;
+}
+
+/// Phase 1 on one shard (dreads.ftstatspart index query [opts]): this shard's
+/// document count, total length, and the document frequency of every term
+/// (and TAG value) the query scores: *(2 + 2k) :docs $len (key :df)...
+void ftStats(const(RVal)[] args, ref ByteBuffer o, ref Arena ar) @nogc nothrow @trusted
+{
+    auto ix = args.length >= 2 ? findIndex(args[0].str) : null;
+    if (ix is null || ix.txt is null)
+        return repArrayHeader(o, 0);
+    {
+        import dreads.notify : ftTakePendingKeys;
+
+        ftTakePendingKeys();
+        ftFlush();
+    }
+    SearchOpts so;
+    ByteBuffer eb;
+    scope (exit)
+        eb.release();
+    if (!parseSearchOpts(args[2 .. $], so, eb))
+        return repArrayHeader(o, 0);
+    QParser qp;
+    QNode* root;
+    KnnSpec knn;
+    bool hasKnn;
+    buildQuery(ix, so, args[1].str, ar, qp, root, knn, hasKnn);
+    if (qp.failed)
+        return repArrayHeader(o, 0);
+    auto tx = ix.txt;
+    HashMap!long keys;
+    scope (exit)
+        keys.free();
+    void term(scope const(char)[] t)
+    {
+        char[260] kb = void;
+        if (t.length + 1 > kb.length)
+            return;
+        kb[0] = 't';
+        kb[1 .. t.length + 1] = t[];
+        long df = 0;
+        if (auto id = tx.dict.get(t))
+            df = tx.posts[*id].live;
+        keys.set(kb[0 .. t.length + 1], df);
+    }
+
+    void tagKey(int fi, scope const(char)[] v, long df)
+    {
+        char[300] kb = void;
+        import core.stdc.stdio : snprintf;
+
+        immutable h = snprintf(kb.ptr, 16, "g%d:", fi);
+        if (h + v.length > kb.length)
+            return;
+        kb[h .. h + v.length] = v[];
+        keys.set(kb[0 .. h + v.length], df);
+    }
+
+    void walk(QNode* n)
+    {
+        if (n is null)
+            return;
+        switch (n.kind)
+        {
+        case QK.term:
+            term(n.s);
+            break;
+        case QK.prefix, QK.suffix, QK.infix, QK.fuzzy:
+            foreach (t; patternTerms(tx, n, ar))
+                term(t);
+            break;
+        case QK.tag:
+            if (n.field >= 0)
+            {
+                auto f = &ix.fields[n.field];
+                immutable cs = (f.flags & FF_CASESENS) != 0;
+                foreach (ref t; n.tags)
+                {
+                    char[256] nb = void;
+                    if (t.s.length > nb.length)
+                        continue;
+                    foreach (k, ch; t.s)
+                        nb[k] = cs ? ch : lowerA(ch);
+                    auto key = nb[0 .. t.s.length];
+                    if (t.mode == TagMode.exact)
+                    {
+                        auto ps = f.tags.get(key);
+                        tagKey(n.field, key, ps is null ? 0 : cast(long) ps.ids.n);
+                        continue;
+                    }
+                    foreach (tk, ref ps; *f.tags)
+                    {
+                        bool hit = t.mode == TagMode.prefix
+                            ? tk.length >= key.length && tk[0 .. key.length] == key
+                            : t.mode == TagMode.suffix ? tk.length >= key.length
+                            && tk[$ - key.length .. $] == key : infixOf(tk, key);
+                        if (hit)
+                            tagKey(n.field, tk, cast(long) ps.ids.n);
+                    }
+                }
+            }
+            break;
+        default:
+            break;
+        }
+        foreach (k; n.kids)
+            walk(k);
+        walk(n.a);
+    }
+
+    walk(root);
+    repArrayHeader(o, 2 + 2 * keys.length);
+    repInt(o, cast(long) ix.numDocs);
+    {
+        import core.stdc.stdio : snprintf;
+
+        char[40] lb = void;
+        immutable k = snprintf(lb.ptr, lb.length, "%.17g", tx.totalLen);
+        repBulk(o, lb[0 .. k]);
+    }
+    foreach (k, ref v; keys)
+    {
+        repBulk(o, k);
+        repInt(o, v);
+    }
+}
+
+private bool infixOf(scope const(char)[] t, scope const(char)[] key) @nogc nothrow
+{
+    if (t.length < key.length)
+        return false;
+    foreach (st; 0 .. t.length - key.length + 1)
+        if (t[st .. st + key.length] == key)
+            return true;
+    return false;
+}
+
+/// Router, between the phases: sum the shards' statistics and build the
+/// phase-2 command — the original arguments, the marker, then docs, length
+/// and the (key, df) pairs — into `raw` (the hop carries args as slices of it).
+void ftMergeStats(ref const RVal cmd, scope const(ubyte)[][] replies, ref ByteBuffer raw,
+        ref Arena ar, out RVal cmd2) @nogc nothrow @trusted
+{
+    import dreads.resp : parseValue, ParseStatus;
+    import core.stdc.stdio : snprintf;
+
+    double docs = 0, len = 0;
+    HashMap!long sums;
+    scope (exit)
+        sums.free();
+    foreach (r; replies)
+    {
+        RVal v;
+        size_t p = 0;
+        if (parseValue(r, p, ar, v) != ParseStatus.ok || v.type != RType.Array || v.arr.length < 2)
+            continue;
+        docs += v.arr[0].integer;
+        double l;
+        if (parseDouble(v.arr[1].str, l))
+            len += l;
+        for (size_t i = 2; i + 1 < v.arr.length; i += 2)
+        {
+            bool existed;
+            auto slot = sums.upsert(v.arr[i].str, existed);
+            if (!existed)
+                *slot = 0;
+            *slot += v.arr[i + 1].integer;
+        }
+    }
+    // lay out every argument in `raw`, then slice
+    immutable nOrig = cmd.arr.length;
+    immutable nArgs = nOrig + 3 + 2 * sums.length;
+    auto offs = ar.allocArray!size_t(nArgs + 1);
+    auto lens = ar.allocArray!size_t(nArgs + 1);
+    size_t na = 0;
+    void put(scope const(char)[] a)
+    {
+        offs[na] = raw.length;
+        lens[na] = a.length;
+        raw.append(a);
+        na++;
+    }
+
+    foreach (ref a; cmd.arr)
+        put(a.str);
+    put(FT_STATS_MARK);
+    char[40] nb = void;
+    put(nb[0 .. snprintf(nb.ptr, nb.length, "%.17g", docs)]);
+    put(nb[0 .. snprintf(nb.ptr, nb.length, "%.17g", len)]);
+    foreach (k, ref v; sums)
+    {
+        put(k);
+        put(nb[0 .. snprintf(nb.ptr, nb.length, "%lld", v)]);
+    }
+    auto arr = ar.allocArray!RVal(na + 1);
+    auto base = cast(const(char)*) raw.data.ptr;
+    foreach (i; 0 .. na)
+    {
+        arr[i] = RVal.init;
+        arr[i].type = RType.BulkString;
+        arr[i].str = base[offs[i] .. offs[i] + lens[i]];
+    }
+    cmd2 = RVal.init;
+    cmd2.type = RType.Array;
+    cmd2.arr = arr[0 .. na];
 }

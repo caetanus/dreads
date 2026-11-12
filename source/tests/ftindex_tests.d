@@ -199,6 +199,48 @@ version (unittest)
                 "DIALECT", "2").expect.to.equal("*2\r\n:1\r\n$3\r\np:5\r\n");
     }
 
+    @("ft.text")
+    unittest
+    {
+        // F2: TEXT fields — BM25STD scores to the last bit, stem expansion,
+        // weights, phrases, FT.EXPLAIN (values pinned against redis:8; the
+        // wire contract lives in test/conformance/ft_text_diff.py)
+        hooks();
+        auto ks = &db0();
+        scope (exit)
+        {
+            run(*ks, "FT.DROPINDEX", "ut");
+            ks.clear();
+        }
+        run(*ks, "FT.CREATE", "ut", "PREFIX", "1", "q:", "SCHEMA", "t", "TEXT", "u", "TEXT",
+                "WEIGHT", "2").expect.to.equal("+OK\r\n");
+        run(*ks, "HSET", "q:1", "t", "hello world, the running dogs", "u", "hello");
+        run(*ks, "HSET", "q:2", "t", "hello hello there");
+        run(*ks, "HSET", "q:3", "t", "nothing here", "u", "worlds apart");
+        run(*ks, "FT.SEARCH", "ut", "hello", "WITHSCORES", "NOCONTENT").expect.to.equal(
+                "*5\r\n:2\r\n$3\r\nq:2\r\n$18\r\n0.7700059546629228\r\n"
+                ~ "$3\r\nq:1\r\n$18\r\n0.6959669185804949\r\n");
+        // "worlds" -> worlds | +world | world: q:3 by both forms, q:1 by "world"
+        run(*ks, "FT.SEARCH", "ut", "worlds", "WITHSCORES", "NOCONTENT").expect.to.equal(
+                "*5\r\n:2\r\n$3\r\nq:3\r\n$17\r\n2.126512475870976\r\n"
+                ~ "$3\r\nq:1\r\n$18\r\n0.8781843295249644\r\n");
+        run(*ks, "FT.SEARCH", "ut", "worlds", "VERBATIM", "WITHSCORES", "NOCONTENT")
+            .expect.to.equal("*3\r\n:1\r\n$3\r\nq:3\r\n$18\r\n1.2483281463460116\r\n");
+        // a stopword alone matches nothing; phrases keep word order
+        run(*ks, "FT.SEARCH", "ut", "the", "NOCONTENT").expect.to.equal("*1\r\n:0\r\n");
+        run(*ks, "FT.SEARCH", "ut", "\"running dogs\"", "NOCONTENT")
+            .expect.to.equal("*2\r\n:1\r\n$3\r\nq:1\r\n");
+        run(*ks, "FT.SEARCH", "ut", "\"dogs running\"", "NOCONTENT")
+            .expect.to.equal("*1\r\n:0\r\n");
+        run(*ks, "FT.EXPLAIN", "ut", "hello -worlds").expect.to.equal(
+                "$146\r\nINTERSECT {\n  UNION {\n    hello\n    +hello(expanded)\n  }\n"
+                ~ "  NOT{\n    UNION {\n      worlds\n      +world(expanded)\n      world(expanded)\n    }\n  }\n}\n\r\n");
+        // maintenance: a delete leaves the statistics of the live documents
+        run(*ks, "DEL", "q:2");
+        run(*ks, "FT.SEARCH", "ut", "hello", "WITHSCORES", "NOCONTENT").expect.to.equal(
+                "*3\r\n:1\r\n$3\r\nq:1\r\n$17\r\n1.089231294979177\r\n");
+    }
+
     @("ft.rewrite_and_dd")
     unittest
     {

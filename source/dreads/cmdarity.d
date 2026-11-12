@@ -300,6 +300,9 @@ private immutable CmdArity[] gAritySrc = [
     {"ft.info", 2},
     {"dreads.ftsearchpart", -3},
     {"dreads.ftinfopart", 2},
+    {"ft.explain", -3},
+    {"ft.explaincli", -3},
+    {"dreads.ftstatspart", -3},
 ];
 
 /// gCmdArity[i] is the arity of gCmdCats[i] (built at compile time; a command

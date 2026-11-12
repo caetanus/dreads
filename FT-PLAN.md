@@ -167,6 +167,88 @@ tudo que depende só de TAG/NUMERIC/VECTOR passa (incl. o uso real da API:
 VectorQuery/RangeQuery/filtros, idêntico ao redis:8 salvo os casos acima); o
 restante falha por TEXT (F2), ON JSON (F6) e FT.AGGREGATE (F4) — o LangChain
 SEMPRE cria um campo TEXT (`content`), então ele só roda a partir do F2.
+Depois do F2: nenhuma falha de RedisVL/LangChain vem de TEXT; as restantes são
+GEO (F3), FT.AGGREGATE (F4), ON JSON/JSON.* (F6) e FT.ALTER/aliases (F7).
+
+**F2 — núcleo de TEXT feito (2026-11-12).** Campos `TEXT` (WEIGHT, NOSTEM,
+SORTABLE/UNF, NOINDEX), tokenizer e minúsculas Unicode, stopwords (padrão e
+`STOPWORDS n ...`, `stopwords_list` no FT.INFO), stemmer inglês Porter2 (escrito a
+partir da descrição pública do algoritmo; 0 diferenças em 51.184 palavras contra o
+`+stem` do FT.EXPLAIN), índice invertido por shard (postings com remoção
+preguiçosa por geração + índice direto com posições), consultas de texto nos dois
+dialetos (termos e expansão de stem, frases, SLOP/INORDER e `$slop`/`$inorder`,
+prefixo/sufixo/infixo, fuzzy 1–3, `~`, `-`, modificadores `@a|b:`, `=>{$weight}`,
+VERBATIM, NOSTOPWORDS, INFIELDS), os scorers BM25STD (padrão), BM25STD.NORM,
+BM25STD.TANH, TFIDF, TFIDF.DOCNORM, BM25, DISMAX, DOCSCORE (HAMMING = 0: sem
+payloads), WITHSCORES no formato exato do redis:8 (Grisu2 próprio, `dtoa.d`: 0
+diferenças em 300 mil doubles contra o ZSCORE do redis:8), ordenação por score
+(empate = ordem de indexação), FT.EXPLAIN / FT.EXPLAINCLI. Sharded: a busca de texto
+faz duas fases (estatísticas globais de cada shard — docs, comprimento, df por
+termo e por valor de TAG — e depois a consulta com elas), e o roteador ordena os
+campos dos documentos e escreve chave/score. `test/conformance/ft_text_diff.py`
+(corpus e consultas aleatórios, ~2.700 checagens por semente, EXPLAIN byte a byte,
+ordem e texto exato dos scores): s1 e s4 empatam com o redis:8 salvo as
+divergências abaixo; ft_diff 454/0 e ft_vec_diff 2412/0 seguem em s1/s4.
+
+Fatos do wire (redis 8.10.2) que o F2 segue:
+- BM25STD: `w·idf·F·(k1+1) / (F + k1·(1 − b + b·len/avg))` avaliado da esquerda
+  para a direita, `k1 = 1.2f` (float!), `b = 0.75`, `idf = log(1 + (N−n+0.5)/(n+0.5))`;
+  F = Σ ocorrências × WEIGHT (o `+stem` conta ocorrências cruas); comprimento do
+  documento = Σ tokens × WEIGHT; **WEIGHT efetivo é inteiro, mínimo 1** (0.5→1,
+  2.5→2). N = documentos do índice (com ou sem texto). Sem campo TEXT: média 0 ⇒
+  score `nan` (é daí que vinha o `nan` do F0). TAG pontua como termo de F=1;
+  NUMERIC é 0 no BM25STD e “frequência 1” nos scorers clássicos; `*` = termo de
+  IDF 1. Interseção soma os filhos do menor para o maior (estimativa de
+  tamanho) — o último bit depende disso.
+- Separadores do documento: TAB, espaço e `!"#$%&'()*+,-./:;<=>?@[]^``{|}~` (não
+  `\n`, não `_`); `\` escapa. Minúsculas por code point (`İ`→`i̇`, `ß` fica).
+  Stopword não ocupa posição. O documento só grava `+stem` de tokens com ≥ 4
+  bytes; a consulta sempre expande (`UNION{w, +stem, stem}`). Posições correm em
+  ordem de schema através dos campos (frase atravessa campos).
+- Consulta: números `-?d+(.d+)?`/`inf` são um termo (`-3` não é negação; no dialeto
+  2 não têm stem); stopwords somem já no parse; no dialeto 1 a precedência é a
+  de um parser shift-reduce: `~` < frase < `-` < termo/`(`/`@` < AND < `@f:` < `|`,
+  termos consecutivos se agrupam, `=>{}` vale para o operando do topo, e depois de
+  `@tag:{..}|` só cabe palavra (que entra na lista da TAG); no dialeto 2 número,
+  prefixo, sufixo e fuzzy “grudam” no átomo anterior antes do `-`/`~`, o AND
+  absorve o grupo da direita anexando no fim, e uma união de ≥2 membros de texto
+  não aceita `@campo` como membro. Modificadores aninhados intersectam (`@NULL:`).
+- Frase no dialeto 1: stopword é erro de sintaxe salvo depois de duas palavras
+  (aí é descartada); no dialeto 2 fica na frase. Termo repetido pode reusar a
+  mesma posição (`"dog dog"` casa um `dog`).
+- Expansões (prefixo/sufixo/infixo/fuzzy) pontuam só o PRIMEIRO termo (ordem do
+  dicionário) que contém o documento, e uma expansão a um único termo perde o
+  `$weight`; fuzzy é Levenshtein por code point e alcança os `+stem`.
+- `~` (OPTIONAL) impõe peso 1 ao filho efetivo (após colapsar uniões com um só
+  filho não vazio).
+- Campos do documento na resposta: um lookup compartilhado pela resposta inteira
+  (cada campo entra onde foi visto primeiro, percorrendo os documentos na ordem
+  da resposta) — vale também para os docs sem TEXT (o F0 seguia a ordem do hash).
+- TFIDF: `Σ w·F·logb(1+N/n) × docscore / maxfreq / slop`; DOCNORM divide pelo
+  comprimento; BM25 antigo usa só o comprimento médio (b = 0.5); TANH =
+  `tanh(score/4)` na forma expm1 clássica; NORM divide pelo maior score.
+- `FT.CREATE ... TEXT WEIGHT` sem valor derruba o redis:8 (bug deles); o dreads
+  responde erro.
+
+Divergências conhecidas do F2 (documentadas):
+- Termo que pontua numa expansão quando o documento tem vários: o redis:8 segue o
+  estado interno do seu iterador (heap) em alguns casos; o dreads usa sempre o
+  primeiro do dicionário (resultado e conjunto iguais; só o score desses docs).
+- SLOP/INORDER com TAG/NUMERIC na interseção: o redis:8 depende de como sua
+  árvore numérica particiona a faixa; o dreads deixa TAG/NUMERIC fora da janela.
+- `df` estável: o redis:8 conta documentos apagados até o fork-GC rodar; o dreads
+  usa sempre os vivos (= redis:8 depois do GC).
+- TFIDF/BM25 legados com ≥3 termos: o "slop" do redis:8 segue o percurso dos
+  registros dele; o dreads usa a menor janela.
+- Depois de um restart o índice é reconstruído na ordem do keyspace: empates de
+  score podem trocar de ordem (o redis:8 reindexa na ordem do AOF).
+- `num_terms` do FT.INFO em modo sharded é a soma por shard.
+- PHONETIC e LANGUAGE ≠ english: erro explícito (F2b/F2c); HIGHLIGHT/SUMMARIZE e
+  EXPLAINSCORE: aceitos/ignorados (F2b).
+
+Achado colateral (RESP, não mudado — pede decisão): o ZSCORE/ZINCRBY do dreads
+formata double com `%.17g` (`0.1` → `0.10000000000000001`); o redis:8 usa Grisu2
+(`0.1`). O formatador exato agora existe (`dtoa.d`).
 
 Divergências conhecidas (por design / adiado):
 - Índice construído de forma síncrona no FT.CREATE (o Redis indexa em background;
@@ -175,8 +257,8 @@ Divergências conhecidas (por design / adiado):
 - Sharded: FT.SEARCH dentro de MULTI/Lua vê só o shard local (o scatter-gather é
   do caminho normal de comando).
 - DIALECT 4: o Redis reporta `total` diferente (otimização dele); não emulado.
-- Tipos TEXT/GEO/GEOSHAPE, ON JSON e SVS-VAMANA: recusados com erro explícito
-  até F2/F3/F6/F7.
+- Tipos GEO/GEOSHAPE, ON JSON e SVS-VAMANA: recusados com erro explícito
+  até F3/F6/F7.
 - Build do índice vetorial mais lento que o redis:8 (ele insere no HNSW em
   threads de fundo; o dreads paraleliza por shard) — F8.
 
