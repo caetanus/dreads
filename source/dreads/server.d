@@ -32,7 +32,7 @@ import dreads.acl : AclUser, aclUser, aclInit, aclCheckPassword, aclGetOrCreate,
 import dreads.aclcat : cmdIx, gCmdCats;
 import dreads.authpw : initAuthPw;
 import dreads.aof : Aof, aofLoad, aofRewrite;
-import dreads.commands : dispatch, globMatch, isWriteCommand, isPausedByWrite,
+import dreads.commands : dispatch, globMatch, globMatchAny, isWriteCommand, isPausedByWrite,
     cmdWriteByIdx, cmdDenyOomByIdx, gScriptWritesHook, propagationOverride, parseLong, gWriteNoOp;
 import dreads.shard : sharded, myKeyspace, ShardPending;
 import vibe.core.taskpool : TaskPool;
@@ -8162,7 +8162,7 @@ private void debugCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
         repSimple(o, "OK");
     }
     else if (eqICDebug(sub, "STRINGMATCH-LEN") && args.length >= 3)
-        repInt(o, globMatch(args[1].str, args[2].str) ? 1 : 0);
+        repInt(o, globMatchAny(args[1].str, args[2].str) ? 1 : 0);
     else if (eqICDebug(sub, "OBJECT") && args.length >= 2)
     {
         import core.stdc.stdio : snprintf;
@@ -8213,7 +8213,7 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
         {
             foreach (ref pat; args[1 .. $])
             {
-                if (globMatch(pat.str, m.name))
+                if (globMatchAny(pat.str, m.name))
                 {
                     matches++;
                     break;
@@ -8226,7 +8226,7 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             bool hit = false;
             foreach (ref pat; args[1 .. $])
             {
-                if (globMatch(pat.str, m.name))
+                if (globMatchAny(pat.str, m.name))
                 {
                     hit = true;
                     break;
@@ -8541,7 +8541,7 @@ private void configInfo(const(RVal)[] pats, ref ByteBuffer o) nothrow
         if (pats.length == 0)
             return true;
         foreach (ref p; pats)
-            if (globMatch(p.str, nm))
+            if (globMatchAny(p.str, nm))
                 return true;
         return false;
     }

@@ -32,6 +32,7 @@ struct KeyPat
 {
     const(char)[] pat; // malloc'd
     bool read = true, write = true;
+    bool full; // `[...]` / `\` syntax: globMatchFull (set once, at creation)
 }
 
 /// A per-subcommand override (`+client|id`, `-config|set`). Overrides the base
@@ -632,7 +633,12 @@ bool aclApplyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] err) @t
         u.root.addCmdRuleNorm(tok);
         return true;
     case '~':
-        u.root.keyPats.put(KeyPat(cast(const(char)[]) mallocDup(tok[1 .. $])));
+        {
+            import dreads.commands : globNeedsFull;
+
+            u.root.keyPats.put(KeyPat(cast(const(char)[]) mallocDup(tok[1 .. $]), true, true,
+                    globNeedsFull(tok[1 .. $])));
+        }
         return true;
     case '%':
         return applyKeyPatWithFlags(u, tok[1 .. $], err);
@@ -847,7 +853,12 @@ private bool applyKeyPatWithFlags(AclUser* u, scope const(char)[] spec,
         err = "ERR Error in ACL SETUSER modifier: Syntax error";
         return false;
     }
-    u.root.keyPats.put(KeyPat(cast(const(char)[]) mallocDup(spec[i + 1 .. $]), r, w));
+    {
+        import dreads.commands : globNeedsFull;
+
+        u.root.keyPats.put(KeyPat(cast(const(char)[]) mallocDup(spec[i + 1 .. $]), r, w,
+                globNeedsFull(spec[i + 1 .. $])));
+    }
     return true;
 }
 
@@ -949,7 +960,7 @@ bool aclCmdHasSubRule(const(AclUser)* u, int cmdIdx) @nogc nothrow @safe
 bool aclCanAccessKey(const(AclUser)* u, scope const(char)[] key, bool needRead,
         bool needWrite) @nogc nothrow @trusted
 {
-    import dreads.commands : globMatch;
+    import dreads.commands : globMatch, globMatchFull;
 
     if (u.root.allKeys)
         return true;
@@ -958,7 +969,7 @@ bool aclCanAccessKey(const(AclUser)* u, scope const(char)[] key, bool needRead,
         auto kp = u.root.keyPats[i];
         if ((needRead && !kp.read) || (needWrite && !kp.write))
             continue;
-        if (globMatch(kp.pat, key))
+        if (kp.full ? globMatchFull(kp.pat, key) : globMatch(kp.pat, key))
             return true;
     }
     return false;
@@ -1497,14 +1508,14 @@ private bool parseKeyCount(scope const(char)[] s, out long v) @nogc nothrow @saf
 bool aclCanAccessChannel(const(AclUser)* u, scope const(char)[] channel,
         bool isPattern = false) @nogc nothrow @trusted
 {
-    import dreads.commands : globMatch;
+    import dreads.commands : globMatchAny;
 
     // dreads extension: NEGATIVE patterns deny first — a match here forbids the
     // channel even under allchannels (the only way to say "all except these").
     foreach (i; 0 .. u.root.denyChanPats.length)
     {
         auto pat = u.root.denyChanPats[i];
-        if (isPattern ? (pat == channel) : globMatch(pat, channel))
+        if (isPattern ? (pat == channel) : globMatchAny(pat, channel))
             return false;
     }
     if (u.root.allChannels)
@@ -1512,7 +1523,7 @@ bool aclCanAccessChannel(const(AclUser)* u, scope const(char)[] channel,
     foreach (i; 0 .. u.root.chanPats.length)
     {
         auto pat = u.root.chanPats[i];
-        if (isPattern ? (pat == channel) : globMatch(pat, channel))
+        if (isPattern ? (pat == channel) : globMatchAny(pat, channel))
             return true;
     }
     return false;

@@ -226,24 +226,11 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                 break;
             }
             auto pat = args[0].str;
-            size_t n = 0;
-            foreach (k, ref v; ks)
-            {
-                // Redis skips logically-expired keys — unless this client is in
-                // CLIENT IMPORT-SOURCE ON (then expired-but-kept keys are visible).
-                if (v.expired() && !gImportSourceActive)
-                    continue;
-                if (globMatch(pat, k))
-                    n++;
-            }
-            repArrayHeader(o, n);
-            foreach (k, ref v; ks)
-            {
-                if (v.expired() && !gImportSourceActive)
-                    continue;
-                if (globMatch(pat, k))
-                    repBulk(o, k);
-            }
+            // the matcher is chosen once, outside the per-key loops
+            if (globNeedsFull(pat))
+                keysReply!true(ks, pat, o);
+            else
+                keysReply!false(ks, pat, o);
             break;
         }
     case cmdIx!"dbsize":
@@ -5004,6 +4991,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                 repError(o, "ERR syntax error");
                 break;
             }
+            immutable gfull = globNeedsFull(pat); // the matcher, chosen once
             ObjType wantType;
             bool filterType = typeName.length != 0;
             if (filterType && !typeNameKnown(typeName, wantType))
@@ -5030,7 +5018,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                     {
                         if (obj.expireAtMs != 0 && now >= obj.expireAtMs && !gImportSourceActive)
                             ks.lookup(ks.d.keyAt(i)); // drop it via the lazy-expire path
-                        else if (pat.length == 0 || globMatch(pat, ks.d.keyAt(i)))
+                        else if (pat.length == 0 || (gfull ? globMatchFull(pat, ks.d.keyAt(i)) : globMatch(pat, ks.d.keyAt(i))))
                             found[got++] = ks.d.keyAt(i); // import-source sees expired-but-kept keys
                     }
                 }
@@ -5058,6 +5046,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                 repError(o, "ERR syntax error");
                 break;
             }
+            immutable gfull = globNeedsFull(pat); // the matcher, chosen once
             bool wrong;
             auto obj = ks.lookupTyped(args[0].str, isHash ? ObjType.hash : ObjType.set, wrong);
             if (wrong)
@@ -5082,7 +5071,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                     {
                         examined++;
                         auto k = isHash ? obj.hash.keyAt(i) : obj.set.keyAt(i);
-                        if (pat.length == 0 || globMatch(pat, k))
+                        if (pat.length == 0 || (gfull ? globMatchFull(pat, k) : globMatch(pat, k)))
                         {
                             found[got++] = k;
                             if (withValues) // own scratch per value (they coexist in found[])
@@ -5113,6 +5102,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                 repError(o, "ERR syntax error");
                 break;
             }
+            immutable gfull = globNeedsFull(pat); // the matcher, chosen once
             bool wrong;
             auto obj = ks.lookupTyped(args[0].str, ObjType.zset, wrong);
             if (wrong)
@@ -5126,7 +5116,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             size_t matched = 0;
             if (n)
                 obj.zset.walkRange(start, n, false, (m, s) {
-                    if (pat.length == 0 || globMatch(pat, m))
+                    if (pat.length == 0 || (gfull ? globMatchFull(pat, m) : globMatch(pat, m)))
                         matched++;
                     return 0;
                 });
@@ -5138,7 +5128,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             repArrayHeader(o, matched * (noScores ? 1 : 2));
             if (n)
                 obj.zset.walkRange(start, n, false, (m, s) {
-                    if (pat.length == 0 || globMatch(pat, m))
+                    if (pat.length == 0 || (gfull ? globMatchFull(pat, m) : globMatch(pat, m)))
                     {
                         repBulk(o, m);
                         if (!noScores)
@@ -7043,33 +7033,183 @@ public bool cmdDenyOomByIdx(int idx) @nogc nothrow
 public __gshared bool function(scope const(char)[] uname, const ref RVal cmd) @nogc nothrow gScriptWritesHook;
 
 /// Redis-style glob: * matches any run, ? matches one char.
+/// KEYS pattern: count, then emit (`full`: the pattern needs globMatchFull).
+private void keysReply(bool full)(ref Keyspace ks, scope const(char)[] pat, ref ByteBuffer o) @nogc nothrow
+{
+    static if (full)
+        alias m = globMatchFull;
+    else
+        alias m = globMatch;
+    size_t n = 0;
+    foreach (k, ref v; ks)
+    {
+        // Redis skips logically-expired keys — unless this client is in
+        // CLIENT IMPORT-SOURCE ON (then expired-but-kept keys are visible).
+        if (v.expired() && !gImportSourceActive)
+            continue;
+        if (m(pat, k))
+            n++;
+    }
+    repArrayHeader(o, n);
+    foreach (k, ref v; ks)
+    {
+        if (v.expired() && !gImportSourceActive)
+            continue;
+        if (m(pat, k))
+            repBulk(o, k);
+    }
+}
+
+/// One-off match (a pattern used once, not per key of a loop): picks the
+/// matcher itself.
+public bool globMatchAny(scope const(char)[] pat, scope const(char)[] s) @nogc nothrow
+{
+    return globNeedsFull(pat) ? globMatchFull(pat, s) : globMatch(pat, s);
+}
+
+/// Does `pat` use the glob syntax beyond `*` / `?` — a `[...]` class or a `\`
+/// escape? Callers ask ONCE per pattern (outside their per-key loop) and pick
+/// globMatchFull for those; every other pattern keeps the plain globMatch, so
+/// the common path is the same code as before.
+public bool globNeedsFull(scope const(char)[] pat) @nogc nothrow pure @safe
+{
+    foreach (c; pat)
+        if (c == '[' || c == '\\')
+            return true;
+    return false;
+}
+
+/// The whole Redis glob: `*`, `?`, `[abc]`, `[^abc]`, `[a-z]`, `\x` (a literal
+/// x, also inside a class). Each non-star token consumes exactly one byte, so
+/// backtracking to the last `*` is complete (linear-ish, no recursion).
+public bool globMatchFull(scope const(char)[] pat, scope const(char)[] s) @nogc nothrow pure @safe
+{
+    size_t p, i;
+    size_t starP = size_t.max, starI;
+    while (i < s.length)
+    {
+        if (p < pat.length && pat[p] == '*')
+        {
+            while (p < pat.length && pat[p] == '*')
+                p++;
+            starP = p;
+            starI = i;
+            continue;
+        }
+        size_t np;
+        if (p < pat.length && globOne(pat, p, s[i], np))
+        {
+            p = np;
+            i++;
+            continue;
+        }
+        if (starP == size_t.max)
+            return false;
+        p = starP;
+        i = ++starI;
+    }
+    while (p < pat.length && pat[p] == '*')
+        p++;
+    return p == pat.length && (s.length != 0 || pat.length <= 1);
+}
+
+/// Match the single-byte token of `pat` at `p` against `c`; `np` = the next token.
+private bool globOne(scope const(char)[] pat, size_t p, char c, out size_t np) @nogc nothrow pure @safe
+{
+    immutable t = pat[p];
+    if (t == '?')
+    {
+        np = p + 1;
+        return true;
+    }
+    if (t == '\\')
+    {
+        if (p + 1 < pat.length)
+        {
+            np = p + 2;
+            return pat[p + 1] == c;
+        }
+        np = p + 1;
+        return c == '\\';
+    }
+    if (t != '[')
+    {
+        np = p + 1;
+        return t == c;
+    }
+    size_t j = p + 1;
+    bool neg = false;
+    if (j < pat.length && pat[j] == '^')
+    {
+        neg = true;
+        j++;
+    }
+    bool hit = false;
+    while (j < pat.length && pat[j] != ']')
+    {
+        if (pat[j] == '\\' && j + 1 < pat.length)
+        {
+            hit |= pat[j + 1] == c;
+            j += 2;
+        }
+        else if (j + 2 < pat.length && pat[j + 1] == '-')
+        {
+            // range ends compare as SIGNED bytes (pinned on the wire: a byte
+            // >= 0x80 sorts below ASCII), reversed ends are swapped
+            byte lo = cast(byte) pat[j], hi = cast(byte) pat[j + 2];
+            if (lo > hi)
+            {
+                immutable x = lo;
+                lo = hi;
+                hi = x;
+            }
+            immutable byte sc = cast(byte) c;
+            hit |= sc >= lo && sc <= hi;
+            j += 3;
+        }
+        else
+        {
+            hit |= pat[j] == c;
+            j++;
+        }
+    }
+    np = j < pat.length ? j + 1 : j; // past the `]` (an unclosed class ends the pattern)
+    return hit != neg;
+}
+
 public bool globMatch(scope const(char)[] pat, scope const(char)[] s) @nogc nothrow
 {
     size_t p, i;
     size_t star = size_t.max, mark;
     while (i < s.length)
     {
-        if (p < pat.length && (pat[p] == '?' || pat[p] == s[i]))
+        if (p < pat.length)
         {
-            p++;
-            i++;
+            immutable c = pat[p];
+            // `*` first: a `*` byte in the subject is not a literal match for it
+            // (`KEYS *` used to miss every key starting with `*`)
+            if (c == '*')
+            {
+                star = p++;
+                mark = i;
+                continue;
+            }
+            if (c == '?' || c == s[i])
+            {
+                p++;
+                i++;
+                continue;
+            }
         }
-        else if (p < pat.length && pat[p] == '*')
-        {
-            star = p++;
-            mark = i;
-        }
-        else if (star != size_t.max)
-        {
-            p = star + 1;
-            i = ++mark;
-        }
-        else
+        if (star == size_t.max)
             return false;
+        p = star + 1;
+        i = ++mark;
     }
     while (p < pat.length && pat[p] == '*')
         p++;
-    return p == pat.length;
+    // the empty subject matches only "" and "*" (redis:8: `**` does not)
+    return p == pat.length && (s.length != 0 || pat.length <= 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -7467,4 +7607,16 @@ unittest // globMatch corners
     assert(globMatch("*fim", "no fim"));
     assert(!globMatch("", "x"));
     assert(globMatch("", ""));
+    // `*` in the subject is not a literal match for the pattern's `*`
+    assert(globMatch("*", "*abc"));
+    // the empty subject matches only "" and "*" (as redis:8)
+    assert(globMatch("*", "") && !globMatch("**", "") && !globMatchFull("**", ""));
+    // the full syntax (pinned by test/conformance/glob_diff.py against redis:8)
+    assert(globNeedsFull("a[bc]") && globNeedsFull("a\\*") && !globNeedsFull("a*?b"));
+    assert(globMatchFull("h[ae]llo", "hello") && !globMatchFull("h[ae]llo", "hillo"));
+    assert(globMatchFull("h[^e]llo", "hallo") && !globMatchFull("h[^e]llo", "hello"));
+    assert(globMatchFull("h[a-c]llo", "hbllo") && globMatchFull("h[c-a]llo", "hbllo"));
+    assert(globMatchFull("a\\*b", "a*b") && !globMatchFull("a\\*b", "axb"));
+    assert(globMatchFull("[\\]]", "]") && globMatchFull("a\\", "a\\"));
+    assert(globMatchFull("*[0-9]", "key7") && !globMatchFull("*[0-9]", "keyx"));
 }

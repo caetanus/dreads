@@ -22,7 +22,7 @@ import core.stdc.string : memcpy;
 import std.experimental.allocator : reallocate;
 import dreads.alloc : ConnAllocator;
 
-import dreads.commands : globMatch;
+import dreads.commands : globMatch, globMatchFull;
 import dreads.dict : Dict, Unit;
 import dreads.mem : ByteBuffer;
 import dreads.resp : repArrayHeader, repBulk;
@@ -184,7 +184,8 @@ private enum PatKind : ubyte
     rightScan, // right-anchored, needs globMatch (e.g. x?B, *x*B)
     bothScan, // both-anchored + middle: A*x*B, A?B — intersect then globMatch
     matchAll, // bare "*"
-    noAnchor // no outer literal on either side: *x*, ?x? — global glob scan
+    noAnchor, // no outer literal on either side: *x*, ?x? — global glob scan
+    special // uses `[...]` / `\` (its literals are not literal): global scan, globMatchFull
 }
 
 /// A compiled pattern subscription. `raw` is an owned malloc copy of the pattern
@@ -228,6 +229,10 @@ private struct PatEntry
 /// (after the last). The kind records how much middle work remains.
 private PatKind classify(scope const(char)[] p, out uint aLen, out uint bOff, out uint bLen) @nogc nothrow
 {
+    import dreads.commands : globNeedsFull;
+
+    if (globNeedsFull(p))
+        return PatKind.special; // no anchors: aLen = bLen = 0
     size_t firstMeta = size_t.max, lastMeta = size_t.max;
     int stars = 0;
     bool q = false;
@@ -837,6 +842,7 @@ public struct PubSub
                     case PatKind.bothScan:
                     case PatKind.matchAll:
                     case PatKind.noAnchor:
+                    case PatKind.special:
                         break; // never in leftOnly
                     }
                     if (ok)
@@ -876,6 +882,7 @@ public struct PubSub
                     case PatKind.bothScan:
                     case PatKind.matchAll:
                     case PatKind.noAnchor:
+                    case PatKind.special:
                         break; // never in rightOnly
                     }
                     if (ok)
@@ -920,11 +927,12 @@ public struct PubSub
             rcRelease(m);
         }
 
-        // anchorless (*x*, ?x?): global glob scan (rare)
+        // anchorless (*x*, ?x?) and `[...]`/`\` patterns: global glob scan (rare)
         foreach (i; 0 .. fallback.len)
         {
             auto e = fallback.items[i];
-            if (globMatch(e.pattern, channel))
+            if (e.kind == PatKind.special ? globMatchFull(e.pattern, channel)
+                    : globMatch(e.pattern, channel))
             {
                 emitPmessage(e.sub, e.pattern, channel, payload);
                 receivers++;
@@ -982,9 +990,14 @@ public struct PubSub
                 });
             }
         }
-        // no pattern, or anchorless: ordered full walk
+        // no pattern, or anchorless (incl. `[...]`/`\`, which classify leaves
+        // without anchors): ordered full walk
+        import dreads.commands : globNeedsFull;
+
+        immutable full = globNeedsFull(pattern);
         return chanByName.walkLexFrom(null, false, true, null, false, true, (m, s) {
-            return (pattern.length == 0 || globMatch(pattern, m)) ? dg(m, channelSubCount(m)) : 0;
+            return (pattern.length == 0 || (full ? globMatchFull(pattern, m) : globMatch(pattern, m)))
+                ? dg(m, channelSubCount(m)) : 0;
         });
     }
 
