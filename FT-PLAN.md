@@ -158,9 +158,9 @@ Fatos do wire (redis 8.10.2) que o F1 segue:
 Achados fora do FT (RESP), no aceite com RedisVL:
 - `CLIENT SETINFO` sempre respondia "Unrecognized option" (comparação com
   literal minúsculo) — corrigido.
-- O glob do dreads (`KEYS`/`SCAN MATCH`) só entende `*` e `?`: sem `[...]` nem
-  escape `\` (o Redis tem) — **pendente de decisão do usuário** (muda
-  comportamento existente).
+- O glob do dreads só entendia `*` e `?` — implementado o glob completo
+  (`[...]`, `[^...]`, faixas, `\`) em `cd238b6`, por decisão do usuário
+  (2026-11-12); `test/conformance/glob_diff.py`: 0 diferenças s1/s4.
 
 Aceite D-FT2: RedisVL 0.32 e langchain-redis 0.2.6 rodados contra o dreads —
 tudo que depende só de TAG/NUMERIC/VECTOR passa (incl. o uso real da API:
