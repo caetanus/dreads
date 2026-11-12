@@ -92,6 +92,52 @@ para respostas exatas. Tudo in-house; "suportar" = protocolo.
 - **F8 — escala**: vecbench/bench de full-text vs redis:8 (QPS, recall,
   memória, build), consultas multi-shard, lazyfree de índices, raft 3 nós.
 
+## Estado
+
+**F0 — feito (2026-11-12).** `source/dreads/ftindex.d` + ganchos em notify/obj/
+server/aof/replicator. `test/conformance/ft_diff.py`: **454 checagens, 0 diferenças**
+contra o redis:8 em `--shards 1` e `--shards 4` (RESP2 e RESP3, manutenção
+após HSET/HDEL/DEL/RENAME/SET/HINCRBY/MULTI, DROPINDEX DD). Persistência: AOF
+(restart, DD reaplicado, BGREWRITEAOF re-emite o FT.CREATE literal), raft 3 nós
+s1/s4 (réplicas, snapshot instalado em seguidor, restart do cluster).
+`source/tests/ftindex_tests.d` (dub test 619/619). A/B instr/op (LDC release,
+sem índice): SET 2178→**2150**, GET 2052→2052, INCR 2269→**2245** — o teste do
+gate de notificação agora é `pragma(inline, true)` em todo ponto de chamada e o
+resto fica fora de linha (antes dependia do inliner, e engordar o corpo custava
++3 no INCR). Bateria: run-conformance (5 skins) PASS, vector 53/53 s1/s4.
+
+Fatos do wire (redis 8.10.2) que o F0 segue:
+- Search indexa **só o db 0**.
+- Doc com NUMERIC inválido fica FORA do índice (`hash_indexing_failures`,
+  `SEARCH_NUMERIC_VALUE_INVALID Invalid numeric value: '<v>'`); hash sem nenhum
+  campo do schema ENTRA.
+- Dialeto 1: OR liga mais forte que AND; depois de uma expressão TAG, `|` só
+  aceita termo (`@t:{a} | @u:{b}` é erro de sintaxe). Dialeto 2+: AND mais forte;
+  `@n>1`, `@n == 2`, `@n:[2]`, `$param`, tag entre aspas; campo desconhecido e
+  campo do tipo errado são ERRO (no 1: resultado vazio).
+- `*` só vale como consulta inteira (no 2+ também `(*)`); prefixo de TAG exige 2
+  chars (MINPREFIX); `{ a }` é aparado; dialeto 1 aceita `{` sem fechar.
+- "near" dos erros de sintaxe = texto do último token que tinha texto.
+- Strings de rótulo/nome em FT.INFO/_LIST são SIMPLE strings (RESP2 também);
+  `_LIST` em RESP3 é set; chave de erro sempre bulk.
+- SORTBY: ausentes no fim nas duas direções; empate pela ordem de indexação,
+  invertida no DESC (dreads: sequência global `gFtSeq`, vale entre shards);
+  NUMERIC não-SORTABLE ordena por valor mas WITHSORTKEYS mostra `$<texto>`;
+  TAG SORTABLE sem UNF ordena/mostra minúsculo; com SORTBY o campo vem primeiro
+  (a ordem dos demais no redis:8 nem é estável).
+- WITHSCORES sem TEXT: `nan`. RETURN 0 = NOCONTENT. RETURN de NUMERIC SORTABLE
+  devolve o número normalizado (`1e3` → `1000`).
+
+Divergências conhecidas (por design / adiado):
+- Índice construído de forma síncrona no FT.CREATE (o Redis indexa em background;
+  `percent_indexed` é sempre 1).
+- Tamanhos de memória do FT.INFO são estimativas do layout próprio.
+- Sharded: FT.SEARCH dentro de MULTI/Lua vê só o shard local (o scatter-gather é
+  do caminho normal de comando).
+- DIALECT 4: o Redis reporta `total` diferente (otimização dele); não emulado.
+- Tipos TEXT/GEO/VECTOR/GEOSHAPE e ON JSON: recusados com erro explícito até
+  F1/F2/F3/F6.
+
 ## Decisões (user, 2026-11-11)
 
 - **D-FT1 — stemming: os 31 idiomas** da doc, implementados a partir dos

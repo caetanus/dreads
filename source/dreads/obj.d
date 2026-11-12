@@ -953,6 +953,11 @@ public struct Keyspace
         // use-after-free with active expiry on, fixed by the owned-copy design)
         freeExpiresIndex();
         d.clear();
+        // Search indexes (db 0 only) drop this shard's documents with the data
+        import dreads.notify : gFtActive, gFtClearHook;
+
+        if (db == 0 && gFtActive && gFtClearHook !is null)
+            gFtClearHook();
     }
 
     int opApply(scope int delegate(const(char)[] key, ref RObj val) @nogc nothrow dg) @nogc nothrow

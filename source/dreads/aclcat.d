@@ -30,6 +30,7 @@ enum AclCat : uint
     string = 1u << 22,
     transaction = 1u << 23,
     write = 1u << 24,
+    search = 1u << 25, // Redis 8 Query Engine (FT.*)
 }
 
 /// A command's canonical name (lowercase) and its category bitmask.
@@ -331,6 +332,16 @@ immutable CmdCats[] gCmdCats = [
     {"dreads.vinit2", AclCat.admin | AclCat.dangerous | AclCat.slow | AclCat.write}, // native graph restore (D3)
     {"dreads.vnode", AclCat.admin | AclCat.dangerous | AclCat.slow | AclCat.write},
     {"dreads.vgraph", AclCat.admin | AclCat.dangerous | AclCat.slow | AclCat.write},
+    // Query Engine (FT.*; appended). Categories and write/readonly as redis:8's
+    // COMMAND INFO lists them.
+    {"ft.create", AclCat.search | AclCat.write},
+    {"ft.search", AclCat.read | AclCat.search},
+    {"ft.dropindex", AclCat.write | AclCat.slow | AclCat.dangerous | AclCat.search},
+    {"ft._list", AclCat.admin | AclCat.slow | AclCat.search},
+    {"ft.info", AclCat.search},
+    // the internal partial forms a scattered FT.SEARCH / FT.INFO hops as
+    {"dreads.ftsearchpart", AclCat.admin | AclCat.dangerous | AclCat.read | AclCat.search},
+    {"dreads.ftinfopart", AclCat.admin | AclCat.dangerous | AclCat.search},
 
 ];
 
@@ -364,6 +375,7 @@ uint aclCatBit(scope const(char)[] name) @safe nothrow @nogc
     case "string": return AclCat.string;
     case "transaction": return AclCat.transaction;
     case "write": return AclCat.write;
+    case "search": return AclCat.search;
     default: return 0;
     }
 }

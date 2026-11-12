@@ -600,6 +600,12 @@ public bool aofRewrite(ref Aof live, scope const(char)[] path,
         dumpAllKeyspaces(buf); // every non-empty db, SELECT-framed
     else
         dumpKeyspaces(buf, dbs); // this shard's partition only (AOF-per-shard)
+    {
+        // Search index definitions (per shard; the content is rebuilt on load)
+        import dreads.ftindex : ftDumpDefs;
+
+        ftDumpDefs(buf);
+    }
     // ACL registry is global (not per-db): re-emit users so the compacted AOF
     // still recreates them on replay. Under AOF-per-shard only shard 0's file
     // carries them (a per-shard copy would re-apply N times on boot).

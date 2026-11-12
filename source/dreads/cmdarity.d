@@ -292,6 +292,14 @@ private immutable CmdArity[] gAritySrc = [
     {"dreads.vinit2", 10},
     {"dreads.vnode", 10},
     {"dreads.vgraph", 5},
+    // Query Engine: arity from redis 8.10 COMMAND INFO
+    {"ft.create", -5},
+    {"ft.search", -3},
+    {"ft.dropindex", -2},
+    {"ft._list", -1},
+    {"ft.info", 2},
+    {"dreads.ftsearchpart", -3},
+    {"dreads.ftinfopart", 2},
 ];
 
 /// gCmdArity[i] is the arity of gCmdCats[i] (built at compile time; a command

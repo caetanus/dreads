@@ -608,6 +608,11 @@ final class Replicator
         {
             foreach (ref d; gDbs) // a snapshot is authoritative for EVERY db
                 d.clear();
+            {
+                import dreads.ftindex : ftDropAllLocal;
+
+                ftDropAllLocal(); // the snapshot carries the Search definitions
+            }
             import dreads.commands : dispatch;
             import dreads.aof : aofIsSelect;
 
@@ -662,7 +667,12 @@ final class Replicator
         if (gShardedSnapshotDump !is null)
             gShardedSnapshotDump(dump); // every shard's partition, dumped on its own thread
         else
+        {
+            import dreads.ftindex : ftDumpDefs;
+
             dumpAllKeyspaces(dump); // every non-empty db, SELECT-framed
+            ftDumpDefs(dump); // Search definitions, after the data they index
+        }
         aclDumpUsers(dump); // global ACL registry rides in the snapshot too
         {
             // script cache too (persist-scripts): a learner catching up from a

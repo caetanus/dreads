@@ -35,6 +35,44 @@ enum NClass : uint
 // JUSTIFIED __gshared exception: word-size flag mirror of CONFIG
 // notify-keyspace-events — written by CONFIG SET (rare), read as a gate.
 __gshared uint gNotifyFlags = 0;
+// The word every notification point actually TESTS: gNotifyFlags, or all ones
+// while a Search index (FT.*) exists anywhere — then every keyspace event must
+// also reach the index maintenance (ftMarkDirty), whatever the client-visible
+// flags are. Folding the gate into the one word keeps the no-index cost at
+// exactly what it was (one load + test). Kept in sync by syncNotifyGate().
+__gshared uint gNotifyGate = 0;
+// JUSTIFIED __gshared exception: word-size flag, written by FT.CREATE/DROPINDEX.
+__gshared bool gFtActive = false;
+// Set while the AOF replays (the load ends with a full index rebuild, so the
+// replayed writes need no per-key tracking).
+__gshared bool gFtLoading = false;
+// Installed once at boot (before shard threads), read-only afterwards.
+__gshared void function(int db, scope const(char)[] key) @nogc nothrow gFtDirtyHook;
+__gshared void function() @nogc nothrow gFtFlushHook;
+__gshared void function() @nogc nothrow gFtClearHook;
+
+/// Gate bit: a Search index exists (the gate then passes every event class).
+enum uint NOTIFY_FT = 1u << 31;
+
+/// Recompute the gate after gNotifyFlags or gFtActive changed. The K/E
+/// (where-to-publish) bits always come from gNotifyFlags alone.
+void syncNotifyGate() @nogc nothrow
+{
+    gNotifyGate = gFtActive
+        ? (gNotifyFlags | NClass.all | NClass.keymiss | NClass.newkey | NOTIFY_FT)
+        : gNotifyFlags;
+}
+
+/// The Search side of a keyspace event (out of line: the event path's own
+/// code — and so its callers' — stays what it was without an index).
+pragma(inline, false) private void notifyFtKey(int db, uint klass, scope const(char)[] key) @nogc nothrow
+{
+    // db 0 only; a read miss changes nothing; the AOF replay ends in a rebuild
+    if (db != 0 || gFtLoading || (klass & NClass.keymiss))
+        return;
+    appU32(pending, FT_REC | cast(uint) key.length);
+    pending.append(key);
+}
 // JUSTIFIED __gshared exception: installed once at boot, before shard threads
 // exist; read-only afterwards (same for gPublishHook below).
 __gshared void delegate(scope const(char)[] chan, scope const(char)[] msg) nothrow gNotifyPublish;
@@ -50,6 +88,9 @@ __gshared long delegate(scope const(char)[] chan, scope const(char)[] msg, bool 
 // events of the commands IT executed; the publish itself is that shard's local
 // pub/sub registry (shard-local v1, see server.d gPubSub).
 private ByteBuffer pending;
+// A record whose length word has this bit is a Search key (see
+// notifyKeyspaceEventDb), not a (chan, msg) event pair.
+private enum uint FT_REC = 0x8000_0000;
 
 private void appU32(ref ByteBuffer b, uint v) @nogc nothrow
 {
@@ -139,24 +180,45 @@ bool parseNotifyFlags(scope const(char)[] s, out uint flags) @nogc nothrow
 /// reason).
 public int gNotifyDb;
 
-void notifyKeyspaceEvent(uint klass, scope const(char)[] event, scope const(char)[] key) @nogc nothrow
+pragma(inline, true) void notifyKeyspaceEvent(uint klass, scope const(char)[] event,
+        scope const(char)[] key) @nogc nothrow
 {
     // Delegate to the db-aware formatter with the current command's db — the
     // channel is `__keyspace@<gNotifyDb>__`, not a hardcoded @0.
-    notifyKeyspaceEventDb(gNotifyDb, klass, event, key);
+    if (gNotifyGate & klass)
+        notifyKeyspaceEventSlow(gNotifyDb, klass, event, key);
 }
 
 /// Like notifyKeyspaceEvent but targets a SPECIFIC db's channels — needed by the
 /// cross-db commands (MOVE fires `move_from` on the source db and `move_to` on the
 /// destination db). Formats `__keyspace@<db>__:` / `__keyevent@<db>__:` @nogc.
-void notifyKeyspaceEventDb(int db, uint klass, scope const(char)[] event,
+///
+/// The gate test is FORCED inline at every call site and everything else lives
+/// out of line: a disabled event costs its caller one load + test + branch, by
+/// construction — not by whatever the inliner decides about this body (which
+/// is what it used to depend on, and why growing the body cost INCR instr/op).
+pragma(inline, true) void notifyKeyspaceEventDb(int db, uint klass, scope const(char)[] event,
         scope const(char)[] key) @nogc nothrow
+{
+    if (gNotifyGate & klass)
+        notifyKeyspaceEventSlow(db, klass, event, key);
+}
+
+pragma(inline, false) private void notifyKeyspaceEventSlow(int db, uint klass,
+        scope const(char)[] event, scope const(char)[] key) @nogc nothrow
 {
     import core.stdc.stdio : snprintf;
 
-    immutable f = gNotifyFlags;
-    if (!(f & klass))
-        return;
+    immutable f = gNotifyGate;
+    if (f & NOTIFY_FT)
+    {
+        // a Search index exists: queue the key for it (into the same TLS
+        // buffer as the events, drained after the command), then apply the
+        // client-visible class filter the gate let through
+        notifyFtKey(db, klass, key);
+        if (!(gNotifyFlags & klass))
+            return;
+    }
     char[32] ksbuf = void, kebuf = void;
     immutable kn = snprintf(ksbuf.ptr, ksbuf.length, "__keyspace@%d__:", db);
     immutable en = snprintf(kebuf.ptr, kebuf.length, "__keyevent@%d__:", db);
@@ -178,15 +240,29 @@ void notifyKeyspaceEventDb(int db, uint klass, scope const(char)[] event,
 void flushPendingNotify() nothrow
 {
     if (pending.length == 0)
+    {
+        if (gFtActive && gFtFlushHook !is null)
+            gFtFlushHook();
         return;
-    if (gNotifyPublish !is null)
+    }
+    if (gNotifyPublish !is null || gFtActive)
     {
         auto d = pending.data;
         size_t p = 0;
         while (p + 4 <= d.length)
         {
-            immutable cl = d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24);
+            uint cl = d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24);
             p += 4;
+            if (cl & FT_REC) // a key a Search index must re-read
+            {
+                cl &= ~FT_REC;
+                if (p + cl > d.length)
+                    break;
+                if (gFtDirtyHook !is null)
+                    gFtDirtyHook(0, cast(const(char)[]) d[p .. p + cl]);
+                p += cl;
+                continue;
+            }
             if (p + cl + 4 > d.length) // truncated/corrupt frame: stop, don't over-slice
                 break;
             auto chan = cast(const(char)[]) d[p .. p + cl];
@@ -197,10 +273,72 @@ void flushPendingNotify() nothrow
                 break;
             auto msg = cast(const(char)[]) d[p .. p + ml];
             p += ml;
-            gNotifyPublish(chan, msg);
+            if (gNotifyPublish !is null)
+                gNotifyPublish(chan, msg);
         }
     }
     pending.clear();
+    if (gFtActive && gFtFlushHook !is null)
+        gFtFlushHook(); // reindex the keys this command touched
+}
+
+/// Hand the queued Search keys to the index NOW (a search inside MULTI or a
+/// script must see the writes before it), keeping the events for the regular
+/// flush. @nogc: the search runs inside the command dispatch.
+void ftTakePendingKeys() @nogc nothrow @trusted
+{
+    if (pending.length == 0 || gFtDirtyHook is null)
+        return;
+    auto d = pending.data;
+    bool any;
+    size_t p = 0;
+    while (p + 4 <= d.length)
+    {
+        uint cl = d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24);
+        p += 4;
+        if (cl & FT_REC)
+        {
+            any = true;
+            cl &= ~FT_REC;
+            if (p + cl > d.length)
+                break;
+            gFtDirtyHook(0, cast(const(char)[]) d[p .. p + cl]);
+            p += cl;
+            continue;
+        }
+        if (p + cl + 4 > d.length)
+            break;
+        p += cl;
+        immutable ml = d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24);
+        p += 4 + ml;
+    }
+    if (!any)
+        return;
+    // keep only the event records
+    ByteBuffer keep;
+    p = 0;
+    while (p + 4 <= d.length)
+    {
+        uint cl = d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24);
+        immutable st = p;
+        p += 4;
+        if (cl & FT_REC)
+        {
+            p += cl & ~FT_REC;
+            continue;
+        }
+        if (p + cl + 4 > d.length)
+            break;
+        p += cl;
+        immutable ml = d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24);
+        p += 4 + ml;
+        if (p > d.length)
+            break;
+        keep.append(d[st .. p]);
+    }
+    pending.clear();
+    pending.append(keep.data);
+    keep.release();
 }
 
 // ---------------------------------------------------------------------------
@@ -240,10 +378,12 @@ unittest // event routing to keyspace / keyevent channels
     {
         gNotifyPublish = null;
         gNotifyFlags = 0;
+        syncNotifyGate();
     }
 
     // class disabled -> nothing
     gNotifyFlags = NClass.keyspace | NClass.keyevent; // no class bits
+    syncNotifyGate();
     Cap.n = 0;
     notifyKeyspaceEvent(NClass.str, "set", "foo");
     flushPendingNotify();
@@ -251,6 +391,7 @@ unittest // event routing to keyspace / keyevent channels
 
     // K only
     gNotifyFlags = NClass.keyspace | NClass.str;
+    syncNotifyGate();
     Cap.n = 0;
     notifyKeyspaceEvent(NClass.str, "set", "foo");
     flushPendingNotify();
@@ -258,6 +399,7 @@ unittest // event routing to keyspace / keyevent channels
 
     // E only
     gNotifyFlags = NClass.keyevent | NClass.generic;
+    syncNotifyGate();
     Cap.n = 0;
     notifyKeyspaceEvent(NClass.generic, "del", "bar");
     flushPendingNotify();
@@ -265,6 +407,7 @@ unittest // event routing to keyspace / keyevent channels
 
     // both K and E -> two publishes
     gNotifyFlags = NClass.keyspace | NClass.keyevent | NClass.generic;
+    syncNotifyGate();
     Cap.n = 0;
     notifyKeyspaceEvent(NClass.generic, "expire", "k");
     flushPendingNotify();

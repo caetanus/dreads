@@ -446,7 +446,8 @@ version (unittest)
     {
         // notification class: SMOVE emits "sadd" only when the member was
         // actually added to dst (already-present members move silently)
-        import dreads.notify : flushPendingNotify, gNotifyFlags, gNotifyPublish, NClass;
+        import dreads.notify : flushPendingNotify, gNotifyFlags, gNotifyPublish, NClass,
+            syncNotifyGate;
 
         Keyspace ks;
         static int sadds; // TLS capture
@@ -456,10 +457,12 @@ version (unittest)
         scope (exit)
         {
             gNotifyFlags = savedFlags;
+            syncNotifyGate();
             gNotifyPublish = savedPub;
             ks.d.free();
         }
         gNotifyFlags = NClass.keyevent | NClass.set;
+        syncNotifyGate();
         gNotifyPublish = (scope const(char)[] chan, scope const(char)[] msg) nothrow{
             if (msg == "sadd" || (chan.length >= 4 && chan[$ - 4 .. $] == "sadd"))
                 sadds++;

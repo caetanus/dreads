@@ -54,7 +54,7 @@ import dreads.mem : Arena, ByteBuffer;
 import dreads.alloc : ConnAllocator;
 import emplace.vector : Vector;
 import emplace.smartptr : Shared, Weak;
-import dreads.notify : flushPendingNotify, gNotifyFlags, gNotifyDb;
+import dreads.notify : flushPendingNotify, gNotifyFlags, gNotifyGate, gNotifyDb;
 import dreads.stream : nowMs;
 import dreads.obj : Keyspace, gDbs, NUM_DBS, RESP_DBS,
     ObjType, gBlockedClients, gConnectedClients,
@@ -151,6 +151,13 @@ private bool setupAof(const(char)[] path) nothrow
         fclose(f);
     }
     immutable bool relayout = storedN != n;
+    // Search indexes are derived state: during the replay FT.CREATE registers
+    // the definition only, and every index is rebuilt once the data is in.
+    import dreads.ftindex : gFtLoading, ftAfterLoad;
+
+    gFtLoading = true;
+    scope (exit)
+        gFtLoading = false;
     immutable uint span = storedN > n ? storedN : n; // superset (crash-mid-migration safe)
     char[520] nb = void;
     long total = 0;
@@ -198,6 +205,18 @@ private bool setupAof(const(char)[] path) nothrow
             }
         }
     }
+    gFtLoading = false;
+    foreach (uint i; 0 .. n)
+    {
+        gAllocShard = i;
+        tShard = i;
+        scope (exit)
+        {
+            gAllocShard = 0;
+            tShard = 0;
+        }
+        ftAfterLoad();
+    }
     printf("dreads: AOF replayed %lld commands across %u shard(s)%s\n", total, n,
             relayout ? " (re-sharded)".ptr : "".ptr);
     gAofPath = path;
@@ -214,8 +233,12 @@ private bool setupAof(const(char)[] path) nothrow
         foreach (uint i; 0 .. n)
         {
             gAllocShard = i;
+            tShard = i; // the rewrite re-emits THIS shard's Search definitions
             scope (exit)
+            {
                 gAllocShard = 0;
+                tShard = 0;
+            }
             if (!aofRewrite(gAofs[i], aofFileFor(path, i, nb[]), slice(i), i == 0))
             {
                 printf("dreads: AOF re-shard rewrite failed (shard %u)\n", i);
@@ -420,6 +443,15 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         import dreads.notify : gNotifyPublish, gPublishHook, parseNotifyFlags;
 
         cast(void) parseNotifyFlags(gConfig.notifyKeyspaceEvents, gNotifyFlags);
+        {
+            import dreads.notify : syncNotifyGate, gFtDirtyHook, gFtFlushHook, gFtClearHook;
+            import dreads.ftindex : ftMarkDirty, ftFlush, ftOnClear;
+
+            gFtDirtyHook = &ftMarkDirty;
+            gFtFlushHook = &ftFlush;
+            gFtClearHook = &ftOnClear;
+            syncNotifyGate();
+        }
         gNotifyPublish = (scope const(char)[] chan, scope const(char)[] msg) nothrow{
             gPubSub.publish(chan, msg);
             // phase 2.5c: a notification fires on the shard that ran the write —
@@ -2314,7 +2346,7 @@ private void shardDrainLoop() nothrow
                     // command; the drain must do the same or a hopped write's
                     // events sit in this shard's TLS buffer until some unrelated
                     // local command flushes a stale backlog (phase 2.5c).
-                    if (gNotifyFlags)
+                    if (gNotifyGate)
                         flushPendingNotify();
                 }
                 else
@@ -2463,7 +2495,7 @@ private void shardDrainLoop() nothrow
                 wakeKeyActivity();
                 signalReadyKeys(cast(int) db0, *myKeyspace(db0));
             }
-            if (gNotifyFlags)
+            if (gNotifyGate)
                 flushPendingNotify();
             if (pend0 !is null)
             {
@@ -3001,7 +3033,7 @@ private void amqpDataExec(scope const(char)[][] args, ref ByteBuffer reply,
 
             propagationOverride.clear();
         }
-        if (gNotifyFlags)
+        if (gNotifyGate)
             flushPendingNotify();
         return;
     }
@@ -3123,7 +3155,7 @@ private void amqpApplyRpush(int db, scope const(char)[] key, scope const(char)[]
         }
     }
     propagationOverride.clear();
-    if (gNotifyFlags)
+    if (gNotifyGate)
         flushPendingNotify();
 }
 
@@ -3676,7 +3708,7 @@ private void remoteBlockServe(ubyte[] cmdBytes, uint reqShard, ShardPending* pen
     }
     if (!served)
         repError(reply, "ERR shard: malformed blocking hop");
-    if (gNotifyFlags) // events queued by the blocking serve (nobody else flushes here)
+    if (gNotifyGate) // events queued by the blocking serve (nobody else flushes here)
         flushPendingNotify();
     shardEnqueue(reqShard, reply.data, cast(void*) pend, 0, ShardMsg.reply);
     shardWake(reqShard);
@@ -3787,6 +3819,30 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
     immutable owner = (rslot < 0 || rslot == ROUTE_CROSSSLOT)
         ? cast(int) tShard : cast(int) shardOfSlot(cast(ushort) rslot);
 
+    // Search definitions live on EVERY shard: fire the apply to the others
+    // (no reply — shard 0's own apply below answers the client). Each ring is
+    // FIFO, so a later write to that shard applies after the definition.
+    {
+        import dreads.aclcat : cmdIx;
+        import dreads.shard : gShardCount;
+
+        if (opcode == cmdIx!"ft.create" || opcode == cmdIx!"ft.dropindex")
+            foreach (uint s2; 0 .. gShardCount)
+            {
+                if (s2 == tShard)
+                    continue;
+                ByteBuffer fb; // STACK-local (shardEnqueue may yield)
+                foreach_reverse (b; 0 .. 8)
+                    fb.appendByte(cast(char)((clock >> (8 * b)) & 0xFF));
+                fb.appendByte(cast(char)(db >> 8));
+                fb.appendByte(cast(char)(db & 0xFF));
+                fb.append(raw);
+                shardEnqueue(s2, fb.data, null, reqShard, ShardMsg.raftApply);
+                shardWake(s2);
+                fb.release();
+            }
+    }
+
     if (cast(uint) owner == tShard)
     {
         // local shard (shard 0): apply here with the injected clock, then deliver
@@ -3844,6 +3900,11 @@ private void snapshotApplyLocal(scope const(ubyte)[] data) nothrow
 
     foreach (ref k; mySlice())
         k.clear(); // a snapshot is authoritative for every db
+    {
+        import dreads.ftindex : ftDropAllLocal;
+
+        ftDropAllLocal(); // and for the Search definitions (it carries them)
+    }
     if (data.length == 0)
         return;
     Arena ar;
@@ -3922,6 +3983,10 @@ private void shardedSnapshotDump(ref ByteBuffer outBuf) nothrow
         }
         releaseShardPending(p);
     }
+    // Search index definitions (identical on every shard), after all the data
+    import dreads.ftindex : ftDumpDefs;
+
+    ftDumpDefs(outBuf);
 }
 
 /// Raft snapshot install, sharded (replicator.gShardedSnapshotLoad): route each
@@ -3973,7 +4038,14 @@ private void shardedSnapshotLoad(scope const(ubyte)[] data) nothrow
             if (slot >= 0 && slot != ROUTE_CROSSSLOT)
                 owner = cast(int) shardOfSlot(cast(ushort) slot);
         }
-        if (owner < 0)
+        if (owner < 0 && name.length == 9 && (name[0] == 'F' || name[0] == 'f')
+                && eqICDebug(name, "FT.CREATE"))
+        {
+            // a Search definition lives on every shard
+            foreach (uint s; 0 .. n)
+                share[s].append(data[st .. pos]);
+        }
+        else if (owner < 0)
         {
             globals.append(data[st .. pos]); // keyless: global state, applied here
         }
@@ -4155,6 +4227,8 @@ enum BroadcastKind : ubyte
     sumPairs, // PUBSUB (SHARD)NUMSUB — [ch,:n]* pairs, counts summed pairwise
     unionCount, // PUBSUB NUMPAT — :|union| of per-shard pattern-name arrays
     infoMerge, // INFO — per-field numeric aggregation of the N section texts
+    ftSearch, // FT.SEARCH — merge the shards' partial result lists (ftindex)
+    ftInfo, // FT.INFO — sum the shards' document counters (ftindex)
 }
 
 // CTFE opcode → BroadcastKind (indexed by aclCmdIndex, like gRouteFirstKey).
@@ -4167,6 +4241,11 @@ private immutable BroadcastKind[gCmdCats.length] gBroadcastKind = () {
     t[cmdIx!"flushall"] = BroadcastKind.gateOk; // each shard clears its own 16 dbs
     t[cmdIx!"keys"] = BroadcastKind.concatArr;
     t[cmdIx!"randomkey"] = BroadcastKind.randomNonNil;
+    // Query Engine: definitions live on every shard, documents on their owner
+    t[cmdIx!"ft.create"] = BroadcastKind.gateOk;
+    t[cmdIx!"ft.dropindex"] = BroadcastKind.gateOk;
+    t[cmdIx!"ft.search"] = BroadcastKind.ftSearch;
+    t[cmdIx!"ft.info"] = BroadcastKind.ftInfo;
     // deferred: publish (dual pub/sub delivery path) — see the pub/sub phase.
     return t;
 }();
@@ -4416,7 +4495,20 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
         }
     }
     // merge
-    mergeBroadcast(kind, pend[0 .. n], o);
+    if (kind == BroadcastKind.ftSearch || kind == BroadcastKind.ftInfo)
+    {
+        import dreads.ftindex : ftMergeSearch, ftInfoMerge;
+
+        const(ubyte)[][64] reps;
+        foreach (uint sIdx; 0 .. n)
+            reps[sIdx] = pend[sIdx].reply.data;
+        if (kind == BroadcastKind.ftSearch)
+            ftMergeSearch(cmd.arr[1 .. $], reps[0 .. n], o);
+        else
+            ftInfoMerge(cmd.arr[1 .. $], reps[0 .. n], o);
+    }
+    else
+        mergeBroadcast(kind, pend[0 .. n], o);
     foreach (uint sIdx; 0 .. n)
         releaseShardPending(pend[sIdx]);
 }
@@ -4515,6 +4607,8 @@ private void mergeBroadcast(BroadcastKind kind, ShardPending*[] pend, ref ByteBu
     case BroadcastKind.infoMerge:
         mergeInfoTexts(pend, o);
         break;
+    case BroadcastKind.ftSearch, BroadcastKind.ftInfo:
+        break; // merged by broadcastCommand (needs the command's arguments)
     case BroadcastKind.sumPairs:
         // PUBSUB (SHARD)NUMSUB: every shard answers the SAME requested channels
         // in the SAME order — walk the replies in lockstep and sum the counts.
@@ -5684,7 +5778,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 gCmdConn = null;
                 gImportSourceActive = false;
                 postCommand(*c, outb, replyPre);
-                if (gNotifyFlags)
+                if (gNotifyGate)
                     flushPendingNotify();
                 if (gTrackCount)
                     flushTrackingInval(c.id); // grouped invalidations for this command
@@ -5829,7 +5923,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                     gCmdConn = null;
                     gImportSourceActive = false;
                     postCommand(*c, outb, replyPre);
-                    if (gNotifyFlags)
+                    if (gNotifyGate)
                         flushPendingNotify(); // publish keyspace events the command queued
                     if (gTrackCount)
                         flushTrackingInval(c.id); // grouped invalidations for this command
@@ -7113,9 +7207,15 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             return true;
         }
         immutable bk = broadcastKindOf(shardOpcode);
-        if (bk != BroadcastKind.none)
+        // (under raft a Search definition change is a replicated write: it takes
+        // the raft path — the apply fans it out to every shard — not a broadcast)
+        if (bk != BroadcastKind.none && !(gReplicator !is null
+                && (shardOpcode == cmdIx!"ft.create" || shardOpcode == cmdIx!"ft.dropindex")))
         {
-            broadcastCommand(c, shardOpcode, cast(uint) c.dbp.db, cmd, rawCmd, bk, o);
+            // a scattered FT.SEARCH / FT.INFO hops as its internal partial form
+            immutable hopOp = bk == BroadcastKind.ftSearch ? cmdIx!"dreads.ftsearchpart"
+                : bk == BroadcastKind.ftInfo ? cmdIx!"dreads.ftinfopart" : shardOpcode;
+            broadcastCommand(c, hopOp, cast(uint) c.dbp.db, cmd, rawCmd, bk, o);
             return true;
         }
         // CLIENT UNBLOCK <id> [TIMEOUT|ERROR] (phase 2.5b): the target client's
@@ -8319,6 +8419,11 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             // (Redis: `KA` -> `AK`, `EA` -> `AE`, class flags in a fixed order).
             char[24] fb = void;
             gConfig.notifyKeyspaceEvents = notifyFlagsToString(gNotifyFlags, fb[]).idup;
+        }
+        {
+            import dreads.notify : syncNotifyGate;
+
+            syncNotifyGate();
         }
         repSimple(o, "OK");
         return;

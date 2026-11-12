@@ -5148,9 +5148,74 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
         }
 
     default:
-        unknownCmd(o, name);
+        // the Query Engine lives OUTSIDE the hot switch: its cases inside it
+        // changed the giant function's codegen (+3 instr/op on INCR, measured)
+        if (!dispatchSearch(cmdIdx, ks, args, o, arena))
+            unknownCmd(o, name);
     }
     return true;
+}
+
+/// FT.* (Query Engine) and its internal scatter forms; false = not one of them.
+pragma(inline, false) private bool dispatchSearch(int cmdIdx, ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
+        ref Arena arena) @nogc nothrow
+{
+    switch (cmdIdx)
+    {
+    case cmdIx!"ft.create":
+        {
+            import dreads.ftindex : ftCreate;
+
+            ftCreate(args, o);
+            return true;
+        }
+    case cmdIx!"ft.search":
+        {
+            import dreads.ftindex : ftSearch;
+
+            ftSearch(args, o, arena, false);
+            return true;
+        }
+    case cmdIx!"dreads.ftsearchpart":
+        {
+            // one shard's share of a scattered FT.SEARCH (the router hops the
+            // FT.SEARCH under this opcode and merges the partial answers)
+            import dreads.ftindex : ftSearch;
+
+            ftSearch(args, o, arena, true);
+            return true;
+        }
+    case cmdIx!"dreads.ftinfopart":
+        {
+            import dreads.ftindex : ftInfo;
+
+            ftInfo(args, o, true);
+            return true;
+        }
+    case cmdIx!"ft.dropindex":
+        {
+            import dreads.ftindex : ftDropIndex;
+
+            ftDropIndex(ks, args, o);
+            return true;
+        }
+    case cmdIx!"ft._list":
+        {
+            import dreads.ftindex : ftList;
+
+            ftList(args, o);
+            return true;
+        }
+    case cmdIx!"ft.info":
+        {
+            import dreads.ftindex : ftInfo;
+
+            ftInfo(args, o, false);
+            return true;
+        }
+    default:
+        return false;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6818,7 +6883,12 @@ private void repStrVal(ref ByteBuffer o, ref StrVal v) @nogc nothrow @trusted
 package void arityErr(ref ByteBuffer o, scope const(char)[] cmdLower) @nogc nothrow
 {
     o.append("-ERR wrong number of arguments for '");
-    o.append(cmdLower);
+    // module-style commands (FT.*, JSON.*) are named in upper case on the wire
+    if (cmdLower.length > 3 && (cmdLower[0 .. 3] == "ft." || cmdLower[0 .. 3] == "FT."))
+        foreach (ch; cmdLower)
+            o.appendByte(ch >= 'a' && ch <= 'z' ? cast(char)(ch - 32) : ch);
+    else
+        o.append(cmdLower);
     o.append("' command\r\n");
 }
 
@@ -6863,6 +6933,7 @@ public bool isWriteCommand(scope const(char)[] uname) @nogc nothrow
     case "LMPOP", "SORT", "PFADD", "PFMERGE":
     case "VADD", "VREM", "VSETATTR", "DREADS.VINIT", "DREADS.VADDRAW":
     case "DREADS.VINIT2", "DREADS.VNODE", "DREADS.VGRAPH":
+    case "FT.CREATE", "FT.DROPINDEX": // index definitions are logged state
         return true;
     default:
         return false;
@@ -6879,7 +6950,7 @@ public bool isDenyOomCommand(scope const(char)[] uname) @nogc nothrow
         return false;
     switch (uname)
     {
-    case "DEL", "UNLINK", "GETDEL", "DELIFEQ", "FLUSHALL", "FLUSHDB":
+    case "DEL", "UNLINK", "GETDEL", "DELIFEQ", "FLUSHALL", "FLUSHDB", "FT.DROPINDEX":
     case "RENAME", "RENAMENX", "SWAPDB", "MOVE":
     case "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST":
     case "LPOP", "RPOP", "LREM", "LTRIM", "LMPOP":
