@@ -33,6 +33,8 @@ ap.add_argument("--dreads", type=int)
 ap.add_argument("--pg")
 ap.add_argument("--no-sqlite", action="store_true")
 ap.add_argument("--json", help="write results here")
+ap.add_argument("--variants", help="comma list of RESP variant name prefixes to run "
+                "(e.g. q8,noquant,f16); default all")
 args = ap.parse_args()
 
 N, D, Q, K = args.n, args.dim, args.queries, args.k
@@ -141,6 +143,13 @@ def resp_engine(label, port, variants):
         r.delete(key)
 
 
+def selected():
+    if not args.variants:
+        return RESP_VARIANTS
+    want = [w.strip().lower() for w in args.variants.split(",")]
+    return [v for v in RESP_VARIANTS if any(v[0].lower().startswith(w) for w in want)]
+
+
 RESP_VARIANTS = [
     ("q8 (default)", [], []),
     ("q8 EF=500", [], ["EF", 500]),
@@ -235,10 +244,10 @@ def sqlite_engine():
 # ------------------------------------------------------------------ run
 if args.redis:
     print("\n[redis]")
-    resp_engine("redis", args.redis, RESP_VARIANTS)
+    resp_engine("redis", args.redis, selected())
 if args.dreads:
     print("\n[dreads]")
-    resp_engine("dreads", args.dreads, RESP_VARIANTS)
+    resp_engine("dreads", args.dreads, selected())
 if args.pg:
     print("\n[pgvector]")
     pg_engine(args.pg)
