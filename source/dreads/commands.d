@@ -257,6 +257,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
     case cmdIx!"flushdb":
         {
             ks.clear(); // current database only
+            ftFlushDrop();
             repSimple(o, "OK");
             break;
         }
@@ -282,6 +283,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                     if (i < RESP_DBS)
                         d.clear();
             }
+            ftFlushDrop();
             repSimple(o, "OK");
             break;
         }
@@ -5157,6 +5159,19 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
 }
 
 /// FT.* (Query Engine) and its internal scatter forms; false = not one of them.
+/// FLUSHDB (any db) / FLUSHALL drop every Search index DEFINITION — what
+/// redis:8 does on the wire (not just the documents).
+pragma(inline, false) private void ftFlushDrop() @nogc nothrow
+{
+    import dreads.notify : gFtActive;
+
+    if (!gFtActive)
+        return;
+    import dreads.ftindex : ftDropAllLocal;
+
+    ftDropAllLocal();
+}
+
 pragma(inline, false) private bool dispatchSearch(int cmdIdx, ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
         ref Arena arena) @nogc nothrow
 {

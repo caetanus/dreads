@@ -128,6 +128,46 @@ Fatos do wire (redis 8.10.2) que o F0 segue:
 - WITHSCORES sem TEXT: `nan`. RETURN 0 = NOCONTENT. RETURN de NUMERIC SORTABLE
   devolve o número normalizado (`1e3` → `1000`).
 
+**F1 — feito (2026-11-12).** Campos `VECTOR` (FLAT/HNSW, os 6 TYPEs, L2/IP/COSINE)
+sobre o HNSW do `vectorset.d` (o laço quente instanciado por métrica em tempo de
+compilação: o caminho dos vector sets não ganhou nenhum teste — VSIM idêntico,
+VADD +0,001%). `KNN` (k/$k, EF_RUNTIME, HYBRID_POLICY, BATCH_SIZE, AS,
+`=>{$YIELD_DISTANCE_AS}`), `VECTOR_RANGE` (+$EPSILON, YIELD), pré-filtro híbrido
+(varre exato quando o filtro é seletivo, senão anda no grafo filtrado — custo
+medido), scatter-gather (cada shard manda seus k, o roteador fica com o k global).
+`test/conformance/ft_vec_diff.py`: **2412 checagens, 0 diferenças** s1/s4.
+Persistência: `test/ft_vec_persist.py` (AOF restart/rewrite, raft réplicas/
+snapshot/restart, s1/s4). Bench em VECTORS.md (`bench/vector/ftbench.py`).
+
+Fatos do wire (redis 8.10.2) que o F1 segue:
+- KNN sem SORTBY volta em ORDEM DE INDEXAÇÃO em todo dialeto (não por distância);
+  `WITHSCORES` = `0`; o campo de distância (`__<campo>_score`, AS, YIELD) vem
+  PRIMEIRO, `%.12g`; com SORTBY de outro campo: distância, campo do sort, resto.
+- Filtro antes do `=>[`: `*`, um átomo ou um grupo entre parênteses; `A B=>[`,
+  `-A=>[` são erro "offset (= +2) near >[". Dialeto 1: KNN é erro.
+- Distâncias por TYPE: FLOAT32 em float (COSINE: norma em double, divisão em
+  float); FLOAT16/BFLOAT16: normalizado e ARREDONDADO ao tipo (bf16 RNE);
+  FLOAT64 todo em double; INT8/UINT8 COSINE = 1 − dot/(|a|·|b|) nos inteiros. A
+  ordem de soma do redis:8 é SIMD (8 lanes AVX2 p/ f16) e depende da CPU — o
+  dreads soma em ordem (determinístico p/ raft); dígitos iguais até ~8 dims.
+- VECTOR_RANGE em HNSW no redis:8 é aproximado (perde docs no raio); FLAT
+  rejeita EF_RUNTIME/EPSILON ("Invalid option"); EPSILON 0 é aceito no CREATE.
+- **FLUSHDB (qualquer db) e FLUSHALL apagam as DEFINIÇÕES de índice** (o F0
+  só esvaziava os documentos — corrigido no F1).
+
+Achados fora do FT (RESP), no aceite com RedisVL:
+- `CLIENT SETINFO` sempre respondia "Unrecognized option" (comparação com
+  literal minúsculo) — corrigido.
+- O glob do dreads (`KEYS`/`SCAN MATCH`) só entende `*` e `?`: sem `[...]` nem
+  escape `\` (o Redis tem) — **pendente de decisão do usuário** (muda
+  comportamento existente).
+
+Aceite D-FT2: RedisVL 0.32 e langchain-redis 0.2.6 rodados contra o dreads —
+tudo que depende só de TAG/NUMERIC/VECTOR passa (incl. o uso real da API:
+VectorQuery/RangeQuery/filtros, idêntico ao redis:8 salvo os casos acima); o
+restante falha por TEXT (F2), ON JSON (F6) e FT.AGGREGATE (F4) — o LangChain
+SEMPRE cria um campo TEXT (`content`), então ele só roda a partir do F2.
+
 Divergências conhecidas (por design / adiado):
 - Índice construído de forma síncrona no FT.CREATE (o Redis indexa em background;
   `percent_indexed` é sempre 1).
@@ -135,8 +175,10 @@ Divergências conhecidas (por design / adiado):
 - Sharded: FT.SEARCH dentro de MULTI/Lua vê só o shard local (o scatter-gather é
   do caminho normal de comando).
 - DIALECT 4: o Redis reporta `total` diferente (otimização dele); não emulado.
-- Tipos TEXT/GEO/VECTOR/GEOSHAPE e ON JSON: recusados com erro explícito até
-  F1/F2/F3/F6.
+- Tipos TEXT/GEO/GEOSHAPE, ON JSON e SVS-VAMANA: recusados com erro explícito
+  até F2/F3/F6/F7.
+- Build do índice vetorial mais lento que o redis:8 (ele insere no HNSW em
+  threads de fundo; o dreads paraleliza por shard) — F8.
 
 ## Decisões (user, 2026-11-11)
 

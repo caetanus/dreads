@@ -97,10 +97,10 @@ version (unittest)
         run(*ks, "SET", "u:2", "str");
         run(*ks, "FT.SEARCH", "ut", "*", "NOCONTENT").expect.to.equal(
                 "*2\r\n:1\r\n$3\r\nu:1\r\n");
-        // FLUSHDB empties the index, keeps the definition
-        run(*ks, "FLUSHDB");
-        run(*ks, "FT.SEARCH", "ut", "*", "NOCONTENT").expect.to.equal("*1\r\n:0\r\n");
         run(*ks, "FT._LIST").expect.to.equal("*1\r\n+ut\r\n"); // simple strings, as on the wire
+        // FLUSHDB drops the definitions too (as redis:8 does)
+        run(*ks, "FLUSHDB");
+        run(*ks, "FT._LIST").expect.to.equal("*0\r\n");
     }
 
     @("ft.dialects")
@@ -134,6 +134,69 @@ version (unittest)
                 "-SEARCH_SYNTAX Unknown field at offset 0 near x\r\n");
         run(*ks, "FT.SEARCH", "ud", "-@t:{a} -@t:{b}", "NOCONTENT")
             .expect.to.equal("*2\r\n:1\r\n$2\r\nd3\r\n");
+    }
+
+    private string f32(float[] v...)
+    {
+        return (cast(immutable(char)*) v.dup.ptr)[0 .. v.length * 4];
+    }
+
+    @("ft.vector")
+    unittest
+    {
+        // F1: VECTOR fields — KNN (HNSW / FLAT), VECTOR_RANGE, yields, the
+        // blob-size failure; replies as test/conformance/ft_vec_diff.py pins them
+        hooks();
+        auto ks = &db0();
+        scope (exit)
+        {
+            run(*ks, "FT.DROPINDEX", "uv");
+            run(*ks, "FT.DROPINDEX", "uf");
+            ks.clear();
+        }
+        run(*ks, "FT.CREATE", "uv", "PREFIX", "1", "p:", "SCHEMA", "t", "TAG", "v", "VECTOR",
+                "HNSW", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2")
+            .expect.to.equal("+OK\r\n");
+        run(*ks, "FT.CREATE", "uf", "PREFIX", "1", "p:", "SCHEMA", "v", "VECTOR", "FLAT", "6",
+                "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "COSINE").expect.to.equal("+OK\r\n");
+        foreach (i; 0 .. 6)
+        {
+            import std.conv : to;
+
+            run(*ks, "HSET", "p:" ~ i.to!string, "t", i % 2 ? "b" : "a", "v", f32(i, i * 0.5f));
+        }
+        run(*ks, "HSET", "p:bad", "v", "xyz"); // wrong blob size: not a document
+        auto q = f32(1, 1);
+        // the 2 nearest (L2: squared distance), in indexing order, score first
+        run(*ks, "FT.SEARCH", "uv", "*=>[KNN 2 @v $q]", "PARAMS", "2", "q", q, "RETURN", "1",
+                "__v_score", "DIALECT", "2").expect.to.equal(
+                "*5\r\n:2\r\n$3\r\np:1\r\n*2\r\n$9\r\n__v_score\r\n$4\r\n0.25\r\n"
+                ~ "$3\r\np:2\r\n*2\r\n$9\r\n__v_score\r\n$1\r\n1\r\n");
+        // hybrid: the filter first, then the nearest of it; SORTBY the alias
+        run(*ks, "FT.SEARCH", "uv", "@t:{a}=>[KNN 2 @v $q AS d]", "PARAMS", "2", "q", q,
+                "SORTBY", "d", "DESC", "NOCONTENT", "DIALECT", "2").expect.to.equal(
+                "*3\r\n:2\r\n$3\r\np:0\r\n$3\r\np:2\r\n");
+        // range + yielded distance
+        run(*ks, "FT.SEARCH", "uv", "@v:[VECTOR_RANGE 1 $q]=>{$YIELD_DISTANCE_AS: d}", "PARAMS",
+                "2", "q", q, "SORTBY", "d", "RETURN", "1", "d", "DIALECT", "2").expect.to.equal(
+                "*5\r\n:2\r\n$3\r\np:1\r\n*2\r\n$1\r\nd\r\n$4\r\n0.25\r\n"
+                ~ "$3\r\np:2\r\n*2\r\n$1\r\nd\r\n$1\r\n1\r\n");
+        // FLAT COSINE: every (i, i/2) shares one direction — a tie, won by the
+        // first indexed; the zero vector p:0 is the farthest
+        run(*ks, "FT.SEARCH", "uf", "*=>[KNN 1 @v $q]", "PARAMS", "2", "q", q, "NOCONTENT",
+                "DIALECT", "2").expect.to.equal("*2\r\n:1\r\n$3\r\np:1\r\n");
+        // errors
+        run(*ks, "FT.SEARCH", "uv", "*=>[KNN 2 @v $q]", "PARAMS", "2", "q", "abc", "DIALECT", "2")
+            .expect.to.equal("-SEARCH_QUERY_BAD Error parsing vector similarity query: query vector "
+                    ~ "blob size (3) does not match index's expected size (8).\r\n");
+        run(*ks, "FT.SEARCH", "uf", "*=>[KNN 2 @v $q EF_RUNTIME 5]", "PARAMS", "2", "q", q,
+                "DIALECT", "2").expect.to.equal(
+                "-SEARCH_OPTION_INVALID Invalid option (Error parsing vector similarity parameters)\r\n");
+        // an update moves the vector; a delete takes it out
+        run(*ks, "HSET", "p:5", "v", f32(1, 1));
+        run(*ks, "DEL", "p:1");
+        run(*ks, "FT.SEARCH", "uv", "*=>[KNN 1 @v $q]", "PARAMS", "2", "q", q, "NOCONTENT",
+                "DIALECT", "2").expect.to.equal("*2\r\n:1\r\n$3\r\np:5\r\n");
     }
 
     @("ft.rewrite_and_dd")

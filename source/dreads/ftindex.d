@@ -3,6 +3,8 @@ module dreads.ftindex;
 // Redis Query Engine (FT.*) — F0, the foundation: the index registry, HASH
 // documents, TAG and NUMERIC fields, FT.CREATE / FT.DROPINDEX / FT._LIST /
 // FT.INFO / FT.SEARCH (query dialects 1-4 for the TAG/NUMERIC subset).
+// F1: VECTOR fields (FLAT / HNSW over vectorset.d's graph, every TYPE, L2 / IP /
+// COSINE), KNN and VECTOR_RANGE queries, hybrid pre-filters, yielded distances.
 //
 // Clean-room (FT-PLAN.md): semantics from the public redis.io docs; reply
 // shapes, option grammar and error texts pinned by comparing against a stock
@@ -34,6 +36,7 @@ import dreads.mem : Arena, ByteBuffer;
 import dreads.obj : Keyspace, ObjType, RObj;
 import dreads.resp;
 import dreads.commands : eqICKeyword, parseDouble, parseLong;
+import dreads.vectorset : VectorSet, VQuant, VQuery, VMetric, Cand, fromHalf;
 
 // ------------------------------------------------------------------ basics
 
@@ -187,12 +190,13 @@ private void repNum(ref ByteBuffer o, double d) @nogc nothrow
 
 /// The error a Search command answers: `-<CODE> <text>`.
 private void ftErr(ref ByteBuffer o, scope const(char)[] code, scope const(char)[] a,
-        scope const(char)[] b = null, scope const(char)[] c = null) @nogc nothrow
+        scope const(char)[] b = null, scope const(char)[] c = null,
+        scope const(char)[] d = null, scope const(char)[] e = null) @nogc nothrow
 {
     o.appendByte('-');
     o.append(code);
     o.appendByte(' ');
-    const(char)[][3] parts = [a, b, c];
+    const(char)[][5] parts = [a, b, c, d, e];
     foreach (part; parts)
         foreach (ch; part)
             o.appendByte(ch == '\r' || ch == '\n' ? ' ' : ch);
@@ -240,6 +244,306 @@ enum : uint
     IO_TEMPORARY = 64,
 }
 
+// ------------------------------------------------------------------ vectors (F1)
+
+enum VAlgo : ubyte
+{
+    flat,
+    hnsw,
+}
+
+enum VType : ubyte
+{
+    float32,
+    float64,
+    float16,
+    bfloat16,
+    int8,
+    uint8,
+}
+
+private static immutable string[6] gVTypeName = [
+    "FLOAT32", "FLOAT64", "FLOAT16", "BFLOAT16", "INT8", "UINT8"
+];
+private static immutable ubyte[6] gVTypeSize = [4, 8, 2, 2, 1, 1];
+
+/// A VECTOR field: its definition and this shard's vectors. Storage and the
+/// HNSW graph are the vector-set engine's (vectorset.d), with the metric the
+/// field asks for: rows hold float32 (FLOAT16 input: half precision, the same
+/// values), COSINE rows are normalized. A node's NAME is its doc id (4 bytes);
+/// vidOf / docOf map both ways.
+struct VecDef
+{
+    VAlgo algo;
+    VType vtype;
+    uint dim;
+    VMetric metric;
+    uint m = 16, efc = 200, efr = 10;
+    double eps = 0.01;
+    VectorSet vs;
+    MVec!uint vidOf; // doc id -> vector id + 1 (0 = the doc has no vector)
+    MVec!uint docOf; // vector id -> doc id
+    // FLOAT64 / INT8 / UINT8: the input blobs by vector id — their exact
+    // distances need the original values (doubles, integers), not the rows
+    MVec!ubyte raw;
+
+    bool keepsRaw() const @nogc nothrow pure @safe
+    {
+        return vtype == VType.float64 || vtype == VType.int8 || vtype == VType.uint8;
+    }
+
+    size_t blobLen() const @nogc nothrow pure @safe
+    {
+        return cast(size_t) dim * gVTypeSize[vtype];
+    }
+
+    void reset() @nogc nothrow @trusted
+    {
+        vs.free();
+        vidOf.free();
+        docOf.free();
+        raw.free();
+        vs.initCore(dim, 0, vtype == VType.float16 ? VQuant.f16 : VQuant.f32,
+                cast(ushort) m, 0x9E3779B97F4A7C15UL, 0);
+        vs.c.metric = metric;
+        vs.c.flat = algo == VAlgo.flat;
+    }
+
+    /// The vector of a blob of this field's TYPE, as float32 (`outv`: dim).
+    void decodeBlob(scope const(char)[] blob, float[] outv) const @nogc nothrow @trusted
+    {
+        auto b = cast(const(ubyte)*) blob.ptr;
+        final switch (vtype)
+        {
+        case VType.float32:
+            memcpy(outv.ptr, b, 4 * cast(size_t) dim);
+            break;
+        case VType.float64:
+            foreach (i; 0 .. dim)
+            {
+                double d;
+                memcpy(&d, b + 8 * i, 8);
+                outv[i] = cast(float) d;
+            }
+            break;
+        case VType.float16:
+            foreach (i; 0 .. dim)
+            {
+                ushort h;
+                memcpy(&h, b + 2 * i, 2);
+                outv[i] = fromHalf(h);
+            }
+            break;
+        case VType.bfloat16:
+            foreach (i; 0 .. dim)
+            {
+                ushort h;
+                memcpy(&h, b + 2 * i, 2);
+                uint w = cast(uint) h << 16;
+                float f;
+                memcpy(&f, &w, 4);
+                outv[i] = f;
+            }
+            break;
+        case VType.int8:
+            foreach (i; 0 .. dim)
+                outv[i] = cast(byte) b[i];
+            break;
+        case VType.uint8:
+            foreach (i; 0 .. dim)
+                outv[i] = b[i];
+            break;
+        }
+    }
+
+    /// Bring an input vector to the stored row form. COSINE rows are
+    /// normalized the way redis:8 stores them (pinned on the wire): the norm in
+    /// double, the division in float, then rounded to the TYPE's precision.
+    void prepare(float[] v) const @nogc nothrow @trusted
+    {
+        if (metric != VMetric.cos)
+            return;
+        import core.stdc.math : sqrt;
+
+        double ss = 0;
+        foreach (x; v[0 .. dim])
+            ss += cast(double) x * x;
+        immutable float nrm = cast(float) sqrt(ss);
+        if (nrm > 0)
+            foreach (ref x; v[0 .. dim])
+                x = x / nrm;
+        if (vtype == VType.float16)
+        {
+            import dreads.vectorset : toHalf;
+
+            foreach (ref x; v[0 .. dim])
+                x = fromHalf(toHalf(x));
+        }
+        else if (vtype == VType.bfloat16)
+            foreach (ref x; v[0 .. dim])
+                x = bf16RoundNearest(x);
+    }
+
+    /// The exact distance redis:8 reports. Per TYPE: float32 / float16 /
+    /// bfloat16 in float arithmetic over the stored rows; float64 entirely in
+    /// double; int8 / uint8 over the integers (COSINE = 1 − dot/(|a|·|b|)).
+    /// L2 = squared euclidean, IP = 1 − dot, COSINE = 1 − dot of normalized.
+    double distTo(ref const VQ q, uint vid, float[] tmp) const @nogc nothrow @trusted
+    {
+        if (vtype == VType.float64)
+        {
+            auto r = cast(const(ubyte)*) raw.p + cast(size_t) vid * blobLen;
+            double n = 1;
+            if (metric == VMetric.cos)
+            {
+                import core.stdc.math : sqrt;
+
+                double nn = 0;
+                foreach (i; 0 .. dim)
+                {
+                    double x;
+                    memcpy(&x, r + 8 * i, 8);
+                    nn += x * x;
+                }
+                n = sqrt(nn);
+                if (!(n > 0))
+                    n = 1;
+            }
+            double acc = 0;
+            foreach (i; 0 .. dim)
+            {
+                double x;
+                memcpy(&x, r + 8 * i, 8);
+                if (metric == VMetric.l2)
+                {
+                    immutable double d = q.d[i] - x;
+                    acc += d * d;
+                }
+                else
+                    acc += q.d[i] * (metric == VMetric.cos ? x / n : x);
+            }
+            return metric == VMetric.l2 ? acc : 1.0 - acc;
+        }
+        if (metric == VMetric.cos && (vtype == VType.int8 || vtype == VType.uint8))
+        {
+            import core.stdc.math : sqrt;
+
+            auto r = cast(const(ubyte)*) raw.p + cast(size_t) vid * blobLen;
+            long dot = 0, nn = 0;
+            foreach (i; 0 .. dim)
+            {
+                immutable long x = vtype == VType.int8 ? cast(long) cast(byte) r[i] : cast(long) r[i];
+                dot += x * cast(long) q.rawF[i];
+                nn += x * x;
+            }
+            immutable float den = cast(float) sqrt(cast(double) nn) * cast(float) q.qnorm;
+            return cast(float)(1.0f - cast(float) dot / den);
+        }
+        vs.normalizedOf(vid, tmp);
+        float acc = 0;
+        if (metric == VMetric.l2)
+        {
+            foreach (i; 0 .. dim)
+            {
+                immutable float d = q.f[i] - tmp[i];
+                acc += d * d;
+            }
+            return acc;
+        }
+        foreach (i; 0 .. dim)
+            acc += q.f[i] * tmp[i];
+        return cast(float)(1.0f - acc);
+    }
+
+    size_t memBytes() const @nogc nothrow @trusted
+    {
+        if (vs.c is null)
+            return 0;
+        size_t b = cast(size_t) vs.c.rowCap * vs.stride + vs.c.nodes.length * 64
+            + vidOf.cap * 4 + docOf.cap * 4 + raw.cap;
+        foreach (id; 0 .. vs.c.top)
+        {
+            auto n = &vs.c.nodes[id];
+            if (n.live && n.links !is null)
+                b += ((2 * cast(size_t) m + 1) + n.level * (cast(size_t) m + 1)) * 4;
+        }
+        return b;
+    }
+}
+
+/// bfloat16 round-to-nearest-even of a float (kept as a float).
+private float bf16RoundNearest(float x) @nogc nothrow pure @trusted
+{
+    uint u;
+    memcpy(&u, &x, 4);
+    u = (u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000;
+    float r;
+    memcpy(&r, &u, 4);
+    return r;
+}
+
+/// A prepared query: the row-form floats (the graph walk, float types), the
+/// doubles (FLOAT64), and |q| (integer COSINE).
+struct VQ
+{
+    float[] f; // stored-row form (COSINE: normalized, rounded to the TYPE)
+    const(float)[] rawF; // the input as floats (integer COSINE: the integers)
+    double[] d; // FLOAT64: the input doubles (COSINE: normalized in double)
+    double qnorm;
+}
+
+/// Insert doc `id`'s vector (blob already length-checked) into field `v`.
+private void vecInsert(VecDef* v, uint id, scope const(char)[] blob) @nogc nothrow @trusted
+{
+    auto u = vecScratch(v.dim, 0);
+    v.decodeBlob(blob, u);
+    v.prepare(u);
+    char[4] nm = void;
+    memcpy(nm.ptr, &id, 4);
+    uint vid;
+    cast(void) v.vs.upsert(nm[], u, 1.0f, vid, v.efc);
+    if (v.metric == VMetric.l2 && v.algo == VAlgo.flat)
+        v.vs.setSq(vid); // the scans rank by 2·q·x − |x|²
+    while (v.vidOf.n <= id)
+        v.vidOf.put(0);
+    v.vidOf[id] = vid + 1;
+    while (v.docOf.n <= vid)
+        v.docOf.put(uint.max);
+    v.docOf[vid] = id;
+    if (v.keepsRaw)
+    {
+        immutable bl = v.blobLen;
+        while (v.raw.n < (cast(size_t) vid + 1) * bl)
+            v.raw.put(0);
+        memcpy(v.raw.p + cast(size_t) vid * bl, blob.ptr, bl);
+    }
+}
+
+private void vecRemove(VecDef* v, uint id) @nogc nothrow @trusted
+{
+    if (id >= v.vidOf.n || v.vidOf[id] == 0)
+        return;
+    char[4] nm = void;
+    memcpy(nm.ptr, &id, 4);
+    cast(void) v.vs.remove(nm[]);
+    v.docOf[v.vidOf[id] - 1] = uint.max;
+    v.vidOf[id] = 0;
+}
+
+/// Per-thread float scratch rows (slot 0: input / query, 1: distance tmp).
+private float[] vecScratch(uint dim, size_t slot) @nogc nothrow @trusted
+{
+    static float*[2] buf;
+    static size_t[2] cap;
+    if (cap[slot] < dim)
+    {
+        buf[slot] = cast(float*) realloc(buf[slot], dim * float.sizeof);
+        assert(buf[slot] !is null, "out of memory");
+        cap[slot] = dim;
+    }
+    return buf[slot][0 .. dim];
+}
+
 struct FtField
 {
     const(char)[] ident; // the hash field the value is read from
@@ -249,7 +553,10 @@ struct FtField
     char sep = ',';
     HashMap!(Posting)* tags; // TAG: normalized value -> posting
     MVec!double* nums; // NUMERIC: value by doc id (NaN = no value)
+    VecDef* vec; // VECTOR
     ulong failures;
+    const(char)[] lastErr, lastErrKey; // this field's newest failure
+    ulong lastErrSeq;
 }
 
 struct FtIndex
@@ -421,6 +728,8 @@ private void clearDocs(FtIndex* ix) @nogc nothrow @trusted
             f.tags.free();
         if (f.nums !is null)
             f.nums.free();
+        if (f.vec !is null)
+            f.vec.reset();
     }
     ix.numDocs = 0;
     ix.numRecords = 0;
@@ -435,6 +744,16 @@ private void freeIndex(FtIndex* ix) @nogc nothrow @trusted
             free(f.tags);
         if (f.nums !is null)
             free(f.nums);
+        if (f.vec !is null)
+        {
+            f.vec.vs.free();
+            f.vec.vidOf.free();
+            f.vec.docOf.free();
+            f.vec.raw.free();
+            free(f.vec);
+        }
+        sfree(f.lastErr);
+        sfree(f.lastErrKey);
         sfree(f.ident);
         sfree(f.attr);
     }
@@ -590,12 +909,15 @@ private void removeDoc(FtIndex* ix, uint id) @nogc nothrow @trusted
                 ix.numRecords--;
             (*f.nums)[id] = double.nan;
         }
+    foreach (ref f; ix.fields)
+        if (f.vec !is null)
+            vecRemove(f.vec, id);
     sfree(ix.keyOf[id]);
     ix.freeIds.put(id);
     ix.numDocs--;
 }
 
-private void setLastErr(FtIndex* ix, scope const(char)[] msg, scope const(char)[] key) @nogc nothrow
+private void setLastErr(FtIndex* ix, FtField* f, scope const(char)[] msg, scope const(char)[] key) @nogc nothrow
 {
     import core.atomic : atomicOp;
 
@@ -604,6 +926,13 @@ private void setLastErr(FtIndex* ix, scope const(char)[] msg, scope const(char)[
     ix.lastErr = sdup(msg);
     ix.lastErrKey = sdup(key);
     ix.lastErrSeq = atomicOp!"+="(gFtSeq, 1);
+    ix.failures++;
+    f.failures++;
+    sfree(f.lastErr);
+    sfree(f.lastErrKey);
+    f.lastErr = sdup(msg);
+    f.lastErrKey = sdup(key);
+    f.lastErrSeq = ix.lastErrSeq;
 }
 
 private void addDoc(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc nothrow @trusted
@@ -612,6 +941,26 @@ private void addDoc(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc nothrow
     // document out of the index (redis:8 counts it in hash_indexing_failures)
     foreach (ref f; ix.fields)
     {
+        if (f.type == FtType.vector)
+        {
+            char[24] sc = void;
+            bool found;
+            auto raw = hashField(o, f.ident, sc, found);
+            if (found && raw.length != f.vec.blobLen)
+            {
+                // SEARCH_VECTOR_BLOB_SIZE_MISMATCH Could not add vector with blob
+                // size N (expected size M): the document stays out
+                import core.stdc.stdio : snprintf;
+
+                char[160] eb = void;
+                immutable n = snprintf(eb.ptr, eb.length,
+                        "SEARCH_VECTOR_BLOB_SIZE_MISMATCH Could not add vector with blob size %llu (expected size %llu)",
+                        cast(ulong) raw.length, cast(ulong) f.vec.blobLen);
+                setLastErr(ix, &f, eb[0 .. n], key);
+                return;
+            }
+            continue;
+        }
         if (f.type != FtType.numeric)
             continue;
         char[24] sc = void;
@@ -620,8 +969,6 @@ private void addDoc(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc nothrow
         double v;
         if (found && !parseNumField(raw, v))
         {
-            ix.failures++;
-            f.failures++;
             char[160] eb = void;
             size_t en = 0;
             enum pre = "SEARCH_NUMERIC_VALUE_INVALID Invalid numeric value: '";
@@ -630,7 +977,7 @@ private void addDoc(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc nothrow
             foreach (ch; raw[0 .. raw.length < 100 ? raw.length : 100])
                 eb[en++] = ch;
             eb[en++] = '\'';
-            setLastErr(ix, eb[0 .. en], key);
+            setLastErr(ix, &f, eb[0 .. en], key);
             return;
         }
     }
@@ -681,6 +1028,8 @@ private void addDoc(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc nothrow
                 cast(void) parseNumField(raw, v); // NOINDEX: kept for SORTBY
             (*col)[id] = v;
         }
+        else if (f.type == FtType.vector && found)
+            vecInsert(f.vec, id, raw);
         else if (f.type == FtType.tag && found && !(f.flags & FF_NOINDEX))
         {
             auto pf = &f;
@@ -1039,6 +1388,11 @@ void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
     // ---- schema: validate everything before building anything
     FtField[256] tmp = void;
     size_t nf = 0;
+    // VECTOR definitions under validation (heap: the stack is a fiber's)
+    auto vtmp = cast(VecDef*) calloc(256, VecDef.sizeof);
+    assert(vtmp !is null, "out of memory");
+    scope (exit)
+        free(vtmp);
     while (i < args.length)
     {
         const(char)[] ident = args[i].str;
@@ -1062,8 +1416,19 @@ void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
             f.type = FtType.tag;
         else if (eqICKeyword(ty, "NUMERIC"))
             f.type = FtType.numeric;
-        else if (eqICKeyword(ty, "TEXT") || eqICKeyword(ty, "GEO")
-                || eqICKeyword(ty, "VECTOR") || eqICKeyword(ty, "GEOSHAPE"))
+        else if (eqICKeyword(ty, "VECTOR"))
+        {
+            f.type = FtType.vector;
+            if (nf < 256)
+            {
+                auto vd = &vtmp[nf];
+                *vd = VecDef.init;
+                if (!parseVectorDef(args, i, *vd, o))
+                    return;
+                f.vec = vd;
+            }
+        }
+        else if (eqICKeyword(ty, "TEXT") || eqICKeyword(ty, "GEO") || eqICKeyword(ty, "GEOSHAPE"))
             return ftErr(o, "ERR", "dreads: field type ", ty, " is not supported yet");
         else
             return ftErr(o, "SEARCH_PARSE_ARGS", "Invalid field type for field `", ident, "`");
@@ -1073,6 +1438,15 @@ void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
         while (i < args.length)
         {
             auto op = args[i].str;
+            if (f.type == FtType.vector)
+            {
+                // a VECTOR takes only INDEXMISSING; anything else is the next field
+                if (!eqICKeyword(op, "INDEXMISSING"))
+                    break;
+                f.flags |= FF_INDEXMISSING;
+                i++;
+                continue;
+            }
             if (eqICKeyword(op, "SORTABLE"))
             {
                 f.flags |= FF_SORTABLE;
@@ -1165,6 +1539,16 @@ void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
             fl[k].tags = cast(HashMap!(Posting)*) calloc(1, HashMap!(Posting).sizeof);
         else if (fl[k].type == FtType.numeric)
             fl[k].nums = cast(MVec!double*) calloc(1, MVec!double.sizeof);
+        else if (fl[k].type == FtType.vector)
+        {
+            auto vd = cast(VecDef*) calloc(1, VecDef.sizeof);
+            assert(vd !is null, "out of memory");
+            *vd = *tmp[k].vec;
+            vd.reset();
+            fl[k].vec = vd;
+        }
+        fl[k].lastErr = null;
+        fl[k].lastErrKey = null;
     }
     ix.fields = fl[0 .. nf];
     {
@@ -1188,6 +1572,194 @@ void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
     if (!gFtLoading && !(opts & IO_SKIPSCAN))
         rebuild(ix);
     repSimple(o, "OK");
+}
+
+/// `VECTOR {FLAT|HNSW} count k v ...` (args[i] = the algorithm). Advances i
+/// past the attributes. false = error written (texts as redis:8 words them).
+private bool parseVectorDef(const(RVal)[] args, ref size_t i, ref VecDef vd, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    enum pre = "Bad arguments for vector similarity ";
+    if (i >= args.length)
+    {
+        ftErr(o, "SEARCH_PARSE_ARGS", pre, "algorithm: Expected an argument, but none provided");
+        return false;
+    }
+    auto al = args[i].str;
+    if (eqICKeyword(al, "HNSW"))
+        vd.algo = VAlgo.hnsw;
+    else if (eqICKeyword(al, "FLAT"))
+        vd.algo = VAlgo.flat;
+    else if (eqICKeyword(al, "SVS-VAMANA"))
+    {
+        ftErr(o, "ERR", "dreads: vector algorithm SVS-VAMANA is not supported yet");
+        return false;
+    }
+    else
+    {
+        ftErr(o, "SEARCH_PARSE_ARGS", pre, "algorithm: Unknown argument");
+        return false;
+    }
+    immutable string an = vd.algo == VAlgo.hnsw ? "HNSW" : "FLAT";
+    i++;
+    if (i >= args.length)
+    {
+        ftErr(o, "SEARCH_PARSE_ARGS", pre, "number of parameters: Expected an argument, but none provided");
+        return false;
+    }
+    long cnt;
+    if (!parseLong(args[i].str, cnt) || cnt < 0)
+    {
+        ftErr(o, "SEARCH_PARSE_ARGS", pre, "number of parameters: Could not convert argument to expected type");
+        return false;
+    }
+    i++;
+    if (cast(size_t) cnt > args.length - i)
+    {
+        ftErr(o, "SEARCH_PARSE_ARGS", pre[0 .. $ - 1], ": not enough arguments");
+        return false;
+    }
+    immutable end = i + cast(size_t) cnt;
+    bool hasType, hasDim, hasMetric;
+    void bad(scope const(char)[] key, scope const(char)[] why)
+    {
+        char[200] b = void;
+        size_t n = 0;
+        void put(scope const(char)[] x)
+        {
+            foreach (ch; x)
+                if (n < b.length)
+                    b[n++] = ch;
+        }
+
+        put(an);
+        put(" index `");
+        put(key);
+        put("`: ");
+        put(why);
+        ftErr(o, "SEARCH_PARSE_ARGS", pre, b[0 .. n]);
+    }
+
+    bool num(scope const(char)[] key, scope const(char)[] v, long lo, long hi, out long r)
+    {
+        if (!parseLong(v, r))
+        {
+            bad(key, "Could not convert argument to expected type");
+            return false;
+        }
+        if (r < lo || r > hi)
+        {
+            bad(key, "Value is outside acceptable bounds");
+            return false;
+        }
+        return true;
+    }
+
+    while (i < end)
+    {
+        auto k = args[i].str;
+        if (i + 1 >= end)
+        {
+            ftErr(o, "SEARCH_PARSE_ARGS", pre[0 .. $ - 1], ": not enough arguments");
+            return false;
+        }
+        auto v = args[i + 1].str;
+        long r;
+        if (eqICKeyword(k, "TYPE"))
+        {
+            bool ok;
+            foreach (t, nm; gVTypeName)
+                if (eqICKeyword(v, nm))
+                {
+                    vd.vtype = cast(VType) t;
+                    ok = true;
+                }
+            if (!ok)
+            {
+                bad("TYPE", "Unknown argument");
+                return false;
+            }
+            hasType = true;
+        }
+        else if (eqICKeyword(k, "DIM"))
+        {
+            if (!num("DIM", v, 1, 32768, r))
+                return false;
+            vd.dim = cast(uint) r;
+            hasDim = true;
+        }
+        else if (eqICKeyword(k, "DISTANCE_METRIC"))
+        {
+            if (eqICKeyword(v, "L2"))
+                vd.metric = VMetric.l2;
+            else if (eqICKeyword(v, "IP"))
+                vd.metric = VMetric.ip;
+            else if (eqICKeyword(v, "COSINE"))
+                vd.metric = VMetric.cos;
+            else
+            {
+                bad("DISTANCE_METRIC", "Unknown argument");
+                return false;
+            }
+            hasMetric = true;
+        }
+        else if (eqICKeyword(k, "INITIAL_CAP"))
+        {
+            if (!num("INITIAL_CAP", v, 0, long.max, r))
+                return false;
+        }
+        else if (vd.algo == VAlgo.flat && eqICKeyword(k, "BLOCK_SIZE"))
+        {
+            if (!num("BLOCK_SIZE", v, 1, long.max, r))
+                return false;
+        }
+        else if (vd.algo == VAlgo.hnsw && eqICKeyword(k, "M"))
+        {
+            if (!num("M", v, 1, 512, r))
+                return false;
+            vd.m = cast(uint) r;
+        }
+        else if (vd.algo == VAlgo.hnsw && eqICKeyword(k, "EF_CONSTRUCTION"))
+        {
+            if (!num("EF_CONSTRUCTION", v, 1, 4096, r))
+                return false;
+            vd.efc = cast(uint) r;
+        }
+        else if (vd.algo == VAlgo.hnsw && eqICKeyword(k, "EF_RUNTIME"))
+        {
+            if (!num("EF_RUNTIME", v, 1, 4096, r))
+                return false;
+            vd.efr = cast(uint) r;
+        }
+        else if (vd.algo == VAlgo.hnsw && eqICKeyword(k, "EPSILON"))
+        {
+            double d;
+            if (!parseDouble(v, d))
+            {
+                bad("EPSILON", "Could not convert argument to expected type");
+                return false;
+            }
+            if (d < 0)
+            {
+                bad("EPSILON", "Value is outside acceptable bounds");
+                return false;
+            }
+            vd.eps = d;
+        }
+        else
+        {
+            ftErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for algorithm ", an, ": ", k);
+            return false;
+        }
+        i += 2;
+    }
+    immutable string miss = !hasType ? "TYPE" : !hasDim ? "DIM" : !hasMetric ? "DISTANCE_METRIC" : null;
+    if (miss !is null)
+    {
+        ftErr(o, "SEARCH_PARSE_ARGS", "Missing mandatory parameter: cannot create ", an,
+                " index without specifying ", miss, " argument");
+        return false;
+    }
+    return true;
 }
 
 private void appendNum(ref ByteBuffer b, size_t v) @nogc nothrow
@@ -1276,6 +1848,30 @@ struct FtInfoSums
 {
     long numDocs, maxDocId, numRecords, failures;
     const(char)[] lastErr, lastErrKey; // the most recent failure on any shard
+    // per field (schema order): failures, newest error + its key, vector bytes
+    long[] ffail;
+    const(char)[][] ferr, fkey;
+    long[] fseq;
+    long[] fmem;
+}
+
+private void localSums(FtIndex* ix, ref FtInfoSums s, ref Arena ar) @nogc nothrow @trusted
+{
+    s = FtInfoSums(ix.numDocs, ix.maxDocId, ix.numRecords, ix.failures, ix.lastErr, ix.lastErrKey);
+    immutable n = ix.fields.length;
+    s.ffail = ar.allocArray!long(n + 1)[0 .. n];
+    s.ferr = ar.allocArray!(const(char)[])(n + 1)[0 .. n];
+    s.fkey = ar.allocArray!(const(char)[])(n + 1)[0 .. n];
+    s.fseq = ar.allocArray!long(n + 1)[0 .. n];
+    s.fmem = ar.allocArray!long(n + 1)[0 .. n];
+    foreach (k, ref f; ix.fields)
+    {
+        s.ffail[k] = cast(long) f.failures;
+        s.ferr[k] = f.lastErr;
+        s.fkey[k] = f.lastErrKey;
+        s.fseq[k] = cast(long) f.lastErrSeq;
+        s.fmem[k] = f.vec !is null ? cast(long) f.vec.memBytes : 0;
+    }
 }
 
 void ftInfo(const(RVal)[] args, ref ByteBuffer o, bool partial) @nogc nothrow @trusted
@@ -1293,7 +1889,7 @@ void ftInfo(const(RVal)[] args, ref ByteBuffer o, bool partial) @nogc nothrow @t
     }
     if (partial)
     {
-        repArrayHeader(o, 7);
+        repArrayHeader(o, 7 + 5 * ix.fields.length);
         repInt(o, cast(long) ix.numDocs);
         repInt(o, cast(long) ix.maxDocId);
         repInt(o, cast(long) ix.numRecords);
@@ -1301,10 +1897,19 @@ void ftInfo(const(RVal)[] args, ref ByteBuffer o, bool partial) @nogc nothrow @t
         repInt(o, cast(long) ix.lastErrSeq);
         repBulk(o, ix.lastErr);
         repBulk(o, ix.lastErrKey);
+        foreach (ref f; ix.fields)
+        {
+            repInt(o, cast(long) f.failures);
+            repInt(o, cast(long) f.lastErrSeq);
+            repBulk(o, f.lastErr);
+            repBulk(o, f.lastErrKey);
+            repInt(o, f.vec !is null ? cast(long) f.vec.memBytes : 0);
+        }
         return;
     }
-    FtInfoSums s = FtInfoSums(ix.numDocs, ix.maxDocId, ix.numRecords, ix.failures,
-            ix.lastErr, ix.lastErrKey);
+    Arena ar;
+    FtInfoSums s;
+    localSums(ix, s, ar);
     renderInfo(ix, s, o);
 }
 
@@ -1327,12 +1932,40 @@ void ftInfoMerge(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteBuf
     FtInfoSums s;
     Arena ar;
     long errSeq = 0;
+    {
+        FtInfoSums z;
+        localSums(ix, z, ar);
+        s.ffail = z.ffail;
+        s.ferr = z.ferr;
+        s.fkey = z.fkey;
+        s.fseq = z.fseq;
+        s.fmem = z.fmem;
+        s.ffail[] = 0;
+        s.ferr[] = null;
+        s.fkey[] = null;
+        s.fseq[] = 0;
+        s.fmem[] = 0;
+    }
+    immutable nfl = ix.fields.length;
     foreach (r; replies)
     {
         RVal v;
         size_t p = 0;
-        if (parseValue(r, p, ar, v) != ParseStatus.ok || v.type != RType.Array || v.arr.length != 7)
+        if (parseValue(r, p, ar, v) != ParseStatus.ok || v.type != RType.Array
+                || v.arr.length != 7 + 5 * nfl)
             continue;
+        foreach (k; 0 .. nfl)
+        {
+            auto e = v.arr[7 + 5 * k .. 7 + 5 * k + 5];
+            s.ffail[k] += e[0].integer;
+            if (e[1].integer > s.fseq[k])
+            {
+                s.fseq[k] = e[1].integer;
+                s.ferr[k] = e[2].str;
+                s.fkey[k] = e[3].str;
+            }
+            s.fmem[k] += e[4].integer;
+        }
         s.numDocs += v.arr[0].integer;
         s.maxDocId += v.arr[1].integer;
         s.numRecords += v.arr[2].integer;
@@ -1472,6 +2105,47 @@ private void renderInfo(FtIndex* ix, ref const FtInfoSums s, ref ByteBuffer o) @
         if (f.flags & FF_INDEXMISSING)
             fl[nfl++] = "INDEXMISSING";
         immutable isTag = f.type == FtType.tag;
+        if (f.type == FtType.vector)
+        {
+            auto vd = f.vec;
+            immutable hn = vd.algo == VAlgo.hnsw;
+            immutable pairs = 7 + (hn ? 3 : 0);
+            if (r3)
+                repMapHeader(o, pairs + 1);
+            else
+                repArrayHeader(o, pairs * 2 + nfl);
+            kv(o, "identifier");
+            kv(o, f.ident);
+            kv(o, "attribute");
+            kv(o, f.attr);
+            kv(o, "type");
+            kv(o, "VECTOR");
+            kv(o, "algorithm");
+            kv(o, hn ? "HNSW" : "FLAT");
+            kv(o, "data_type");
+            kv(o, gVTypeName[vd.vtype]);
+            kv(o, "dim");
+            repInt(o, vd.dim);
+            kv(o, "distance_metric");
+            kv(o, vd.metric == VMetric.l2 ? "L2" : vd.metric == VMetric.ip ? "IP" : "COSINE");
+            if (hn)
+            {
+                kv(o, "M");
+                repInt(o, vd.m);
+                kv(o, "ef_construction");
+                repInt(o, vd.efc);
+                kv(o, "ef_runtime");
+                repInt(o, vd.efr);
+            }
+            if (r3)
+            {
+                kv(o, "flags");
+                repArrayHeader(o, nfl);
+            }
+            foreach (x; fl[0 .. nfl])
+                kv(o, x);
+            continue;
+        }
         if (r3)
         {
             repMapHeader(o, 3 + (isTag ? 1 : 0) + 1);
@@ -1526,7 +2200,12 @@ private void renderInfo(FtIndex* ix, ref const FtInfoSums s, ref ByteBuffer o) @
     kv(o, "inverted_sz_mb");
     repNum(o, inv);
     kv(o, "vector_index_sz_mb");
-    repNum(o, 0);
+    {
+        long vb = 0;
+        foreach (m; s.fmem)
+            vb += m;
+        repNum(o, cast(double) vb * mb);
+    }
     kv(o, "total_inverted_index_blocks");
     repInt(o, 0);
     kv(o, "offset_vectors_sz_mb");
@@ -1604,16 +2283,28 @@ private void renderInfo(FtIndex* ix, ref const FtInfoSums s, ref ByteBuffer o) @
     indexErrors(o, s.failures, s.lastErr, s.lastErrKey, true);
     kv(o, "field statistics");
     repArrayHeader(o, ix.fields.length);
-    foreach (ref f; ix.fields)
+    foreach (k, ref f; ix.fields)
     {
-        hdr(3);
+        immutable isVec = f.type == FtType.vector;
+        hdr(isVec ? 7 : 3);
         kv(o, "identifier");
         kv(o, f.ident);
         kv(o, "attribute");
         kv(o, f.attr);
         kv(o, "Index Errors");
-        indexErrors(o, cast(long) f.failures, f.failures ? s.lastErr : null,
-                f.failures ? s.lastErrKey : null, false);
+        indexErrors(o, s.ffail[k], s.ffail[k] ? s.ferr[k] : null,
+                s.ffail[k] ? s.fkey[k] : null, false);
+        if (isVec)
+        {
+            kv(o, "memory");
+            repInt(o, s.fmem[k]);
+            kv(o, "marked_deleted");
+            repInt(o, 0);
+            kv(o, "direct_hnsw_insertions");
+            repInt(o, 0);
+            kv(o, "flat_buffer_size");
+            repInt(o, 0);
+        }
     }
 }
 
@@ -1650,6 +2341,7 @@ enum QK : ubyte
     and,
     or,
     not,
+    vrange, // @v:[VECTOR_RANGE r $blob]
 }
 
 enum TagMode : ubyte
@@ -1674,6 +2366,37 @@ struct QNode
     double lo, hi;
     bool loEx, hiEx;
     QNode* a, b;
+    // vrange
+    const(char)[] blob;
+    double radius;
+    VHit[] hits; // filled by evalNode: the matches with their distance, by doc id
+}
+
+/// A vector match: doc id + its distance to the query.
+struct VHit
+{
+    uint doc;
+    double dist;
+}
+
+/// A distance the query yields as a field (KNN score / $YIELD_DISTANCE_AS).
+struct VYield
+{
+    const(char)[] name;
+    QNode* node; // a vrange's yield (its hits), or null: the KNN's
+}
+
+/// `=>[KNN k @field $blob ...]` and its attributes, as parsed.
+struct KnnSpec
+{
+    long k;
+    int field = -1;
+    const(char)[] blob;
+    const(char)[] asName, yieldName;
+    long efr; // 0 = the field's default
+    int policy; // 0 auto, 1 ADHOC_BF, 2 BATCHES
+    long batch;
+    bool star; // the filter is `*`
 }
 
 private struct QParser
@@ -1693,6 +2416,8 @@ private struct QParser
     // punctuation, which carries no text of its own.
     const(char)[] lastStr;
     bool lastWasTag; // the unary just parsed was a TAG expression (dialect 1 rule)
+    VYield[16] yields;
+    size_t ny;
 
     QNode* mk(QK k) @nogc nothrow @trusted
     {
@@ -2023,6 +2748,8 @@ private struct QParser
                 lastWasTag = true;
                 return n;
             }
+            if (q[p] == '[' && dialect >= 2 && isVectorRange())
+                return parseVRange(fi, at, name);
             if (q[p] == '[')
             {
                 auto n = parseRange(fi);
@@ -2134,6 +2861,7 @@ private struct QParser
 
         immutable n = snprintf(nb.ptr, nb.length, "%d", cast(int) at);
         fail("SEARCH_SYNTAX", want == FtType.tag ? "Expected a TAG field at offset "
+                : want == FtType.vector ? "Expected a VECTOR field at offset "
                 : "Expected a NUMERIC field at offset ", nb[0 .. n], " near ", name);
     }
 
@@ -2335,6 +3063,448 @@ private struct QParser
         else
             t.isNum = parseDouble(v, t.val);
         return t;
+    }
+
+    /// At `[`: is the bracket a `[VECTOR_RANGE ...]`?
+    bool isVectorRange() @nogc nothrow
+    {
+        size_t e = p + 1;
+        while (e < q.length && isWs(q[e]))
+            e++;
+        immutable s = e;
+        while (e < q.length && isWordChar(q[e]))
+            e++;
+        return eqICKeyword(q[s .. e], "VECTOR_RANGE");
+    }
+
+    /// `@f:[VECTOR_RANGE radius $blob]` [`=>{$YIELD_DISTANCE_AS: n; $EPSILON: e}`]
+    QNode* parseVRange(int fi, size_t at, scope const(char)[] name) @nogc nothrow
+    {
+        p++; // '['
+        skipWs();
+        lastStr = readWord();
+        typeCheck(fi, FtType.vector, at, name);
+        if (failed)
+            return mk(QK.none);
+        auto t = readTok(false);
+        if (failed)
+            return mk(QK.none);
+        if (!t.present || !t.isNum)
+        {
+            syntaxAt(t.present ? t.at : p, t.present ? t.text : lastStr);
+            return mk(QK.none);
+        }
+        if (t.val < 0)
+        {
+            char[48] nb = void;
+            fail("SEARCH_QUERY_BAD", "Error parsing vector similarity query: negative radius (",
+                    ftFmtNum(nb, t.val), ") given in a range query");
+            return mk(QK.none);
+        }
+        skipWs();
+        if (atEnd() || q[p] != '$')
+        {
+            syntaxAt(atEnd() ? t.at : p, atEnd() ? t.text : nearAt(p));
+            return mk(QK.none);
+        }
+        immutable pat = p;
+        p++;
+        auto pn = readWord();
+        lastStr = pn;
+        skipWs();
+        if (atEnd() || q[p] != ']')
+        {
+            syntaxAt(atEnd() ? pat : p, atEnd() ? pn : nearAt(p));
+            return mk(QK.none);
+        }
+        p++;
+        auto blob = param(pn, pat);
+        if (failed)
+            return mk(QK.none);
+        auto n = mk(QK.vrange);
+        n.field = fi;
+        n.radius = t.val;
+        n.blob = blob;
+        if (!checkBlob(fi, blob))
+            return mk(QK.none);
+        // optional attributes
+        immutable save = p;
+        skipWs();
+        if (p + 1 < q.length && q[p] == '=' && q[p + 1] == '>')
+        {
+            size_t e = p + 2;
+            while (e < q.length && isWs(q[e]))
+                e++;
+            if (e < q.length && q[e] == '{')
+            {
+                p = e;
+                Attr[8] at8 = void;
+                immutable na = parseAttrs(at8);
+                if (failed)
+                    return n;
+                foreach (ref a; at8[0 .. na])
+                {
+                    if (eqICKeyword(a.name, "YIELD_DISTANCE_AS"))
+                    {
+                        if (!yieldName(a.value))
+                            return n;
+                        if (ny < yields.length)
+                            yields[ny++] = VYield(a.value, n);
+                    }
+                    else if (eqICKeyword(a.name, "EPSILON") && fi >= 0
+                            && ix.fields[fi].vec.algo == VAlgo.flat)
+                    {
+                        vecErr("SEARCH_OPTION_INVALID", "Invalid option");
+                        return n;
+                    }
+                    else if (eqICKeyword(a.name, "EPSILON"))
+                    {
+                        double d;
+                        if (!parseDouble(a.value, d) || !(d > 0))
+                            {
+                            vecErr("SEARCH_VALUE_BAD", "Invalid value was given");
+                            return n;
+                        }
+                    }
+                    else if (isVecAttr(a.name))
+                        {
+                            vecErr("SEARCH_OPTION_INVALID", "Invalid option");
+                            return n;
+                        }
+                    else
+                        {
+                            fail("SEARCH_OPTION_INVALID", "Invalid attribute ", a.name);
+                            return n;
+                        }
+                }
+                return n;
+            }
+        }
+        p = save;
+        return n;
+    }
+
+    static struct Attr
+    {
+        const(char)[] name, value;
+    }
+
+    /// `{$name: value; ...}` at `{` (values: `$param`s resolved). Returns count.
+    size_t parseAttrs(ref Attr[8] outA) @nogc nothrow
+    {
+        immutable open = p;
+        p++;
+        size_t n = 0;
+        for (;;)
+        {
+            skipWs();
+            if (atEnd())
+            {
+                syntaxAt(open, nearAt(open));
+                return n;
+            }
+            if (q[p] == '}')
+            {
+                p++;
+                return n;
+            }
+            if (q[p] == ';')
+            {
+                p++;
+                continue;
+            }
+            if (q[p] != '$')
+            {
+                syntaxAt(p, nearAt(p));
+                return n;
+            }
+            p++;
+            auto nm = readWord();
+            lastStr = nm;
+            skipWs();
+            if (atEnd() || q[p] != ':')
+            {
+                syntaxAt(atEnd() ? open : p, nearAt(p));
+                return n;
+            }
+            p++;
+            skipWs();
+            immutable vs = p;
+            while (p < q.length && q[p] != ';' && q[p] != '}' && !isWs(q[p]))
+                p++;
+            const(char)[] v = q[vs .. p];
+            if (v.length == 0)
+            {
+                syntaxAt(p < q.length ? p : open, nearAt(p));
+                return n;
+            }
+            if (v[0] == '$')
+            {
+                v = param(v[1 .. $], vs);
+                if (failed)
+                    return n;
+            }
+            lastStr = v;
+            if (n < outA.length)
+                outA[n++] = Attr(nm, v);
+        }
+    }
+
+    static bool isVecAttr(scope const(char)[] nm) @nogc nothrow
+    {
+        return eqICKeyword(nm, "EF_RUNTIME") || eqICKeyword(nm, "EPSILON")
+            || eqICKeyword(nm, "HYBRID_POLICY") || eqICKeyword(nm, "BATCH_SIZE")
+            || eqICKeyword(nm, "YIELD_DISTANCE_AS");
+    }
+
+    void vecErr(scope const(char)[] code, scope const(char)[] what) @nogc nothrow
+    {
+        fail(code, what, " (Error parsing vector similarity parameters)");
+    }
+
+    /// A yielded distance may not shadow a schema attribute.
+    bool yieldName(scope const(char)[] nm) @nogc nothrow
+    {
+        if (ix.fieldByAttr(nm) >= 0)
+        {
+            fail("SEARCH_INDEX_EXISTS", "Property `", nm, "` already exists in schema");
+            return false;
+        }
+        return true;
+    }
+
+    bool checkBlob(int fi, scope const(char)[] blob) @nogc nothrow
+    {
+        if (fi < 0 || ix.fields[fi].type != FtType.vector)
+            return false;
+        immutable want = ix.fields[fi].vec.blobLen;
+        if (blob.length == want)
+            return true;
+        import core.stdc.stdio : snprintf;
+
+        char[160] b = void;
+        immutable n = snprintf(b.ptr, b.length,
+                "Error parsing vector similarity query: query vector blob size (%llu) does not match index's expected size (%llu).",
+                cast(ulong) blob.length, cast(ulong) want);
+        fail("SEARCH_QUERY_BAD", b[0 .. n]);
+        return false;
+    }
+
+    /// `[KNN k @field $blob [opts] [AS name]]` [`=>{attrs}`] at `[`, to the end
+    /// of the query. `star`: the filter before `=>` was `*`.
+    void parseKnn(ref KnnSpec ks) @nogc nothrow
+    {
+        p++; // '['
+        skipWs();
+        immutable kwAt = p;
+        auto kw = readWord();
+        if (!eqICKeyword(kw, "KNN"))
+        {
+            syntaxAt(kwAt, kw.length ? kw : nearAt(kwAt));
+            return;
+        }
+        lastStr = kw;
+        auto t = readTok(false);
+        if (failed)
+            return;
+        if (!t.present)
+        {
+            syntaxAt(p, lastStr);
+            return;
+        }
+        if (!t.isNum || t.val < 0 || t.val != cast(long) t.val)
+        {
+            syntaxAt(t.at, t.text);
+            return;
+        }
+        ks.k = cast(long) t.val;
+        skipWs();
+        if (atEnd() || q[p] != '@')
+        {
+            syntaxAt(atEnd() ? t.at : p, atEnd() ? t.text : nearAt(p));
+            return;
+        }
+        immutable fat = p;
+        p++;
+        auto fname = readWord();
+        lastStr = fname;
+        immutable fi = ix.fieldByAttr(fname);
+        {
+            char[24] nb = void;
+            import core.stdc.stdio : snprintf;
+
+            immutable nn = snprintf(nb.ptr, nb.length, "%d", cast(int) fat);
+            if (fi < 0)
+                return fail("SEARCH_SYNTAX", "Unknown field at offset ", nb[0 .. nn], " near ", fname);
+            if (ix.fields[fi].type != FtType.vector)
+                return fail("SEARCH_SYNTAX", "Expected a VECTOR field at offset ", nb[0 .. nn],
+                        " near ", fname);
+        }
+        ks.field = fi;
+        skipWs();
+        if (atEnd() || q[p] != '$')
+        {
+            syntaxAt(atEnd() ? fat : p, lastStr);
+            return;
+        }
+        immutable pat = p;
+        p++;
+        auto pn = readWord();
+        lastStr = pn;
+        Attr[8] opts = void;
+        size_t no = 0;
+        for (;;)
+        {
+            skipWs();
+            if (atEnd())
+            {
+                syntaxAt(pat, pn);
+                return;
+            }
+            if (q[p] == ']')
+            {
+                p++;
+                break;
+            }
+            immutable wAt = p;
+            auto w = readWord();
+            if (w.length == 0)
+            {
+                syntaxAt(wAt, nearAt(wAt));
+                return;
+            }
+            lastStr = w;
+            skipWs();
+            if (eqICKeyword(w, "AS"))
+            {
+                if (atEnd() || !isWordChar(q[p]))
+                {
+                    syntaxAt(p < q.length ? p : wAt, lastStr);
+                    return;
+                }
+                ks.asName = readWord();
+                lastStr = ks.asName;
+                skipWs();
+                if (atEnd() || q[p] != ']')
+                {
+                    syntaxAt(atEnd() ? wAt : p, atEnd() ? lastStr : tokenAt(p));
+                    return;
+                }
+                continue;
+            }
+            if (atEnd() || q[p] == ']')
+            {
+                syntaxAt(atEnd() ? wAt : p, lastStr);
+                return;
+            }
+            immutable vs = p;
+            while (p < q.length && !isWs(q[p]) && q[p] != ']')
+                p++;
+            const(char)[] v = q[vs .. p];
+            if (v[0] == '$')
+            {
+                v = param(v[1 .. $], vs);
+                if (failed)
+                    return;
+            }
+            lastStr = q[vs .. p];
+            if (no < opts.length)
+                opts[no++] = Attr(w, v);
+        }
+        // optional `=>{attributes}`
+        Attr[8] attrs = void;
+        size_t na = 0;
+        skipWs();
+        if (p + 1 < q.length && q[p] == '=' && q[p + 1] == '>')
+        {
+            size_t e = p + 2;
+            while (e < q.length && isWs(q[e]))
+                e++;
+            if (e < q.length && q[e] == '{')
+            {
+                p = e;
+                na = parseAttrs(attrs);
+                if (failed)
+                    return;
+            }
+        }
+        skipWs();
+        if (!atEnd())
+        {
+            if (q[p] == '@')
+            {
+                size_t e = p + 1;
+                while (e < q.length && isWordChar(q[e]))
+                    e++;
+                syntaxAt(p, q[p + 1 .. e]);
+            }
+            else
+                syntaxAt(p, nearAt(p));
+            return;
+        }
+        auto blob = param(pn, pat);
+        if (failed)
+            return;
+        ks.blob = blob;
+        // semantics
+        bool hasBatch;
+        foreach (pass; 0 .. 2)
+            foreach (ref a; pass == 0 ? opts[0 .. no] : attrs[0 .. na])
+            {
+                if (ix.fields[fi].vec.algo == VAlgo.flat
+                        && (eqICKeyword(a.name, "EF_RUNTIME") || eqICKeyword(a.name, "EPSILON")))
+                    return vecErr("SEARCH_OPTION_INVALID", "Invalid option");
+                if (eqICKeyword(a.name, "EF_RUNTIME"))
+                {
+                    long v;
+                    if (!parseLong(a.value, v) || v <= 0)
+                        return vecErr("SEARCH_VALUE_BAD", "Invalid value was given");
+                    ks.efr = v;
+                }
+                else if (eqICKeyword(a.name, "EPSILON"))
+                    return fail("SEARCH_RANGE_ATTR_NON_RANGE",
+                            "range query attributes were sent for a non-range query (Error parsing vector similarity parameters)");
+                else if (eqICKeyword(a.name, "HYBRID_POLICY") || eqICKeyword(a.name, "BATCH_SIZE"))
+                {
+                    if (ks.star)
+                        return fail("SEARCH_HYBRID_ATTR_NON_HYBRID",
+                                "hybrid query attributes were sent for a non-hybrid query (Error parsing vector similarity parameters)");
+                    if (eqICKeyword(a.name, "HYBRID_POLICY"))
+                    {
+                        if (eqICKeyword(a.value, "ADHOC_BF"))
+                            ks.policy = 1;
+                        else if (eqICKeyword(a.value, "BATCHES"))
+                            ks.policy = 2;
+                        else
+                            return vecErr("SEARCH_HYBRID_POLICY_BAD", "invalid hybrid policy was given");
+                    }
+                    else
+                    {
+                        long v;
+                        if (!parseLong(a.value, v) || v <= 0)
+                            return vecErr("SEARCH_VALUE_BAD", "Invalid value was given");
+                        ks.batch = v;
+                        hasBatch = true;
+                    }
+                }
+                else if (pass == 1 && eqICKeyword(a.name, "YIELD_DISTANCE_AS"))
+                    ks.yieldName = a.value;
+                else if (pass == 0)
+                    return vecErr("SEARCH_OPTION_INVALID", "Invalid option");
+                else
+                    return fail("SEARCH_OPTION_INVALID", "Invalid attribute ", a.name);
+            }
+        if (ks.policy == 1 && hasBatch)
+            return vecErr("SEARCH_ADHOC_BATCH_SIZE_IRRELEVANT",
+                    "'batch size' is irrelevant for the selected policy");
+        if (ks.asName.length && ks.yieldName.length)
+            return fail("SEARCH_FIELD_DUP", "Distance field was specified twice for vector query: ",
+                    ks.asName, " and ", ks.yieldName);
+        auto nm = ks.asName.length ? ks.asName : ks.yieldName;
+        if (nm.length && !yieldName(nm))
+            return;
+        if (!checkBlob(fi, blob))
+            return;
     }
 
     // `[lo hi]` (and `[v]` from dialect 2). The syntax-error offsets follow
@@ -2633,7 +3803,291 @@ private IdSet evalNode(FtIndex* ix, QNode* nd, ref Arena ar, IdSet universe) @no
         return unite(evalNode(ix, nd.a, ar, universe), evalNode(ix, nd.b, ar, universe), ar);
     case QK.not:
         return minus(universe, evalNode(ix, nd.a, ar, universe), ar);
+    case QK.vrange:
+        return vrangeEval(ix, nd, ar);
     }
+}
+
+/// The query of `blob` for field `vd` (arena copies): see VQ.
+private VQ queryVec(VecDef* vd, scope const(char)[] blob, ref Arena ar) @nogc nothrow @trusted
+{
+    import core.stdc.math : sqrt;
+
+    VQ q;
+    auto rf = ar.allocArray!float(vd.dim + 1)[0 .. vd.dim];
+    vd.decodeBlob(blob, rf);
+    q.rawF = rf;
+    q.f = ar.allocArray!float(vd.dim + 1)[0 .. vd.dim];
+    q.f[] = rf[];
+    vd.prepare(q.f);
+    double nn = 0;
+    foreach (x; rf)
+        nn += cast(double) x * x;
+    q.qnorm = sqrt(nn);
+    if (vd.vtype == VType.float64)
+    {
+        q.d = ar.allocArray!double(vd.dim + 1)[0 .. vd.dim];
+        foreach (i; 0 .. vd.dim)
+            memcpy(&q.d[i], blob.ptr + 8 * i, 8);
+        if (vd.metric == VMetric.cos)
+        {
+            double qq = 0;
+            foreach (x; q.d)
+                qq += x * x;
+            immutable double n = sqrt(qq);
+            if (n > 0)
+                foreach (ref x; q.d)
+                    x = x / n;
+        }
+    }
+    return q;
+}
+
+/// The SIMD distance of the stored row `vid` (the engine's own dot products):
+/// what scans RANK by. Close to distTo but not its exact digits — candidates
+/// are re-scored with distTo before anything is reported.
+private double fastDist(VecDef* vd, ref const VQuery qy, double qsq, uint vid) @nogc nothrow @trusted
+{
+    immutable double sim = vd.vs.cosine(qy, vid);
+    return vd.metric == VMetric.l2 ? qsq - sim : 1.0 - sim;
+}
+
+/// |q|² of the query's row form (l2: fastDist's constant).
+private double rowSq(ref const VQ q) @nogc nothrow
+{
+    double s = 0;
+    foreach (x; q.f)
+        s += cast(double) x * x;
+    return s;
+}
+
+/// VECTOR_RANGE: every vector within `radius` (an exact scan). Leaves the
+/// matches + distances in nd.hits (by doc id) for a $YIELD_DISTANCE_AS.
+private IdSet vrangeEval(FtIndex* ix, QNode* nd, ref Arena ar) @nogc nothrow @trusted
+{
+    auto vd = ix.fields[nd.field].vec;
+    if (vd.vs.c is null || vd.vs.length == 0)
+        return null;
+    auto qv = queryVec(vd, nd.blob, ar);
+    auto tmp = vecScratch(vd.dim, 1);
+    auto hs = ar.allocArray!VHit(vd.vs.length + 1);
+    size_t n = 0;
+    VQuery qy;
+    qy.u = qv.f;
+    immutable qsq = rowSq(qv);
+    // the SIMD distance discards the clearly-outside; the exact one decides
+    immutable double slack = 1e-6 * vd.dim * (1.0 + qsq);
+    foreach (vid; 0 .. vd.vs.c.top)
+    {
+        if (!vd.vs.c.nodes[vid].live)
+            continue;
+        import core.stdc.math : fabs;
+
+        immutable fd = fastDist(vd, qy, qsq, vid);
+        if (fd > nd.radius + 1e-3 * (1.0 + fabs(nd.radius) + fabs(fd)) + slack)
+            continue;
+        immutable d = vd.distTo(qv, vid, tmp);
+        if (d <= nd.radius)
+            hs[n++] = VHit(vd.docOf[vid], d);
+    }
+    import std.algorithm.sorting : sort;
+
+    sort!((a, b) => a.doc < b.doc)(hs[0 .. n]);
+    nd.hits = hs[0 .. n];
+    auto ids = ar.allocArray!uint(n + 1);
+    foreach (k; 0 .. n)
+        ids[k] = hs[k].doc;
+    return ids[0 .. n];
+}
+
+/// Max-heap of the k best (dist, seq) — the worst on top.
+private struct TopK
+{
+    VHit[] h;
+    size_t n;
+    const(ulong)* seq;
+
+    bool worse(VHit a, VHit b) const @nogc nothrow @trusted
+    {
+        return a.dist > b.dist || (a.dist == b.dist && seq[a.doc] > seq[b.doc]);
+    }
+
+    void push(VHit x) @nogc nothrow @trusted
+    {
+        if (n < h.length)
+        {
+            size_t i = n++;
+            h[i] = x;
+            while (i > 0)
+            {
+                immutable pa = (i - 1) / 2;
+                if (!worse(h[i], h[pa]))
+                    break;
+                auto t = h[i];
+                h[i] = h[pa];
+                h[pa] = t;
+                i = pa;
+            }
+            return;
+        }
+        if (n == 0 || !worse(h[0], x))
+            return;
+        h[0] = x;
+        size_t i = 0;
+        for (;;)
+        {
+            size_t l = 2 * i + 1, r = l + 1, m = i;
+            if (l < n && worse(h[l], h[m]))
+                m = l;
+            if (r < n && worse(h[r], h[m]))
+                m = r;
+            if (m == i)
+                break;
+            auto t = h[i];
+            h[i] = h[m];
+            h[m] = t;
+            i = m;
+        }
+    }
+}
+
+private struct VidFilter
+{
+    const(ubyte)[] ok;
+
+    bool pass(uint vid) const @nogc nothrow
+    {
+        return vid < ok.length && ok[vid] != 0;
+    }
+}
+
+/// KNN: the k nearest documents of `filter` (all when ks.star), best first
+/// (distance, then indexing order). FLAT, ADHOC_BF and small filters scan
+/// exactly; otherwise the HNSW graph is walked (filtered: the filter only
+/// gates the results, never the walk). Reported distances are exact.
+private VHit[] knnEval(FtIndex* ix, ref const KnnSpec ks, IdSet filter, ref Arena ar) @nogc nothrow @trusted
+{
+    auto vd = ix.fields[ks.field].vec;
+    if (ks.k == 0 || vd.vs.c is null || vd.vs.length == 0)
+        return null;
+    auto qv = queryVec(vd, ks.blob, ar);
+    auto tmp = vecScratch(vd.dim, 1);
+    immutable size_t k = cast(size_t)(ks.k < cast(long) vd.vs.length ? ks.k : vd.vs.length);
+    immutable size_t efr = ks.efr > 0 ? cast(size_t) ks.efr : vd.efr;
+    immutable size_t ef = efr > k ? efr : k;
+    bool brute = vd.algo == VAlgo.flat || ks.policy == 1;
+    if (!brute && !ks.star && ks.policy == 0)
+    {
+        // a selective filter: scanning it beats walking the graph past the
+        // rejected majority. Measured (100k x 384, ftbench.py): a scan costs
+        // ~0.2us per document of the filter, the filtered walk ~1.2us per
+        // ef/selectivity (+ a fixed ~0.25ms) — i.e. scan while
+        // |F|² <= 6·ef·N·(M/16) + 1200·|F|
+        immutable double F = filter.length, N = vd.vs.length;
+        brute = F * F <= 6.0 * ef * N * (vd.m / 16.0) + 1200.0 * F;
+    }
+    auto top = TopK(ar.allocArray!VHit(k + 1)[0 .. k], 0, ix.seqOf.p);
+    if (brute)
+    {
+        // rank by the SIMD distance, keeping a margin past k, then re-score the
+        // finalists exactly: the k reported are the exact k nearest
+        immutable size_t kk = k * 2 + 8;
+        auto pre = TopK(ar.allocArray!VHit(kk + 1)[0 .. kk], 0, ix.seqOf.p);
+        VQuery qy;
+        qy.u = qv.f;
+        immutable qsq = rowSq(qv);
+        // (VHit.doc is a DOC id in both heaps: TopK breaks ties by its seq)
+        if (ks.star)
+        {
+            foreach (vid; 0 .. vd.vs.c.top)
+                if (vd.vs.c.nodes[vid].live)
+                    pre.push(VHit(vd.docOf[vid], fastDist(vd, qy, qsq, vid)));
+        }
+        else
+        {
+            // the filter's rows are scattered: fetch a few ahead of the scoring
+            enum size_t AHEAD = 6;
+            foreach (i, doc; filter)
+            {
+                if (i + AHEAD < filter.length)
+                {
+                    immutable nd = filter[i + AHEAD];
+                    if (nd < vd.vidOf.n && vd.vidOf[nd])
+                        vd.vs.prefetch(vd.vidOf[nd] - 1);
+                }
+                if (doc < vd.vidOf.n && vd.vidOf[doc])
+                    pre.push(VHit(doc, fastDist(vd, qy, qsq, vd.vidOf[doc] - 1)));
+            }
+        }
+        foreach (ref h; pre.h[0 .. pre.n])
+            top.push(VHit(h.doc, vd.distTo(qv, vd.vidOf[h.doc] - 1, tmp)));
+    }
+    else
+    {
+        VQuery qy;
+        qy.u = qv.f;
+        size_t n;
+        if (ks.star)
+            n = vd.vs.annSearch(qy, ef);
+        else
+        {
+            auto ok = ar.allocArray!ubyte(vd.vs.c.top + 1);
+            ok[] = 0;
+            foreach (doc; filter)
+                if (doc < vd.vidOf.n && vd.vidOf[doc])
+                    ok[vd.vidOf[doc] - 1] = 1;
+            auto pred = VidFilter(ok);
+            n = vd.vs.annSearchFiltered(qy, ef, 0, pred);
+        }
+        foreach (c; VectorSet.lastResults(n))
+            top.push(VHit(vd.docOf[c.id], vd.distTo(qv, c.id, tmp)));
+    }
+    auto res = top.h[0 .. top.n];
+    import std.algorithm.sorting : sort;
+
+    auto sq = ix.seqOf.p;
+    sort!((a, b) => a.dist < b.dist || (a.dist == b.dist && sq[a.doc] < sq[b.doc]))(res);
+    return res;
+}
+
+/// The distance yielded for doc `id` by `y` (false: none).
+private bool yieldOf(ref const VYield y, const(VHit)[] knn, uint id, out double d) @nogc nothrow
+{
+    const(VHit)[] hs = y.node !is null ? y.node.hits : knn;
+    if (y.node is null)
+    {
+        foreach (ref h; hs) // a KNN holds k hits (unsorted by doc id)
+            if (h.doc == id)
+            {
+                d = h.dist;
+                return true;
+            }
+        return false;
+    }
+    size_t lo = 0, hi = hs.length;
+    while (lo < hi)
+    {
+        immutable mid = (lo + hi) / 2;
+        if (hs[mid].doc < id)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo < hs.length && hs[lo].doc == id)
+    {
+        d = hs[lo].dist;
+        return true;
+    }
+    return false;
+}
+
+/// A distance as redis:8 prints it (%.12g of the float).
+private const(char)[] fmtDist(return ref char[48] b, double d) @nogc nothrow @trusted
+{
+    import core.stdc.stdio : snprintf;
+
+    immutable n = snprintf(b.ptr, b.length, "%.12g", d);
+    return b[0 .. n];
 }
 
 // ------------------------------------------------------------------ FT.SEARCH
@@ -2787,6 +4241,16 @@ bool parseSearchOpts(const(RVal)[] a, ref SearchOpts so, ref ByteBuffer o) @nogc
         {
             if (!countList(i, so.ret, "RETURN"))
                 return false;
+            for (size_t j = 0; j < so.ret.length; j++)
+                if (j + 1 < so.ret.length && eqICKeyword(so.ret[j + 1].str, "AS"))
+                {
+                    if (j + 2 >= so.ret.length)
+                    {
+                        o.append("-SEARCH_PARSE_ARGS RETURN path AS name - must be accompanied with NAME\r\n");
+                        return false;
+                    }
+                    j += 2;
+                }
             so.hasReturn = so.ret.length > 0;
             if (so.ret.length == 0)
                 so.nocontent = true; // RETURN 0: ids only
@@ -2910,6 +4374,7 @@ private struct Hit
     ubyte kind; // 0 missing, 1 number, 2 string
     double num;
     const(char)[] str; // kind 1 with str set: ordered by number, shown as `$str`
+    double kd = double.nan; // KNN distance (KNN queries)
 }
 
 private int cmpHit(ref const Hit x, ref const Hit y, bool desc) @nogc nothrow pure @safe
@@ -2978,9 +4443,46 @@ private void repSortKey(ref ByteBuffer o, ref const Hit h) @nogc nothrow
 
 /// Render one document's reply part (key included) in the client protocol.
 private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, int sortField,
-        Keyspace* ks, ref ByteBuffer o) @nogc nothrow @trusted
+        Keyspace* ks, ref ByteBuffer o, const(VYield)[] ys = null, const(VHit)[] knn = null,
+        bool vecQ = false) @nogc nothrow @trusted
 {
     auto key = ix.keyOf[h.id];
+    // the distances this document yields (KNN score, $YIELD_DISTANCE_AS): they
+    // come first, before any hash field
+    const(char)[][16] yn;
+    char[48][16] yb = void;
+    const(char)[][16] yv;
+    size_t nyv = 0;
+    foreach (ref y; ys)
+    {
+        double d;
+        if (nyv < yn.length && yieldOf(y, knn, h.id, d))
+        {
+            yn[nyv] = y.name;
+            yv[nyv] = fmtDist(yb[nyv], d);
+            nyv++;
+        }
+    }
+    bool inReturn(scope const(char)[] nm)
+    {
+        for (size_t i = 0; i < so.ret.length; i++)
+        {
+            if (so.ret[i].str == nm)
+                return true;
+            if (i + 2 < so.ret.length && eqICKeyword(so.ret[i + 1].str, "AS"))
+                i += 2;
+        }
+        return false;
+    }
+
+    bool isYield(scope const(char)[] nm)
+    {
+        foreach (ref y; ys)
+            if (y.name == nm)
+                return true;
+        return false;
+    }
+
     auto obj = liveObj(ks, key);
     immutable r3 = gRespProto >= 3;
     // the content fields
@@ -2999,6 +4501,13 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
             // RETURN name [AS alias] ... (a schema attribute reads its field)
             size_t pairs = 0;
             ByteBuffer tmp;
+            foreach (k; 0 .. nyv)
+                if (inReturn(yn[k]))
+                {
+                    repBulk(tmp, yn[k]);
+                    repBulk(tmp, yv[k]);
+                    pairs++;
+                }
             for (size_t i = 0; i < so.ret.length; i++)
             {
                 const(char)[] nm = so.ret[i].str;
@@ -3008,6 +4517,8 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
                     outName = so.ret[i + 2].str;
                     i += 2;
                 }
+                if (isYield(nm))
+                    continue;
                 const(char)[] src = nm;
                 immutable fi = ix.fieldByAttr(nm);
                 if (fi >= 0)
@@ -3048,11 +4559,16 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
             if (found)
                 first = ix.fields[sortField].ident;
         }
-        immutable n = obj.hash.length;
+        immutable n = obj.hash.length + nyv;
         if (r3)
             repMapHeader(o, n);
         else
             repArrayHeader(o, n * 2);
+        foreach (k; 0 .. nyv)
+        {
+            repBulk(o, yn[k]);
+            repBulk(o, yv[k]);
+        }
         if (first.length)
         {
             char[24] sc = void;
@@ -3080,7 +4596,7 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
         if (so.withscores)
         {
             repSimple(o, "score");
-            o.append(",nan\r\n");
+            o.append(vecQ ? ",0\r\n" : ",nan\r\n");
         }
         if (so.withpayloads)
         {
@@ -3103,7 +4619,7 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
     }
     repBulk(o, key);
     if (so.withscores)
-        repBulk(o, "nan");
+        repBulk(o, vecQ ? "0" : "nan");
     if (so.withpayloads)
         repNullBulk(o);
     if (so.withsortkeys)
@@ -3148,6 +4664,49 @@ private void searchTrailer(ref ByteBuffer o, long total) @nogc nothrow
     }
 }
 
+/// The top-level `=>[` of a KNN query (dialect 2+): its `=` offset, or size_t.max.
+private size_t knnArrow(scope const(char)[] q) @nogc nothrow pure @safe
+{
+    int depth = 0, inner = 0;
+    bool inQ = false;
+    for (size_t i = 0; i < q.length; i++)
+    {
+        immutable c = q[i];
+        if (c == '\\')
+        {
+            i++;
+            continue;
+        }
+        if (inQ)
+        {
+            if (c == '"')
+                inQ = false;
+            continue;
+        }
+        if (c == '"')
+            inQ = true;
+        else if (c == '[' || c == '{')
+            inner++; // a range / tag list: its `(` is an exclusive bound, not a group
+        else if (c == ']' || c == '}')
+            inner--;
+        else if (inner > 0)
+            continue;
+        else if (c == '(')
+            depth++;
+        else if (c == ')')
+            depth--;
+        else if (depth == 0 && c == '=' && i + 1 < q.length && q[i + 1] == '>')
+        {
+            size_t j = i + 2;
+            while (j < q.length && isWs(q[j]))
+                j++;
+            if (j < q.length && q[j] == '[')
+                return i;
+        }
+    }
+    return size_t.max;
+}
+
 /// FT.SEARCH index query [options]. `partial`: this is one shard's share of a
 /// scattered query — answer the internal partial form (see ftMergeSearch).
 void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) @nogc nothrow @trusted
@@ -3162,12 +4721,7 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
         return;
     int sortField = -1;
     if (so.sortSet)
-    {
         sortField = ix.fieldByAttr(so.sortName);
-        if (sortField < 0)
-            return ftErr(o, "SEARCH_PROP_NOT_FOUND", "Property `", so.sortName,
-                    "` not loaded nor in schema");
-    }
     {
         // writes of this very command batch (MULTI, scripts) first
         import dreads.notify : ftTakePendingKeys;
@@ -3183,8 +4737,43 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
     qp.ar = &ar;
     qp.params = so.params;
     QNode* root;
+    KnnSpec knn;
+    bool hasKnn;
+    immutable arrow = knnArrow(qp.q);
     qp.skipWs();
-    if (qp.atEnd())
+    if (arrow != size_t.max && so.dialect < 2)
+        qp.syntaxAt(arrow, ">[");
+    else if (arrow != size_t.max)
+    {
+        // `<filter>=>[KNN ...]`: the filter is `*`, one atom, or a group
+        hasKnn = true;
+        auto full = qp.q;
+        auto pre = full[0 .. arrow];
+        if (isStarQuery(pre, so.dialect))
+        {
+            root = qp.mk(QK.all);
+            knn.star = true;
+        }
+        else
+        {
+            qp.q = pre;
+            if (!qp.atEnd() && (qp.q[qp.p] == '-' || qp.q[qp.p] == '~'))
+                qp.syntaxAt(arrow + 2, ">[");
+            else
+                root = qp.parseUnary();
+            qp.skipWs();
+            if (!qp.failed && !qp.atEnd())
+                qp.syntaxAt(arrow + 2, ">[");
+            qp.q = full;
+        }
+        if (!qp.failed)
+        {
+            qp.p = arrow + 2;
+            qp.skipWs();
+            qp.parseKnn(knn);
+        }
+    }
+    else if (qp.atEnd())
         root = qp.mk(QK.none);
     else if (isStarQuery(qp.q, so.dialect))
         root = qp.mk(QK.all);
@@ -3210,11 +4799,43 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
     }
     if (qp.failed)
         return ftErr(o, qp.errCode, qp.emsg[0 .. qp.elen]);
+
+    // the distances the query yields as fields
+    VYield[17] yl;
+    size_t nyl = 0;
+    foreach (ref y; qp.yields[0 .. qp.ny])
+        yl[nyl++] = y;
+    const(char)[] knnName;
+    if (hasKnn)
+    {
+        knnName = knn.asName.length ? knn.asName : knn.yieldName;
+        if (knnName.length == 0)
+        {
+            auto attr = ix.fields[knn.field].attr;
+            auto b = ar.allocArray!char(attr.length + 8);
+            b[0 .. 2] = "__";
+            b[2 .. 2 + attr.length] = attr;
+            b[2 + attr.length .. 8 + attr.length] = "_score";
+            knnName = b[0 .. attr.length + 8];
+        }
+        yl[nyl++] = VYield(knnName, null);
+    }
+    immutable vecQ = hasKnn || qp.ny > 0 || hasVRange(root);
+    int sortYield = -1;
+    if (so.sortSet && sortField < 0)
+    {
+        foreach (k, ref y; yl[0 .. nyl])
+            if (y.name == so.sortName)
+                sortYield = cast(int) k;
+        if (sortYield < 0)
+            return ftErr(o, "SEARCH_PROP_NOT_FOUND", "Property `", so.sortName,
+                    "` not loaded nor in schema");
+    }
     ix.uses++;
     ix.dialectUse[so.dialect - 1]++;
 
     auto universe = allIds(ix, ar);
-    IdSet ids = evalNode(ix, root, ar, universe);
+    IdSet ids = root is null ? null : evalNode(ix, root, ar, universe);
     foreach (ref f; so.filters[0 .. so.nfilters])
     {
         immutable fi = ix.fieldByAttr(f.field);
@@ -3237,6 +4858,20 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
         sort(ks[0 .. n]);
         ids = intersect(ids, ks[0 .. n], ar);
     }
+    const(VHit)[] knnHits;
+    if (hasKnn)
+    {
+        knn.star = knn.star && so.nfilters == 0 && !so.hasInkeys;
+        auto kh = knnEval(ix, knn, ids, ar);
+        knnHits = kh;
+        auto kids = ar.allocArray!uint(kh.length + 1);
+        foreach (k, ref h; kh)
+            kids[k] = h.doc;
+        import std.algorithm.sorting : sort;
+
+        sort(kids[0 .. kh.length]);
+        ids = kids[0 .. kh.length];
+    }
 
     auto ks0 = db0();
     long total = cast(long) ids.length;
@@ -3246,6 +4881,22 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
     foreach (k, id; ids)
     {
         hits[k] = Hit(id, ix.seqOf[id], 0, 0, null);
+        if (hasKnn)
+        {
+            double d;
+            if (yieldOf(yl[nyl - 1], knnHits, id, d))
+                hits[k].kd = d;
+        }
+        if (sortYield >= 0)
+        {
+            double d;
+            if (yieldOf(yl[sortYield], knnHits, id, d))
+            {
+                hits[k].kind = 1;
+                hits[k].num = d;
+            }
+            continue;
+        }
         if (sortField < 0)
             continue;
         auto f = &ix.fields[sortField];
@@ -3289,16 +4940,29 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
         else
             hits[k].str = ar.dupString(raw);
     }
-    if (sortField >= 0)
+    if (so.sortSet)
         sortHits(hits, so.sortDesc);
+    else if (hasKnn)
+    {
+        // without SORTBY the k nearest come back in indexing order (every
+        // dialect) — not nearest first
+        import std.algorithm.sorting : sort;
 
+        sort!((a, b) => a.seq < b.seq)(hits);
+    }
+
+    auto ysl = yl[0 .. nyl];
     if (partial)
     {
-        // *(2 + 3m) :total :m  then per hit: sortkey-encoding, :seq, rendered doc
-        immutable m = cast(size_t)(want < cast(long) hits.length ? want : hits.length);
-        repArrayHeader(o, 2 + 3 * m);
+        // *(3 + 4m) :total :m :k  then per hit: sortkey-encoding, :seq,
+        // knn distance (8 raw bytes of the double, or empty), rendered doc.
+        // A KNN shard sends ALL its k hits: the router picks the global k.
+        immutable size_t m = hasKnn ? hits.length
+            : cast(size_t)(want < cast(long) hits.length ? want : hits.length);
+        repArrayHeader(o, 3 + 4 * m);
         repInt(o, total);
         repInt(o, cast(long) m);
+        repInt(o, hasKnn ? knn.k : -1);
         ByteBuffer one;
         foreach (k; 0 .. m)
         {
@@ -3321,8 +4985,17 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
             else
                 o.append("$1\r\n-\r\n");
             repInt(o, cast(long) h.seq);
+            if (h.kd == h.kd)
+            {
+                double dd = h.kd;
+                o.append("$8\r\n");
+                o.append((cast(ubyte*)&dd)[0 .. 8]);
+                o.append("\r\n");
+            }
+            else
+                o.append("$0\r\n\r\n");
             one.clear();
-            renderDoc(ix, so, *h, sortField, ks0, one);
+            renderDoc(ix, so, *h, sortField, ks0, one, ysl, knnHits, vecQ);
             repBulk(o, cast(const(char)[]) one.data);
         }
         one.release();
@@ -3333,8 +5006,17 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
     size_t to = cast(size_t)(want < cast(long) hits.length ? want : hits.length);
     searchHeader(o, so, total, to - from);
     foreach (k; from .. to)
-        renderDoc(ix, so, hits[k], sortField, ks0, o);
+        renderDoc(ix, so, hits[k], sortField, ks0, o, ysl, knnHits, vecQ);
     searchTrailer(o, total);
+}
+
+private bool hasVRange(const(QNode)* n) @nogc nothrow
+{
+    if (n is null)
+        return false;
+    if (n.kind == QK.vrange)
+        return true;
+    return hasVRange(n.a) || hasVRange(n.b);
 }
 
 /// Router side of a scattered FT.SEARCH: merge the shards' partial answers.
@@ -3366,37 +5048,41 @@ void ftMergeSearch(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
         const(char)[] str;
         const(char)[] doc;
         ulong seq;
+        double kd;
     }
 
     Arena ar;
     long total = 0;
     size_t cnt = 0;
+    long knnK = -1;
     RVal[64] parsed;
     foreach (si, r; replies)
     {
         size_t p = 0;
         if (parseValue(r, p, ar, parsed[si]) != ParseStatus.ok || parsed[si].type != RType.Array
-                || parsed[si].arr.length < 2)
+                || parsed[si].arr.length < 3)
         {
             parsed[si] = RVal.init;
             continue;
         }
         total += parsed[si].arr[0].integer;
         cnt += cast(size_t) parsed[si].arr[1].integer;
+        knnK = parsed[si].arr[2].integer;
     }
     auto hs = ar.allocArray!MHit(cnt + 1);
     size_t n = 0;
     foreach (si; 0 .. replies.length)
     {
         auto v = &parsed[si];
-        if (v.type != RType.Array || v.arr.length < 2)
+        if (v.type != RType.Array || v.arr.length < 3)
             continue;
         immutable m = cast(size_t) v.arr[1].integer;
         foreach (k; 0 .. m)
         {
-            if (2 + 3 * k + 2 >= v.arr.length)
+            immutable b = 3 + 4 * k;
+            if (b + 3 >= v.arr.length)
                 break;
-            auto sk = v.arr[2 + 3 * k].str;
+            auto sk = v.arr[b].str;
             MHit h;
             if (sk.length == 9 && sk[0] == 'n')
             {
@@ -3408,12 +5094,27 @@ void ftMergeSearch(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
                 h.kind = 2;
                 h.str = sk[1 .. $];
             }
-            h.seq = cast(ulong) v.arr[2 + 3 * k + 1].integer;
-            h.doc = v.arr[2 + 3 * k + 2].str;
+            h.seq = cast(ulong) v.arr[b + 1].integer;
+            auto kb = v.arr[b + 2].str;
+            h.kd = double.nan;
+            if (kb.length == 8)
+                memcpy(&h.kd, kb.ptr, 8);
+            h.doc = v.arr[b + 3].str;
             hs[n++] = h;
         }
     }
     auto hits = hs[0 .. n];
+    if (knnK >= 0)
+    {
+        // every shard sent its k nearest: the global k nearest of those
+        import std.algorithm.sorting : sort;
+
+        sort!((a, b) => a.kd < b.kd || (a.kd == b.kd && a.seq < b.seq))(hits);
+        if (hits.length > cast(size_t) knnK)
+            hits = hits[0 .. cast(size_t) knnK];
+        n = hits.length;
+        total = cast(long) n;
+    }
     if (!so.sortSet)
     {
         import std.algorithm.sorting : sort;

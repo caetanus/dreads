@@ -512,7 +512,7 @@ public void vsim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
         {
             if (!vs.c.nodes[id].live || (haveFilter && !pred.pass(cast(uint) id)))
                 continue;
-            immutable sc = scoreOf(vs.cosine(qy, cast(uint) id));
+            immutable sc = scoreOf(vs.simQ!(VMetric.cos)(qy, cast(uint) id));
             if (epsilon >= 0 && (1.0 - sc) > epsilon)
                 continue;
             hits[nh++] = Hit(sc, cast(uint) id);
@@ -746,7 +746,7 @@ public void vlinks(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         {
             repBulk(o, vs.node(nb).name);
             if (withScores)
-                repVDouble(o, cast(double) scoreOf(vs.nodeCos(cast(uint) id, nb)));
+                repVDouble(o, cast(double) scoreOf(vs.simN!(VMetric.cos)(cast(uint) id, nb)));
         }
     }
 }

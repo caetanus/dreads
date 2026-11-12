@@ -54,6 +54,17 @@ const(char)[] quantName(VQuant q) @nogc nothrow pure @safe
     }
 }
 
+/// Similarity the graph is built on. `cos` is the vector-set metric (rows
+/// hold NORMALIZED vectors); `ip` and `l2` serve Search VECTOR fields (FT.*),
+/// whose rows hold the raw vector (norm 1): ip ranks by the dot product, l2 by
+/// 2·q·x − |x|² (= −|q−x|² up to the query's constant |q|²).
+enum VMetric : ubyte
+{
+    cos,
+    ip,
+    l2
+}
+
 struct VNode
 {
     const(char)[] name; // owned (KeyspaceAllocator)
@@ -64,6 +75,7 @@ struct VNode
     ubyte level; // top HNSW layer of this node
     bool live;
     bool inOrder; // present in VSetCore.order (the lexicographic VRANGE index)
+    float sq; // VMetric.l2: |x|² of the stored row (fits VNode's padding)
 }
 
 /// A prepared query: the normalized vector, and (bin sets) its sign bits.
@@ -159,6 +171,8 @@ struct VSetCore
     // Native restore (DREADS.VINIT2 / VNODE / VGRAPH) in progress: nodes carry
     // UNVALIDATED raw link blocks until finishRestore checks (or rebuilds) them.
     bool restoring;
+    VMetric metric; // cos for vector sets (see VMetric)
+    bool flat; // no graph at all (Search FLAT: exact scans only)
 }
 
 /// Highest HNSW layer a node may get (geometric levels: P(level >= L) = M^-L,
@@ -478,23 +492,23 @@ private struct Heap(bool maxHeap)
 }
 
 /// Similarity functors (plain structs, not closures: @nogc, no allocation).
-private struct NodeSim
+private struct NodeSim(VMetric M)
 {
     const(VectorSet)* vs;
     uint q;
     float at(uint x) const @nogc nothrow
     {
-        return vs.nodeCos(q, x);
+        return vs.simN!M(q, x);
     }
 }
 
-private struct QuerySim
+private struct QuerySim(VMetric M)
 {
     const(VectorSet)* vs;
     const(VQuery)* q;
     float at(uint x) const @nogc nothrow
     {
-        return vs.cosine(*q, x);
+        return vs.simQ!M(*q, x);
     }
 }
 
@@ -1217,6 +1231,32 @@ struct VectorSet
     /// Cosine similarity in [-1, 1] between a prepared query and stored `id`.
     float cosine(ref const VQuery q, uint id) const @nogc nothrow @trusted
     {
+        if (c.metric == VMetric.l2)
+            return simQ!(VMetric.l2)(q, id);
+        return cosRaw(q, id);
+    }
+
+    /// Query/node similarity under metric M, chosen at COMPILE time: the hot
+    /// loops (search, build) are instantiated per metric, so the vector-set
+    /// (cos) path carries no metric test at all.
+    float simQ(VMetric M)(ref const VQuery q, uint id) const @nogc nothrow @trusted
+    {
+        static if (M == VMetric.l2)
+            return 2.0f * cosRaw(q, id) - c.nodes[id].sq;
+        else
+            return cosRaw(q, id);
+    }
+
+    float simN(VMetric M)(uint a, uint b) const @nogc nothrow @trusted
+    {
+        static if (M == VMetric.l2)
+            return 2.0f * nodeCosRaw(a, b) - c.nodes[a].sq - c.nodes[b].sq;
+        else
+            return nodeCosRaw(a, b);
+    }
+
+    private float cosRaw(ref const VQuery q, uint id) const @nogc nothrow @trusted
+    {
         auto r = row(id);
         final switch (c.quant)
         {
@@ -1294,7 +1334,27 @@ struct VectorSet
     }
 
     /// Cosine between two STORED nodes (graph construction / repair / VLINKS).
+    /// Hint the row of `id` into cache (scans over a filter's documents).
+    void prefetch(uint id) const @nogc nothrow @trusted
+    {
+        prefetchRow(rowPtr(id));
+    }
+
+    /// VMetric.l2 rows with no graph (FLAT): their |x|² (graphInsertT!l2 sets
+    /// it for the others).
+    void setSq(uint id) @nogc nothrow @trusted
+    {
+        c.nodes[id].sq = nodeCosRaw(id, id);
+    }
+
     float nodeCos(uint a, uint b) const @nogc nothrow @trusted
+    {
+        if (c.metric == VMetric.l2)
+            return simN!(VMetric.l2)(a, b);
+        return nodeCosRaw(a, b);
+    }
+
+    private float nodeCosRaw(uint a, uint b) const @nogc nothrow @trusted
     {
         auto ra = row(a), rb = row(b);
         final switch (c.quant)
@@ -1427,7 +1487,7 @@ struct VectorSet
     /// `cands` (sims to `base`), keep a candidate if it is closer to `base` than
     /// to every already-kept one — spreading links across directions — then top
     /// up with the best pruned ones. Result: cands[0 .. return], best first.
-    private size_t selectNeighbors(uint base, Cand[] cands, size_t m) @nogc nothrow @trusted
+    private size_t selectNeighbors(VMetric M)(uint base, Cand[] cands, size_t m) @nogc nothrow @trusted
     {
         import std.algorithm.sorting : sort;
 
@@ -1443,7 +1503,7 @@ struct VectorSet
             auto x = cands[i];
             bool good = true;
             foreach (k; 0 .. kept)
-                if (nodeCos(x.id, cands[k].id) > x.s)
+                if (simN!M(x.id, cands[k].id) > x.s)
                 {
                     good = false;
                     break;
@@ -1464,7 +1524,7 @@ struct VectorSet
 
     /// Symmetric link a<->b at layer l; if b overflows, re-select b's list and
     /// drop the reverse edge of every neighbour b lets go (symmetry invariant).
-    private void connect(uint a, uint b, uint l) @nogc nothrow @trusted
+    private void connect(VMetric M)(uint a, uint b, uint l) @nogc nothrow @trusted
     {
         if (hasLink(a, l, b))
             return;
@@ -1478,11 +1538,11 @@ struct VectorSet
         auto cur = links(b, l);
         growTo(sc.tmp, cur.length + 1);
         auto cs = sc.tmp[0 .. cur.length + 1];
-        immutable Cand na = Cand(nodeCos(b, a), a);
+        immutable Cand na = Cand(simN!M(b, a), a);
         bool aBeatsOne = false;
         foreach (k, x; cur)
         {
-            cs[k] = Cand(nodeCos(b, x), x);
+            cs[k] = Cand(simN!M(b, x), x);
             if (better(na, cs[k]))
                 aBeatsOne = true;
         }
@@ -1502,7 +1562,7 @@ struct VectorSet
         auto orig = sc.ids2[0 .. cs.length];
         foreach (k; 0 .. cs.length)
             orig[k] = cs[k].id;
-        immutable kept = selectNeighbors(b, cs, mmax(l));
+        immutable kept = selectNeighbors!M(b, cs, mmax(l));
         auto p = c.nodes[b].links + linkOff(l);
         p[0] = cast(uint) kept;
         foreach (k; 0 .. kept)
@@ -1525,7 +1585,18 @@ struct VectorSet
     /// Insert the already-stored node `q` into the graph (Alg. 1).
     private void graphInsert(uint q, size_t efc) @nogc nothrow @trusted
     {
+        if (c.flat)
+            return;
+        if (c.metric == VMetric.l2)
+            return graphInsertT!(VMetric.l2)(q, efc);
+        graphInsertT!(VMetric.cos)(q, efc); // cos and ip: the plain dot product
+    }
+
+    private void graphInsertT(VMetric M)(uint q, size_t efc) @nogc nothrow @trusted
+    {
         auto nq = &c.nodes[q];
+        static if (M == VMetric.l2)
+            nq.sq = nodeCosRaw(q, q); // |x|² of the stored row (its own precision)
         immutable uint lvl = nq.level;
         auto blk = KeyspaceAllocator.instance.allocate(linkWords(lvl) * uint.sizeof);
         assert(blk.ptr !is null, "vectorset: out of memory");
@@ -1539,7 +1610,7 @@ struct VectorSet
             c.maxLevel = lvl;
             return;
         }
-        const simQ = NodeSim(&this, q);
+        const simQ = NodeSim!M(&this, q);
         uint cur = c.ep;
         for (uint l = c.maxLevel; l > lvl; l--)
             cur = greedy(simQ, cur, l);
@@ -1553,17 +1624,17 @@ struct VectorSet
             auto cs = sc.tmp[0 .. n];
             cs[] = sc.res[0 .. n];
             // next layer starts from the best found here
-            Cand best = cs.length ? cs[0] : Cand(-2, cur);
+            Cand best = cs.length ? cs[0] : Cand(-float.max, cur);
             foreach (x; cs)
                 if (better(x, best))
                     best = x;
             // select into a private copy: connect() reuses tmp for b's re-selection
-            immutable kept = selectNeighbors(q, cs, c.m);
+            immutable kept = selectNeighbors!M(q, cs, c.m);
             growTo(sc.ids, kept);
             foreach (k; 0 .. kept)
                 sc.ids[k] = cs[k].id;
             foreach (k; 0 .. kept)
-                connect(q, sc.ids[k], l);
+                connect!M(q, sc.ids[k], l);
             cur = best.id;
         }
         if (lvl > c.maxLevel)
@@ -1577,6 +1648,13 @@ struct VectorSet
     /// neighbour to the best of x's other neighbours that still has room, so the
     /// layer stays connected. Fixes the entry point.
     private void graphDelete(uint x) @nogc nothrow @trusted
+    {
+        if (c.metric == VMetric.l2)
+            return graphDeleteT!(VMetric.l2)(x);
+        graphDeleteT!(VMetric.cos)(x); // cos and ip: the plain dot product
+    }
+
+    private void graphDeleteT(VMetric M)(uint x) @nogc nothrow @trusted
     {
         auto nx = &c.nodes[x];
         if (nx.links is null)
@@ -1605,7 +1683,7 @@ struct VectorSet
                     immutable cand = nbs[j];
                     if (cand == n || hasLink(n, l, cand) || linkCount(cand, l) >= mmax(l))
                         continue;
-                    sc.tmp[m++] = Cand(nodeCos(n, cand), cand);
+                    sc.tmp[m++] = Cand(simN!M(n, cand), cand);
                 }
                 if (m == 0)
                     continue;
@@ -1648,10 +1726,17 @@ struct VectorSet
     /// search with `ef`. Leaves the `ef` best in tScratch.res; returns how many.
     size_t annSearch(ref const VQuery q, size_t ef) const @nogc nothrow @trusted
     {
+        if (c !is null && c.metric == VMetric.l2)
+            return annSearchT!(VMetric.l2)(q, ef);
+        return annSearchT!(VMetric.cos)(q, ef); // cos and ip: the plain dot product
+    }
+
+    private size_t annSearchT(VMetric M)(ref const VQuery q, size_t ef) const @nogc nothrow @trusted
+    {
         if (!c.hasEp)
             return 0;
         auto self = cast(VectorSet*)&this; // the search mutates only TLS scratch
-        const simV = QuerySim(&this, &q);
+        const simV = QuerySim!M(&this, &q);
         uint cur = c.ep;
         for (uint l = c.maxLevel; l > 0; l--)
             cur = greedy(simV, cur, l);
@@ -1668,10 +1753,18 @@ struct VectorSet
     /// (recall 0.62 where redis:8 gets 0.95).
     size_t annSearchFiltered(P)(ref const VQuery q, size_t ef, size_t maxExpand, ref P pred) const @nogc nothrow @trusted
     {
+        if (c !is null && c.metric == VMetric.l2)
+            return annSearchFilteredT!(VMetric.l2, P)(q, ef, maxExpand, pred);
+        return annSearchFilteredT!(VMetric.cos, P)(q, ef, maxExpand, pred);
+    }
+
+    private size_t annSearchFilteredT(VMetric M, P)(ref const VQuery q, size_t ef,
+            size_t maxExpand, ref P pred) const @nogc nothrow @trusted
+    {
         if (!c.hasEp)
             return 0;
         auto self = cast(VectorSet*)&this;
-        const simV = QuerySim(&this, &q);
+        const simV = QuerySim!M(&this, &q);
         uint cur = c.ep;
         for (uint l = c.maxLevel; l > 0; l--)
             cur = greedy(simV, cur, l);
@@ -1821,6 +1914,7 @@ struct VectorSet
             dn.attr = kaDup(n.attr);
             dn.norm = n.norm;
             dn.range = n.range;
+            dn.sq = n.sq;
             dn.level = n.level;
             dn.inOrder = n.inOrder;
             dn.live = true;
@@ -1860,6 +1954,8 @@ struct VectorSet
         d.c.nPend = c.nPend;
         d.c.orderDead = c.orderDead;
         d.c.restoring = c.restoring;
+        d.c.metric = c.metric;
+        d.c.flat = c.flat;
         return d;
     }
 }
