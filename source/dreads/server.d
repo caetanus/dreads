@@ -10229,12 +10229,12 @@ private void clientSetInfo(ref Conn c, const(RVal)[] args, ref ByteBuffer o) not
             return;
         }
     }
-    if (eqICDebug(attr, "lib-name"))
+    if (eqICDebug(attr, "LIB-NAME")) // eqICDebug compares against UPPER case
     {
         c.libName.clear();
         c.libName.put(val);
     }
-    else if (eqICDebug(attr, "lib-ver"))
+    else if (eqICDebug(attr, "LIB-VER"))
     {
         c.libVer.clear();
         c.libVer.put(val);
