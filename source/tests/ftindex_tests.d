@@ -472,3 +472,45 @@ unittest
     h("hy", "SEARCH", "shoe", "VSIM", "@v", "$q", "KNN", "2", "K", "0", "PARAMS", "2", "q", q)
         .expect.to.equal("-SEARCH_SYNTAX Invalid K value\r\n");
 }
+
+@("FT.ALTER and aliases (redis:8 replies)")
+unittest
+{
+    hooks();
+    auto ks = &db0();
+    scope (exit)
+    {
+        run(*ks, "FT.DROPINDEX", "ia");
+        run(*ks, "FT.DROPINDEX", "ib");
+        ks.clear();
+    }
+    run(*ks, "FT.CREATE", "ia", "PREFIX", "1", "a:", "SCHEMA", "t", "TEXT").expect.to.equal("+OK\r\n");
+    run(*ks, "FT.CREATE", "ib", "PREFIX", "1", "b:", "SCHEMA", "t", "TEXT").expect.to.equal("+OK\r\n");
+    run(*ks, "HSET", "a:1", "t", "hello", "n", "5", "g", "x");
+    run(*ks, "HSET", "a:2", "t", "world", "n", "7");
+    run(*ks, "FT.ALTER", "ia", "SCHEMA", "ADD", "n", "NUMERIC", "g", "TAG").expect.to.equal("+OK\r\n");
+    run(*ks, "FT.SEARCH", "ia", "@n:[6 10]", "NOCONTENT").expect.to.equal("*2\r\n:1\r\n$3\r\na:2\r\n");
+    run(*ks, "FT.ALTER", "ia", "SKIPINITIALSCAN", "SCHEMA", "ADD", "m", "NUMERIC").expect.to.equal("+OK\r\n");
+    run(*ks, "FT.ALTER", "ia", "SCHEMA", "ADD", "t", "TEXT")
+        .expect.to.equal("-SEARCH_QUERY_BAD Duplicate field in schema - t\r\n");
+    run(*ks, "FT.ALTER", "ia", "FOO", "ADD", "x", "TEXT").expect.to.equal("-ALTER must be followed by SCHEMA\r\n");
+    run(*ks, "FT.ALTER", "ia", "SCHEMA", "FOO", "x", "TEXT").expect.to.equal("-Unknown action passed to ALTER SCHEMA\r\n");
+    run(*ks, "FT.ALTER", "ia", "SCHEMA", "ADD", "x", "BOGUS")
+        .expect.to.equal("-SEARCH_PARSE_ARGS Invalid field type for field `x`\r\n");
+    run(*ks, "FT.ALIASADD", "z1", "ia").expect.to.equal("+OK\r\n");
+    run(*ks, "FT.ALIASADD", "z2", "ia").expect.to.equal("+OK\r\n");
+    run(*ks, "FT.ALIASADD", "z1", "ia").expect.to.equal("-SEARCH_INDEX_EXISTS Alias already exists\r\n");
+    run(*ks, "FT.ALIASADD", "ib", "ia")
+        .expect.to.equal("-SEARCH_ALIAS_CONFLICT Alias conflicts with an existing index name\r\n");
+    run(*ks, "FT.ALIASADD", "z3", "z1")
+        .expect.to.equal("-SEARCH_INDEX_NOT_FOUND Unknown index name (or name is an alias itself)\r\n");
+    run(*ks, "FT.ALIASLIST", "ia").expect.to.equal("*2\r\n$2\r\nz1\r\n$2\r\nz2\r\n");
+    run(*ks, "FT.SEARCH", "z1", "@n:[6 10]", "NOCONTENT").expect.to.equal("*2\r\n:1\r\n$3\r\na:2\r\n");
+    run(*ks, "FT.ALIASUPDATE", "z1", "ib").expect.to.equal("+OK\r\n");
+    run(*ks, "FT.ALIASLIST", "ib").expect.to.equal("*1\r\n$2\r\nz1\r\n");
+    run(*ks, "FT.ALIASDEL", "ia").expect.to.equal("-SEARCH_INDEX_NOT_FOUND Alias does not belong to provided spec\r\n");
+    run(*ks, "FT.ALIASDEL", "z2").expect.to.equal("+OK\r\n");
+    run(*ks, "FT.ALIASDEL", "z2").expect.to.equal("-Alias does not exist\r\n");
+    run(*ks, "FT.DROPINDEX", "z1").expect.to.equal("+OK\r\n"); // (drops ib)
+    run(*ks, "FT._LIST").expect.to.equal("*1\r\n+ia\r\n");
+}

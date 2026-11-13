@@ -630,10 +630,19 @@ struct FtIndex
 /// One shard's Search state. Indexed by tShard (not TLS): the boot-time AOF
 /// replay runs on the main thread IMPERSONATING each shard, and what it builds
 /// must be the state that shard's thread later serves (the gShardKs rule).
+/// FT.ALIASADD: another name of an index.
+struct FtAlias
+{
+    const(char)[] name; // malloc'd
+    FtIndex* ix;
+}
+
 struct FtShard
 {
     FtIndex** list;
     size_t n, cap;
+    FtAlias* al; // the aliases, in creation order
+    size_t nal, alcap;
     ByteBuffer dirty; // u32 len + key, the keys touched since the last flush
     size_t lastOff; // offset of the last queued key (cheap repeat dedupe)
     bool overflow; // too many dirty keys: rebuild everything instead
@@ -669,13 +678,57 @@ private Keyspace* db0() @nogc nothrow @trusted
     return siblingDb(0);
 }
 
+/// An index by name, or by one of its aliases (an index name wins).
 private FtIndex* findIndex(scope const(char)[] name) @nogc nothrow @trusted
+{
+    if (auto ix = findIndexExact(name))
+        return ix;
+    auto sh = &me();
+    foreach (i; 0 .. sh.nal)
+        if (sh.al[i].name == name)
+            return sh.al[i].ix;
+    return null;
+}
+
+/// An index by its own name only.
+private FtIndex* findIndexExact(scope const(char)[] name) @nogc nothrow @trusted
 {
     auto sh = &me();
     foreach (i; 0 .. sh.n)
         if (sh.list[i].name == name)
             return sh.list[i];
     return null;
+}
+
+private ptrdiff_t aliasAt(scope const(char)[] name) @nogc nothrow @trusted
+{
+    auto sh = &me();
+    foreach (i; 0 .. sh.nal)
+        if (sh.al[i].name == name)
+            return cast(ptrdiff_t) i;
+    return -1;
+}
+
+private void aliasRemoveAt(size_t i) @nogc nothrow @trusted
+{
+    auto sh = &me();
+    sfree(sh.al[i].name);
+    foreach (j; i + 1 .. sh.nal)
+        sh.al[j - 1] = sh.al[j];
+    sh.nal--;
+}
+
+/// Drop every alias of `ix` (the index is going away).
+private void dropAliasesOf(FtIndex* ix) @nogc nothrow @trusted
+{
+    auto sh = &me();
+    for (size_t i = 0; i < sh.nal;)
+    {
+        if (sh.al[i].ix is ix)
+            aliasRemoveAt(i);
+        else
+            i++;
+    }
 }
 
 private void syncGate() @nogc nothrow @trusted
@@ -2133,6 +2186,8 @@ void ftAfterLoad() @nogc nothrow @trusted
 void ftDropAllLocal() @nogc nothrow @trusted
 {
     auto sh = &me();
+    while (sh.nal)
+        aliasRemoveAt(sh.nal - 1);
     while (sh.n)
     {
         auto ix = sh.list[sh.n - 1];
@@ -2147,6 +2202,19 @@ void ftDumpDefs(ref ByteBuffer buf) @nogc nothrow @trusted
     auto sh = &me();
     foreach (i; 0 .. sh.n)
         buf.append(sh.list[i].createCmd);
+    foreach (i; 0 .. sh.nal)
+    {
+        // FT.ALIASADD alias index
+        buf.append("*3\r\n$11\r\nFT.ALIASADD\r\n$");
+        appendNum(buf, sh.al[i].name.length);
+        buf.append("\r\n");
+        buf.append(sh.al[i].name);
+        buf.append("\r\n$");
+        appendNum(buf, sh.al[i].ix.name.length);
+        buf.append("\r\n");
+        buf.append(sh.al[i].ix.name);
+        buf.append("\r\n");
+    }
 }
 
 // ------------------------------------------------------------------ FT.CREATE
@@ -2183,10 +2251,17 @@ private bool knownLanguage(scope const(char)[] l) @nogc nothrow
 ///   [STOPWORDS n w...] [SKIPINITIALSCAN] SCHEMA field [AS a] TYPE [opts]...
 void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
 {
+    ftCreateEx(args, o, false, null);
+}
+
+/// FT.CREATE, or FT.ALTER's rebuilt definition (`alter`: the old index of
+/// that name is still registered, nothing is scanned). The new index: *made.
+private void ftCreateEx(const(RVal)[] args, ref ByteBuffer o, bool alter, FtIndex** made) @nogc nothrow @trusted
+{
     if (args.length < 4)
         return ftArity(o, "FT.CREATE");
     auto name = args[0].str;
-    if (findIndex(name) !is null)
+    if (!alter && findIndexExact(name) !is null)
         return ftErr(o, "SEARCH_INDEX_EXISTS", "Index already exists");
 
     bool onJson;
@@ -2605,9 +2680,184 @@ void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
         cb.release();
     }
     registerIndex(ix);
-    if (!gFtLoading && !(opts & IO_SKIPSCAN))
+    if (made !is null)
+        *made = ix;
+    if (!alter && !gFtLoading && !(opts & IO_SKIPSCAN))
         rebuild(ix);
     repSimple(o, "OK");
+}
+
+// ------------------------------------------------------------------ FT.ALTER / aliases
+
+/// FT.ALTER index [SKIPINITIALSCAN] SCHEMA ADD field options ... — the index
+/// is rebuilt from its FT.CREATE plus the new fields (redis:8 rescans every
+/// document: new ids); SKIPINITIALSCAN keeps the documents with what they
+/// had (the new fields fill as documents change).
+void ftAlter(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    import dreads.resp : parseValue, ParseStatus;
+
+    if (args.length < 5)
+        return ftArity(o, "FT.ALTER");
+    auto old = findIndex(args[0].str);
+    if (old is null)
+        return ftErr(o, "SEARCH_INDEX_NOT_FOUND", "Index not found: ", args[0].str);
+    size_t i = 1;
+    bool skip;
+    if (eqICKeyword(args[i].str, "SKIPINITIALSCAN"))
+    {
+        skip = true;
+        i++;
+    }
+    if (!eqICKeyword(args[i].str, "SCHEMA"))
+    {
+        o.append("-ALTER must be followed by SCHEMA\r\n");
+        return;
+    }
+    if (i + 1 >= args.length || !eqICKeyword(args[i + 1].str, "ADD"))
+    {
+        o.append("-Unknown action passed to ALTER SCHEMA\r\n");
+        return;
+    }
+    auto add = args[i + 2 .. $];
+    if (add.length == 0)
+        return ftArity(o, "FT.ALTER");
+    // the definition as it was, plus the new fields
+    Arena ar;
+    RVal cv;
+    size_t p = 0;
+    if (parseValue(cast(const(ubyte)[]) old.createCmd, p, ar, cv) != ParseStatus.ok || cv.type != RType.Array
+            || cv.arr.length < 2)
+        return ftErr(o, "SEARCH_QUERY_BAD", "Index definition is unreadable");
+    auto na = ar.allocArray!RVal(cv.arr.length - 1 + add.length);
+    foreach (k, ref x; cv.arr[1 .. $])
+        na[k] = x;
+    foreach (k, ref x; add)
+        na[cv.arr.length - 1 + k] = x;
+    FtIndex* nx;
+    ByteBuffer eb;
+    scope (exit)
+        eb.release();
+    ftCreateEx(na, eb, true, &nx);
+    if (nx is null)
+    {
+        o.append(eb.data);
+        return;
+    }
+    // the new index takes the old one's place (FT._LIST order, aliases)
+    {
+        import core.atomic : atomicOp;
+
+        auto sh = &me();
+        foreach (k; 0 .. sh.n)
+            if (sh.list[k] is old)
+                sh.list[k] = nx;
+        sh.n--; // (registerIndex appended nx last)
+        atomicOp!"-="(gFtIndexCount, 1);
+        syncGate();
+        foreach (k; 0 .. sh.nal)
+            if (sh.al[k].ix is old)
+                sh.al[k].ix = nx;
+    }
+    if (!gFtLoading)
+    {
+        if (!skip)
+            rebuild(nx);
+        else
+        {
+            // the documents the index had, with the fields it had
+            auto all = nx.fields;
+            nx.fields = all[0 .. old.fields.length];
+            auto k0 = db0();
+            foreach (id; 0 .. old.keyOf.n)
+            {
+                auto key = old.keyOf[id];
+                if (key.ptr is null)
+                    continue;
+                if (auto obj = liveObj(k0, key))
+                    reindexKey(nx, key, obj);
+            }
+            nx.fields = all;
+        }
+    }
+    {
+        import dreads.ftagg : ftDropCursors;
+
+        ftDropCursors(old.name);
+    }
+    freeIndex(old);
+    repSimple(o, "OK");
+}
+
+/// FT.ALIASADD alias index / FT.ALIASUPDATE alias index (`update`: an alias
+/// of another index moves).
+void ftAliasAdd(const(RVal)[] args, ref ByteBuffer o, bool update) @nogc nothrow @trusted
+{
+    if (args.length != 2)
+        return ftArity(o, update ? "FT.ALIASUPDATE" : "FT.ALIASADD");
+    auto ix = findIndexExact(args[1].str);
+    if (ix is null)
+    {
+        if (aliasAt(args[1].str) >= 0)
+            return ftErr(o, "SEARCH_INDEX_NOT_FOUND", "Unknown index name (or name is an alias itself)");
+        return ftErr(o, "SEARCH_INDEX_NOT_FOUND", "Index not found: ", args[1].str);
+    }
+    if (findIndexExact(args[0].str) !is null)
+        return ftErr(o, "SEARCH_ALIAS_CONFLICT", "Alias conflicts with an existing index name");
+    auto sh = &me();
+    immutable at = aliasAt(args[0].str);
+    if (at >= 0)
+    {
+        if (!update)
+            return ftErr(o, "SEARCH_INDEX_EXISTS", "Alias already exists");
+        aliasRemoveAt(cast(size_t) at); // (it moves: listed again last)
+    }
+    if (sh.nal == sh.alcap)
+    {
+        immutable nc = sh.alcap ? sh.alcap * 2 : 4;
+        auto nl = cast(FtAlias*) realloc(sh.al, nc * FtAlias.sizeof);
+        assert(nl !is null, "out of memory");
+        sh.al = nl;
+        sh.alcap = nc;
+    }
+    sh.al[sh.nal++] = FtAlias(sdup(args[0].str), ix);
+    repSimple(o, "OK");
+}
+
+/// FT.ALIASDEL alias
+void ftAliasDel(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    if (args.length != 1)
+        return ftArity(o, "FT.ALIASDEL");
+    immutable at = aliasAt(args[0].str);
+    if (at < 0)
+    {
+        if (findIndexExact(args[0].str) !is null)
+            return ftErr(o, "SEARCH_INDEX_NOT_FOUND", "Alias does not belong to provided spec");
+        o.append("-Alias does not exist\r\n");
+        return;
+    }
+    aliasRemoveAt(cast(size_t) at);
+    repSimple(o, "OK");
+}
+
+/// FT.ALIASLIST index — the index's aliases, in creation order.
+void ftAliasList(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    if (args.length != 1)
+        return ftArity(o, "FT.ALIASLIST");
+    auto ix = findIndexExact(args[0].str);
+    if (ix is null)
+        return ftErr(o, "SEARCH_INDEX_NOT_FOUND", "Index not found: ", args[0].str);
+    auto sh = &me();
+    size_t n = 0;
+    foreach (i; 0 .. sh.nal)
+        if (sh.al[i].ix is ix)
+            n++;
+    repArrayHeader(o, n);
+    foreach (i; 0 .. sh.nal)
+        if (sh.al[i].ix is ix)
+            repBulk(o, sh.al[i].name);
 }
 
 /// `VECTOR {FLAT|HNSW} count k v ...` (args[i] = the algorithm). Advances i
@@ -2846,6 +3096,7 @@ void ftDropIndex(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc no
         }
     }
     unregisterIndex(ix);
+    dropAliasesOf(ix);
     if (dd)
     {
         // delete the documents (this shard's): each DEL notifies, so the other
@@ -2863,7 +3114,7 @@ void ftDropIndex(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc no
     {
         import dreads.ftagg : ftDropCursors;
 
-        ftDropCursors(args[0].str); // its cursors die with it
+        ftDropCursors(ix.name); // its cursors die with it
     }
     freeIndex(ix);
     repSimple(o, "OK");

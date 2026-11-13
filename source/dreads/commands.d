@@ -5218,6 +5218,34 @@ pragma(inline, false) private bool dispatchSearch(int cmdIdx, ref Keyspace ks, c
             ftAggregate(args, o, arena, false);
             return true;
         }
+    case cmdIx!"ft.alter":
+        {
+            import dreads.ftindex : ftAlter;
+
+            ftAlter(args, o);
+            return true;
+        }
+    case cmdIx!"ft.aliasadd", cmdIx!"ft.aliasupdate":
+        {
+            import dreads.ftindex : ftAliasAdd;
+
+            ftAliasAdd(args, o, cmdIdx == cmdIx!"ft.aliasupdate");
+            return true;
+        }
+    case cmdIx!"ft.aliasdel":
+        {
+            import dreads.ftindex : ftAliasDel;
+
+            ftAliasDel(args, o);
+            return true;
+        }
+    case cmdIx!"ft.aliaslist":
+        {
+            import dreads.ftindex : ftAliasList;
+
+            ftAliasList(args, o);
+            return true;
+        }
     case cmdIx!"ft.hybrid":
         {
             import dreads.ftagg : ftHybrid;
@@ -7189,6 +7217,10 @@ public bool isWriteCommand(scope const(char)[] uname) @nogc nothrow
     case "VADD", "VREM", "VSETATTR", "DREADS.VINIT", "DREADS.VADDRAW":
     case "DREADS.VINIT2", "DREADS.VNODE", "DREADS.VGRAPH":
     case "FT.CREATE", "FT.DROPINDEX": // index definitions are logged state
+    case "FT.ALTER", "FT.ALIASADD", "FT.ALIASUPDATE", "FT.ALIASDEL":
+    case "JSON.SET", "JSON.MSET", "JSON.MERGE", "JSON.DEL", "JSON.FORGET", "JSON.CLEAR":
+    case "JSON.TOGGLE", "JSON.STRAPPEND", "JSON.NUMINCRBY", "JSON.NUMMULTBY", "JSON.NUMPOWBY":
+    case "JSON.ARRAPPEND", "JSON.ARRINSERT", "JSON.ARRPOP", "JSON.ARRTRIM":
         return true;
     default:
         return false;
@@ -7215,6 +7247,7 @@ public bool isDenyOomCommand(scope const(char)[] uname) @nogc nothrow
         "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZREMRANGEBYLEX":
     case "XDEL", "XTRIM", "XSETID", "XGROUP", "XREADGROUP", "XACK", "XCLAIM", "XAUTOCLAIM":
     case "VREM", "VSETATTR": // redis:8 flags neither denyoom (VSETATTR: Redis's call)
+    case "JSON.DEL", "JSON.FORGET", "JSON.CLEAR", "JSON.ARRPOP", "JSON.ARRTRIM", "FT.ALIASDEL":
         return false; // frees / neutral — allowed under OOM
     default:
         return true; // allocating write — denied under OOM

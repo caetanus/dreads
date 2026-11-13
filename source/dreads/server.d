@@ -3795,7 +3795,8 @@ private bool raftFansOut(int opcode) @nogc nothrow pure @safe
     import dreads.aclcat : cmdIx;
 
     return opcode == cmdIx!"flushall" || opcode == cmdIx!"flushdb"
-        || opcode == cmdIx!"ft.create" || opcode == cmdIx!"ft.dropindex";
+        || opcode == cmdIx!"ft.create" || opcode == cmdIx!"ft.dropindex" || opcode == cmdIx!"ft.alter"
+        || opcode == cmdIx!"ft.aliasadd" || opcode == cmdIx!"ft.aliasupdate" || opcode == cmdIx!"ft.aliasdel";
 }
 
 private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
@@ -4256,6 +4257,10 @@ private immutable BroadcastKind[gCmdCats.length] gBroadcastKind = () {
     // Query Engine: definitions live on every shard, documents on their owner
     t[cmdIx!"ft.create"] = BroadcastKind.gateOk;
     t[cmdIx!"ft.dropindex"] = BroadcastKind.gateOk;
+    t[cmdIx!"ft.alter"] = BroadcastKind.gateOk;
+    t[cmdIx!"ft.aliasadd"] = BroadcastKind.gateOk;
+    t[cmdIx!"ft.aliasupdate"] = BroadcastKind.gateOk;
+    t[cmdIx!"ft.aliasdel"] = BroadcastKind.gateOk;
     t[cmdIx!"ft.search"] = BroadcastKind.ftSearch;
     t[cmdIx!"ft.info"] = BroadcastKind.ftInfo;
     t[cmdIx!"ft.aggregate"] = BroadcastKind.ftAggregate;

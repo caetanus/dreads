@@ -494,6 +494,19 @@ Divergências conhecidas do F5 (documentadas):
   ordem de campos diferente.
 - HNSW: vizinhos aproximados são os do grafo de cada motor (o harness usa FLAT).
 
+**F7 (em andamento, 2026-11-13).** F7a: `FT.ALTER` (o índice é refeito a
+partir do seu FT.CREATE + os campos novos, na mesma posição e com os mesmos
+aliases; rescan com ids novos como no redis:8; `SKIPINITIALSCAN` mantém os
+documentos com os campos antigos), `FT.ALIASADD/UPDATE/DEL/LIST` (um nome de
+índice vence um alias; DROPINDEX por alias derruba o índice e seus aliases;
+o rewrite do AOF emite os aliases depois dos FT.CREATE). Erros no texto do
+redis:8 (`ALTER must be followed by SCHEMA`, `Alias does not exist` sem código,
+`SEARCH_ALIAS_CONFLICT ...`). Corrigido junto (bug do F6): os JSON.* de
+escrita não estavam na classificação de escrita — não iam para o AOF nem para
+réplicas/raft; agora vão (e os que liberam memória rodam sob OOM).
+A ordem dos documentos depois de um rescan é a do hash de cada motor (no
+redis:8 nem é estável entre execuções).
+
 Achado colateral (RESP, não mudado — pede decisão): o ZSCORE/ZINCRBY do dreads
 formata double com `%.17g` (`0.1` → `0.10000000000000001`); o redis:8 usa Grisu2
 (`0.1`). O formatador exato agora existe (`dtoa.d`).
