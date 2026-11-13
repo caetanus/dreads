@@ -2893,20 +2893,17 @@ extern (C) private long timegm(void* tm) @nogc nothrow;
 
 private bool geoPair(scope const(char)[] s, out double lon, out double lat, ref Exec x) @nogc nothrow
 {
-    size_t c = 0;
-    while (c < s.length && s[c] != ',')
-        c++;
-    if (c == s.length)
-    {
-        x.custom("SEARCH_PARSE_ARGS", "Invalid geo string: missing separator");
-        return false;
-    }
-    if (!strToNum(s[0 .. c], lon) || !strToNum(s[c + 1 .. $], lat))
-    {
-        x.custom("SEARCH_PARSE_ARGS", "Invalid geo string");
-        return false;
-    }
-    return true;
+    import dreads.ftgeo : parseGeoPair;
+
+    char[256] mb = void;
+    const(char)[] msg;
+    if (parseGeoPair(s, lon, lat, mb, msg, false))
+        return true;
+    // msg = "SEARCH_PARSE_ARGS text" (the only code without the range check);
+    // custom() copies the text, the code must outlive this frame
+    enum code = "SEARCH_PARSE_ARGS";
+    x.custom(code, msg.length > code.length + 1 ? msg[code.length + 1 .. $] : msg);
+    return false;
 }
 
 /// Haversine over redis's GEO earth radius (meters).
@@ -3834,7 +3831,7 @@ private void extractRow(ref Plan pl, ref Arena ar, uint id, size_t mi, ref const
                         auto lw = ar.allocArray!char(s.length * 2 + 4);
                         s = lowerUtf8(s, lw);
                     }
-                    else if (f.type == FtType.tag)
+                    else if (f.type == FtType.tag || f.type == FtType.geo)
                         s = lowerDup(s, ar);
                 }
                 v = rawv ? mkRaw(s) : mkStr(s);
@@ -4355,7 +4352,7 @@ bool ftAggNeedsStats(const(RVal)[] args) @nogc nothrow @trusted
     if (args.length < 2)
         return false;
     auto ix = ftFindIndex(args[0].str);
-    if (ix is null || !ftIndexHasText(ix))
+    if (ix is null)
         return false;
     foreach (ref x; args[2 .. $])
         if (eqICKeyword(x.str, "ADDSCORES") || eqICKeyword(x.str, "WITHSCORES"))

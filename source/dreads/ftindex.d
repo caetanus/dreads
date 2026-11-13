@@ -560,6 +560,12 @@ struct FtField
     char sep = ',';
     HashMap!(Posting)* tags; // TAG: normalized value -> posting
     MVec!double* nums; // NUMERIC: value by doc id (NaN = no value)
+    MVec!double* geo; // GEO: the stored cell center, lon/lat pairs by doc id (NaN = none)
+    Posting miss; // INDEXMISSING: the documents without this field
+    import dreads.ftgeo : GShape;
+
+    MVec!(GShape*)* shapes; // GEOSHAPE: the parsed shape by doc id (null = none)
+    bool flat; // GEOSHAPE FLAT (else SPHERICAL)
     VecDef* vec; // VECTOR
     ulong failures;
     const(char)[] lastErr, lastErrKey; // this field's newest failure
@@ -741,6 +747,15 @@ private void clearDocs(FtIndex* ix) @nogc nothrow @trusted
             f.tags.free();
         if (f.nums !is null)
             f.nums.free();
+        if (f.geo !is null)
+            f.geo.free();
+        if (f.shapes !is null)
+        {
+            foreach (sp; (*f.shapes)[])
+                freeShape(sp);
+            f.shapes.free();
+        }
+        f.miss.free();
         if (f.vec !is null)
             f.vec.reset();
     }
@@ -759,6 +774,10 @@ private void freeIndex(FtIndex* ix) @nogc nothrow @trusted
             free(f.tags);
         if (f.nums !is null)
             free(f.nums);
+        if (f.geo !is null)
+            free(f.geo);
+        if (f.shapes !is null)
+            free(f.shapes);
         if (f.vec !is null)
         {
             f.vec.vs.free();
@@ -1396,6 +1415,23 @@ private void removeDoc(FtIndex* ix, uint id) @nogc nothrow @trusted
             (*f.nums)[id] = double.nan;
         }
     foreach (ref f; ix.fields)
+        if ((f.flags & FF_INDEXMISSING) && contains(f.miss.ids[], id))
+            postingDel(f.miss, id);
+    foreach (ref f; ix.fields)
+        if (f.shapes !is null && id < f.shapes.n)
+        {
+            freeShape((*f.shapes)[id]);
+            (*f.shapes)[id] = null;
+        }
+    foreach (ref f; ix.fields)
+        if (f.geo !is null && 2 * id + 1 < f.geo.n)
+        {
+            if ((*f.geo)[2 * id] == (*f.geo)[2 * id] && !(f.flags & FF_NOINDEX) && ix.numRecords)
+                ix.numRecords--;
+            (*f.geo)[2 * id] = double.nan;
+            (*f.geo)[2 * id + 1] = double.nan;
+        }
+    foreach (ref f; ix.fields)
         if (f.vec !is null)
             vecRemove(f.vec, id);
     if (ix.txt !is null)
@@ -1403,6 +1439,17 @@ private void removeDoc(FtIndex* ix, uint id) @nogc nothrow @trusted
     sfree(ix.keyOf[id]);
     ix.freeIds.put(id);
     ix.numDocs--;
+}
+
+private void freeShape(void* p) @nogc nothrow @trusted
+{
+    import dreads.ftgeo : GShape;
+
+    if (p is null)
+        return;
+    auto g = cast(GShape*) p;
+    g.free();
+    free(g);
 }
 
 private void setLastErr(FtIndex* ix, FtField* f, scope const(char)[] msg, scope const(char)[] key) @nogc nothrow
@@ -1445,6 +1492,26 @@ private void addDoc(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc nothrow
                         "SEARCH_VECTOR_BLOB_SIZE_MISMATCH Could not add vector with blob size %llu (expected size %llu)",
                         cast(ulong) raw.length, cast(ulong) f.vec.blobLen);
                 setLastErr(ix, &f, eb[0 .. n], key);
+                return;
+            }
+            continue;
+        }
+        if (f.type == FtType.geo)
+        {
+            // a GEO value that does not parse (NOINDEX too) keeps the document out
+            char[24] sc = void;
+            bool found;
+            auto raw = hashField(o, f.ident, sc, found);
+            if (!found)
+                continue;
+            import dreads.ftgeo : parseGeoValue;
+
+            double lon, lat;
+            char[256] mb = void;
+            const(char)[] msg;
+            if (!parseGeoValue(raw, lon, lat, mb, msg))
+            {
+                setLastErr(ix, &f, msg, key);
                 return;
             }
             continue;
@@ -1501,6 +1568,8 @@ private void addDoc(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc nothrow
         char[24] sc = void;
         bool found;
         auto raw = hashField(o, f.ident, sc, found);
+        if (!found && (f.flags & FF_INDEXMISSING))
+            postingAdd(f.miss, id);
         if (f.type == FtType.numeric)
         {
             auto col = f.nums;
@@ -1515,6 +1584,57 @@ private void addDoc(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc nothrow
             else if (found)
                 cast(void) parseNumField(raw, v); // NOINDEX: kept for SORTBY
             (*col)[id] = v;
+        }
+        else if (f.type == FtType.geo)
+        {
+            import dreads.ftgeo : parseGeoValue, geoCellCenter;
+
+            auto col = f.geo;
+            while (col.n <= 2 * id + 1)
+                col.put(double.nan);
+            double lon, lat, clon = double.nan, clat = double.nan;
+            char[256] mb = void;
+            const(char)[] msg;
+            if (found && parseGeoValue(raw, lon, lat, mb, msg))
+            {
+                geoCellCenter(lon, lat, clon, clat);
+                if (!(f.flags & FF_NOINDEX))
+                    ix.numRecords++;
+            }
+            (*col)[2 * id] = clon;
+            (*col)[2 * id + 1] = clat;
+        }
+        else if (f.type == FtType.geoshape)
+        {
+            // an invalid shape is a failure, but the document stays indexed
+            import dreads.ftgeo : GShape, GErr, parseWkt, validateShape;
+
+            auto col = f.shapes;
+            while (col.n <= id)
+                col.put(null);
+            if (found && !(f.flags & FF_NOINDEX)) // (NOINDEX: not even validated)
+            {
+                GShape sh;
+                GErr ge;
+                if (!parseWkt(raw, sh, ge) || !validateShape(sh, !f.flat, ge))
+                {
+                    sh.free();
+                    char[480] eb = void;
+                    enum pre = "SEARCH_VALUE_BAD Error indexing geoshape: ";
+                    eb[0 .. pre.length] = pre;
+                    auto t = ge.text();
+                    immutable tl = t.length < eb.length - pre.length ? t.length : eb.length - pre.length;
+                    eb[pre.length .. pre.length + tl] = t[0 .. tl];
+                    setLastErr(ix, &f, eb[0 .. pre.length + tl], key);
+                }
+                else
+                {
+                    auto g = cast(GShape*) malloc(GShape.sizeof);
+                    assert(g !is null, "out of memory");
+                    *g = sh;
+                    (*col)[id] = g;
+                }
+            }
         }
         else if (f.type == FtType.vector && found)
             vecInsert(f.vec, id, raw);
@@ -1939,43 +2059,69 @@ void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
         }
         else if (eqICKeyword(ty, "TEXT"))
             f.type = FtType.text;
-        else if (eqICKeyword(ty, "GEO") || eqICKeyword(ty, "GEOSHAPE"))
-            return ftErr(o, "ERR", "dreads: field type ", ty, " is not supported yet");
+        else if (eqICKeyword(ty, "GEO"))
+            f.type = FtType.geo;
+        else if (eqICKeyword(ty, "GEOSHAPE"))
+        {
+            f.type = FtType.geoshape;
+            if (i < args.length && eqICKeyword(args[i].str, "FLAT"))
+            {
+                f.flat = true;
+                i++;
+            }
+            else if (i < args.length && eqICKeyword(args[i].str, "SPHERICAL"))
+                i++;
+        }
         else
             return ftErr(o, "SEARCH_PARSE_ARGS", "Invalid field type for field `", ident, "`");
         if (onJson)
             f.sep = 0;
-        // field options
+        // field options, in redis:8's two phases: the type's own options,
+        // INDEXEMPTY and INDEXMISSING first (any order), then SORTABLE [UNF]
+        // and NOINDEX — once the second phase begins, a first-phase word
+        // starts the next field
+        bool phaseB, afterSortable;
         while (i < args.length)
         {
             auto op = args[i].str;
             if (f.type == FtType.vector)
             {
-                // a VECTOR takes only INDEXMISSING; anything else is the next field
-                if (!eqICKeyword(op, "INDEXMISSING"))
+                // a VECTOR takes only INDEXMISSING (once); anything else is the next field
+                if (!eqICKeyword(op, "INDEXMISSING") || (f.flags & FF_INDEXMISSING))
                     break;
                 f.flags |= FF_INDEXMISSING;
                 i++;
                 continue;
             }
+            immutable wasSort = afterSortable;
+            afterSortable = false;
             if (eqICKeyword(op, "SORTABLE"))
             {
                 f.flags |= FF_SORTABLE;
                 if (f.type == FtType.numeric)
                     f.flags |= FF_UNF;
+                phaseB = afterSortable = true;
                 i++;
+                continue;
             }
-            else if (eqICKeyword(op, "UNF"))
+            if (eqICKeyword(op, "UNF"))
             {
+                if (!wasSort)
+                    break;
                 f.flags |= FF_UNF;
                 i++;
+                continue;
             }
-            else if (eqICKeyword(op, "NOINDEX"))
+            if (eqICKeyword(op, "NOINDEX"))
             {
                 f.flags |= FF_NOINDEX;
+                phaseB = true;
                 i++;
+                continue;
             }
-            else if (eqICKeyword(op, "INDEXEMPTY"))
+            if (phaseB)
+                break;
+            if (eqICKeyword(op, "INDEXEMPTY") && (f.type == FtType.tag || f.type == FtType.text))
             {
                 f.flags |= FF_INDEXEMPTY;
                 i++;
@@ -2036,6 +2182,9 @@ void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
             else
                 break; // the next field's name
         }
+        if ((f.flags & FF_NOINDEX) && (f.flags & FF_INDEXMISSING))
+            return ftErr(o, "SEARCH_PARSE_ARGS", "'Field cannot be defined with both `NOINDEX` and `INDEXMISSING` `",
+                    ident, "` '");
         foreach (k; 0 .. nf)
             if (tmp[k].attr == f.attr)
                 return ftErr(o, "SEARCH_QUERY_BAD", "Duplicate field in schema - ", f.attr);
@@ -2099,6 +2248,14 @@ void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
             fl[k].tags = cast(HashMap!(Posting)*) calloc(1, HashMap!(Posting).sizeof);
         else if (fl[k].type == FtType.numeric)
             fl[k].nums = cast(MVec!double*) calloc(1, MVec!double.sizeof);
+        else if (fl[k].type == FtType.geo)
+            fl[k].geo = cast(MVec!double*) calloc(1, MVec!double.sizeof);
+        else if (fl[k].type == FtType.geoshape)
+        {
+            import dreads.ftgeo : GShape;
+
+            fl[k].shapes = cast(MVec!(GShape*)*) calloc(1, (MVec!(GShape*)).sizeof);
+        }
         else if (fl[k].type == FtType.vector)
         {
             auto vd = cast(VecDef*) calloc(1, VecDef.sizeof);
@@ -2740,15 +2897,16 @@ private void renderInfo(FtIndex* ix, ref const FtInfoSums s, ref ByteBuffer o) @
             continue;
         }
         immutable isText = f.type == FtType.text;
+        immutable isShape = f.type == FtType.geoshape;
         if (r3)
         {
-            repMapHeader(o, 3 + (isTag || isText ? 1 : 0) + 1);
+            repMapHeader(o, 3 + (isTag || isText || isShape ? 1 : 0) + 1);
             kv(o, "identifier");
             kv(o, f.ident);
             kv(o, "attribute");
             kv(o, f.attr);
             kv(o, "type");
-            kv(o, isTag ? "TAG" : isText ? "TEXT" : "NUMERIC");
+            kv(o, isTag ? "TAG" : isText ? "TEXT" : f.type == FtType.geo ? "GEO" : isShape ? "GEOSHAPE" : "NUMERIC");
             if (isTag)
             {
                 kv(o, "SEPARATOR");
@@ -2759,6 +2917,11 @@ private void renderInfo(FtIndex* ix, ref const FtInfoSums s, ref ByteBuffer o) @
             {
                 kv(o, "WEIGHT");
                 repNum(o, f.weight);
+            }
+            if (isShape)
+            {
+                kv(o, "coord_system");
+                kv(o, f.flat ? "FLAT" : "SPHERICAL");
             }
             kv(o, "flags");
             repArrayHeader(o, nfl);
@@ -2767,13 +2930,13 @@ private void renderInfo(FtIndex* ix, ref const FtInfoSums s, ref ByteBuffer o) @
         }
         else
         {
-            repArrayHeader(o, 6 + (isTag || isText ? 2 : 0) + nfl);
+            repArrayHeader(o, 6 + (isTag || isText || isShape ? 2 : 0) + nfl);
             kv(o, "identifier");
             kv(o, f.ident);
             kv(o, "attribute");
             kv(o, f.attr);
             kv(o, "type");
-            kv(o, isTag ? "TAG" : isText ? "TEXT" : "NUMERIC");
+            kv(o, isTag ? "TAG" : isText ? "TEXT" : f.type == FtType.geo ? "GEO" : isShape ? "GEOSHAPE" : "NUMERIC");
             if (isTag)
             {
                 kv(o, "SEPARATOR");
@@ -2784,6 +2947,11 @@ private void renderInfo(FtIndex* ix, ref const FtInfoSums s, ref ByteBuffer o) @
             {
                 kv(o, "WEIGHT");
                 repNum(o, f.weight);
+            }
+            if (isShape)
+            {
+                kv(o, "coord_system");
+                kv(o, f.flat ? "FLAT" : "SPHERICAL");
             }
             foreach (x; fl[0 .. nfl])
                 kv(o, x);
@@ -2969,6 +3137,9 @@ enum QK : ubyte
     or,
     not,
     vrange, // @v:[VECTOR_RANGE r $blob]
+    geo, // @g:[lon lat radius unit]: lo = lon, hi = lat, radius as given, s = unit
+    missing, // ismissing(@f) (dialect 2+): the documents without the field
+    gshape, // @g:[PRED $wkt] (dialect 2+): lev = the predicate, s = the WKT, gs = parsed
     // F2 (TEXT)
     term, // one dictionary term (`s`); `expand` says how it prints
     tunion, // a query word and its stem expansions (prints as UNION)
@@ -3026,6 +3197,9 @@ struct QNode
     double est = 0; // redis:8's size estimate (an intersection sums its kids in that order)
     const(TPost)*[] posts; // term-ish leaves: the postings matched (scoring)
     const(char)[][] terms; // ... and their terms (sharded stats)
+    import dreads.ftgeo : GShape;
+
+    GShape* gs; // gshape: the query shape (arena)
 }
 
 /// A vector match: doc id + its distance to the query.
@@ -3097,14 +3271,15 @@ private struct QParser
     }
 
     void fail(scope const(char)[] code, scope const(char)[] a, scope const(char)[] b = null,
-            scope const(char)[] c = null, scope const(char)[] d = null) @nogc nothrow
+            scope const(char)[] c = null, scope const(char)[] d = null,
+            scope const(char)[] e = null) @nogc nothrow
     {
         if (failed)
             return;
         failed = true;
         errCode = code;
         elen = 0;
-        const(char)[][4] parts = [a, b, c, d];
+        const(char)[][5] parts = [a, b, c, d, e];
         foreach (part; parts)
             foreach (ch; part)
                 if (elen < emsg.length)
@@ -3313,7 +3488,8 @@ private struct QParser
     {
         if (n is null)
             return false;
-        if (n.kind == QK.tag || n.kind == QK.num || n.kind == QK.vrange || n.hasMod)
+        if (n.kind == QK.tag || n.kind == QK.num || n.kind == QK.geo || n.kind == QK.missing
+                || n.kind == QK.gshape || n.kind == QK.vrange || n.hasMod)
             return true;
         foreach (k; n.kids)
             if (hasFieldExpr(k))
@@ -3397,6 +3573,8 @@ private struct QParser
             n.paren = true;
             return attrsAfter(n);
         }
+        if (dialect >= 2 && modDepth == 0 && textUnion == 0 && wordIs(p, "ISMISSING"))
+            return parseMissing();
         auto n = c == '@' ? parseField() : parseAtom();
         // dialect 2 (as on the wire): numbers, prefixes, suffixes and fuzzy
         // terms right after an atom bind to it before any prefix operator
@@ -3412,6 +3590,67 @@ private struct QParser
         if (chain !is null && !failed)
             n = join(QK.and, n, chain);
         return n;
+    }
+
+    /// Is the word at `at` (case-insensitively) `upper`?
+    bool wordIs(size_t at, scope const(char)[] upper) @nogc nothrow
+    {
+        size_t e = at;
+        while (e < q.length && isWordChar(q[e]))
+            e++;
+        return eqICKeyword(q[at .. e], upper);
+    }
+
+    /// `ismissing(@field)` at p: the field must have INDEXMISSING.
+    QNode* parseMissing() @nogc nothrow
+    {
+        immutable kw = p;
+        p += 9;
+        lastStr = q[kw .. p];
+        skipWs();
+        if (atEnd() || q[p] != '(')
+        {
+            syntaxAt(kw, q[kw .. kw + 9]);
+            return mk(QK.none);
+        }
+        p++;
+        skipWs();
+        if (atEnd() || q[p] != '@')
+        {
+            immutable s0 = p;
+            while (p < q.length && isWordChar(q[p]))
+                p++;
+            syntaxAt(s0, p > s0 ? q[s0 .. p] : lastStr);
+            return mk(QK.none);
+        }
+        FieldHead h;
+        if (!fieldHead(h))
+            return mk(QK.none);
+        skipWs();
+        if (atEnd())
+        {
+            syntaxAt(h.at, h.name);
+            return mk(QK.none);
+        }
+        if (q[p] != ')' || h.multi)
+        {
+            syntaxAt(p, nearAt(p));
+            return mk(QK.none);
+        }
+        p++;
+        if (h.fi < 0 || !(ix.fields[h.fi].flags & FF_INDEXMISSING))
+        {
+            char[24] nb = void;
+            import core.stdc.stdio : snprintf;
+
+            immutable k = snprintf(nb.ptr, nb.length, "%d", cast(int) h.at);
+            fail("SEARCH_SYNTAX", "'ismissing' requires defining the field with 'INDEXMISSING' at offset ",
+                    nb[0 .. k], " near ", h.name);
+            return mk(QK.none);
+        }
+        auto n = mk(QK.missing);
+        n.field = h.fi;
+        return attrsAfter(n);
     }
 
     /// Dialect 2: is the next token one that binds to the atom before it?
@@ -4282,16 +4521,24 @@ private struct QParser
                 if (!failed)
                     typeCheck(fi, FtType.tag, at, name);
                 lastWasTag = true;
-                return n;
+                return dialect >= 2 ? attrsAfter(n) : n;
             }
             if (!h.multi && q[p] == '[' && dialect >= 2 && isVectorRange())
                 return parseVRange(fi, at, name);
+            if (!h.multi && q[p] == '[' && dialect >= 2 && isShapePred())
+                return parseShape(fi, at, name);
             if (!h.multi && q[p] == '[')
             {
                 auto n = parseRange(fi);
-                if (!failed)
+                if (!failed && n.kind == QK.geo)
+                {
+                    typeCheck(fi, FtType.geo, at, name);
+                    if (fi < 0)
+                        n.kind = dialect < 2 ? QK.empty : QK.none; // dialect 1: the atom vanishes
+                }
+                else if (!failed)
                     typeCheck(fi, FtType.numeric, at, name);
-                return n;
+                return dialect >= 2 ? attrsAfter(n) : n;
             }
             // `@text:...` — a field modifier over the next unary (dialect 2+)
             if (dialect >= 2 && fi >= 0 && ix.fields[fi].type != FtType.text)
@@ -4348,6 +4595,11 @@ private struct QParser
                 auto t = readTok(false);
                 if (failed)
                     return mk(QK.none);
+                if (t.bad)
+                {
+                    badParam(t);
+                    return mk(QK.none);
+                }
                 if (!t.present || !t.isNum)
                 {
                     syntaxAt(t.present ? t.at : p, t.present ? t.text : lastStr);
@@ -4409,6 +4661,8 @@ private struct QParser
         fail("SEARCH_SYNTAX", want == FtType.tag ? "Expected a TAG field at offset "
                 : want == FtType.vector ? "Expected a VECTOR field at offset "
                 : want == FtType.text ? "Expected a TEXT field at offset "
+                : want == FtType.geo ? "Expected a GEO field at offset "
+                : want == FtType.geoshape ? "Expected a GEOSHAPE field at offset "
                 : "Expected a NUMERIC field at offset ", nb[0 .. n], " near ", name);
     }
 
@@ -4540,8 +4794,8 @@ private struct QParser
         auto arr = cast(QTag*) ar.alloc(QTag.sizeof * (nt ? nt : 1), QTag.alignof);
         arr[0 .. nt] = tmp[0 .. nt];
         n.tags = arr[0 .. nt];
-        if (fi < 0 || ix.fields[fi].type != FtType.tag)
-            n.kind = dialect < 2 ? QK.empty : QK.none; // dialect 1: the atom vanishes
+        if (fi < 0)
+            n.kind = dialect < 2 ? QK.empty : QK.none; // dialect 1: an unknown field's atom vanishes
         return n;
     }
 
@@ -4553,13 +4807,28 @@ private struct QParser
         size_t at; // where it starts (the `$` of a param)
         const(char)[] text; // its text (no `(`, no `$`)
         bool isNum, ex, isParam;
+        bool bad; // a `$param` whose value is not a number (pval)
+        const(char)[] pval;
         double val;
+    }
+
+    /// A non-numeric `$param` where a number belongs.
+    void badParam(ref const Tok t) @nogc nothrow
+    {
+        fail("SEARCH_NUMERIC_VALUE_INVALID", "Invalid numeric value (", t.pval,
+                ") for parameter `", t.text, "`");
     }
 
     Tok readTok(bool allowEx) @nogc nothrow
     {
         Tok t;
         skipWs();
+        while (!atEnd() && q[p] == ',')
+        {
+            // a comma separates values like a blank
+            p++;
+            skipWs();
+        }
         if (atEnd() || q[p] == ']')
             return t;
         t.present = true;
@@ -4590,11 +4859,24 @@ private struct QParser
         {
             immutable s = p;
             while (p < q.length && !isWs(q[p]) && q[p] != ']' && q[p] != ')'
-                    && q[p] != '|' && q[p] != '[')
+                    && q[p] != '|' && q[p] != '[' && q[p] != ',')
                 p++;
             t.text = v = q[s .. p];
         }
         lastStr = t.text;
+        if (t.isParam)
+        {
+            // a parameter's value: a complete float literal (nan and inf too)
+            import dreads.ftgeo : parseFloatStrict, FloatErr;
+
+            t.isNum = parseFloatStrict(v, t.val) == FloatErr.ok;
+            if (!t.isNum)
+            {
+                t.bad = true;
+                t.pval = v;
+            }
+            return t;
+        }
         if (v.length == 0)
             return t;
         if (eqICKeyword(v, "INF") || eqICKeyword(v, "+INF"))
@@ -4610,6 +4892,137 @@ private struct QParser
         else
             t.isNum = parseDouble(v, t.val);
         return t;
+    }
+
+    /// At `[` (dialect 2): `[WORD $param]` / `[WORD]` — a GEOSHAPE predicate?
+    bool isShapePred() @nogc nothrow
+    {
+        size_t e = p + 1;
+        while (e < q.length && isWs(q[e]))
+            e++;
+        if (e >= q.length || !((q[e] >= 'a' && q[e] <= 'z') || (q[e] >= 'A' && q[e] <= 'Z')))
+            return false;
+        while (e < q.length && isWordChar(q[e]))
+            e++;
+        while (e < q.length && isWs(q[e]))
+            e++;
+        return e < q.length && (q[e] == '$' || q[e] == ']' || q[e] == '\'' || q[e] == '"');
+    }
+
+    /// `@f:[WITHIN|CONTAINS|INTERSECTS|DISJOINT $wkt]`
+    QNode* parseShape(int fi, size_t at, scope const(char)[] name) @nogc nothrow @trusted
+    {
+        import dreads.ftgeo : GShape, GErr, GPred, parseWkt, validateShape;
+
+        p++; // '['
+        skipWs();
+        immutable ws = p;
+        while (p < q.length && isWordChar(q[p]))
+            p++;
+        auto pred = q[ws .. p];
+        lastStr = pred;
+        skipWs();
+        if (atEnd() || q[p] == ']')
+        {
+            syntaxAt(atEnd() ? ws : p, pred);
+            return mk(QK.none);
+        }
+        GPred gp;
+        if (eqICKeyword(pred, "WITHIN"))
+            gp = GPred.within;
+        else if (eqICKeyword(pred, "CONTAINS"))
+            gp = GPred.contains;
+        else if (eqICKeyword(pred, "INTERSECTS"))
+            gp = GPred.intersects;
+        else if (eqICKeyword(pred, "DISJOINT"))
+            gp = GPred.disjoint;
+        else
+        {
+            char[24] nb = void;
+            import core.stdc.stdio : snprintf;
+
+            immutable k = snprintf(nb.ptr, nb.length, "%d", cast(int) p);
+            fail("SEARCH_SYNTAX", "Syntax error: Expecting a geoshape predicate at offset ", nb[0 .. k]);
+            return mk(QK.none);
+        }
+        if (q[p] != '$')
+        {
+            immutable at0 = p;
+            const(char)[] near = lastStr;
+            if (q[p] == '\'' || q[p] == '"')
+            {
+                immutable qc = q[p];
+                size_t e = p + 1;
+                while (e < q.length && q[e] != qc)
+                    e++;
+                near = q[p + 1 .. e];
+            }
+            syntaxAt(at0, near);
+            return mk(QK.none);
+        }
+        immutable pat = p;
+        p++;
+        auto pn = readWord();
+        lastStr = pn;
+        skipWs();
+        if (!atEnd() && q[p] == '$')
+        {
+            // `[WORD $a $b]` is the vector-range form
+            char[24] nb = void;
+            import core.stdc.stdio : snprintf;
+
+            immutable k = snprintf(nb.ptr, nb.length, "%d", cast(int) ws);
+            fail("SEARCH_SYNTAX", "Syntax error: expecting vector similarity range command at offset ",
+                    nb[0 .. k], " near ", pred);
+            return mk(QK.none);
+        }
+        if (atEnd() || q[p] != ']')
+        {
+            syntaxAt(atEnd() ? pat : p, atEnd() ? pn : nearAt(p));
+            return mk(QK.none);
+        }
+        p++;
+        typeCheck(fi, FtType.geoshape, at, name);
+        if (failed)
+            return mk(QK.none);
+        auto v = param(pn, pat);
+        if (failed)
+            return mk(QK.none);
+        immutable sph = !(fi >= 0 && ix.fields[fi].type == FtType.geoshape && ix.fields[fi].flat);
+        GShape sh;
+        GErr ge;
+        if (!parseWkt(v, sh, ge) || !validateShape(sh, sph, ge))
+        {
+            sh.free();
+            fail("SEARCH_VALUE_BAD", "Error querying geoshape index: ", ge.text());
+            return mk(QK.none);
+        }
+        if (sh.empty)
+            sh.y = 0; // a query's empty point is the origin itself
+        // the query shape lives in the arena
+        auto g = cast(GShape*) ar.alloc(GShape.sizeof, GShape.alignof);
+        *g = sh;
+        if (sh.xs.length)
+        {
+            auto xs = cast(double*) ar.alloc(sh.xs.length * double.sizeof, double.alignof);
+            auto ys = cast(double*) ar.alloc(sh.ys.length * double.sizeof, double.alignof);
+            auto re = cast(uint*) ar.alloc(sh.ringEnd.length * uint.sizeof + 4, uint.alignof);
+            xs[0 .. sh.xs.length] = sh.xs[];
+            ys[0 .. sh.ys.length] = sh.ys[];
+            re[0 .. sh.ringEnd.length] = sh.ringEnd[];
+            g.xs = xs[0 .. sh.xs.length];
+            g.ys = ys[0 .. sh.ys.length];
+            g.ringEnd = re[0 .. sh.ringEnd.length];
+        }
+        sh.free();
+        auto n = mk(QK.gshape);
+        n.field = fi;
+        n.lev = cast(int) gp;
+        n.s = v;
+        n.gs = g;
+        if (fi < 0)
+            n.kind = QK.none;
+        return attrsAfter(n);
     }
 
     /// At `[`: is the bracket a `[VECTOR_RANGE ...]`?
@@ -5058,6 +5471,114 @@ private struct QParser
     // `[lo hi]` (and `[v]` from dialect 2). The syntax-error offsets follow
     // where redis:8 reports them: dialect 1 rejects a bad bound at the bound;
     // dialect 2 reads a leading word as a term and fails one token later.
+    /// `@f:[lon lat radius` read: the unit and `]`, then the checks (unit,
+    /// lat/lon, radius — redis:8's order).
+    QNode* parseGeoTail(int fi, ref Tok t1, ref Tok t2, ref Tok t3) @nogc nothrow
+    {
+        import dreads.ftgeo : geoUnitFactor, geoUnitName;
+
+        skipWs();
+        if (atEnd())
+        {
+            syntaxAt(t3.at, t3.text);
+            return mk(QK.none);
+        }
+        const(char)[] unit;
+        size_t uat = p;
+        if (q[p] == '$')
+        {
+            p++;
+            auto pn = readWord();
+            lastStr = pn;
+            if (dialect < 2)
+            {
+                syntaxAt(uat, pn);
+                return mk(QK.none);
+            }
+            unit = param(pn, uat);
+            if (failed)
+                return mk(QK.none);
+        }
+        else if (dialect >= 2 && q[p] == '"')
+        {
+            // dialect 2: a quoted unit
+            immutable s0 = ++p;
+            while (p < q.length && q[p] != '"')
+                p++;
+            unit = q[s0 .. p];
+            if (p < q.length)
+                p++;
+            lastStr = unit;
+        }
+        else
+        {
+            immutable s0 = p;
+            while (p < q.length && (isWordChar(q[p]) || (dialect >= 2 && (q[p] == '.'
+                    || q[p] == '-' || q[p] == '+') && s0 < p && q[s0] >= '0' && q[s0] <= '9')))
+                p++;
+            unit = q[s0 .. p];
+            if (unit.length == 0)
+            {
+                syntaxAt(p, lastStr);
+                return mk(QK.none);
+            }
+            lastStr = unit;
+            double dummy;
+            if (dialect < 2 && parseDouble(unit, dummy))
+            {
+                // dialect 1: a number is no unit (dialect 2: an invalid one)
+                syntaxAt(s0, unit);
+                return mk(QK.none);
+            }
+        }
+        // after the unit: blanks and punctuation, then `]`
+        while (p < q.length && (isWs(q[p]) || (isQuerySep(q[p]) && q[p] != ']')))
+            p++;
+        if (atEnd())
+        {
+            syntaxAt(uat, unit);
+            return mk(QK.none);
+        }
+        if (q[p] != ']')
+        {
+            immutable s0 = p;
+            while (p < q.length && !isWs(q[p]) && q[p] != ']')
+                p++;
+            syntaxAt(s0, q[s0 .. p]);
+            return mk(QK.none);
+        }
+        p++;
+        foreach (t; [t1, t2, t3])
+            if (t.bad)
+            {
+                badParam(t);
+                return mk(QK.none);
+            }
+        double f;
+        if (!geoUnitFactor(unit, f))
+        {
+            fail("SEARCH_SYNTAX", "Invalid GeoFilter unit");
+            return mk(QK.none);
+        }
+        if (t1.val < -180 || t1.val > 180 || t2.val < -90 || t2.val > 90)
+        {
+            fail("SEARCH_SYNTAX", "Invalid GeoFilter lat/lon");
+            return mk(QK.none);
+        }
+        if (t3.val <= 0)
+        {
+            fail("SEARCH_SYNTAX", "Invalid GeoFilter radius");
+            return mk(QK.none);
+        }
+        auto n = mk(QK.geo);
+        n.field = fi;
+        n.lo = t1.val;
+        n.hi = t2.val;
+        n.radius = t3.val;
+        n.s = geoUnitName(unit);
+        return n;
+    }
+
     QNode* parseRange(int fi) @nogc nothrow
     {
         p++; // '['
@@ -5069,7 +5590,7 @@ private struct QParser
             syntaxAt(p < q.length ? p : (p ? p - 1 : 0), lastStr);
             return mk(QK.none);
         }
-        if (!t1.isNum)
+        if (!t1.isNum && !t1.bad)
         {
             if (dialect < 2 || t1.ex || t1.isParam)
             {
@@ -5088,7 +5609,15 @@ private struct QParser
             if (t2.present && t2.isNum)
             {
                 skipWs();
-                syntaxAt(atEnd() ? t2.at : p, t2.text);
+                if (!atEnd() && q[p] != ']')
+                {
+                    // a third token: the error names it
+                    auto t3 = readTok(true);
+                    if (!failed)
+                        syntaxAt(t3.present ? t3.at : p, t3.present ? t3.text : lastStr);
+                }
+                else
+                    syntaxAt(atEnd() ? t2.at : p, t2.text);
             }
             else
                 syntaxAt(t2.present ? t2.at : p, t2.present ? t2.text : lastStr);
@@ -5098,12 +5627,17 @@ private struct QParser
         if (!atEnd() && q[p] == ']' && dialect >= 2)
         {
             p++;
+            if (t1.bad)
+            {
+                fail("SEARCH_PARSE_ARGS", "Bad lower range: ", t1.pval);
+                return mk(QK.none);
+            }
             auto n = mk(QK.num);
             n.field = fi;
             n.lo = n.hi = t1.val;
             n.loEx = n.hiEx = t1.ex;
-            if (fi < 0 || ix.fields[fi].type != FtType.numeric)
-                n.kind = dialect < 2 ? QK.empty : QK.none; // dialect 1: the atom vanishes
+            if (fi < 0)
+                n.kind = dialect < 2 ? QK.empty : QK.none; // dialect 1: an unknown field's atom vanishes
             return n;
         }
         auto t2 = readTok(true);
@@ -5115,7 +5649,7 @@ private struct QParser
             syntaxAt(atEnd() ? t1.at : p, atEnd() ? t1.text : lastStr);
             return mk(QK.none);
         }
-        if (!t2.isNum)
+        if (!t2.isNum && !t2.bad)
         {
             syntaxAt(t2.at, t2.text);
             return mk(QK.none);
@@ -5129,18 +5663,31 @@ private struct QParser
         if (q[p] != ']')
         {
             auto t3 = readTok(true);
-            syntaxAt(t3.present ? t3.at : p, t3.present ? t3.text : lastStr);
-            return mk(QK.none);
+            if (failed)
+                return mk(QK.none);
+            if (!t3.present || (!t3.isNum && !t3.bad) || (dialect >= 2 && (t1.ex || t2.ex)))
+            {
+                // (dialect 2: an exclusive bound makes it a numeric range)
+                syntaxAt(t3.present ? t3.at : p, t3.present ? t3.text : lastStr);
+                return mk(QK.none);
+            }
+            return parseGeoTail(fi, t1, t2, t3);
         }
         p++;
+        if (t1.bad || t2.bad)
+        {
+            fail("SEARCH_PARSE_ARGS", t1.bad ? "Bad lower range: " : "Bad upper range: ",
+                    t1.bad ? t1.pval : t2.pval);
+            return mk(QK.none);
+        }
         auto n = mk(QK.num);
         n.field = fi;
         n.lo = t1.val;
         n.hi = t2.val;
         n.loEx = t1.ex;
         n.hiEx = t2.ex;
-        if (fi < 0 || ix.fields[fi].type != FtType.numeric)
-            n.kind = dialect < 2 ? QK.empty : QK.none; // dialect 1: the atom vanishes
+        if (fi < 0)
+            n.kind = dialect < 2 ? QK.empty : QK.none; // dialect 1: an unknown field's atom vanishes
         return n;
     }
 }
@@ -5283,6 +5830,55 @@ private IdSet numRange(FtIndex* ix, int fi, double lo, double hi, bool loEx, boo
     size_t n = 0;
     foreach (i, v; col)
         if (inRange(v, lo, hi, loEx, hiEx) && ix.keyOf[i].ptr !is null)
+            out_[n++] = cast(uint) i;
+    return out_[0 .. n];
+}
+
+/// The documents whose GEO `fi` lies within `radius` `unit` of (lon, lat).
+/// A center beyond the geohash latitude band matches nothing (redis:8).
+private IdSet geoSet(FtIndex* ix, int fi, double lon, double lat, double radius,
+        scope const(char)[] unit, ref Arena ar) @nogc nothrow @trusted
+{
+    import dreads.ftgeo : geoUnitFactor, geoWithin, GEO_LAT_LIMIT;
+
+    auto f = &ix.fields[fi];
+    if (f.geo is null || (f.flags & FF_NOINDEX))
+        return null;
+    if (!(lat >= -GEO_LAT_LIMIT && lat <= GEO_LAT_LIMIT))
+        return null;
+    double fac;
+    if (!geoUnitFactor(unit, fac))
+        return null;
+    immutable meters = radius * fac;
+    auto col = (*f.geo)[];
+    immutable nd = col.length / 2;
+    auto out_ = ar.allocArray!uint(nd + 1);
+    size_t n = 0;
+    foreach (i; 0 .. nd)
+    {
+        immutable clon = col[2 * i];
+        if (clon != clon || ix.keyOf[i].ptr is null)
+            continue;
+        if (geoWithin(lon, lat, meters, clon, col[2 * i + 1]))
+            out_[n++] = cast(uint) i;
+    }
+    return out_[0 .. n];
+}
+
+/// The documents whose GEOSHAPE satisfies the node's predicate.
+private IdSet shapeSet(FtIndex* ix, QNode* nd, ref Arena ar) @nogc nothrow @trusted
+{
+    import dreads.ftgeo : GPred, shapeRelate;
+
+    auto f = &ix.fields[nd.field];
+    if (f.shapes is null || (f.flags & FF_NOINDEX) || nd.gs is null)
+        return null;
+    auto col = (*f.shapes)[];
+    auto out_ = ar.allocArray!uint(col.length + 1);
+    size_t n = 0;
+    foreach (i, sp; col)
+        if (sp !is null && ix.keyOf[i].ptr !is null
+                && shapeRelate(*sp, *nd.gs, cast(GPred) nd.lev, !f.flat))
             out_[n++] = cast(uint) i;
     return out_[0 .. n];
 }
@@ -5711,10 +6307,23 @@ private IdSet evalNode(ref EvalCtx c, QNode* nd) @nogc nothrow @trusted
         r = c.universe;
         break;
     case QK.tag:
-        r = tagSet(ix, *nd, *c.ar);
+        // (dialect 1: a field of another type matches nothing)
+        if (ix.fields[nd.field].type == FtType.tag)
+            r = tagSet(ix, *nd, *c.ar);
         break;
     case QK.num:
-        r = numRange(ix, nd.field, nd.lo, nd.hi, nd.loEx, nd.hiEx, *c.ar);
+        if (ix.fields[nd.field].type == FtType.numeric)
+            r = numRange(ix, nd.field, nd.lo, nd.hi, nd.loEx, nd.hiEx, *c.ar);
+        break;
+    case QK.geo:
+        if (ix.fields[nd.field].type == FtType.geo)
+            r = geoSet(ix, nd.field, nd.lo, nd.hi, nd.radius, nd.s, *c.ar);
+        break;
+    case QK.missing:
+        r = ix.fields[nd.field].miss.ids[];
+        break;
+    case QK.gshape:
+        r = shapeSet(ix, nd, *c.ar);
         break;
     case QK.and:
         {
@@ -5904,7 +6513,7 @@ private double leafScore(ref ScoreCtx c, double weight, double n, double f, uint
     final switch (c.scorer)
     {
     case Scorer.bm25std, Scorer.bm25stdNorm, Scorer.bm25stdTanh:
-        return bm25std(weight, idfStd(c.numDocs, n), f, c.ix.txt.dlen[doc], avg);
+        return bm25std(weight, idfStd(c.numDocs, n), f, docLen(c, doc), avg);
     case Scorer.tfidf, Scorer.tfidfDocnorm:
         return weight * f * idfLogb(c.numDocs, n);
     case Scorer.bm25:
@@ -5917,14 +6526,27 @@ private double leafScore(ref ScoreCtx c, double weight, double n, double f, uint
     }
 }
 
-/// TFIDF / BM25's IDF: the binary exponent of 1 + N/n (logb).
+/// A document's TEXT length and largest term frequency (0 in an index
+/// without TEXT fields: redis:8 still scores, with an average length of 0).
+private double docLen(ref ScoreCtx c, uint doc) @nogc nothrow @trusted
+{
+    return c.ix.txt is null ? 0 : c.ix.txt.dlen[doc];
+}
+
+private double docMaxF(ref ScoreCtx c, uint doc) @nogc nothrow @trusted
+{
+    return c.ix.txt is null ? 0 : c.ix.txt.maxf[doc];
+}
+
+/// TFIDF / BM25's IDF: the binary exponent of 1 + (N+1)/n (logb) — the +1
+/// is redis:8's (2 docs, 1 holding the term: logb(4) = 2).
 private double idfLogb(double N, double n) @nogc nothrow
 {
     import core.stdc.math : logb;
 
     if (n <= 0)
         return 0;
-    return logb(1 + N / n);
+    return logb(1 + (N + 1) / n);
 }
 
 private double scoreNode(ref ScoreCtx c, QNode* nd, uint doc) @nogc nothrow @trusted
@@ -6018,10 +6640,11 @@ private double scoreNode(ref ScoreCtx c, QNode* nd, uint doc) @nogc nothrow @tru
         }
     case QK.tag:
         return tagScore(c, nd, doc);
-    case QK.num:
-        // under the classic scorers a NUMERIC match counts as a frequency-1
-        // record without IDF (BM25STD: "irrelevant", 0)
-        return plainScore(c, c.noWeights ? 1.0 : nd.weight);
+    case QK.num, QK.geo:
+        // under the classic scorers a NUMERIC (or GEO) match counts as a
+        // frequency-1 record without IDF (BM25STD: "irrelevant", 0); its
+        // $weight does not apply
+        return plainScore(c, 1);
     default:
         return 0;
     }
@@ -6079,7 +6702,7 @@ private bool patternMatches(QNode* nd, scope const(char)[] t) @nogc nothrow
 private double tagScore(ref ScoreCtx c, QNode* nd, uint doc) @nogc nothrow @trusted
 {
     auto ix = c.ix;
-    if (nd.field < 0 || ix.txt is null)
+    if (nd.field < 0 || ix.fields[nd.field].type != FtType.tag)
         return 0;
     auto f = &ix.fields[nd.field];
     immutable cs = (f.flags & FF_CASESENS) != 0;
@@ -6156,7 +6779,7 @@ private double tagScore(ref ScoreCtx c, QNode* nd, uint doc) @nogc nothrow @trus
 private double starScore(ref ScoreCtx c, uint doc) @nogc nothrow @trusted
 {
     immutable avg = c.totalLen / c.numDocs;
-    return bm25std(1, 1, 1, c.ix.txt.dlen[doc], avg);
+    return bm25std(1, 1, 1, docLen(c, doc), avg);
 }
 
 /// A document's final score under the query's scorer (BM25STD.NORM is
@@ -6209,13 +6832,13 @@ private double scoreDoc(ref ScoreCtx c, ref EvalCtx ec, QNode* root, uint doc) @
             return y < 0 ? -z : z;
         }
     case Scorer.tfidf:
-        if (c.ix.txt.maxf[doc] == 0)
+        if (docMaxF(c, doc) == 0)
             return 0; // ("Document max frequency is 0")
-        return words * ds / c.ix.txt.maxf[doc] / querySlop(ec, root, doc);
+        return words * ds / docMaxF(c, doc) / querySlop(ec, root, doc);
     case Scorer.tfidfDocnorm:
-        if (c.ix.txt.dlen[doc] == 0)
+        if (docLen(c, doc) == 0)
             return 0; // ("Document length is 0")
-        return words * ds / c.ix.txt.dlen[doc] / querySlop(ec, root, doc);
+        return words * ds / docLen(c, doc) / querySlop(ec, root, doc);
     case Scorer.bm25:
         return words * ds / querySlop(ec, root, doc);
     case Scorer.dismax:
@@ -6231,7 +6854,12 @@ private double scoreDoc(ref ScoreCtx c, ref EvalCtx ec, QNode* root, uint doc) @
 /// figure follows its own record walk (a known divergence).
 private double querySlop(ref EvalCtx c, QNode* root, uint doc) @nogc nothrow @trusted
 {
-    if (root.kind != QK.and && root.kind != QK.phrase)
+    // redis:8 (black box, 156/156 three-term layouts): consecutive matched
+    // children with positions pair up; each pair's minimal distance d adds
+    // d*d, and the slop is the integer part of the square root (2 terms: the
+    // distance). Children without positions are stepped over. Any
+    // aggregate counts: AND, phrase, OR and a word's stem union alike.
+    if (root.kind != QK.and && root.kind != QK.phrase && root.kind != QK.or && root.kind != QK.tunion)
         return 1;
     c.lists.n = 0;
     c.starts.n = 0;
@@ -6258,37 +6886,32 @@ private double querySlop(ref EvalCtx c, QNode* root, uint doc) @nogc nothrow @tr
     c.starts.put(cast(uint) c.lists.n);
     auto L = c.lists[];
     auto S = c.starts[];
-    MVec!ulong ev;
-    scope (exit)
-        ev.free();
-    foreach (k; 0 .. nk)
-        foreach (i; S[k] .. S[k + 1])
-            ev.put((cast(ulong) L[i] << 8) | k);
-    import std.algorithm.sorting : sort;
-
-    sort(ev[]);
-    uint[256] cnt = 0;
-    size_t have = 0, lo = 0;
-    long best = long.max;
-    foreach (hi; 0 .. ev.n)
+    double sum = 0;
+    foreach (k; 1 .. nk)
     {
-        immutable kh = cast(size_t)(ev[hi] & 0xFF);
-        if (cnt[kh]++ == 0)
-            have++;
-        while (have == nk)
+        // the two sorted position lists: their closest pair
+        auto x = L[S[k - 1] .. S[k]];
+        auto y = L[S[k] .. S[k + 1]];
+        size_t i = 0, j = 0;
+        long best = long.max;
+        while (i < x.length && j < y.length)
         {
-            immutable span = cast(long)(ev[hi] >> 8) - cast(long)(ev[lo] >> 8);
-            if (span < best)
-                best = span;
-            immutable kl = cast(size_t)(ev[lo] & 0xFF);
-            if (--cnt[kl] == 0)
-                have--;
-            lo++;
+            immutable dd = cast(long) y[j] - cast(long) x[i];
+            immutable ad = dd < 0 ? -dd : dd;
+            if (ad < best)
+                best = ad;
+            if (best <= 1)
+                break;
+            if (y[j] > x[i])
+                i++;
+            else
+                j++;
         }
+        sum += cast(double) best * cast(double) best;
     }
-    if (best == long.max)
-        return 1;
-    immutable sl = best - cast(long) nk + 2;
+    import core.stdc.math : sqrt;
+
+    immutable sl = cast(long) sqrt(sum);
     return sl < 1 ? 1 : cast(double) sl;
 }
 
@@ -6533,7 +7156,9 @@ private void explainNode(FtIndex* ix, QNode* n, int depth, ref ByteBuffer o) @no
             o.append("\n");
         }
         indent(depth);
-        o.append("}\n");
+        o.append("}");
+        attrs(n);
+        o.append("\n");
         return;
     case QK.num:
         {
@@ -6556,7 +7181,44 @@ private void explainNode(FtIndex* ix, QNode* n, int depth, ref ByteBuffer o) @no
             o.append(n.field >= 0 ? ix.fields[n.field].attr : "");
             o.append(n.hiEx ? " < " : " <= ");
             o.append(fmt(b2, n.hi));
-            o.append("}\n");
+            o.append("}");
+            attrs(n);
+            o.append("\n");
+            return;
+        }
+    case QK.gshape:
+        {
+            char[16] pb = void;
+            import core.stdc.stdio : snprintf;
+
+            immutable k = snprintf(pb.ptr, pb.length, "%d ", n.lev);
+            o.append("GEOSHAPE{");
+            o.append(pb[0 .. k]);
+            o.append(n.s);
+            o.append("}");
+            attrs(n);
+            o.append("\n");
+            return;
+        }
+    case QK.missing:
+        o.append("ISMISSING{");
+        o.append(ix.fields[n.field].attr);
+        o.append("}");
+        attrs(n);
+        o.append("\n");
+        return;
+    case QK.geo:
+        {
+            import core.stdc.stdio : snprintf;
+
+            char[200] gb = void;
+            immutable k = snprintf(gb.ptr, gb.length, "GEO %.*s:{%f,%f --> %f %.*s}",
+                    cast(int)(n.field >= 0 ? ix.fields[n.field].attr.length : 0),
+                    n.field >= 0 ? ix.fields[n.field].attr.ptr : "".ptr, n.lo, n.hi,
+                    n.radius, cast(int) n.s.length, n.s.ptr);
+            o.append(gb[0 .. k < gb.length ? k : gb.length - 1]);
+            attrs(n);
+            o.append("\n");
             return;
         }
     case QK.all:
@@ -6878,6 +7540,32 @@ struct SearchOpts
 
     Filter[16] filters;
     size_t nfilters;
+    struct GeoF
+    {
+        const(char)[] field, unit;
+        double lon, lat, radius;
+    }
+
+    GeoF[16] geos; // GEOFILTER field lon lat radius unit
+    size_t ngeos;
+}
+
+/// A GEOFILTER number: strtod over the whole argument (blanks before it,
+/// hex, nan and "" = 0 pass), but never an infinity.
+private bool geoArgDouble(scope const(char)[] s, out double v) @nogc nothrow @trusted
+{
+    import core.stdc.stdlib : strtod;
+
+    char[128] b = void;
+    if (s.length >= b.length)
+        return false;
+    b[0 .. s.length] = s[];
+    b[s.length] = 0;
+    char* end;
+    v = strtod(b.ptr, &end);
+    if (end != b.ptr + s.length)
+        return false;
+    return !(v == double.infinity || v == -double.infinity);
 }
 
 /// FT.SEARCH SCORER.
@@ -7014,8 +7702,40 @@ bool parseSearchOpts(const(RVal)[] a, ref SearchOpts so, ref ByteBuffer o) @nogc
         }
         else if (eqICKeyword(kw, "GEOFILTER"))
         {
-            ftErr(o, "ERR", "dreads: GEOFILTER is not supported yet");
-            return false;
+            import dreads.ftgeo : geoUnitFactor;
+
+            if (i + 5 >= a.length)
+            {
+                ftErr(o, "SEARCH_PARSE_ARGS", "GEOFILTER requires 5 arguments");
+                return false;
+            }
+            SearchOpts.GeoF g;
+            g.field = a[i + 1].str;
+            if (!geoArgDouble(a[i + 2].str, g.lon))
+            {
+                ftErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for <lon>: Could not convert argument to expected type");
+                return false;
+            }
+            if (!geoArgDouble(a[i + 3].str, g.lat))
+            {
+                ftErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for <lat>: Could not convert argument to expected type");
+                return false;
+            }
+            if (!geoArgDouble(a[i + 4].str, g.radius))
+            {
+                ftErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for <radius>: Could not convert argument to expected type");
+                return false;
+            }
+            double fac;
+            if (!geoUnitFactor(a[i + 5].str, fac))
+            {
+                ftErr(o, "SEARCH_PARSE_ARGS", "Unknown distance unit ", a[i + 5].str);
+                return false;
+            }
+            g.unit = a[i + 5].str;
+            if (so.ngeos < so.geos.length)
+                so.geos[so.ngeos++] = g;
+            i += 6;
         }
         else if (eqICKeyword(kw, "INKEYS"))
         {
@@ -7736,6 +8456,57 @@ private void restrictMask(QNode* n, uint m) @nogc nothrow
     restrictMask(n.a, m);
 }
 
+/// FILTER / GEOFILTER join the query as children of its intersection
+/// (redis:8 scores them like their query forms; a `*` query drops out).
+private QNode* withFilters(ref QParser qp, FtIndex* ix, ref const SearchOpts so, QNode* root) @nogc nothrow @trusted
+{
+    import dreads.ftgeo : geoUnitName;
+
+    if (so.nfilters + so.ngeos == 0 || root is null)
+        return root;
+    QNode*[] kids;
+    if (root.kind == QK.and && !root.paren)
+        kids = root.kids;
+    else if (root.kind != QK.all)
+        kids = qp.appendKid(null, root);
+    foreach (ref f; so.filters[0 .. so.nfilters])
+    {
+        auto n = qp.mk(QK.num);
+        immutable fi = ix.fieldByAttr(f.field);
+        if (fi < 0 || ix.fields[fi].type != FtType.numeric)
+            n.kind = QK.none; // matches nothing
+        n.field = fi;
+        n.lo = f.lo;
+        n.hi = f.hi;
+        n.loEx = f.loEx;
+        n.hiEx = f.hiEx;
+        kids = qp.appendKid(kids, n);
+    }
+    foreach (ref g; so.geos[0 .. so.ngeos])
+    {
+        auto n = qp.mk(QK.geo);
+        immutable fi = ix.fieldByAttr(g.field);
+        if (fi < 0 || ix.fields[fi].type != FtType.geo)
+            n.kind = QK.none;
+        n.field = fi;
+        n.lo = g.lon;
+        n.hi = g.lat;
+        n.radius = g.radius;
+        n.s = geoUnitName(g.unit);
+        kids = qp.appendKid(kids, n);
+    }
+    if (kids.length == 1)
+        return kids[0];
+    if (root.kind == QK.and && !root.paren)
+    {
+        root.kids = kids;
+        return root;
+    }
+    auto a = qp.mk(QK.and);
+    a.kids = kids;
+    return a;
+}
+
 void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) @nogc nothrow @trusted
 {
     if (args.length < 2)
@@ -7775,6 +8546,15 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
     buildQuery(ix, so, args[1].str, ar, qp, root, knn, hasKnn);
     if (qp.failed)
         return ftErr(o, qp.errCode, qp.emsg[0 .. qp.elen]);
+    foreach (ref g; so.geos[0 .. so.ngeos])
+    {
+        if (g.lon < -180 || g.lon > 180 || g.lat < -90 || g.lat > 90)
+            return ftErr(o, "SEARCH_SYNTAX", "Invalid GeoFilter lat/lon");
+        if (g.radius <= 0)
+            return ftErr(o, "SEARCH_SYNTAX", "Invalid GeoFilter radius");
+    }
+    immutable starOnly = root !is null && root.kind == QK.all;
+    root = withFilters(qp, ix, so, root);
 
     // the distances the query yields as fields
     VYield[17] yl;
@@ -7820,16 +8600,6 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
     scope (exit)
         ec.free();
     IdSet ids = root is null ? null : evalNode(ec, root);
-    foreach (ref f; so.filters[0 .. so.nfilters])
-    {
-        immutable fi = ix.fieldByAttr(f.field);
-        if (fi < 0 || ix.fields[fi].type != FtType.numeric)
-        {
-            ids = null;
-            break;
-        }
-        ids = intersect(ids, numRange(ix, fi, f.lo, f.hi, f.loEx, f.hiEx, ar), ar);
-    }
     if (so.hasInkeys)
     {
         auto ks = ar.allocArray!uint(so.inkeys.length + 1);
@@ -7845,7 +8615,7 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
     const(VHit)[] knnHits;
     if (hasKnn)
     {
-        knn.star = knn.star && so.nfilters == 0 && !so.hasInkeys;
+        knn.star = knn.star && so.nfilters == 0 && so.ngeos == 0 && !so.hasInkeys;
         auto kh = knnEval(ix, knn, ids, ar);
         knnHits = kh;
         auto kids = ar.allocArray!uint(kh.length + 1);
@@ -7922,7 +8692,8 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
             auto lw = ar.allocArray!char(raw.length * 2 + 4);
             hits[k].str = lowerUtf8(raw, lw);
         }
-        else if (f.type == FtType.tag && (f.flags & FF_SORTABLE) && !(f.flags & FF_UNF))
+        else if ((f.type == FtType.tag || f.type == FtType.geo) && (f.flags & FF_SORTABLE)
+                && !(f.flags & FF_UNF))
         {
             auto lw = ar.allocArray!char(raw.length + 1);
             foreach (q, ch; raw)
@@ -7935,15 +8706,15 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
     // scores (the default scorer, BM25STD): with no TEXT field redis:8's
     // average document length is 0 and every score is nan; a KNN scores 0,
     // unless its filter is a query of its own (then that query's score)
-    if ((hasKnn && (root is null || root.kind == QK.all)) || (vecQ && ix.txt is null))
+    if ((hasKnn && (root is null || root.kind == QK.all || starOnly)) || (vecQ && ix.txt is null))
         foreach (ref h; hits)
             h.score = 0;
-    else if (ix.txt !is null && root !is null)
+    else if (root !is null)
     {
         ScoreCtx sc;
         sc.ix = ix;
         sc.numDocs = cast(double) ix.numDocs;
-        sc.totalLen = ix.txt.totalLen;
+        sc.totalLen = ix.txt !is null ? ix.txt.totalLen : 0;
         if (gstats.length >= 2)
         {
             sc.global = true;
@@ -8343,14 +9114,15 @@ void ftExplain(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool cli) @no
     foreach (ch; txt)
         if (ch == '\n')
             n++;
-    repArrayHeader(o, n);
+    repArrayHeader(o, n + 1);
     size_t st = 0;
     foreach (i, ch; txt)
         if (ch == '\n')
         {
-            repBulk(o, txt[st .. i]);
+            repSimple(o, txt[st .. i]);
             st = i + 1;
         }
+    repSimple(o, txt[st .. $]); // (the text ends in a newline: a last empty line)
 }
 
 // ------------------------------------------------------------------ scattered scoring
@@ -8362,7 +9134,7 @@ bool ftNeedsStats(const(RVal)[] args) @nogc nothrow @trusted
     if (args.length < 2)
         return false;
     auto ix = findIndex(args[0].str);
-    if (ix is null || ix.txt is null)
+    if (ix is null)
         return false;
     // a KNN scores its filter query (a `*` filter scores 0)
     immutable arrow = knnArrow(args[1].str);
@@ -8382,7 +9154,7 @@ bool ftNeedsStats(const(RVal)[] args) @nogc nothrow @trusted
 void ftStats(const(RVal)[] args, ref ByteBuffer o, ref Arena ar) @nogc nothrow @trusted
 {
     auto ix = args.length >= 2 ? findIndex(args[0].str) : null;
-    if (ix is null || ix.txt is null)
+    if (ix is null)
         return repArrayHeader(o, 0);
     {
         import dreads.notify : ftTakePendingKeys;
@@ -8425,8 +9197,9 @@ void ftStats(const(RVal)[] args, ref ByteBuffer o, ref Arena ar) @nogc nothrow @
         kb[0] = 't';
         kb[1 .. t.length + 1] = t[];
         long df = 0;
-        if (auto id = tx.dict.get(t))
-            df = tx.posts[*id].live;
+        if (tx !is null)
+            if (auto id = tx.dict.get(t))
+                df = tx.posts[*id].live;
         keys.set(kb[0 .. t.length + 1], df);
     }
 
@@ -8452,11 +9225,12 @@ void ftStats(const(RVal)[] args, ref ByteBuffer o, ref Arena ar) @nogc nothrow @
             term(n.s);
             break;
         case QK.prefix, QK.suffix, QK.infix, QK.fuzzy:
-            foreach (t; patternTerms(tx, n, ar))
-                term(t);
+            if (tx !is null)
+                foreach (t; patternTerms(tx, n, ar))
+                    term(t);
             break;
         case QK.tag:
-            if (n.field >= 0)
+            if (n.field >= 0 && ix.fields[n.field].type == FtType.tag)
             {
                 auto f = &ix.fields[n.field];
                 immutable cs = (f.flags & FF_CASESENS) != 0;
@@ -8501,7 +9275,7 @@ void ftStats(const(RVal)[] args, ref ByteBuffer o, ref Arena ar) @nogc nothrow @
         import core.stdc.stdio : snprintf;
 
         char[40] lb = void;
-        immutable k = snprintf(lb.ptr, lb.length, "%.17g", tx.totalLen);
+        immutable k = snprintf(lb.ptr, lb.length, "%.17g", tx !is null ? tx.totalLen : 0.0);
         repBulk(o, lb[0 .. k]);
     }
     foreach (k, ref v; keys)
@@ -8723,14 +9497,14 @@ package bool ftAggMatch(FtIndex* ix, ref SearchOpts so, const(char)[] q, const(R
     if (scores)
     {
         m.score = ar.allocArray!double(n + 1)[0 .. n];
-        if (ix.txt is null || root is null || (hasKnn && root.kind == QK.all))
+        if (root is null || (hasKnn && root.kind == QK.all))
             m.score[] = 0;
         else
         {
             ScoreCtx sc;
             sc.ix = ix;
             sc.numDocs = cast(double) ix.numDocs;
-            sc.totalLen = ix.txt.totalLen;
+            sc.totalLen = ix.txt !is null ? ix.txt.totalLen : 0;
             if (gstats.length >= 2)
             {
                 sc.global = true;
@@ -8757,11 +9531,6 @@ private void aggPermute(T)(ref T[] arr, const(size_t)[] perm, ref Arena ar) @nog
     foreach (k, p; perm)
         t[k] = arr[p];
     arr = t;
-}
-
-package bool ftIndexHasText(FtIndex* ix) @nogc nothrow
-{
-    return ix.txt !is null;
 }
 
 /// A document's live hash (null: gone or not a hash).

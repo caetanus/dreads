@@ -315,8 +315,86 @@ Divergências conhecidas do F4 (documentadas):
 - `total` das páginas de cursor com LOAD: o redis:8 dimensiona cada lote pelo que
   aquele READ precisa; as linhas são as mesmas.
 - BM25STD.NORM no aggregate: o redis:8 reordena as linhas; o dreads mantém a raiz.
-- `geodistance` com 3 argumentos numéricos (geohash): NULL no dreads.
+- `geodistance` com 3 argumentos numéricos (geohash): NULL no dreads. (Com texto
+  + 2 números, ou separador espaço, segue a gramática do GEO desde o F3.)
 - RANDOM_SAMPLE: amostra própria (aleatória nos dois).
+
+**F3 — GEO e GEOSHAPE feitos (2026-11-13).** `source/dreads/ftgeo.d` (gramática
+do valor GEO, célula geohash, distância; leitor WKT, validação, predicados planos
+e esféricos) + `ftindex.d` (campos GEO/GEOSHAPE, `@f:[lon lat raio unidade]`,
+GEOFILTER, `@f:[WITHIN|CONTAINS|INTERSECTS|DISJOINT $wkt]`, `ismissing(@f)`).
+Harnesses `test/conformance/ft_geo_diff.py` (989 checagens, 0 diferenças s1/s4;
+pontos a centímetros da borda dos círculos) e `ft_shape_diff.py` (970 checagens
+por semente, polígonos côncavos com buracos, FLAT e SPHERICAL; 0 diferenças s1/s4
+salvo o abaixo). RedisVL: os testes de agregação (fixture com GEO) passam todos;
+restam só ON JSON (F6) e FT.ALIASADD (F7).
+
+Fatos do wire (redis 8.10.2) que o F3 segue:
+- GEO: o valor parte no PRIMEIRO `,` ou ` `; cada lado sem espaço Unicode nas
+  pontas e um float completo (sinal, `.5`, `1e1`, inf/nan → "must be finite");
+  |lon| ≤ 180, |lat| ≤ 85.05112878; mensagens exatas (`Invalid geo string "x":
+  invalid float literal`, `cannot parse float from empty string`, `missing
+  separator`, `Invalid geo coordinates: %f, %f`). Valor inválido (até em NOINDEX)
+  tira o documento do índice. Um registro por documento em `num_records`.
+- O ponto guardado é o CENTRO da célula geohash de 52 bits; a consulta mede a
+  haversine do centro exato da consulta até ele, `<=` raio (verificado ao
+  centímetro). Centro com |lat| > 85.05112878 não casa nada; |lat| > 90 ou
+  |lon| > 180 → `Invalid GeoFilter lat/lon`; raio ≤ 0 → `radius`; unidade →
+  `unit` (nessa ordem: unidade, lat/lon, raio). mi = 1609.34 m, ft = 0.3048 m.
+- Sintaxe: `,` separa como espaço dentro de `[...]` (vale para NUMERIC também);
+  dialeto 2 aceita unidade entre aspas e número como unidade (inválida);
+  `(` (exclusivo) no dialeto 2 transforma o intervalo em numérico; `$param`
+  não numérico → `Invalid numeric value (v) for parameter \`p\`` (intervalo
+  NUMERIC: `Bad lower/upper range: v`); parâmetros aceitam nan/inf, não hex.
+- GEOFILTER: números por strtod inteiro (aceita "" = 0, " 3", hex, nan; recusa
+  inf e lixo no fim); unidade checada no parse (`Unknown distance unit`), lat/lon
+  e raio na execução, depois da sintaxe da consulta. FILTER e GEOFILTER entram
+  como filhos da interseção da consulta (pontuam como o nó correspondente; um
+  `*` sai da interseção — BM25STD dá 0 e a ordem vira a de indexação).
+- SORTBY num GEO: texto bruto (SORTABLE sem UNF: minúsculo). EXPLAIN:
+  `GEO f:{%f,%f --> %f unidade}` (unidade minúscula). Score: como NUMERIC, e o
+  `$weight` de NUMERIC/GEO não se aplica.
+- Opções de campo em duas fases (todos os tipos): opções do tipo, INDEXEMPTY
+  (TAG/TEXT) e INDEXMISSING primeiro; SORTABLE [UNF] e NOINDEX depois — uma
+  palavra da 1ª fase depois disso abre o próximo campo; UNF só logo após
+  SORTABLE; INDEXMISSING+NOINDEX → erro próprio. VECTOR: INDEXMISSING uma vez.
+- `ismissing(@f)` (dialeto 2+; exige INDEXMISSING): pontua 0; EXPLAIN
+  `ISMISSING{f}`.
+- Dialeto 1: intervalo/tag/geo num campo de OUTRO tipo casa nada (não some da
+  interseção); só campo desconhecido some — corrigido também para NUMERIC/TAG.
+- Sem campo TEXT o redis:8 pontua mesmo assim (comprimento médio 0: BM25STD de
+  TAG/`*` = nan, BM25 de NUMERIC = 0.625...): o dreads devolvia nan para tudo —
+  corrigido. IDF do TFIDF/BM25 = logb(1 + (N+1)/n) (era 1 + N/n).
+- "Slop" do TFIDF/BM25: filhos com posições em sequência, d = menor distância
+  entre cada par consecutivo, slop = ⌊√Σd²⌋ (156/156 casos); vale para AND, OR,
+  frase e união de stems. EXPLAINCLI: strings simples e um último elemento vazio.
+- GEOSHAPE: `GEOSHAPE [FLAT|SPHERICAL]` (padrão SPHERICAL; FT.INFO
+  `coord_system`); WKT só `POINT`/`POLYGON` em maiúsculas sem espaço antes
+  (resto: `unknown geometry type`); `POINT (x)` = (x, 0); anéis fechados
+  automaticamente; validação na ordem coordenadas → poucos pontos → dimensão →
+  espinhos (`apex at (x, y)`, o 1º vértice testado por último) → orientação
+  (anéis corrigidos; área 0 = "wrong orientation") → autointerseção → buraco
+  fora. Forma inválida conta como falha mas o documento FICA no índice; NOINDEX
+  nem valida. Predicados (EXPLAIN `GEOSHAPE{n wkt}`: CONTAINS 1, WITHIN 2,
+  DISJOINT 3, INTERSECTS 4): WITHIN = doc dentro da consulta, fronteira não é
+  interior; ponto nunca está WITHIN/CONTAINS ponto; INTERSECTS conta fronteira.
+  SPHERICAL: arestas são arcos de círculo máximo (o lado menor é o interior).
+  Score sempre 0. Só dialeto 2+.
+
+Divergências conhecidas do F3 (documentadas):
+- Mensagens de autointerseção do GEOSHAPE: o redis:8 acrescenta detalhes
+  internos da biblioteca de geometria dele (`method: i; operations: ...;
+  segment IDs ...`) e às vezes outro ponto de cruzamento; o dreads dá o tipo do
+  erro e um ponto.
+- `POINT EMPTY`: o redis:8 lê coordenadas não inicializadas (a resposta muda de
+  uma execução para outra); o dreads usa a origem.
+- SPHERICAL polígono×polígono: o redis:8 às vezes aceita como WITHIN/CONTAINS
+  formas cujas arestas cruzam a borda (≈1 caso em 500); o dreads responde a
+  geometria exata.
+- TFIDF/BM25 clássicos com filtros NUMERIC/GEO na interseção: o redis:8 divide
+  por um slop que depende da estrutura interna da árvore numérica e das faixas
+  de geohash dele (o mesmo `[0 99]` e `[0 0]` dão slops diferentes); o dreads não
+  conta filtros sem posição no slop. BM25STD (o padrão) não usa slop: exato.
 
 Achado colateral (RESP, não mudado — pede decisão): o ZSCORE/ZINCRBY do dreads
 formata double com `%.17g` (`0.1` → `0.10000000000000001`); o redis:8 usa Grisu2
@@ -329,8 +407,7 @@ Divergências conhecidas (por design / adiado):
 - Sharded: FT.SEARCH dentro de MULTI/Lua vê só o shard local (o scatter-gather é
   do caminho normal de comando).
 - DIALECT 4: o Redis reporta `total` diferente (otimização dele); não emulado.
-- Tipos GEO/GEOSHAPE, ON JSON e SVS-VAMANA: recusados com erro explícito
-  até F3/F6/F7.
+- ON JSON e SVS-VAMANA: recusados com erro explícito até F6/F7.
 - `FT.SEARCH ... "@t:{"` (tag vazia sem `}`) no dialeto 1 respondia 0 docs; o
   redis:8 dá erro de sintaxe — corrigido no F4.
 - Build do índice vetorial mais lento que o redis:8 (ele insere no HNSW em

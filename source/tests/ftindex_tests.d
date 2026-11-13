@@ -336,4 +336,89 @@ version (unittest)
         run(*ks, "EXISTS", "v:1").expect.to.equal(":1\r\n");
         run(*ks, "FT.INFO", "uw").expect.to.equal("-SEARCH_INDEX_NOT_FOUND Index not found: uw\r\n");
     }
+
+    @("ft.geo")
+    unittest
+    {
+        // F3: GEO radius queries (stored cell centers), GEOFILTER, the value
+        // grammar's failures, ismissing(), SORTBY on a GEO field
+        hooks();
+        auto ks = &db0();
+        scope (exit)
+        {
+            run(*ks, "FT.DROPINDEX", "ug");
+            ks.clear();
+        }
+        run(*ks, "FT.CREATE", "ug", "PREFIX", "1", "g:", "SCHEMA", "loc", "GEO", "INDEXMISSING",
+                "SORTABLE", "t", "TAG").expect.to.equal("+OK\r\n");
+        run(*ks, "HSET", "g:1", "loc", "2.35,48.85", "t", "a");
+        run(*ks, "HSET", "g:2", "loc", "13.4 52.52", "t", "b");
+        run(*ks, "HSET", "g:3", "loc", "-0.12, 51.5", "t", "c");
+        run(*ks, "HSET", "g:4", "loc", "200,10", "t", "d"); // out of range: not indexed
+        run(*ks, "HSET", "g:5", "t", "e"); // no loc
+        run(*ks, "FT.SEARCH", "ug", "@loc:[2.35 48.85 500 km]", "NOCONTENT").expect.to.equal(
+                "*3\r\n:2\r\n$3\r\ng:1\r\n$3\r\ng:3\r\n");
+        run(*ks, "FT.SEARCH", "ug", "@loc:[2.35 48.85 500 mi]", "NOCONTENT").expect.to.equal(
+                "*3\r\n:2\r\n$3\r\ng:1\r\n$3\r\ng:3\r\n");
+        run(*ks, "FT.SEARCH", "ug", "*", "GEOFILTER", "loc", "13.4", "52.52", "1000", "km",
+                "NOCONTENT").expect.to.equal("*4\r\n:3\r\n$3\r\ng:1\r\n$3\r\ng:2\r\n$3\r\ng:3\r\n");
+        run(*ks, "FT.SEARCH", "ug", "@loc:[2.35 48.85 0 km]").expect.to.equal(
+                "-SEARCH_SYNTAX Invalid GeoFilter radius\r\n");
+        run(*ks, "FT.SEARCH", "ug", "@loc:[2.35 48.85 5 xx]").expect.to.equal(
+                "-SEARCH_SYNTAX Invalid GeoFilter unit\r\n");
+        run(*ks, "FT.SEARCH", "ug", "*", "GEOFILTER", "loc", "1", "2", "3", "xx").expect.to.equal(
+                "-SEARCH_PARSE_ARGS Unknown distance unit xx\r\n");
+        run(*ks, "FT.SEARCH", "ug", "ismissing(@loc)", "NOCONTENT", "DIALECT", "2").expect.to.equal(
+                "*2\r\n:1\r\n$3\r\ng:5\r\n");
+        run(*ks, "FT.SEARCH", "ug", "*", "SORTBY", "loc", "NOCONTENT").expect.to.equal(
+                "*5\r\n:4\r\n$3\r\ng:3\r\n$3\r\ng:2\r\n$3\r\ng:1\r\n$3\r\ng:5\r\n");
+        run(*ks, "FT.EXPLAIN", "ug", "@loc:[2.35 48.85 500 KM]").expect.to.equal(
+                "$47\r\nGEO loc:{2.350000,48.850000 --> 500.000000 km}\n\r\n");
+    }
+
+    @("ft.geoshape")
+    unittest
+    {
+        // F3: GEOSHAPE FLAT / SPHERICAL, WKT, the four predicates, failures
+        // that keep the document indexed
+        hooks();
+        auto ks = &db0();
+        scope (exit)
+        {
+            run(*ks, "FT.DROPINDEX", "us");
+            run(*ks, "FT.DROPINDEX", "up");
+            ks.clear();
+        }
+        run(*ks, "FT.CREATE", "us", "PREFIX", "1", "s:", "SCHEMA", "g", "GEOSHAPE", "FLAT")
+            .expect.to.equal("+OK\r\n");
+        run(*ks, "FT.CREATE", "up", "PREFIX", "1", "s:", "SCHEMA", "g", "GEOSHAPE")
+            .expect.to.equal("+OK\r\n");
+        run(*ks, "HSET", "s:1", "g", "POINT (1 1)");
+        run(*ks, "HSET", "s:2", "g", "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), (1 1, 2 1, 2 2, 1 2, 1 1))");
+        run(*ks, "HSET", "s:3", "g", "POLYGON ((1 1, 2 1, 2 2, 1 2, 1 1))");
+        run(*ks, "HSET", "s:4", "g", "LINESTRING (0 0, 1 1)"); // a failure, still a document
+        run(*ks, "HSET", "s:5", "g", "POINT (0 76)");
+        immutable big = "POLYGON ((-1 -1, 5 -1, 5 5, -1 5, -1 -1))";
+        run(*ks, "FT.SEARCH", "us", "*", "NOCONTENT").expect.to.contain(":5\r\n");
+        run(*ks, "FT.SEARCH", "us", "@g:[WITHIN $p]", "PARAMS", "2", "p", big, "NOCONTENT", "DIALECT",
+                "3").expect.to.equal("*4\r\n:3\r\n$3\r\ns:1\r\n$3\r\ns:2\r\n$3\r\ns:3\r\n");
+        run(*ks, "FT.SEARCH", "us", "@g:[CONTAINS $p]", "PARAMS", "2", "p", "POINT (1.5 1.5)",
+                "NOCONTENT", "DIALECT", "3").expect.to.equal("*2\r\n:1\r\n$3\r\ns:3\r\n");
+        run(*ks, "FT.SEARCH", "us", "@g:[INTERSECTS $p]", "PARAMS", "2", "p", "POINT (1 1)",
+                "NOCONTENT", "DIALECT", "3").expect.to.equal(
+                "*4\r\n:3\r\n$3\r\ns:1\r\n$3\r\ns:2\r\n$3\r\ns:3\r\n");
+        run(*ks, "FT.SEARCH", "us", "@g:[DISJOINT $p]", "PARAMS", "2", "p", "POINT (1 1)",
+                "NOCONTENT", "DIALECT", "3").expect.to.equal("*2\r\n:1\r\n$3\r\ns:5\r\n");
+        // great-circle edges bulge poleward: (0, 76) is inside on the sphere only
+        immutable band = "POLYGON ((-60 60, 60 60, 60 70, -60 70, -60 60))";
+        run(*ks, "FT.SEARCH", "up", "@g:[WITHIN $p]", "PARAMS", "2", "p", band, "NOCONTENT",
+                "DIALECT", "3").expect.to.equal("*2\r\n:1\r\n$3\r\ns:5\r\n");
+        run(*ks, "FT.SEARCH", "us", "@g:[WITHIN $p]", "PARAMS", "2", "p", band, "NOCONTENT",
+                "DIALECT", "3").expect.to.equal("*1\r\n:0\r\n");
+        run(*ks, "FT.SEARCH", "us", "@g:[WITHIN $p]", "PARAMS", "2", "p",
+                "POLYGON ((0 0, 1 1, 0 1, 1 0, 0 0))", "DIALECT", "3").expect.to.equal(
+                "-SEARCH_VALUE_BAD Error querying geoshape index: invalid geometry: Geometry has wrong orientation\r\n");
+        run(*ks, "FT.EXPLAIN", "us", "@g:[CONTAINS $p]", "PARAMS", "2", "p", "POINT (1 1)",
+                "DIALECT", "3").expect.to.equal("$24\r\nGEOSHAPE{1 POINT (1 1)}\n\r\n");
+    }
 }
