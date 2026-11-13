@@ -44,6 +44,7 @@ import dreads.commands : eqICKeyword, parseDouble, parseLong;
 import dreads.vectorset : VectorSet, VQuant, VQuery, VMetric, Cand, fromHalf;
 import dreads.ftjson : JFV;
 import dreads.fthl : HlTerms;
+import dreads.ftstem : Lang;
 
 // ------------------------------------------------------------------ basics
 
@@ -596,6 +597,9 @@ struct FtIndex
     bool onJson;
     const(char)[][] prefixes;
     const(char)[] filter, lang, langField, scoreField, payloadField, scoreText;
+    import dreads.ftstem : Lang;
+
+    Lang langId; // the default LANGUAGE (F2c)
     uint opts;
     const(char)[][] stopwords;
     bool customStop;
@@ -1344,8 +1348,20 @@ private bool isStopword(FtIndex* ix, scope const(char)[] w) @nogc nothrow
 /// Index doc `id`'s TEXT fields (the doc is already registered).
 private void textAddDoc(FtIndex* ix, uint id, RObj* o, const(JFV)[] jv = null) @nogc nothrow @trusted
 {
-    import dreads.fttext : eachRawToken, lowerUtf8, stemEnglish;
+    import dreads.fttext : eachRawToken, lowerUtf8;
+    import dreads.ftstem : stemFor, parseLang, Lang;
 
+    // the document's language: its LANGUAGE_FIELD when that names one
+    Lang dlang = ix.langId;
+    if (ix.langField.length && jv is null)
+    {
+        char[24] lsc = void;
+        bool lfound;
+        auto lv = hashField(o, ix.langField, lsc, lfound);
+        Lang l;
+        if (lfound && parseLang(lv, l))
+            dlang = l;
+    }
     auto tx = ix.txt;
     while (tx.gen.n <= id)
     {
@@ -1464,7 +1480,7 @@ private void textAddDoc(FtIndex* ix, uint id, RObj* o, const(JFV)[] jv = null) @
                 char[260] sb = void;
                 if (lw.length + 4 <= sb.length - 1)
                 {
-                    auto st = stemEnglish(lw, sb[1 .. $]);
+                    auto st = stemFor(dlang, lw, sb[1 .. $]);
                     if (st != lw)
                     {
                         sb[0] = '+';
@@ -2560,8 +2576,6 @@ private void ftCreateEx(const(RVal)[] args, ref ByteBuffer o, bool alter, FtInde
             lang = args[i + 1].str;
             if (!knownLanguage(lang))
                 return ftErr(o, "SEARCH_ADD_ARGS", "Invalid language");
-            if (!eqICKeyword(lang, "ENGLISH"))
-                return ftErr(o, "ERR", "dreads: LANGUAGE ", lang, " is not supported yet");
             i += 2;
         }
         else if (eqICKeyword(kw, "LANGUAGE_FIELD") && need(1))
@@ -2843,7 +2857,15 @@ private void ftCreateEx(const(RVal)[] args, ref ByteBuffer o, bool alter, FtInde
         ix.prefixes = p[0 .. 1];
     }
     ix.filter = sdup(filter);
-    ix.lang = sdup(lang);
+    {
+        import dreads.ftstem : parseLang, langNames, Lang;
+
+        Lang l;
+        if (lang.length && parseLang(lang, l))
+            ix.langId = l;
+        // (FT.INFO names it in lowercase, and only when it is not english)
+        ix.lang = ix.langId == Lang.english ? null : sdup(langNames[ix.langId]);
+    }
     ix.langField = sdup(langField);
     ix.scoreField = sdup(scoreField);
     ix.payloadField = sdup(payloadField);
@@ -9592,6 +9614,8 @@ private double querySlop(ref EvalCtx c, QNode* root, uint doc) @nogc nothrow @tr
 /// An error finalizeNode found (this thread's query; null: none):
 /// SEARCH_QUERY_BAD's text, or with SEARCH_SYNTAX the invalid `$phonetic`.
 private const(char)[] tlsQueryErr, tlsQueryErrCode;
+/// The language this thread's query stems in (buildQuery sets it).
+package Lang tlsQueryLang;
 
 private QNode* finalizeNode(FtIndex* ix, ref Arena ar, QNode* n, uint mask, bool hasMod,
         bool verbatim, ubyte phon = 0) @nogc nothrow @trusted
@@ -9661,7 +9685,7 @@ private QNode* finalizeNode(FtIndex* ix, ref Arena ar, QNode* n, uint mask, bool
 private QNode* expandWord(FtIndex* ix, ref Arena ar, QNode* n, uint mask, bool hasMod,
         bool verbatim, ubyte phon = 0, bool ownPhon = false) @nogc nothrow @trusted
 {
-    import dreads.fttext : stemEnglish;
+    import dreads.ftstem : stemFor;
     import dreads.ftphon : doubleMetaphone;
 
     uint stemMask = 0, phonMask = 0;
@@ -9703,8 +9727,8 @@ private QNode* expandWord(FtIndex* ix, ref Arena ar, QNode* n, uint mask, bool h
     }
     if (sm == 0)
         return n; // (no field that stems: no synonym, no phonetic code either)
-    auto sb = cast(char*) ar.alloc(n.s.length + 8, 1);
-    auto st = stemEnglish(n.s, sb[1 .. n.s.length + 8]);
+    auto sb = cast(char*) ar.alloc(n.s.length * 2 + 25, 1);
+    auto st = stemFor(tlsQueryLang, n.s, sb[1 .. n.s.length * 2 + 24]);
     sb[0] = '+';
     QNode* mkT(const(char)[] s, ubyte ex, uint m)
     {
@@ -10260,6 +10284,10 @@ struct SearchOpts
     int dialect = 1;
     const(char)[] sortName;
     bool sortSet, sortDesc;
+    import dreads.ftstem : Lang;
+
+    Lang lang; // LANGUAGE (when langSet)
+    bool langSet;
     const(RVal)[] ret; // RETURN specs (name [AS alias])...
     bool hasReturn;
     const(RVal)[] params;
@@ -10610,6 +10638,17 @@ bool parseSearchOpts(const(RVal)[] a, ref SearchOpts so, ref ByteBuffer o) @nogc
                 ftErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for ", kw);
                 return false;
             }
+            if (eqICKeyword(kw, "LANGUAGE"))
+            {
+                import dreads.ftstem : parseLang;
+
+                if (!parseLang(a[i + 1].str, so.lang))
+                {
+                    ftErr(o, "SEARCH_QUERY_BAD", "No such language");
+                    return false;
+                }
+                so.langSet = true;
+            }
             i += 2;
         }
         else if (eqICKeyword(kw, "SORTBY"))
@@ -10926,6 +10965,7 @@ private HlTerms docMatchedTerms(FtIndex* ix, QNode* root, uint doc, ref Arena ar
     auto t = ar.allocArray!(const(char)[])(got.n + 1)[0 .. got.n];
     t[] = got.p[0 .. got.n];
     r.terms = t;
+    r.lang = tlsQueryLang;
     return r;
 }
 
@@ -11462,6 +11502,7 @@ private void buildQuery(FtIndex* ix, ref SearchOpts so, const(char)[] q, ref Are
         return;
     tlsQueryErr = null;
     tlsQueryErrCode = null;
+    tlsQueryLang = so.langSet ? so.lang : ix.langId;
     root = finalizeNode(ix, ar, root, uint.max, false, so.verbatim);
     if (tlsQueryErr !is null)
     {

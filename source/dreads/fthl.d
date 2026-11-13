@@ -15,14 +15,18 @@ module dreads.fthl;
 
 import core.stdc.string : memcpy;
 import dreads.mem : Arena, ByteBuffer;
-import dreads.fttext : isTextSep, lowerUtf8, stemEnglish;
+import dreads.fttext : isTextSep, lowerUtf8;
+import dreads.ftstem : stemFor;
 
 /// What the query matches, flattened: whole terms (`word`, `+stem`) and
 /// prefix patterns.
 struct HlTerms
 {
+    import dreads.ftstem : Lang;
+
     const(char)[][] terms;
     const(char)[][] prefixes;
+    Lang lang; // the stems' language
 }
 
 private struct Span
@@ -86,7 +90,7 @@ private bool matches(scope const(char)[] tok, ref const HlTerms q) @nogc nothrow
     char[300] sb = void;
     if (lw.length >= 4 && lw.length + 5 < sb.length)
     {
-        auto st = stemEnglish(lw, sb[1 .. $]);
+        auto st = stemFor(q.lang, lw, sb[1 .. $]);
         if (st != lw)
         {
             sb[0] = '+';

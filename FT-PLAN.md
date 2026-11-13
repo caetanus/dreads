@@ -245,8 +245,8 @@ Divergências conhecidas do F2 (documentadas):
 - Depois de um restart o índice é reconstruído na ordem do keyspace: empates de
   score podem trocar de ordem (o redis:8 reindexa na ordem do AOF).
 - `num_terms` do FT.INFO em modo sharded é a soma por shard.
-- LANGUAGE ≠ english: erro explícito (F2c). PHONETIC, HIGHLIGHT/SUMMARIZE e
-  EXPLAINSCORE: feitos no F2b.
+- LANGUAGE: feito no F2c (28 stemmers; chinês sem segmentação — pendente).
+  PHONETIC, HIGHLIGHT/SUMMARIZE e EXPLAINSCORE: feitos no F2b.
 
 **F4 — FT.AGGREGATE feito (2026-11-12).** `source/dreads/ftagg.d`:
 FT.AGGREGATE (LOAD n/`*`/AS/`@__key`, APPLY, FILTER, GROUPBY com COUNT,
@@ -609,6 +609,34 @@ Divergências: NUMERIC em árvore com >16 valores distintos — o redis:8 estima
 pelas folhas da sua árvore, nós usamos a contagem exata (só muda a ORDEM das
 linhas da explicação); raro: ordem dos filhos de uma união num doc específico
 (seed 10, 1 doc de 23) sem padrão observável de fora.
+
+**F2c — LANGUAGE (2026-11-13).** `ftstem.d` (Lang, parseLang, stemFor) +
+`source/dreads/stem/<idioma>.d`: os 27 stemmers Snowball além do inglês
+(árabe, armênio, basco, catalão, dinamarquês, holandês, finlandês, francês,
+alemão, grego, híndi, húngaro, indonésio, irlandês, italiano, lituano, nepali,
+norueguês, português, romeno, russo, sérvio, espanhol, sueco, tâmil, turco,
+iídiche), escritos a partir das descrições publicadas em snowballstem.org
+(prosa + definição Snowball do algoritmo; nunca código gerado, nunca os
+arquivos de saída esperada). O redis:8 embute uma revisão PRÉ-3.0 do Snowball:
+várias regras novas das páginas atuais não existem lá (sueco et/ets, norueguês
+ers, finlandês illativos, francês elisões, húngaro dígrafos no R1, lituano
+-er-, romeno cedilha ş/ţ, holandês original e não Kraaij-Pohlmann…) — o oráculo
+decidiu, cada arquivo diz qual forma segue. Validação: `test/stem_driver.d` +
+`test/conformance/ft_stem_diff.py` (compara com o `+stem` do FT.EXPLAIN do
+redis:8) sobre os vocabulários de teste do Snowball (só entradas): **28
+idiomas, 1.485.900 palavras, 0 diferenças**. Integração: LANGUAGE do índice
+(FT.INFO `default_language` em minúsculas, omitido se english), LANGUAGE_FIELD
+por documento (case-insensitive; inválido/vazio → padrão; sem `__language`
+implícito), `FT.SEARCH … LANGUAGE x` (inválido → `SEARCH_QUERY_BAD No such
+language`), HIGHLIGHT no idioma da query; regra dos ≥4 bytes no índice vale
+para todos. Harness `test/conformance/ft_lang_diff.py`: 0 diffs s1+s4 (seeds
+1, 3).
+Pendente (decisão do usuário): `chinese` no redis:8 é SEGMENTAÇÃO Friso por
+dicionário (`我爱北京天安门` → `我 爱 北京 天安门`; a query vira INTERSECT dos
+segmentos) — exige um léxico chinês (D-FT1: domínio público ou do usuário);
+hoje o dreads não segmenta nem stemiza o chinês.
+Divergência colateral (lexer, não idioma): no dialeto 1 o redis:8 lê
+`-infrastruktúráját` como o número `-inf` seguido de `rastrukt…`.
 
 **F2b — PHONETIC (2026-11-13).** `ftphon.d` (Double Metaphone, escrito a
 partir das regras públicas do algoritmo de Lawrence Philips — validado contra o
