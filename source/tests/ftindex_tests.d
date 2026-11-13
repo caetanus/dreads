@@ -422,3 +422,53 @@ version (unittest)
                 "DIALECT", "3").expect.to.equal("$24\r\nGEOSHAPE{1 POINT (1 1)}\n\r\n");
     }
 }
+
+@("FT.HYBRID: RRF / LINEAR fusion, yields, LOAD, GROUPBY (redis:8 replies)")
+unittest
+{
+    import std.regex : regex, replaceAll;
+
+    hooks();
+    auto ks = &db0();
+    scope (exit)
+    {
+        run(*ks, "FT.DROPINDEX", "hy");
+        ks.clear();
+    }
+    string vec(float x, float y)
+    {
+        float[2] v = [x, y];
+        return (cast(immutable(char)*) v.ptr)[0 .. 8].idup;
+    }
+    // (execution_time is a measurement: dropped before comparing)
+    string h(string[] a...)
+    {
+        return run(*ks, "FT.HYBRID" ~ a).replaceAll(regex(`\+execution_time\r\n\$\d+\r\n[0-9.e+-]+\r\n`), "");
+    }
+
+    run(*ks, "FT.CREATE", "hy", "PREFIX", "1", "u:", "SCHEMA", "t", "TEXT", "g", "TAG", "v", "VECTOR",
+            "FLAT", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2").expect.to.equal("+OK\r\n");
+    run(*ks, "HSET", "u:1", "t", "red shoe", "g", "a", "v", vec(0, 0));
+    run(*ks, "HSET", "u:2", "t", "blue shoe", "g", "b", "v", vec(1, 0));
+    run(*ks, "HSET", "u:3", "t", "red car", "g", "a", "v", vec(0, 1));
+    run(*ks, "HSET", "u:4", "t", "green", "g", "b", "v", vec(3, 3));
+    immutable q = vec(0.9, 0.1);
+    h("hy", "SEARCH", "shoe", "VSIM", "@v", "$q", "PARAMS", "2", "q", q).expect.to.equal(
+            "*8\r\n+total_results\r\n:4\r\n+results\r\n*4\r\n"
+            ~ "*4\r\n$5\r\n__key\r\n$3\r\nu:1\r\n$7\r\n__score\r\n$14\r\n0.032522474881\r\n"
+            ~ "*4\r\n$5\r\n__key\r\n$3\r\nu:2\r\n$7\r\n__score\r\n$14\r\n0.032522474881\r\n"
+            ~ "*4\r\n$5\r\n__key\r\n$3\r\nu:3\r\n$7\r\n__score\r\n$14\r\n0.015873015873\r\n"
+            ~ "*4\r\n$5\r\n__key\r\n$3\r\nu:4\r\n$7\r\n__score\r\n$8\r\n0.015625\r\n+warnings\r\n*0\r\n");
+    h("hy", "SEARCH", "red", "YIELD_SCORE_AS", "ts", "VSIM", "@v", "$q", "KNN", "2", "K", "2",
+            "YIELD_SCORE_AS", "vs", "COMBINE", "LINEAR", "4", "ALPHA", "0.5", "BETA", "0.5", "LOAD", "1", "@g",
+            "PARAMS", "2", "q", q).expect.to.equal("*8\r\n+total_results\r\n:3\r\n+results\r\n*3\r\n"
+            ~ "*6\r\n$2\r\nts\r\n$14\r\n0.654875249692\r\n$1\r\ng\r\n$1\r\na\r\n$2\r\nvs\r\n$14\r\n0.549450569604\r\n"
+            ~ "*4\r\n$1\r\ng\r\n$1\r\nb\r\n$2\r\nvs\r\n$14\r\n0.980392151921\r\n"
+            ~ "*4\r\n$2\r\nts\r\n$14\r\n0.654875249692\r\n$1\r\ng\r\n$1\r\na\r\n+warnings\r\n*0\r\n");
+    h("hy", "SEARCH", "shoe", "VSIM", "@v", "$q", "COMBINE", "RRF", "2", "CONSTANT", "1", "GROUPBY", "1", "@g",
+            "REDUCE", "COUNT", "0", "AS", "c", "SORTBY", "2", "@g", "ASC", "PARAMS", "2", "q", q).expect.to.equal(
+            "*8\r\n+total_results\r\n:2\r\n+results\r\n*2\r\n*4\r\n$1\r\ng\r\n$1\r\na\r\n$1\r\nc\r\n$1\r\n2\r\n"
+            ~ "*4\r\n$1\r\ng\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\n2\r\n+warnings\r\n*0\r\n");
+    h("hy", "SEARCH", "shoe", "VSIM", "@v", "$q", "KNN", "2", "K", "0", "PARAMS", "2", "q", q)
+        .expect.to.equal("-SEARCH_SYNTAX Invalid K value\r\n");
+}

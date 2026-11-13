@@ -446,6 +446,54 @@ Divergências conhecidas do F6 (documentadas):
   `JSON.SET k 's[0][0]' '{"c":null}'`, `JSON.SET j $[0] '""'` em certos
   documentos); o dreads responde normalmente.
 
+**F5 — feito (2026-11-13).** `FT.HYBRID` em `ftagg.d` sobre o mesmo pipeline
+do FT.AGGREGATE: ramo texto (o SEARCH, dialeto 2) e ramo vetor (KNN ou
+VECTOR_RANGE sob o FILTER do VSIM) por shard, fusão no roteador (fase 1 de
+estatísticas globais como no FT.SEARCH), depois LOAD/APPLY/GROUPBY/SORTBY/
+FILTER/LIMIT. `test/conformance/ft_hybrid_diff.py` **656/0** (seeds 1–3, 9–11;
+s1 e s4, RESP2 e RESP3); RedisVL `test_hybrid` + `test_sql_redis_hybrid`
+28/28 com a checagem de versão contornada no teste (o dreads anuncia
+`redis_version` 7.4.0 — não mudado: os clientes só usam FT.HYBRID com ≥ 8.4).
+A/B 2151/2052/2247 (=).
+
+Fatos do wire (redis 8.10.2) que o F5 segue:
+- RRF: Σ 1/(CONSTANT + posto) dos ramos em que o documento está (padrão 60);
+  LINEAR: ALPHA·score do texto + BETA·score do vetor (padrão 0.3 / 0.7; um sem
+  o outro → `Missing value for BETA|ALPHA`). Score do vetor: L2/IP 1/(1+d),
+  COSINE 1 − d/2. WINDOW (padrão 20) corta os DOIS ramos; KNN K (padrão 10)
+  limitado pela janela. Postos 1..n; empates por ordem de documento (também
+  no resultado fundido e no SORTBY).
+- O ramo texto não pontua TAG (um nó TAG vale 0 em qualquer scorer); SCORER
+  leva um nome só; dialeto fixo 2 (`DIALECT` → erro próprio).
+- VECTOR_RANGE com FILTER vem em ordem de documento (janela e postos nessa
+  ordem); POLICY com RANGE → `SEARCH_HYBRID_ATTR_NON_HYBRID`. FILTER do VSIM:
+  `FILTER expr [POLICY ...]` ou `FILTER count expr ...` (8.4.3), logo depois de
+  KNN/RANGE; depois do YIELD_SCORE_AS do VSIM um FILTER é o do pós-processamento
+  (expressão) e COMBINE pode vir depois dele.
+- Linha: sem LOAD, `__key` e `__score`; com LOAD, só o carregado. Ordem dos
+  campos: yield do texto, os LOADs (que rodam antes de tudo, onde quer que
+  apareçam), yield do vetor, yield do COMBINE (que substitui `__score`). Campos
+  SORTABLE não carregados não existem nas linhas (SORTBY/GROUPBY veem nulo;
+  APPLY/FILTER → aviso `... (POST PROCESSING)` e nenhuma linha); FILTER, LOAD e
+  SORTBY uma vez só; SORTBY sem MAX; LIMIT no fim (padrão 0 10), total = linhas
+  antes dele. Erro de expressão: resultados vazios + aviso.
+- Resposta: RESP2 `*8` com chaves em string simples (`+total_results`,
+  `+results`, `+warnings`, `+execution_time` em bulk); RESP3 mapa de 4 com
+  `execution_time` double; cada linha é o mapa (sem `extra_attributes`).
+  FORMAT EXPAND: número inteiro → inteiro, demais → menor representação
+  (Grisu2; RESP3 double).
+
+Divergências conhecidas do F5 (documentadas):
+- `EXPLAINSCORE` é aceito e ignorado (a árvore de explicação vem com o F2b);
+  `WITHCURSOR` (o redis:8 devolve um cursor por subconsulta) é recusado.
+- Erro de expressão no pós-processamento: o `total_results` do redis:8 conta as
+  linhas que ele percorreu antes de parar (depende da ordem interna dos ramos);
+  o dreads dá o total de linhas fundidas.
+- `LOAD *`: o redis:8 cria os campos enquanto cada ramo carrega as suas linhas
+  (antes da fusão); o dreads, na ordem do resultado fundido — mesmos pares,
+  ordem de campos diferente.
+- HNSW: vizinhos aproximados são os do grafo de cada motor (o harness usa FLAT).
+
 Achado colateral (RESP, não mudado — pede decisão): o ZSCORE/ZINCRBY do dreads
 formata double com `%.17g` (`0.1` → `0.10000000000000001`); o redis:8 usa Grisu2
 (`0.1`). O formatador exato agora existe (`dtoa.d`).

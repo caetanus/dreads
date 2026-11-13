@@ -6797,6 +6797,7 @@ private struct ScoreCtx
     bool noWeights; // inside an optional clause
     Scorer scorer;
     double docScore = 1; // the index's SCORE (default document score)
+    bool tagPlain; // FT.HYBRID: a TAG match scores 0
 }
 
 /// k1 is a float in redis:8's BM25STD (1.2f, written out exactly: D may fold
@@ -6989,7 +6990,7 @@ private double scoreNode(ref ScoreCtx c, QNode* nd, uint doc) @nogc nothrow @tru
             return 0;
         }
     case QK.tag:
-        return tagScore(c, nd, doc);
+        return c.tagPlain ? 0 : tagScore(c, nd, doc);
     case QK.num, QK.geo:
         // under the classic scorers a NUMERIC (or GEO) match counts as a
         // frequency-1 record without IDF (BM25STD: "irrelevant", 0); its
@@ -7868,6 +7869,7 @@ struct SearchOpts
 {
     bool nocontent, withscores, withsortkeys, withpayloads, explainscore;
     bool verbatim, nostopwords, inorder;
+    bool tagPlain; // FT.HYBRID's text branch: a TAG match scores 0
     int slop = -1;
     Scorer scorer;
     const(RVal)[] infields;
@@ -9223,6 +9225,7 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
             sc.gstats = gstats[2 .. $];
         }
         sc.scorer = so.scorer;
+        sc.tagPlain = so.tagPlain;
         if (ix.scoreText.length)
             cast(void) parseDouble(ix.scoreText, sc.docScore);
         foreach (ref h; hits)
@@ -10027,6 +10030,7 @@ package bool ftAggMatch(FtIndex* ix, ref SearchOpts so, const(char)[] q, const(R
                 sc.gstats = gstats[2 .. $];
             }
             sc.scorer = so.scorer;
+            sc.tagPlain = so.tagPlain;
             if (ix.scoreText.length)
                 cast(void) parseDouble(ix.scoreText, sc.docScore);
             foreach (k, id; m.ids)

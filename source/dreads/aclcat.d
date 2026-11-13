@@ -349,6 +349,8 @@ immutable CmdCats[] gCmdCats = [
     {"dreads.ftstatspart", AclCat.admin | AclCat.dangerous | AclCat.read | AclCat.search},
     // F4: aggregations and their cursors; a scattered FT.AGGREGATE's part
     {"ft.aggregate", AclCat.read | AclCat.search},
+    {"ft.hybrid", AclCat.read | AclCat.search},
+    {"dreads.fthybpart", AclCat.admin | AclCat.dangerous | AclCat.read | AclCat.search},
     {"ft.cursor", AclCat.read | AclCat.search},
     {"dreads.ftaggpart", AclCat.admin | AclCat.dangerous | AclCat.read | AclCat.search},
 

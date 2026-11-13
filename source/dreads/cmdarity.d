@@ -329,6 +329,8 @@ private immutable CmdArity[] gAritySrc = [
     {"json.toggle", 3},
     {"json.type", -2},
     {"ft.aggregate", -3},
+    {"ft.hybrid", -7},
+    {"dreads.fthybpart", -7},
     {"ft.cursor", -2},
     {"dreads.ftaggpart", -3},
 ];

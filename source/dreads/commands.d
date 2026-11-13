@@ -5218,6 +5218,22 @@ pragma(inline, false) private bool dispatchSearch(int cmdIdx, ref Keyspace ks, c
             ftAggregate(args, o, arena, false);
             return true;
         }
+    case cmdIx!"ft.hybrid":
+        {
+            import dreads.ftagg : ftHybrid;
+
+            ftHybrid(args, o, arena, false);
+            return true;
+        }
+    case cmdIx!"dreads.fthybpart":
+        {
+            // one shard's candidates of a scattered FT.HYBRID (the router fuses
+            // them and runs the tail: ftHybridMerge)
+            import dreads.ftagg : ftHybrid;
+
+            ftHybrid(args, o, arena, true);
+            return true;
+        }
     case cmdIx!"dreads.ftaggpart":
         {
             // one shard's rows of a scattered FT.AGGREGATE (the router runs

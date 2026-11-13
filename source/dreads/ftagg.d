@@ -1019,6 +1019,9 @@ struct Plan
     int curStep; // the plan step being parsed (slot creation order)
     long touchSeq;
     AList!LoadEnt lents; // every LOAD's document reads
+    bool hybrid; // FT.HYBRID: no implicit sortable values in expressions
+    bool hideKey, hideScore; // FT.HYBRID with LOAD: __key / __score not shown unless loaded
+    bool expand; // FT.HYBRID FORMAT EXPAND: numbers typed (an integer, a double)
 }
 
 /// A slot is used by the step being parsed.
@@ -1070,7 +1073,7 @@ private int resolveImplicit0(ref Plan pl, ref Arena ar, scope const(char)[] name
         return k;
     if (pl.grouped)
         return -1;
-    if (name == "__key" && keyOk)
+    if (name == "__key" && keyOk && !pl.hybrid)
     {
         AKey nk;
         nk.name = "__key";
@@ -1078,6 +1081,16 @@ private int resolveImplicit0(ref Plan pl, ref Arena ar, scope const(char)[] name
         return lk.add(ar, nk);
     }
     immutable fi = pl.ix.fieldByAttr(name);
+    if (fi >= 0 && pl.hybrid && (pl.ix.fields[fi].flags & FF_SORTABLE))
+    {
+        // FT.HYBRID's rows carry no sortable values: the field is missing
+        // (a LOAD * fills it)
+        AKey nk;
+        nk.name = ar.dupString(name);
+        nk.src = Src.none;
+        nk.doc = true;
+        return lk.add(ar, nk);
+    }
     if (fi >= 0)
     {
         AKey nk;
@@ -1109,6 +1122,15 @@ private int resolveExpr0(ref Plan pl, ref Arena ar, scope const(char)[] name) @n
     if (pl.grouped)
         return -1;
     immutable fi = pl.ix.fieldByAttr(name);
+    if (fi >= 0 && pl.hybrid)
+    {
+        // FT.HYBRID: a schema field not loaded is missing (a run-time error)
+        AKey nk;
+        nk.name = ar.dupString(name);
+        nk.src = Src.none;
+        nk.doc = true;
+        return lk.add(ar, nk);
+    }
     if (fi >= 0 && (pl.ix.fields[fi].flags & FF_SORTABLE))
     {
         AKey nk;
@@ -1391,7 +1413,18 @@ bool parsePlan(FtIndex* ix, const(RVal)[] a, ref Plan pl, ref Arena ar, ref Byte
                 else
                     j++;
                 if (nm == "__score")
+                {
+                    if (pl.hybrid && lk.find("__score") < 0)
+                    {
+                        // FT.HYBRID: the fused score's slot, where it is loaded
+                        AKey nk;
+                        nk.name = "__score";
+                        nk.src = Src.none;
+                        touch(pl, lk.add(ar, nk));
+                        lk.keys.d[lk.keys.length - 1].firstUse = -2;
+                    }
                     continue;
+                }
                 bool hashed;
                 LoadEnt le;
                 le.step = cast(int) pl.steps.length;
@@ -1409,7 +1442,7 @@ bool parsePlan(FtIndex* ix, const(RVal)[] a, ref Plan pl, ref Arena ar, ref Byte
                         le.src = ix.fields[fi].type == FtType.numeric ? Src.sortv : Src.field;
                         le.field = fi;
                         immutable fl = ix.fields[fi].flags;
-                        hashed = ix.onJson || !((fl & FF_SORTABLE) && (ix.fields[fi].type == FtType.numeric
+                        hashed = ix.onJson || pl.hybrid || !((fl & FF_SORTABLE) && (ix.fields[fi].type == FtType.numeric
                                 || (fl & FF_UNF)));
                     }
                     else
@@ -1444,6 +1477,8 @@ bool parsePlan(FtIndex* ix, const(RVal)[] a, ref Plan pl, ref Arena ar, ref Byte
                 touch(pl, k);
                 auto ek = &lk.keys.d[k];
                 ek.doc = true;
+                if (pl.hybrid)
+                    ek.firstUse = -2; // (FT.HYBRID: the loads lead, in their order)
                 if (hashed)
                 {
                     needsHash = true;
@@ -3145,6 +3180,13 @@ private bool sortRows(ref Exec x, Row[] rows, const(SortKey)[] keys) @nogc nothr
             if (c)
                 return c < 0;
         }
+        if (x.pl.hybrid)
+        {
+            // FT.HYBRID: ties in document order
+            immutable sa = rows[ia].seq, sb = rows[ib].seq;
+            if (sa != sb)
+                return tieDesc ? sa > sb : sa < sb;
+        }
         return tieDesc ? ia > ib : ia < ib;
     }
 
@@ -3698,32 +3740,59 @@ private void repVal(ref ByteBuffer o, ref const AVal v) @nogc nothrow
 }
 
 /// One row: RESP2 a flat name/value array, RESP3 {extra_attributes, values}.
-private void repRow(ref ByteBuffer o, ref const Row r, const(Lookup)* lk) @nogc nothrow
+private void repRow(ref ByteBuffer o, ref const Row r, const(Lookup)* lk, bool hybrid = false,
+        bool hideKey = false, bool hideScore = false, bool expand = false) @nogc nothrow
 {
     size_t n = 0;
     bool shown(size_t q, ref const AVal v)
     {
-        return v.k != VK.none && q < lk.keys.length && !(lk.keys[q].name.length && lk.keys[q].name[0] == 0);
+        if (v.k == VK.none || q >= lk.keys.length)
+            return false;
+        auto nm = lk.keys[q].name;
+        if (nm.length && nm[0] == 0)
+            return false;
+        return !((hideKey && nm == "__key") || (hideScore && nm == "__score"));
     }
 
     foreach (q, ref v; r.v)
         if (shown(q, v))
             n++;
-    if (gRespProto >= 3)
+    if (gRespProto >= 3 && !hybrid)
     {
         repMapHeader(o, 2);
         repSimple(o, "extra_attributes");
         repMapHeader(o, n);
     }
+    else if (gRespProto >= 3)
+        repMapHeader(o, n); // (FT.HYBRID: the row is the map)
     else
         repArrayHeader(o, 2 * n);
     foreach (q, ref v; r.v)
         if (shown(q, v))
         {
             repBulk(o, lk.keys[q].name);
-            repVal(o, v);
+            if (expand && v.k == VK.num)
+            {
+                // FORMAT EXPAND: an integral number an integer, else its
+                // shortest digits (a RESP3 double)
+                import dreads.dtoa : fmtRedisDouble;
+
+                char[48] b = void;
+                if (v.n == floor(v.n) && fabs(v.n) < 9007199254740992.0)
+                    repInt(o, cast(long) v.n);
+                else if (gRespProto >= 3)
+                {
+                    o.append(",");
+                    o.append(fmtRedisDouble(b, v.n));
+                    o.append("\r\n");
+                }
+                else
+                    repBulk(o, fmtRedisDouble(b, v.n));
+            }
+            else
+                repVal(o, v);
         }
-    if (gRespProto >= 3)
+    if (gRespProto >= 3 && !hybrid)
     {
         repSimple(o, "values");
         repArrayHeader(o, 0);
@@ -4022,7 +4091,7 @@ private bool runPipeline(ref Plan pl, ref Arena ar, Row[] rows, bool cursorMode,
             orow.counter = x.counter;
             orow.off = enc.length;
             orow.score = pl.scoreKey >= 0 && lastSeg == 0 ? getv(r, pl.scoreKey).n : double.nan;
-            repRow(enc, r, lk);
+            repRow(enc, r, lk, pl.hybrid, pl.hideKey && lastSeg == 0, pl.hideScore && lastSeg == 0, pl.expand);
             orow.len = enc.length - orow.off;
             outs.put(ar, orow);
             continue;
@@ -4780,4 +4849,973 @@ void ftAggMerge(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteBuff
         if ((k.name == "__score" && pl.addScores) || k.name == "\x00score")
             pl.scoreKey = cast(int) q;
     finishRun(o, pl, ar, all, args[0].str);
+}
+
+// ------------------------------------------------------------------ FT.HYBRID
+
+/// The yield the vector branch's query names its distance with.
+private enum HYB_D = "__dreads_hyb_d";
+
+/// FT.HYBRID's own clauses (redis:8, black box — FT-PLAN.md "F5"); what
+/// follows them is an aggregation tail run over the fused rows.
+private struct Hyb
+{
+    const(char)[] query, tYield, vYield, cYield;
+    int vfield = -1;
+    const(char)[] vparam; // the PARAMS name of the query vector
+    bool range;
+    long k = 10;
+    const(char)[] ef, radius, eps;
+    const(char)[] vfilter;
+    bool linear;
+    double C = 60, alpha = 0.3, beta = 0.7;
+    long window = 20;
+    long off = 0, num = 10;
+    bool explain, grouped, loadAny, loadKey, loadScore, expand;
+    Scorer scorer = Scorer.bm25std;
+    AList!RVal tail;
+    int tSlot = -1, vSlot = -1, sSlot = -1, cSlot = -1;
+    bool cosine; // the vector field's metric
+}
+
+private bool hybErr(ref ByteBuffer o, scope const(char)[] code, scope const(char)[] a,
+        scope const(char)[] b = null, scope const(char)[] c = null) @nogc nothrow
+{
+    perr(o, code, a, b, c);
+    return false;
+}
+
+/// A count of key/value tokens (KNN / RANGE / COMBINE): a non-negative integer.
+private bool hybCount(scope const(char)[] s, out long n) @nogc nothrow
+{
+    return parseLong(s, n) && n >= 0;
+}
+
+/// Parse FT.HYBRID's arguments (after the command name) into `h`.
+private bool parseHybrid(const(RVal)[] a, ref Hyb h, ref Arena ar, ref ByteBuffer o, out FtIndex* ix) @nogc nothrow @trusted
+{
+    if (a.length < 6)
+        return hybErr(o, "ERR", "wrong number of arguments for 'FT.HYBRID' command");
+    ix = ftFindIndex(a[0].str);
+    if (ix is null)
+        return hybErr(o, "SEARCH_INDEX_NOT_FOUND", "Index not found: ", a[0].str);
+    if (!eqICKeyword(a[1].str, "SEARCH"))
+        return hybErr(o, "SEARCH_SYNTAX", "Invalid subqueries count: expected an unsigned integer");
+    h.query = a[2].str;
+    size_t i = 3;
+    const(char)[] scorerName;
+    // SEARCH's options
+    while (i < a.length && !eqICKeyword(a[i].str, "VSIM"))
+    {
+        if (eqICKeyword(a[i].str, "SCORER") && i + 1 < a.length)
+        {
+            scorerName = a[i + 1].str;
+            i += 2;
+        }
+        else if (eqICKeyword(a[i].str, "YIELD_SCORE_AS") && i + 1 < a.length)
+        {
+            h.tYield = a[i + 1].str;
+            i += 2;
+        }
+        else
+            return hybErr(o, "SEARCH_ARG_UNRECOGNIZED", "Unknown argument `", a[i].str, "` in SEARCH");
+    }
+    if (scorerName !is null && !ftKnownScorer(scorerName, h.scorer))
+        return hybErr(o, "SEARCH_QUERY_BAD", "No such scorer ", scorerName);
+    if (i + 2 >= a.length)
+        return hybErr(o, "ERR", "wrong number of arguments for 'FT.HYBRID' command");
+    // VSIM @field $vector
+    auto fname = a[i + 1].str;
+    if (fname.length == 0 || fname[0] != '@')
+        return hybErr(o, "SEARCH_SYNTAX", "Missing @ prefix for vector field name");
+    h.vfield = ix.fieldByAttr(fname[1 .. $]);
+    if (h.vfield < 0 || ix.fields[h.vfield].type != FtType.vector)
+        return hybErr(o, "SEARCH_SYNTAX", "Expected a VECTOR field `", fname[1 .. $], "`");
+    auto vp = a[i + 2].str;
+    if (vp.length < 2 || vp[0] != '$')
+        return hybErr(o, "SEARCH_SYNTAX", "Invalid vector argument, expected a parameter name starting with $");
+    h.vparam = vp[1 .. $];
+    {
+        import dreads.vectorset : VMetric;
+
+        h.cosine = ix.fields[h.vfield].vec.metric == VMetric.cos;
+    }
+    i += 3;
+    // KNN count K k [EF_RUNTIME e] [SHARD_K_RATIO r] | RANGE count RADIUS r [EPSILON e]
+    if (i < a.length && (eqICKeyword(a[i].str, "KNN") || eqICKeyword(a[i].str, "RANGE")))
+    {
+        h.range = eqICKeyword(a[i].str, "RANGE");
+        long n;
+        if (i + 1 >= a.length || !hybCount(a[i + 1].str, n) || n == 0 || n % 2 || i + 2 + n > a.length)
+        {
+            auto c = i + 1 < a.length ? a[i + 1].str : "";
+            return hybErr(o, "SEARCH_SYNTAX", "Invalid argument count: ", c,
+                    " (must be a positive even number for key/value pairs)");
+        }
+        bool sawK, sawR;
+        foreach (j; 0 .. cast(size_t) n / 2)
+        {
+            auto kw = a[i + 2 + 2 * j].str, v = a[i + 3 + 2 * j].str;
+            if (!h.range && eqICKeyword(kw, "K"))
+            {
+                if (!parseLong(v, h.k) || h.k <= 0)
+                    return hybErr(o, "SEARCH_SYNTAX", "Invalid K value");
+                sawK = true;
+            }
+            else if (!h.range && eqICKeyword(kw, "EF_RUNTIME"))
+            {
+                long e;
+                if (!parseLong(v, e) || e <= 0)
+                    return hybErr(o, "SEARCH_SYNTAX", "Invalid EF_RUNTIME value");
+                h.ef = v;
+            }
+            else if (!h.range && eqICKeyword(kw, "SHARD_K_RATIO"))
+            {
+            }
+            else if (h.range && eqICKeyword(kw, "RADIUS"))
+            {
+                double r;
+                if (!parseDouble(v, r) || r < 0 || r != r)
+                    return hybErr(o, "SEARCH_SYNTAX", "Invalid RADIUS value");
+                h.radius = v;
+                sawR = true;
+            }
+            else if (h.range && eqICKeyword(kw, "EPSILON"))
+            {
+                double e;
+                if (!parseDouble(v, e) || !(e > 0))
+                    return hybErr(o, "SEARCH_SYNTAX", "Invalid EPSILON value");
+                h.eps = v;
+            }
+            else
+                return hybErr(o, "SEARCH_ARG_UNRECOGNIZED", "Unknown argument `", kw,
+                        h.range ? "` in RANGE" : "` in KNN");
+        }
+        if (h.range && !sawR)
+            return hybErr(o, "SEARCH_SYNTAX", "Missing required argument RADIUS");
+        i += 2 + cast(size_t) n;
+    }
+    // VSIM's own options: FILTER (+ POLICY / BATCH_SIZE), then YIELD_SCORE_AS
+    // (a FILTER after it is the tail's)
+    if (i + 1 < a.length && eqICKeyword(a[i].str, "FILTER"))
+    {
+        bool policy;
+        long fc;
+        if (parseLong(a[i + 1].str, fc) && fc >= 0 && a[i + 1].str[0] != '-')
+        {
+            // FILTER count expression [POLICY ADHOC|BATCHES [BATCH_SIZE n]]
+            if (fc == 0)
+                return hybErr(o, "SEARCH_PARSE_ARGS", "Missing filter-expression for FILTER");
+            if (i + 2 + fc > a.length)
+                return hybErr(o, "SEARCH_PARSE_ARGS", "FILTER: Expected an argument, but none provided");
+            h.vfilter = a[i + 2].str;
+            foreach (ref x; a[i + 3 .. i + 2 + cast(size_t) fc])
+                if (eqICKeyword(x.str, "POLICY") || eqICKeyword(x.str, "BATCH_SIZE"))
+                    policy = true;
+            i += 2 + cast(size_t) fc;
+        }
+        else
+        {
+            h.vfilter = a[i + 1].str;
+            i += 2;
+            while (i + 1 < a.length && (eqICKeyword(a[i].str, "POLICY") || eqICKeyword(a[i].str, "BATCH_SIZE")))
+            {
+                policy = true;
+                i += 2;
+            }
+        }
+        // (a filter policy is a KNN's: a VECTOR_RANGE refuses it)
+        if (policy && h.range)
+            return hybErr(o, "SEARCH_HYBRID_ATTR_NON_HYBRID", "hybrid query attributes were sent for a non-hybrid query ",
+                    "(Error parsing vector similarity parameters)");
+    }
+    if (i + 1 < a.length && eqICKeyword(a[i].str, "YIELD_SCORE_AS"))
+    {
+        h.vYield = a[i + 1].str;
+        i += 2;
+    }
+    // COMBINE RRF count [CONSTANT c] [WINDOW w] | LINEAR count [ALPHA a BETA b] [WINDOW w]
+    // (right after VSIM, or anywhere in the tail)
+    bool sawCombine;
+    bool combine()
+    {
+        sawCombine = true;
+        if (i + 2 >= a.length)
+            return hybErr(o, "SEARCH_SYNTAX", "Missing COMBINE method");
+        h.linear = eqICKeyword(a[i + 1].str, "LINEAR");
+        if (!h.linear && !eqICKeyword(a[i + 1].str, "RRF"))
+            return hybErr(o, "SEARCH_PARSE_ARGS", "COMBINE: Invalid value for argument");
+        long n;
+        if (!hybCount(a[i + 2].str, n) || i + 3 + n > a.length)
+            return hybErr(o, "SEARCH_PARSE_ARGS", h.linear ? "LINEAR" : "RRF",
+                    ": Could not convert argument to expected type");
+        if (n % 2)
+            return hybErr(o, "SEARCH_PARSE_ARGS", h.linear ? "LINEAR" : "RRF",
+                    " expects pairs of key value arguments, argument count must be an even number");
+        bool sawA, sawB;
+        foreach (j; 0 .. cast(size_t) n / 2)
+        {
+            auto kw = a[i + 3 + 2 * j].str, v = a[i + 4 + 2 * j].str;
+            double d;
+            long w;
+            if (eqICKeyword(kw, "WINDOW"))
+            {
+                if (!parseLong(v, w))
+                    return hybErr(o, "SEARCH_PARSE_ARGS", "WINDOW: Could not convert argument to expected type");
+                if (w <= 0)
+                    return hybErr(o, "SEARCH_PARSE_ARGS", "WINDOW: Value below minimum");
+                h.window = w;
+            }
+            else if (!h.linear && eqICKeyword(kw, "CONSTANT"))
+            {
+                if (!parseDouble(v, d))
+                    return hybErr(o, "SEARCH_PARSE_ARGS", "CONSTANT: Could not convert argument to expected type");
+                h.C = d;
+            }
+            else if (h.linear && eqICKeyword(kw, "ALPHA"))
+            {
+                if (!parseDouble(v, d))
+                    return hybErr(o, "SEARCH_PARSE_ARGS", "ALPHA: Could not convert argument to expected type");
+                h.alpha = d;
+                sawA = true;
+            }
+            else if (h.linear && eqICKeyword(kw, "BETA"))
+            {
+                if (!parseDouble(v, d))
+                    return hybErr(o, "SEARCH_PARSE_ARGS", "BETA: Could not convert argument to expected type");
+                h.beta = d;
+                sawB = true;
+            }
+            else if (eqICKeyword(kw, "YIELD_SCORE_AS"))
+                h.cYield = v;
+            else
+                return hybErr(o, "SEARCH_ARG_UNRECOGNIZED", "Unknown argument `", kw,
+                        h.linear ? "` in LINEAR" : "` in RRF");
+        }
+        if (sawA && !sawB)
+            return hybErr(o, "SEARCH_SYNTAX", "Missing value for BETA");
+        if (sawB && !sawA)
+            return hybErr(o, "SEARCH_SYNTAX", "Missing value for ALPHA");
+        i += 3 + cast(size_t) n;
+        if (i + 1 < a.length && eqICKeyword(a[i].str, "YIELD_SCORE_AS"))
+        {
+            h.cYield = a[i + 1].str;
+            i += 2;
+        }
+        return true;
+    }
+
+    if (i < a.length && eqICKeyword(a[i].str, "COMBINE") && !combine())
+        return false;
+    // the aggregation tail: LIMIT / NOSORT / EXPLAINSCORE / FORMAT are FT.HYBRID's
+    AList!RVal loads, rest;
+    uint seen; // (FILTER / LOAD / SORTBY: once each)
+    while (i < a.length)
+    {
+        auto kw = a[i].str;
+        size_t take = 0;
+        if (eqICKeyword(kw, "LIMIT"))
+        {
+            if (i + 2 >= a.length || !parseLong(a[i + 1].str, h.off) || !parseLong(a[i + 2].str, h.num)
+                    || h.off < 0 || h.num < 0)
+                return hybErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for LIMIT: Could not convert argument to expected type");
+            i += 3;
+            continue;
+        }
+        if (eqICKeyword(kw, "NOSORT"))
+        {
+            i++;
+            continue;
+        }
+        if (eqICKeyword(kw, "COMBINE") && !sawCombine)
+        {
+            if (!combine())
+                return false;
+            continue;
+        }
+        if (eqICKeyword(kw, "EXPLAINSCORE"))
+        {
+            h.explain = true;
+            i++;
+            continue;
+        }
+        if (eqICKeyword(kw, "FORMAT"))
+        {
+            if (i + 1 >= a.length || !(eqICKeyword(a[i + 1].str, "STRING") || eqICKeyword(a[i + 1].str, "EXPAND")))
+                return hybErr(o, "SEARCH_PARSE_ARGS", "FORMAT: Invalid value for argument");
+            h.expand = eqICKeyword(a[i + 1].str, "EXPAND");
+            i += 2;
+            continue;
+        }
+        if (eqICKeyword(kw, "DIALECT"))
+            return hybErr(o, "SEARCH_PARSE_ARGS", "DIALECT is not supported in FT.HYBRID or any of its subqueries. ",
+                    "Please check the documentation on search-default-dialect configuration.");
+        long n;
+        foreach (q, once; ["FILTER", "LOAD", "SORTBY"])
+            if (eqICKeyword(kw, once))
+            {
+                if (seen & (1 << q))
+                    return hybErr(o, "SEARCH_PARSE_ARGS", once, ": Argument specified multiple times");
+                seen |= 1 << q;
+            }
+        if (eqICKeyword(kw, "LOAD"))
+        {
+            h.loadAny = true;
+            if (i + 1 < a.length && a[i + 1].str == "*")
+                take = 2;
+            else if (i + 1 < a.length && parseNArgs(a[i + 1].str, n) && i + 2 + n <= a.length)
+            {
+                take = 2 + cast(size_t) n;
+                foreach (ref x; a[i + 2 .. i + take])
+                {
+                    if (propName(x.str) == "__key")
+                        h.loadKey = true;
+                    if (propName(x.str) == "__score")
+                        h.loadScore = true;
+                }
+            }
+            else
+                take = a.length - i; // (the aggregation parser reports it)
+        }
+        else if (eqICKeyword(kw, "SORTBY"))
+        {
+            if (i + 1 < a.length && parseNArgs(a[i + 1].str, n) && i + 2 + n <= a.length)
+            {
+                take = 2 + cast(size_t) n;
+                foreach (ref x; a[i + 2 .. i + take])
+                    if (!eqICKeyword(x.str, "ASC") && !eqICKeyword(x.str, "DESC")
+                            && !(x.str.length && (x.str[0] == '@' || x.str[0] == '$')))
+                        return hybErr(o, "SEARCH_PARSE_ARGS",
+                                "Missing prefix: name requires '@' prefix, JSON path require '$' prefix, got: ",
+                                x.str, " in SORTBY");
+            }
+            else
+                take = a.length - i;
+        }
+        else if (eqICKeyword(kw, "GROUPBY") || eqICKeyword(kw, "PARAMS"))
+        {
+            if (eqICKeyword(kw, "GROUPBY"))
+                h.grouped = true;
+            take = i + 1 < a.length && parseNArgs(a[i + 1].str, n) && i + 2 + n <= a.length
+                ? 2 + cast(size_t) n : a.length - i;
+        }
+        else if (eqICKeyword(kw, "REDUCE"))
+        {
+            take = i + 2 < a.length && parseNArgs(a[i + 2].str, n) && i + 3 + n <= a.length
+                ? 3 + cast(size_t) n : a.length - i;
+            if (i + take + 1 < a.length && eqICKeyword(a[i + take].str, "AS"))
+                take += 2;
+        }
+        else if (eqICKeyword(kw, "APPLY"))
+            take = i + 3 < a.length && eqICKeyword(a[i + 2].str, "AS") ? 4 : 2;
+        else if (eqICKeyword(kw, "FILTER") || eqICKeyword(kw, "TIMEOUT"))
+            take = 2;
+        else
+            return hybErr(o, "SEARCH_PARSE_ARGS", kw, ": Unknown argument");
+        if (i + take > a.length)
+            take = a.length - i;
+        // (the LOADs run in the branches, before everything else)
+        foreach (ref x; a[i .. i + take])
+            (eqICKeyword(kw, "LOAD") ? loads : rest).put(ar, x);
+        i += take;
+    }
+    foreach (ref x; loads[])
+        h.tail.put(ar, x);
+    foreach (ref x; rest[])
+        h.tail.put(ar, x);
+    if (h.explain && h.grouped)
+        return hybErr(o, "SEARCH_PARSE_ARGS", "EXPLAINSCORE is not supported with GROUPBY");
+    return true;
+}
+
+/// The plan of the aggregation tail, its first segment seeded with the
+/// fused rows' slots in redis:8's order: the text yield, __key, the vector
+/// yield, then the combined score (`__score` or its YIELD_SCORE_AS).
+private bool hybPlan(FtIndex* ix, ref Hyb h, ref Plan pl, ref Arena ar, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    pl.ix = ix;
+    pl.so.dialect = 2;
+    pl.so.num = 10;
+    pl.hybrid = true;
+    Lookup l0;
+    pl.segs.put(ar, l0);
+    auto lk = &pl.segs[0];
+    int reg(scope const(char)[] nm, Src src)
+    {
+        AKey k;
+        k.name = ar.dupString(nm);
+        k.src = src;
+        k.firstUse = -2;
+        return lk.add(ar, k);
+    }
+
+    // redis:8's slot order: the text yield, the LOADed fields (no LOAD:
+    // __key and __score), the vector yield, the combined score's name
+    if (h.tYield.length)
+        reg(h.tYield, Src.none);
+    if (!h.loadAny)
+    {
+        reg("__key", Src.key);
+        reg("__score", Src.none);
+    }
+    if (!parsePlan(ix, h.tail[], pl, ar, o))
+        return false;
+    {
+        foreach (nm; [h.vYield, h.cYield])
+        {
+            if (nm.length == 0 || pl.segs[0].find(nm) >= 0)
+                continue;
+            AKey k;
+            k.name = ar.dupString(nm);
+            k.src = Src.none;
+            k.firstUse = -1; // (after the text yield and the loads)
+            pl.segs.d[0].add(ar, k);
+        }
+        reorderSlots(pl, ar, 0);
+        auto s0 = &pl.segs.d[0];
+        h.tSlot = h.tYield.length ? s0.find(h.tYield) : -1;
+        h.vSlot = h.vYield.length ? s0.find(h.vYield) : -1;
+        h.sSlot = s0.find("__score");
+        h.cSlot = h.cYield.length ? s0.find(h.cYield) : -1;
+    }
+    pl.so.dialect = 2;
+    pl.so.scorer = h.scorer;
+    pl.expand = h.expand;
+    pl.hideKey = h.loadAny && !h.loadKey;
+    pl.hideScore = h.loadAny && !h.loadScore;
+    // (no implicit cap on a SORTBY: FT.HYBRID's LIMIT is applied at the end)
+    foreach (ref st; pl.steps.d[0 .. pl.steps.length])
+        if (st.k == SK.arrange && !st.limSet)
+        {
+            st.maxSet = true;
+            st.max = long.max / 4;
+        }
+    return true;
+}
+
+/// One fusion candidate: a document met by either branch.
+private struct HCand
+{
+    uint id; // (this shard's)
+    ulong seq;
+    bool inT, inV;
+    double ts = 0, vd = 0;
+    long tr, vr; // 1-based ranks (0: outside the window)
+    double score = 0;
+    Row row;
+}
+
+/// The vector branch's query: KNN k (capped by the window) or VECTOR_RANGE,
+/// under VSIM's FILTER; the distance yielded as HYB_D.
+private const(char)[] hybVecQuery(ref const Hyb h, FtIndex* ix, ref Arena ar) @nogc nothrow @trusted
+{
+    ByteBuffer b;
+    scope (exit)
+        b.release();
+    auto fld = ix.fields[h.vfield].attr;
+    if (!h.range)
+    {
+        if (h.vfilter.length)
+        {
+            b.append("(");
+            b.append(h.vfilter);
+            b.append(")");
+        }
+        else
+            b.append("*");
+        char[24] nb = void;
+        b.append("=>[KNN ");
+        b.append(nb[0 .. snprintf(nb.ptr, nb.length, "%lld", h.k < h.window ? h.k : h.window)]);
+        b.append(" @");
+        b.append(fld);
+        b.append(" $");
+        b.append(h.vparam);
+        if (h.ef.length)
+        {
+            b.append(" EF_RUNTIME ");
+            b.append(h.ef);
+        }
+        b.append(" AS " ~ HYB_D ~ "]");
+    }
+    else
+    {
+        if (h.vfilter.length)
+        {
+            b.append("(");
+            b.append(h.vfilter);
+            b.append(") ");
+        }
+        b.append("@");
+        b.append(fld);
+        b.append(":[VECTOR_RANGE ");
+        b.append(h.radius);
+        b.append(" $");
+        b.append(h.vparam);
+        b.append("]=>{$YIELD_DISTANCE_AS: " ~ HYB_D);
+        if (h.eps.length)
+        {
+            b.append("; $EPSILON: ");
+            b.append(h.eps);
+        }
+        b.append("}");
+    }
+    return ar.dupString(cast(const(char)[]) b.data);
+}
+
+/// Run both branches on this shard: every candidate with its row.
+private bool hybBranches(FtIndex* ix, ref Hyb h, ref Plan pl, const(RVal)[] gstats, bool partial,
+        ref Arena ar, ref ByteBuffer o, ref AList!HCand cands) @nogc nothrow @trusted
+{
+    import std.algorithm.sorting : sort;
+
+    // the text branch: its matches by score (ties: indexing order), the window
+    AggMatch mt;
+    auto so = pl.so;
+    so.tagPlain = true;
+    if (!ftAggMatch(ix, so, h.query, gstats, true, partial, ar, mt, o))
+        return false;
+    // the vector branch
+    AggMatch mv;
+    auto so2 = pl.so;
+    so2.scorer = Scorer.bm25std;
+    auto vq = hybVecQuery(h, ix, ar);
+    if (!ftAggMatch(ix, so2, vq, null, false, partial, ar, mv, o))
+        return false;
+    int dy = -1;
+    foreach (y, nm; mv.yNames)
+        if (nm == HYB_D)
+            dy = cast(int) y;
+    // candidates by document
+    HashMap!size_t byId;
+    scope (exit)
+        byId.free();
+    size_t at(uint id, ulong seq)
+    {
+        char[4] kb = void;
+        *cast(uint*) kb.ptr = id;
+        bool existed;
+        auto slot = byId.upsert(kb[], existed);
+        if (!existed)
+        {
+            HCand c;
+            c.id = id;
+            c.seq = seq;
+            *slot = cands.length;
+            cands.put(ar, c);
+        }
+        return *slot;
+    }
+
+    {
+        immutable n = mt.ids.length;
+        auto ord = ar.allocArray!size_t(n + 1)[0 .. n];
+        foreach (q; 0 .. n)
+            ord[q] = q;
+        sort!((x, y) => hybScoreBefore(mt.score[x], mt.seq[x], mt.score[y], mt.seq[y]))(ord);
+        if (ord.length > cast(size_t) h.window)
+            ord = ord[0 .. cast(size_t) h.window];
+        foreach (q; ord)
+        {
+            auto c = &cands.d[at(mt.ids[q], mt.seq[q])];
+            c.inT = true;
+            c.ts = mt.score[q];
+        }
+    }
+    {
+        immutable n = mv.ids.length;
+        auto ord = ar.allocArray!size_t(n + 1)[0 .. n];
+        foreach (q; 0 .. n)
+            ord[q] = q;
+        double dOf(size_t q)
+        {
+            return dy >= 0 ? mv.yVals[dy][q] : mv.dist[q];
+        }
+
+        // (a filtered VECTOR_RANGE comes in document order, unsorted)
+        immutable bySeq = h.range && h.vfilter.length;
+        sort!((x, y) => bySeq ? mv.seq[x] < mv.seq[y]
+                : dOf(x) < dOf(y) || (dOf(x) == dOf(y) && mv.seq[x] < mv.seq[y]))(ord);
+        if (ord.length > cast(size_t) h.window)
+            ord = ord[0 .. cast(size_t) h.window];
+        foreach (q; ord)
+        {
+            auto c = &cands.d[at(mv.ids[q], mv.seq[q])];
+            c.inV = true;
+            c.vd = dOf(q);
+        }
+    }
+    // their rows (the document reads of the tail's LOAD stages)
+    AggMatch m;
+    foreach (ref c; cands.d[0 .. cands.length])
+    {
+        c.row = Row.init;
+        extractRow(pl, ar, c.id, 0, m, c.row);
+        c.row.seq = c.seq;
+        c.row.dist = double.nan;
+    }
+    return true;
+}
+
+/// The vector branch's score of a distance: COSINE 1 - d/2, else 1/(1 + d).
+private double hybVecScore(ref const Hyb h, double d) @nogc nothrow pure @safe
+{
+    return h.cosine ? 1 - d / 2 : 1 / (1 + d);
+}
+
+/// Higher score first; equal (or nan) scores in indexing order.
+private bool hybScoreBefore(double a, ulong sa, double b, ulong sb) @nogc nothrow pure @safe
+{
+    immutable an = a != a, bn = b != b;
+    if (an != bn)
+        return bn;
+    if (!an && a != b)
+        return a > b;
+    return sa < sb;
+}
+
+/// Fuse the candidates (ranks over every shard's), run the tail, reply.
+private void hybFinish(ref ByteBuffer o, ref Hyb h, ref Plan pl, ref Arena ar, HCand[] cands, long t0) @nogc nothrow @trusted
+{
+    import std.algorithm.sorting : sort;
+
+    // ranks: the text branch by score, the vector one by distance, each
+    // within the window (KNN: its k)
+    {
+        auto ord = ar.allocArray!size_t(cands.length + 1)[0 .. cands.length];
+        size_t n = 0;
+        foreach (q, ref c; cands)
+            if (c.inT)
+                ord[n++] = q;
+        sort!((x, y) => hybScoreBefore(cands[x].ts, cands[x].seq, cands[y].ts, cands[y].seq))(ord[0 .. n]);
+        foreach (r, q; ord[0 .. n])
+            if (r < cast(size_t) h.window)
+                cands[q].tr = cast(long) r + 1;
+        n = 0;
+        foreach (q, ref c; cands)
+            if (c.inV)
+                ord[n++] = q;
+        immutable bySeq = h.range && h.vfilter.length;
+        sort!((x, y) => bySeq ? cands[x].seq < cands[y].seq : cands[x].vd < cands[y].vd
+                || (cands[x].vd == cands[y].vd && cands[x].seq < cands[y].seq))(ord[0 .. n]);
+        immutable vmax = h.range ? h.window : (h.k < h.window ? h.k : h.window);
+        foreach (r, q; ord[0 .. n])
+            if (r < cast(size_t) vmax)
+                cands[q].vr = cast(long) r + 1;
+    }
+    AList!Row rows;
+    {
+        size_t n = 0;
+        foreach (ref c; cands)
+            if (c.tr || c.vr)
+                n++;
+        auto keep = ar.allocArray!size_t(n + 1)[0 .. n];
+        n = 0;
+        foreach (q, ref c; cands)
+        {
+            if (!(c.tr || c.vr))
+                continue;
+            if (h.linear)
+                c.score = (c.tr ? h.alpha * c.ts : 0) + (c.vr ? h.beta * hybVecScore(h, c.vd) : 0);
+            else
+                c.score = (c.tr ? 1 / (h.C + c.tr) : 0) + (c.vr ? 1 / (h.C + c.vr) : 0);
+            keep[n++] = q;
+        }
+        sort!((x, y) => hybScoreBefore(cands[x].score, cands[x].seq, cands[y].score, cands[y].seq))(keep);
+        immutable nk = pl.segs[0].keys.length;
+        foreach (q; keep)
+        {
+            auto c = &cands[q];
+            Row r = c.row;
+            if (r.v.length < nk)
+            {
+                auto nv = ar.allocArray!AVal(nk + 1)[0 .. nk];
+                foreach (z, ref x; nv)
+                    x = z < r.v.length ? r.v[z] : AVal.init;
+                r.v = nv;
+            }
+            if (h.tSlot >= 0)
+                r.v[h.tSlot] = c.tr ? mkNum(c.ts) : AVal.init;
+            if (h.vSlot >= 0)
+                r.v[h.vSlot] = c.vr ? mkNum(hybVecScore(h, c.vd)) : AVal.init;
+            if (h.cSlot >= 0)
+                r.v[h.cSlot] = mkNum(c.score);
+            else if (h.sSlot >= 0)
+                r.v[h.sSlot] = mkNum(c.score);
+            rows.put(ar, r);
+        }
+    }
+    AList!OutRow outs;
+    ByteBuffer enc;
+    scope (exit)
+        enc.release();
+    long endCounter;
+    Exec x;
+    const(char)[] warn;
+    if (!runPipeline(pl, ar, rows[], false, 0, outs, enc, endCounter, x) || x.err != EErr.none)
+    {
+        // an expression's error: a warning, and no rows
+        warn = execErrText(x, ar);
+        outs = AList!OutRow.init;
+    }
+    immutable total = x.err != EErr.none ? cast(long) rows.length : cast(long) outs.length;
+    size_t from = cast(size_t)(h.off < cast(long) outs.length ? h.off : outs.length);
+    size_t to = cast(size_t)(h.off + h.num < cast(long) outs.length ? h.off + h.num : outs.length);
+    immutable r3 = gRespProto >= 3;
+    if (r3)
+        repMapHeader(o, 4);
+    else
+        repArrayHeader(o, 8);
+    repSimple(o, "total_results");
+    repInt(o, total);
+    repSimple(o, "results");
+    repArrayHeader(o, to - from);
+    foreach (ref r; outs[][from .. to])
+        o.append(enc.data[r.off .. r.off + r.len]);
+    repSimple(o, "warnings");
+    if (warn.length)
+    {
+        repArrayHeader(o, 1);
+        ByteBuffer wb;
+        scope (exit)
+            wb.release();
+        wb.append(warn);
+        wb.append(" (POST PROCESSING)");
+        repSimple(o, cast(const(char)[]) wb.data);
+    }
+    else
+        repArrayHeader(o, 0);
+    repSimple(o, "execution_time");
+    char[48] tb = void;
+    immutable ms = cast(double)(hybNowUs() - t0) / 1000.0;
+    auto ts = tb[0 .. snprintf(tb.ptr, tb.length, "%g", ms)];
+    if (r3)
+    {
+        o.append(",");
+        o.append(ts);
+        o.append("\r\n");
+    }
+    else
+        repBulk(o, ts);
+}
+
+private long hybNowUs() @nogc nothrow @trusted
+{
+    import core.time : MonoTime;
+
+    return MonoTime.currTime.ticks / (MonoTime.ticksPerSecond / 1_000_000);
+}
+
+/// FT.HYBRID (local, or one shard's candidates when `partial`).
+void ftHybrid(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) @nogc nothrow @trusted
+{
+    immutable t0 = hybNowUs();
+    const(RVal)[] gstats;
+    foreach (j; 0 .. args.length)
+        if (args[j].str == FT_STATS_MARK)
+        {
+            gstats = args[j + 1 .. $];
+            args = args[0 .. j];
+            break;
+        }
+    Hyb h;
+    FtIndex* ix;
+    if (!parseHybrid(args, h, ar, o, ix))
+        return;
+    Plan pl;
+    if (!hybPlan(ix, h, pl, ar, o))
+        return;
+    AList!HCand cands;
+    if (!hybBranches(ix, h, pl, gstats, partial, ar, o, cands))
+        return;
+    if (partial)
+        return hybEncodePart(o, pl, cands[]);
+    hybFinish(o, h, pl, ar, cands[], t0);
+}
+
+/// A shard's candidates: *n of *(4 + 2·nv) :seq $flags $ts8 $vd8 then the
+/// row's values by slot name (as FT.AGGREGATE's parts).
+private void hybEncodePart(ref ByteBuffer o, ref Plan pl, HCand[] cands) @nogc nothrow @trusted
+{
+    auto lk = &pl.segs[0];
+    repArrayHeader(o, cands.length);
+    foreach (ref c; cands)
+    {
+        size_t nv = 0;
+        foreach (ref v; c.row.v)
+            if (v.k != VK.none)
+                nv++;
+        immutable nlv = c.row.lv.length;
+        immutable ndyn = c.row.dyn.length / 2;
+        repArrayHeader(o, 4 + 2 * nv + (nlv ? 2 + nlv : 0) + (ndyn ? 2 + 2 * ndyn : 0));
+        repInt(o, cast(long) c.seq);
+        repInt(o, (c.inT ? 1 : 0) | (c.inV ? 2 : 0));
+        foreach (d; [c.ts, c.vd])
+        {
+            o.append("$8\r\n");
+            o.append((cast(ubyte*)&d)[0 .. 8]);
+            o.append("\r\n");
+        }
+        foreach (q, ref v; c.row.v)
+        {
+            if (v.k == VK.none)
+                continue;
+            repBulk(o, lk.keys[q].name);
+            encWire(o, v);
+        }
+        if (nlv)
+        {
+            repBulk(o, "\x00lv");
+            repInt(o, cast(long) nlv);
+            foreach (ref v; c.row.lv)
+                encWire(o, v);
+        }
+        if (ndyn)
+        {
+            repBulk(o, "\x00dyn");
+            repInt(o, cast(long) ndyn);
+            foreach (ref v; c.row.dyn[0 .. 2 * ndyn])
+                repBulk(o, v.s);
+        }
+    }
+}
+
+/// The router: every shard's candidates, fused and run as one.
+void ftHybridMerge(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    import dreads.resp : parseValue, ParseStatus;
+
+    immutable t0 = hybNowUs();
+    foreach (r; replies)
+        if (r.length && r[0] == '-')
+        {
+            o.append(r);
+            return;
+        }
+    Arena ar;
+    foreach (j; 0 .. args.length)
+        if (args[j].str == FT_STATS_MARK)
+        {
+            args = args[0 .. j];
+            break;
+        }
+    Hyb h;
+    FtIndex* ix;
+    if (!parseHybrid(args, h, ar, o, ix))
+        return;
+    Plan pl;
+    if (!hybPlan(ix, h, pl, ar, o))
+        return;
+    AList!HCand cands;
+    foreach (rep; replies)
+    {
+        RVal v;
+        size_t p = 0;
+        if (parseValue(rep, p, ar, v) != ParseStatus.ok || v.type != RType.Array)
+            continue;
+        foreach (ref rr; v.arr)
+        {
+            if (rr.type != RType.Array || rr.arr.length < 4)
+                continue;
+            HCand c;
+            c.seq = cast(ulong) rr.arr[0].integer;
+            immutable fl = rr.arr[1].integer;
+            c.inT = (fl & 1) != 0;
+            c.inV = (fl & 2) != 0;
+            if (rr.arr[2].str.length == 8)
+                memcpy(&c.ts, rr.arr[2].str.ptr, 8);
+            if (rr.arr[3].str.length == 8)
+                memcpy(&c.vd, rr.arr[3].str.ptr, 8);
+            auto lk = &pl.segs[0];
+            AList!AVal vals;
+            AList!int slots;
+            for (size_t q = 4; q + 1 < rr.arr.length; q += 2)
+            {
+                auto nm = rr.arr[q].str;
+                if (nm == "\x00lv")
+                {
+                    immutable cnt = cast(size_t) rr.arr[q + 1].integer;
+                    auto lv = ar.allocArray!AVal(cnt + 1)[0 .. cnt];
+                    foreach (z; 0 .. cnt)
+                        lv[z] = q + 2 + z < rr.arr.length ? decWire(rr.arr[q + 2 + z], ar) : AVal.init;
+                    c.row.lv = lv;
+                    q += cnt;
+                    continue;
+                }
+                if (nm == "\x00dyn")
+                {
+                    AList!AVal kv;
+                    foreach (ref e; rr.arr[q + 2 .. $])
+                        kv.put(ar, mkStr(e.str));
+                    c.row.dyn = kv[];
+                    break;
+                }
+                int at = lk.find(nm);
+                if (at < 0)
+                {
+                    auto dn = ar.dupString(nm);
+                    at = lk.add(ar, AKey(dn, Src.hash, -1, dn));
+                }
+                slots.put(ar, at);
+                vals.put(ar, decWire(rr.arr[q + 1], ar));
+            }
+            immutable nk = lk.keys.length;
+            c.row.v = ar.allocArray!AVal(nk + 1)[0 .. nk];
+            foreach (ref x; c.row.v)
+                x = AVal.init;
+            foreach (q; 0 .. slots.length)
+                c.row.v[slots[q]] = vals[q];
+            c.row.seq = c.seq;
+            c.row.dist = double.nan;
+            cands.put(ar, c);
+        }
+    }
+    hybFinish(o, h, pl, ar, cands[], t0);
+}
+
+/// Phase 1 of a scattered FT.HYBRID: `dreads.ftstatspart <index> <SEARCH
+/// query> <marker> [PARAMS ...]` laid out in `raw` (false: not a hybrid
+/// command this can read — the shards report the error).
+bool ftHybStatsCmd(ref const RVal cmd, ref ByteBuffer raw, ref Arena ar, out RVal cmd1) @nogc nothrow @trusted
+{
+    auto a = cmd.arr;
+    if (a.length < 4 || !eqICKeyword(a[2].str, "SEARCH"))
+        return false;
+    const(RVal)[] params;
+    foreach (j; 4 .. a.length)
+        if (eqICKeyword(a[j].str, "PARAMS") && j + 1 < a.length)
+        {
+            long n;
+            if (parseNArgs(a[j + 1].str, n) && j + 2 + n <= a.length)
+                params = a[j .. j + 2 + cast(size_t) n];
+        }
+    immutable na0 = 4 + params.length;
+    auto offs = ar.allocArray!size_t(na0 + 1);
+    auto lens = ar.allocArray!size_t(na0 + 1);
+    size_t na = 0;
+    void put(scope const(char)[] s)
+    {
+        offs[na] = raw.length;
+        lens[na] = s.length;
+        raw.append(s);
+        na++;
+    }
+
+    put("dreads.ftstatspart");
+    put(a[1].str);
+    put(a[3].str);
+    put(FT_AGG_STATS);
+    foreach (ref p; params)
+        put(p.str);
+    auto arr = ar.allocArray!RVal(na + 1);
+    auto base = cast(const(char)*) raw.data.ptr;
+    foreach (i; 0 .. na)
+    {
+        arr[i] = RVal.init;
+        arr[i].type = RType.BulkString;
+        arr[i].str = base[offs[i] .. offs[i] + lens[i]];
+    }
+    cmd1 = RVal.init;
+    cmd1.type = RType.Array;
+    cmd1.arr = arr[0 .. na];
+    return true;
 }
