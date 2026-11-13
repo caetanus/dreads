@@ -507,6 +507,30 @@ réplicas/raft; agora vão (e os que liberam memória rodam sob OOM).
 A ordem dos documentos depois de um rescan é a do hash de cada motor (no
 redis:8 nem é estável entre execuções).
 
+F7b: `FT.TAGVALS` (valores distintos, ordenados, união entre shards),
+`FT.DICTADD/DEL/DUMP` (dicionários globais: todo shard guarda todos; o rewrite
+os reemite), `FT.SYNUPDATE/SYNDUMP` (um termo de documento que pertence a um
+grupo também é indexado como `~grupo` na mesma posição, frequência 1, sem
+contar no comprimento; uma palavra da consulta expande para `~grupo`s antes
+dos stems — `UNION { hi ~g1(expanded) +hi(expanded) }`; VERBATIM não expande;
+sem SKIPINITIALSCAN reindexa; `FT.SYNADD` → `No longer supported, use
+FT.SYNUPDATE`), `FT.SPELLCHECK` (palavras da consulta como escritas, stopwords
+e TAG incluídas, prefixos não; termos do índice a ≤ DISTANCE edições; score =
+df/N em Grisu2; empate por ordem lexicográfica; EXCLUDE só tira a palavra da
+consulta, INCLUDE sugere com score 0; merge entre shards somando df e N) e
+`FT.SUGADD/SUGGET/SUGDEL/SUGLEN` — um tipo de chave novo (`trietype0`, módulo
+`ftsug.d` + `sugdict.d`): entradas distintas por string exata, prefixo sem
+caixa; score float = score/√(len(entrada) − len(prefixo) + 1) em caracteres,
+FUZZY × e^(−2·edições); AOF/rewrite como FT.SUGADD, DUMP/RESTORE (tipo RDB
+privado 0x42), RENAME/COPY/MEMORY USAGE/SCAN TYPE.
+
+Divergências do F7b: SYNDUMP lista na ordem de inserção (o redis:8, na do seu
+hash); scores e estatísticas logo depois de um rescan (SYNUPDATE/ALTER) — o
+redis:8 mantém as entradas antigas até o GC dele e reindexa preguiçosamente;
+FUZZY nas bordas (casamento mais curto que o prefixo, caixa mista) e score ≤ 0
+— o redis:8 devolve valores não inicializados ali; empates de SUGGET depois
+de uma atualização de score (o redis:8 segue a ordem da trie dele).
+
 Achado colateral (RESP, não mudado — pede decisão): o ZSCORE/ZINCRBY do dreads
 formata double com `%.17g` (`0.1` → `0.10000000000000001`); o redis:8 usa Grisu2
 (`0.1`). O formatador exato agora existe (`dtoa.d`).

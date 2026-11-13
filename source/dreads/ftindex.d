@@ -592,6 +592,7 @@ struct FtIndex
     bool customStop;
     FtField[] fields;
     TextIx* txt; // the inverted index (null: no TEXT field)
+    FtSyn* syn; // FT.SYNUPDATE's groups (null: none)
     uint textMaskAll; // every TEXT field's bit
 
     // documents (this shard's)
@@ -630,6 +631,48 @@ struct FtIndex
 /// One shard's Search state. Indexed by tShard (not TLS): the boot-time AOF
 /// replay runs on the main thread IMPERSONATING each shard, and what it builds
 /// must be the state that shard's thread later serves (the gShardKs rule).
+/// FT.SYNUPDATE: an index's synonym groups. A document term of a group is
+/// also indexed as `~<group>` (same position, frequency 1); a query word of a
+/// group expands to those terms.
+struct FtSyn
+{
+    HashMap!uint byTerm; // term -> slot
+    MVec!(const(char)[]) terms; // slot -> term (owned), in first-seen order
+    MVec!(MVec!(const(char)[])*) groups; // slot -> its groups' `~id` (owned), in join order
+
+    const(char)[][] groupsOf(scope const(char)[] t) @nogc nothrow @trusted
+    {
+        if (auto p = byTerm.get(t))
+        {
+            auto g = groups[*p];
+            return g.p[0 .. g.n];
+        }
+        return null;
+    }
+
+    void free() @nogc nothrow @trusted
+    {
+        foreach (i; 0 .. terms.n)
+        {
+            sfree(terms[i]);
+            foreach (j; 0 .. groups[i].n)
+                sfree(groups[i].p[j]);
+            groups[i].free();
+            .free(groups[i]);
+        }
+        terms.free();
+        groups.free();
+        byTerm.free();
+    }
+}
+
+/// FT.DICTADD: a named set of terms (global, not per index).
+struct FtDict
+{
+    const(char)[] name; // malloc'd
+    HashMap!bool* words;
+}
+
 /// FT.ALIASADD: another name of an index.
 struct FtAlias
 {
@@ -643,6 +686,8 @@ struct FtShard
     size_t n, cap;
     FtAlias* al; // the aliases, in creation order
     size_t nal, alcap;
+    FtDict* dicts; // FT.DICTADD's dictionaries (every shard holds them all)
+    size_t ndict, dictcap;
     ByteBuffer dirty; // u32 len + key, the keys touched since the last flush
     size_t lastOff; // offset of the last queued key (cheap repeat dedupe)
     bool overflow; // too many dirty keys: rebuild everything instead
@@ -837,6 +882,12 @@ private void clearDocs(FtIndex* ix) @nogc nothrow @trusted
 private void freeIndex(FtIndex* ix) @nogc nothrow @trusted
 {
     clearDocs(ix);
+    if (ix.syn !is null)
+    {
+        ix.syn.free();
+        free(ix.syn);
+        ix.syn = null;
+    }
     foreach (ref f; ix.fields)
     {
         if (f.tags !is null)
@@ -1325,6 +1376,9 @@ private void textAddDoc(FtIndex* ix, uint id, RObj* o, const(JFV)[] jv = null) @
             pos++;
             dl += iw;
             add(lw, w, bit, pos);
+            if (ix.syn !is null)
+                foreach (gt; ix.syn.groupsOf(lw))
+                    add(gt, 1, bit, pos); // (a synonym: no length of its own)
             // (redis:8 stems a document token only from 4 bytes up — the
             // query side always expands)
             if (!nostem && lw.length >= 4)
@@ -2188,6 +2242,13 @@ void ftDropAllLocal() @nogc nothrow @trusted
     auto sh = &me();
     while (sh.nal)
         aliasRemoveAt(sh.nal - 1);
+    foreach (i; 0 .. sh.ndict)
+    {
+        sfree(sh.dicts[i].name);
+        sh.dicts[i].words.free();
+        free(sh.dicts[i].words);
+    }
+    sh.ndict = 0;
     while (sh.n)
     {
         auto ix = sh.list[sh.n - 1];
@@ -2201,7 +2262,78 @@ void ftDumpDefs(ref ByteBuffer buf) @nogc nothrow @trusted
 {
     auto sh = &me();
     foreach (i; 0 .. sh.n)
-        buf.append(sh.list[i].createCmd);
+    {
+        auto ix = sh.list[i];
+        buf.append(ix.createCmd);
+        if (ix.syn is null)
+            continue;
+        // FT.SYNUPDATE index group SKIPINITIALSCAN term..., group by group
+        auto sy = ix.syn;
+        MVec!(const(char)[]) gids;
+        scope (exit)
+            gids.free();
+        foreach (k; 0 .. sy.terms.n)
+            foreach (g; sy.groups[k].p[0 .. sy.groups[k].n])
+            {
+                bool seen;
+                foreach (x; gids.p[0 .. gids.n])
+                    if (x == g)
+                        seen = true;
+                if (!seen)
+                    gids.put(g);
+            }
+        foreach (g; gids.p[0 .. gids.n])
+        {
+            size_t nt = 0;
+            foreach (k; 0 .. sy.terms.n)
+                foreach (x; sy.groups[k].p[0 .. sy.groups[k].n])
+                    if (x == g)
+                        nt++;
+            buf.append("*");
+            appendNum(buf, 4 + nt);
+            buf.append("\r\n$12\r\nFT.SYNUPDATE\r\n$");
+            appendNum(buf, ix.name.length);
+            buf.append("\r\n");
+            buf.append(ix.name);
+            buf.append("\r\n$");
+            appendNum(buf, g.length - 1);
+            buf.append("\r\n");
+            buf.append(g[1 .. $]);
+            buf.append("\r\n$15\r\nSKIPINITIALSCAN\r\n");
+            foreach (k; 0 .. sy.terms.n)
+                foreach (x; sy.groups[k].p[0 .. sy.groups[k].n])
+                    if (x == g)
+                    {
+                        buf.append("$");
+                        appendNum(buf, sy.terms[k].length);
+                        buf.append("\r\n");
+                        buf.append(sy.terms[k]);
+                        buf.append("\r\n");
+                    }
+        }
+    }
+    foreach (i; 0 .. sh.ndict)
+    {
+        // FT.DICTADD dict term...
+        auto d = &sh.dicts[i];
+        if (d.words.length == 0)
+            continue;
+        buf.append("*");
+        appendNum(buf, 2 + d.words.length);
+        buf.append("\r\n$10\r\nFT.DICTADD\r\n$");
+        appendNum(buf, d.name.length);
+        buf.append("\r\n");
+        buf.append(d.name);
+        buf.append("\r\n");
+        foreach (w, ref _; *d.words)
+        {
+            buf.append("$");
+            appendNum(buf, w.length);
+            buf.append("\r\n");
+            buf.append(w);
+            buf.append("\r\n");
+        }
+    }
     foreach (i; 0 .. sh.nal)
     {
         // FT.ALIASADD alias index
@@ -2744,6 +2876,9 @@ void ftAlter(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
         o.append(eb.data);
         return;
     }
+    // the synonyms carry over
+    nx.syn = old.syn;
+    old.syn = null;
     // the new index takes the old one's place (FT._LIST order, aliases)
     {
         import core.atomic : atomicOp;
@@ -2822,6 +2957,564 @@ void ftAliasAdd(const(RVal)[] args, ref ByteBuffer o, bool update) @nogc nothrow
     }
     sh.al[sh.nal++] = FtAlias(sdup(args[0].str), ix);
     repSimple(o, "OK");
+}
+
+/// FT.TAGVALS index field — a TAG field's distinct values, sorted.
+void ftTagVals(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    if (args.length != 2)
+        return ftArity(o, "FT.TAGVALS");
+    auto ix = findIndex(args[0].str);
+    if (ix is null)
+        return ftErr(o, "SEARCH_INDEX_NOT_FOUND", "Index not found: ", args[0].str);
+    immutable fi = ix.fieldByAttr(args[1].str);
+    if (fi < 0)
+        return ftErr(o, "SEARCH_ATTR_BAD", "No such field");
+    auto f = &ix.fields[fi];
+    if (f.type != FtType.tag)
+        return ftErr(o, "SEARCH_ATTR_BAD", "Not a tag field");
+    MVec!(const(char)[]) vals;
+    scope (exit)
+        vals.free();
+    if (f.tags !is null)
+        foreach (k, ref p; *f.tags)
+            if (p.ids.n)
+                vals.put(k);
+    sortStrings(vals.p[0 .. vals.n]);
+    if (gRespProto >= 3)
+        repSetHeader(o, vals.n);
+    else
+        repArrayHeader(o, vals.n);
+    foreach (v; vals.p[0 .. vals.n])
+        repBulk(o, v);
+}
+
+private void sortStrings(const(char)[][] a) @nogc nothrow @trusted
+{
+    import std.algorithm.sorting : sort;
+
+    sort!((x, y) {
+        immutable m = x.length < y.length ? x.length : y.length;
+        immutable c = m ? memcmp(x.ptr, y.ptr, m) : 0;
+        return c != 0 ? c < 0 : x.length < y.length;
+    })(a);
+}
+
+private FtDict* findDict(scope const(char)[] name, bool create) @nogc nothrow @trusted
+{
+    auto sh = &me();
+    foreach (i; 0 .. sh.ndict)
+        if (sh.dicts[i].name == name)
+            return &sh.dicts[i];
+    if (!create)
+        return null;
+    if (sh.ndict == sh.dictcap)
+    {
+        immutable nc = sh.dictcap ? sh.dictcap * 2 : 4;
+        auto nl = cast(FtDict*) realloc(sh.dicts, nc * FtDict.sizeof);
+        assert(nl !is null, "out of memory");
+        sh.dicts = nl;
+        sh.dictcap = nc;
+    }
+    auto d = &sh.dicts[sh.ndict++];
+    d.name = sdup(name);
+    d.words = cast(HashMap!bool*) calloc(1, (HashMap!bool).sizeof);
+    assert(d.words !is null, "out of memory");
+    return d;
+}
+
+/// FT.DICTADD dict term... / FT.DICTDEL dict term... — how many changed.
+void ftDictAddDel(const(RVal)[] args, ref ByteBuffer o, bool del) @nogc nothrow @trusted
+{
+    if (args.length < 2)
+        return ftArity(o, del ? "FT.DICTDEL" : "FT.DICTADD");
+    auto d = findDict(args[0].str, !del);
+    long n = 0;
+    if (d !is null)
+        foreach (ref t; args[1 .. $])
+        {
+            if (del)
+            {
+                if (d.words.get(t.str) !is null)
+                {
+                    d.words.remove(t.str);
+                    n++;
+                }
+            }
+            else
+            {
+                bool existed;
+                *d.words.upsert(t.str, existed) = true;
+                if (!existed)
+                    n++;
+            }
+        }
+    repInt(o, n);
+}
+
+/// FT.DICTDUMP dict — its terms, sorted.
+void ftDictDump(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    if (args.length != 1)
+        return ftArity(o, "FT.DICTDUMP");
+    MVec!(const(char)[]) vals;
+    scope (exit)
+        vals.free();
+    if (auto d = findDict(args[0].str, false))
+        foreach (w, ref _; *d.words)
+            vals.put(w);
+    sortStrings(vals.p[0 .. vals.n]);
+    if (gRespProto >= 3)
+        repSetHeader(o, vals.n);
+    else
+        repArrayHeader(o, vals.n);
+    foreach (v; vals.p[0 .. vals.n])
+        repBulk(o, v);
+}
+
+/// FT.SYNUPDATE index group [SKIPINITIALSCAN] term... — the terms join the
+/// group (lowercased); the index is rescanned unless SKIPINITIALSCAN.
+void ftSynUpdate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    import dreads.fttext : lowerUtf8;
+
+    if (args.length < 3)
+        return ftArity(o, "FT.SYNUPDATE");
+    auto ix = findIndex(args[0].str);
+    if (ix is null)
+        return ftErr(o, "SEARCH_INDEX_NOT_FOUND", "Index not found: ", args[0].str);
+    size_t i = 2;
+    bool skip;
+    if (eqICKeyword(args[i].str, "SKIPINITIALSCAN"))
+    {
+        skip = true;
+        i++;
+    }
+    if (i >= args.length)
+        return ftArity(o, "FT.SYNUPDATE");
+    if (ix.syn is null)
+    {
+        ix.syn = cast(FtSyn*) calloc(1, FtSyn.sizeof);
+        assert(ix.syn !is null, "out of memory");
+    }
+    auto sy = ix.syn;
+    char[300] gb = void;
+    if (args[1].str.length + 1 > gb.length)
+        return ftErr(o, "SEARCH_QUERY_BAD", "Group id too long");
+    gb[0] = '~';
+    gb[1 .. args[1].str.length + 1] = args[1].str[];
+    auto gtok = gb[0 .. args[1].str.length + 1];
+    foreach (ref t; args[i .. $])
+    {
+        auto lb = cast(char*) malloc(t.str.length * 2 + 8);
+        assert(lb !is null, "out of memory");
+        scope (exit)
+            free(lb);
+        auto lw = lowerUtf8(t.str, lb[0 .. t.str.length * 2 + 8]);
+        bool existed;
+        auto slot = sy.byTerm.upsert(lw, existed);
+        if (!existed)
+        {
+            *slot = cast(uint) sy.terms.n;
+            sy.terms.put(sdup(lw));
+            auto g = cast(MVec!(const(char)[])*) calloc(1, (MVec!(const(char)[])).sizeof);
+            assert(g !is null, "out of memory");
+            sy.groups.put(g);
+        }
+        auto g = sy.groups[*slot];
+        bool has;
+        foreach (x; g.p[0 .. g.n])
+            if (x == gtok)
+                has = true;
+        if (!has)
+            g.put(sdup(gtok));
+    }
+    if (!skip && !gFtLoading)
+        rebuild(ix);
+    repSimple(o, "OK");
+}
+
+/// FT.SYNDUMP index — every term with its groups.
+void ftSynDump(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    if (args.length != 1)
+        return ftArity(o, "FT.SYNDUMP");
+    auto ix = findIndex(args[0].str);
+    if (ix is null)
+        return ftErr(o, "SEARCH_INDEX_NOT_FOUND", "Index not found: ", args[0].str);
+    auto sy = ix.syn;
+    immutable n = sy is null ? 0 : sy.terms.n;
+    if (gRespProto >= 3)
+        repMapHeader(o, n);
+    else
+        repArrayHeader(o, 2 * n);
+    foreach (k; 0 .. n)
+    {
+        repBulk(o, sy.terms[k]);
+        auto g = sy.groups[k];
+        repArrayHeader(o, g.n);
+        foreach (x; g.p[0 .. g.n])
+            repBulk(o, x[1 .. $]);
+    }
+}
+
+/// FT.SPELLCHECK index query [DISTANCE d] [TERMS INCLUDE|EXCLUDE dict]...
+/// [DIALECT d] — every query word the index does not hold (and no EXCLUDE
+/// dictionary has), with the index terms (and INCLUDE dictionary terms)
+/// within d edits: score = the term's document count / the index's (an
+/// included-only term 0), best first.
+/// `partial`: one shard's part (*(1 + n) :docs then per word *[word, exists,
+/// *[term, df]...]) for ftSpellMerge.
+void ftSpellCheck(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) @nogc nothrow @trusted
+{
+    import dreads.dtoa : fmtRedisDouble;
+
+    if (args.length < 2)
+        return ftArity(o, "FT.SPELLCHECK");
+    auto ix = findIndex(args[0].str);
+    if (ix is null)
+        return ftErr(o, "SEARCH_INDEX_NOT_FOUND", "Index not found: ", args[0].str);
+    {
+        import dreads.notify : ftTakePendingKeys;
+
+        ftTakePendingKeys();
+        ftFlush();
+    }
+    int dist = 1;
+    SearchOpts so;
+    so.dialect = gFtDefaultDialect;
+    MVec!(FtDict*) inc, exc;
+    scope (exit)
+    {
+        inc.free();
+        exc.free();
+    }
+    for (size_t i = 2; i < args.length;)
+    {
+        auto kw = args[i].str;
+        if (eqICKeyword(kw, "DISTANCE"))
+        {
+            long d;
+            if (i + 1 >= args.length || !parseLong(args[i + 1].str, d) || d < 1 || d > 4)
+            {
+                o.append("-bad distance given, distance must be a natural number between 1 to 4\r\n");
+                return;
+            }
+            dist = cast(int) d;
+            i += 2;
+        }
+        else if (eqICKeyword(kw, "TERMS"))
+        {
+            if (i + 2 >= args.length || !(eqICKeyword(args[i + 1].str, "INCLUDE")
+                    || eqICKeyword(args[i + 1].str, "EXCLUDE")))
+            {
+                o.append("-bad format, exclude/include operation was not given\r\n");
+                return;
+            }
+            auto d = findDict(args[i + 2].str, false);
+            if (d is null)
+            {
+                o.append("-Dict does not exist: ");
+                o.append(args[i + 2].str);
+                o.append("\r\n");
+                return;
+            }
+            (eqICKeyword(args[i + 1].str, "INCLUDE") ? inc : exc).put(d);
+            i += 3;
+        }
+        else if (eqICKeyword(kw, "DIALECT") && i + 1 < args.length)
+        {
+            long d;
+            if (!parseLong(args[i + 1].str, d) || d < 1 || d > 4)
+                return ftErr(o, "SEARCH_PARSE_ARGS", "DIALECT requires a non negative integer >=1 and <= 4");
+            so.dialect = cast(int) d;
+            i += 2;
+        }
+        else
+            return ftErr(o, "SEARCH_ARG_UNRECOGNIZED", "Unknown argument `", kw, "`");
+    }
+    // the query's words, as written (stopwords too, no expansion)
+    so.nostopwords = true;
+    so.verbatim = true;
+    QParser qp;
+    QNode* root;
+    KnnSpec knn;
+    bool hasKnn;
+    buildQuery(ix, so, args[1].str, ar, qp, root, knn, hasKnn, true);
+    if (qp.failed)
+    {
+        o.append("-");
+        if (qp.errCode.length)
+        {
+            o.append(qp.errCode);
+            o.append(" ");
+        }
+        o.append(qp.emsg[0 .. qp.elen]);
+        o.append("\r\n");
+        return;
+    }
+    MVec!(const(char)[]) words;
+    scope (exit)
+        words.free();
+    void walk(QNode* n)
+    {
+        if (n is null)
+            return;
+        switch (n.kind)
+        {
+        case QK.term:
+            words.put(n.s);
+            return;
+        case QK.tag:
+            foreach (ref t; n.tags)
+                if (t.mode == TagMode.exact)
+                    words.put(t.s);
+            return;
+        case QK.prefix, QK.suffix, QK.infix, QK.fuzzy:
+            return;
+        default:
+            foreach (k; n.kids)
+                walk(k);
+            walk(n.a);
+            walk(n.b);
+        }
+    }
+
+    walk(root);
+    bool inDicts(ref MVec!(FtDict*) ds, scope const(char)[] w)
+    {
+        foreach (d; ds.p[0 .. ds.n])
+            if (d.words.get(w) !is null)
+                return true;
+        return false;
+    }
+
+    auto tx = ix.txt;
+    long dfOf(scope const(char)[] t)
+    {
+        if (tx is null)
+            return 0;
+        if (auto id = tx.dict.get(t))
+            return tx.posts[*id].live;
+        return 0;
+    }
+
+    struct Sug
+    {
+        const(char)[] t;
+        long df;
+    }
+
+    MVec!Sug sugs;
+    scope (exit)
+        sugs.free();
+    // per word: [start, end) in sugs, and whether the index holds it
+    MVec!size_t from, to;
+    MVec!bool exists, skipped;
+    scope (exit)
+    {
+        from.free();
+        to.free();
+        exists.free();
+        skipped.free();
+    }
+    foreach (w; words.p[0 .. words.n])
+    {
+        from.put(sugs.n);
+        immutable sk = inDicts(exc, w);
+        skipped.put(sk);
+        exists.put(dfOf(w) > 0);
+        if (!sk && !(dfOf(w) > 0))
+        {
+            if (tx !is null)
+                foreach (t, ref tid; tx.dict)
+                {
+                    if (t.length == 0 || t[0] == '+' || t[0] == '~' || t == w)
+                        continue;
+                    immutable df = tx.posts[tid].live;
+                    if (df > 0 && levWithin(w, t, dist))
+                        sugs.put(Sug(t, df));
+                }
+            foreach (d; inc.p[0 .. inc.n])
+                foreach (t, ref _; *d.words)
+                {
+                    if (!levWithin(w, t, dist))
+                        continue;
+                    bool dup;
+                    foreach (ref x; sugs.p[from[from.n - 1] .. sugs.n])
+                        if (x.t == t)
+                            dup = true;
+                    if (!dup)
+                        sugs.put(Sug(t, dfOf(t)));
+                }
+        }
+        to.put(sugs.n);
+    }
+    if (partial)
+    {
+        repArrayHeader(o, 1 + words.n);
+        repInt(o, cast(long) ix.numDocs);
+        foreach (k, w; words.p[0 .. words.n])
+        {
+            repArrayHeader(o, 3);
+            repBulk(o, w);
+            repInt(o, skipped[k] ? 2 : exists[k] ? 1 : 0);
+            repArrayHeader(o, 2 * (to[k] - from[k]));
+            foreach (ref x; sugs.p[from[k] .. to[k]])
+            {
+                repBulk(o, x.t);
+                repInt(o, x.df);
+            }
+        }
+        return;
+    }
+    SpellWord[] sw = ar.allocArray!SpellWord(words.n + 1)[0 .. words.n];
+    foreach (k, w; words.p[0 .. words.n])
+    {
+        sw[k].word = w;
+        sw[k].state = skipped[k] ? 2 : exists[k] ? 1 : 0;
+        auto ss = ar.allocArray!SpellSug(to[k] - from[k] + 1)[0 .. to[k] - from[k]];
+        foreach (j, ref x; sugs.p[from[k] .. to[k]])
+            ss[j] = SpellSug(x.t, x.df);
+        sw[k].sugs = ss;
+    }
+    spellReply(o, sw, cast(double) ix.numDocs);
+}
+
+/// One query word of FT.SPELLCHECK (local or merged across shards).
+package struct SpellWord
+{
+    const(char)[] word;
+    int state; // 0 misspelled, 1 the index holds it, 2 excluded
+    SpellSug[] sugs;
+}
+
+package struct SpellSug
+{
+    const(char)[] t;
+    long df;
+}
+
+private void spellReply(ref ByteBuffer o, SpellWord[] sw, double nDocs) @nogc nothrow @trusted
+{
+    import dreads.dtoa : fmtRedisDouble;
+    import std.algorithm.sorting : sort;
+
+    size_t n = 0;
+    foreach (ref w; sw)
+        if (w.state == 0)
+            n++;
+    immutable r3 = gRespProto >= 3;
+    if (r3)
+    {
+        repMapHeader(o, 1);
+        repSimple(o, "results");
+        repMapHeader(o, n);
+    }
+    else
+        repArrayHeader(o, n);
+    foreach (ref w; sw)
+    {
+        if (w.state != 0)
+            continue;
+        sort!((a, b) {
+            if (a.df != b.df)
+                return a.df > b.df;
+            immutable m = a.t.length < b.t.length ? a.t.length : b.t.length;
+            immutable c = m ? memcmp(a.t.ptr, b.t.ptr, m) : 0;
+            return c != 0 ? c < 0 : a.t.length < b.t.length;
+        })(w.sugs);
+        if (r3)
+            repBulk(o, w.word);
+        else
+        {
+            repArrayHeader(o, 3);
+            repSimple(o, "TERM");
+            repBulk(o, w.word);
+        }
+        repArrayHeader(o, w.sugs.length);
+        foreach (ref x; w.sugs)
+        {
+            char[48] b = void;
+            immutable sc = nDocs > 0 ? cast(double) x.df / nDocs : 0.0;
+            if (r3)
+            {
+                repMapHeader(o, 1);
+                repBulk(o, x.t);
+                o.append(",");
+                o.append(fmtRedisDouble(b, sc));
+                o.append("\r\n");
+            }
+            else
+            {
+                repArrayHeader(o, 2);
+                repBulk(o, fmtRedisDouble(b, sc));
+                repBulk(o, x.t);
+            }
+        }
+    }
+}
+
+/// The router: every shard's FT.SPELLCHECK part — a word the index holds on
+/// any shard is not misspelled; counts summed.
+void ftSpellMerge(scope const(ubyte)[][] replies, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    import dreads.resp : parseValue, ParseStatus;
+
+    foreach (r; replies)
+        if (r.length && r[0] == '-')
+        {
+            o.append(r);
+            return;
+        }
+    Arena ar;
+    double nDocs = 0;
+    SpellWord[] sw;
+    foreach (ri, r; replies)
+    {
+        RVal v;
+        size_t p = 0;
+        if (parseValue(r, p, ar, v) != ParseStatus.ok || v.type != RType.Array || v.arr.length < 1)
+            continue;
+        nDocs += v.arr[0].integer;
+        auto ws = v.arr[1 .. $];
+        if (sw is null)
+        {
+            sw = ar.allocArray!SpellWord(ws.length + 1)[0 .. ws.length];
+            foreach (k, ref w; ws)
+            {
+                sw[k] = SpellWord.init;
+                sw[k].word = w.arr[0].str;
+            }
+        }
+        foreach (k, ref w; ws)
+        {
+            if (k >= sw.length || w.arr.length < 3)
+                continue;
+            immutable st = cast(int) w.arr[1].integer;
+            if (st > sw[k].state)
+                sw[k].state = st;
+            auto ps = w.arr[2].arr;
+            for (size_t j = 0; j + 1 < ps.length; j += 2)
+            {
+                bool found;
+                foreach (ref x; sw[k].sugs)
+                    if (x.t == ps[j].str)
+                    {
+                        x.df += ps[j + 1].integer;
+                        found = true;
+                    }
+                if (!found)
+                {
+                    auto ns = ar.allocArray!SpellSug(sw[k].sugs.length + 2)[0 .. sw[k].sugs.length + 1];
+                    ns[0 .. $ - 1] = sw[k].sugs[];
+                    ns[$ - 1] = SpellSug(ps[j].str, ps[j + 1].integer);
+                    sw[k].sugs = ns;
+                }
+            }
+        }
+    }
+    spellReply(o, sw, nDocs);
 }
 
 /// FT.ALIASDEL alias
@@ -7588,7 +8281,8 @@ private QNode* expandWord(FtIndex* ix, ref Arena ar, QNode* n, uint mask, bool h
         if (f.type == FtType.text && !(f.flags & FF_NOSTEM))
             stemMask |= f.tbit;
     immutable sm = hasMod ? (mask & stemMask) : stemMask;
-    if (sm == 0)
+    auto syns = ix.syn !is null ? ix.syn.groupsOf(n.s) : null;
+    if (sm == 0 && syns.length == 0)
         return n;
     auto sb = cast(char*) ar.alloc(n.s.length + 8, 1);
     auto st = stemEnglish(n.s, sb[1 .. n.s.length + 8]);
@@ -7609,12 +8303,19 @@ private QNode* expandWord(FtIndex* ix, ref Arena ar, QNode* n, uint mask, bool h
     u.kind = QK.tunion;
     u.mask = n.mask;
     immutable same = st == n.s;
-    auto ks = cast(QNode**) ar.alloc(3 * (QNode*).sizeof, (QNode*).alignof);
-    ks[0] = n;
-    ks[1] = mkT(sb[0 .. st.length + 1], 1, hasMod ? sm : uint.max);
-    if (!same)
-        ks[2] = mkT(st, 2, hasMod ? sm : uint.max);
-    u.kids = ks[0 .. same ? 2 : 3];
+    auto ks = cast(QNode**) ar.alloc((3 + syns.length) * (QNode*).sizeof, (QNode*).alignof);
+    size_t nk = 0;
+    ks[nk++] = n;
+    // the word's synonym groups, then its stems
+    foreach (gt; syns)
+        ks[nk++] = mkT(gt, 1, hasMod ? mask : uint.max);
+    if (sm != 0)
+    {
+        ks[nk++] = mkT(sb[0 .. st.length + 1], 1, hasMod ? sm : uint.max);
+        if (!same)
+            ks[nk++] = mkT(st, 2, hasMod ? sm : uint.max);
+    }
+    u.kids = ks[0 .. nk];
     return u;
 }
 

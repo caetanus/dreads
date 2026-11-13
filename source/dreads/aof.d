@@ -487,6 +487,13 @@ public void dumpKey(ref ByteBuffer buf, scope const(char)[] key, RObj* obj, bool
                 }
                 break;
             }
+        case ObjType.sug:
+            {
+                import dreads.ftsug : sugDumpCmds;
+
+                sugDumpCmds(buf, key, obj.sug);
+                break;
+            }
         case ObjType.json:
             {
                 // the document as text: JSON.SET re-parses it exactly (shortest

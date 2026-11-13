@@ -58,6 +58,9 @@ enum ubyte RDB_TYPE_DREADS_VSET = 0x40;
 /// dreads-PRIVATE: a RedisJSON document, as its JSON text (the aof dumpKey's
 /// JSON.SET); Redis keeps it as an opaque module type.
 enum ubyte RDB_TYPE_DREADS_JSON = 0x41;
+/// dreads-PRIVATE: an FT.SUGADD dictionary ("trietype0"): n, then per entry
+/// the term, the score as text, a payload flag and the payload.
+enum ubyte RDB_TYPE_DREADS_SUG = 0x42;
 
 // length-encoding prefixes (top 2 bits of the first byte)
 private enum ubyte RDB_6BITLEN = 0;
@@ -500,7 +503,8 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
         zset,
         stream,
         vset,
-        json
+        json,
+        sug
     }
 
     Kind kind = Kind.none;
@@ -648,6 +652,16 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
                     kind = Kind.stream;
             }
         }
+        else if (verb == "FT.SUGADD")
+        {
+            // FT.SUGADD key term score [PAYLOAD p]
+            if ((kind != Kind.none && kind != Kind.sug) || (cmd.arr.length != 4 && cmd.arr.length != 6))
+                return false;
+            kind = Kind.sug;
+            vVerb.put(cmd.arr[2].str);
+            vArgs.put(cmd.arr[3].str);
+            vArgs.put(cmd.arr.length == 6 ? cmd.arr[5].str : null);
+        }
         else if (verb == "JSON.SET")
         {
             if (kind != Kind.none || cmd.arr.length != 4)
@@ -678,6 +692,19 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
     case Kind.json:
         w.u8(RDB_TYPE_DREADS_JSON);
         w.saveRawString(strVal);
+        break;
+    case Kind.sug:
+        w.u8(RDB_TYPE_DREADS_SUG);
+        w.saveLen(vVerb.length);
+        foreach (j; 0 .. vVerb.length)
+        {
+            w.saveRawString(vVerb[j]);
+            w.saveRawString(vArgs[2 * j]);
+            immutable hasPl = vArgs[2 * j + 1] !is null;
+            w.saveLen(hasPl ? 1 : 0);
+            if (hasPl)
+                w.saveRawString(vArgs[2 * j + 1]);
+        }
         break;
     case Kind.vset:
         {
@@ -861,6 +888,34 @@ bool rdbToCommands(scope const(char)[] key, scope const(ubyte)[] body_, ref Byte
         return decodeStream(r, key, type == RDB_TYPE_STREAM_LISTPACKS_3, sink);
     case RDB_TYPE_DREADS_VSET:
         return decodeVset(r, key, sink);
+    case RDB_TYPE_DREADS_SUG:
+        {
+            // only FT.SUGADD comes out, whatever the payload holds
+            ulong n;
+            bool e;
+            if (!r.loadLen(n, e) || e)
+                return false;
+            foreach (_; 0 .. n)
+            {
+                const(char)[] t, sc, pl;
+                ulong hp;
+                if (!r.loadString(t) || !r.loadString(sc) || !r.loadLen(hp, e) || e)
+                    return false;
+                if (hp && !r.loadString(pl))
+                    return false;
+                repArrayHeader(sink, hp ? 6 : 4);
+                repBulk(sink, "FT.SUGADD");
+                repBulk(sink, key);
+                repBulk(sink, t);
+                repBulk(sink, sc);
+                if (hp)
+                {
+                    repBulk(sink, "PAYLOAD");
+                    repBulk(sink, pl);
+                }
+            }
+            return true;
+        }
     case RDB_TYPE_DREADS_JSON:
         {
             const(char)[] js;

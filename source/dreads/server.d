@@ -3796,7 +3796,8 @@ private bool raftFansOut(int opcode) @nogc nothrow pure @safe
 
     return opcode == cmdIx!"flushall" || opcode == cmdIx!"flushdb"
         || opcode == cmdIx!"ft.create" || opcode == cmdIx!"ft.dropindex" || opcode == cmdIx!"ft.alter"
-        || opcode == cmdIx!"ft.aliasadd" || opcode == cmdIx!"ft.aliasupdate" || opcode == cmdIx!"ft.aliasdel";
+        || opcode == cmdIx!"ft.aliasadd" || opcode == cmdIx!"ft.aliasupdate" || opcode == cmdIx!"ft.aliasdel"
+        || opcode == cmdIx!"ft.dictadd" || opcode == cmdIx!"ft.dictdel" || opcode == cmdIx!"ft.synupdate";
 }
 
 private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
@@ -4242,6 +4243,9 @@ enum BroadcastKind : ubyte
     ftInfo, // FT.INFO — sum the shards' document counters (ftindex)
     ftAggregate, // FT.AGGREGATE — merge the shards' rows, run the pipeline (ftagg)
     ftHybrid, // FT.HYBRID — fuse the shards' candidates, run the tail (ftagg)
+    firstReply, // every shard answers the same: the first reply (an error first)
+    sortedUnion, // FT.TAGVALS — the union of the bulk arrays, sorted, deduped
+    ftSpell, // FT.SPELLCHECK — the shards' words and counts merged (ftindex)
 }
 
 // CTFE opcode → BroadcastKind (indexed by aclCmdIndex, like gRouteFirstKey).
@@ -4261,6 +4265,11 @@ private immutable BroadcastKind[gCmdCats.length] gBroadcastKind = () {
     t[cmdIx!"ft.aliasadd"] = BroadcastKind.gateOk;
     t[cmdIx!"ft.aliasupdate"] = BroadcastKind.gateOk;
     t[cmdIx!"ft.aliasdel"] = BroadcastKind.gateOk;
+    t[cmdIx!"ft.dictadd"] = BroadcastKind.firstReply; // (every shard holds them all)
+    t[cmdIx!"ft.dictdel"] = BroadcastKind.firstReply;
+    t[cmdIx!"ft.tagvals"] = BroadcastKind.sortedUnion;
+    t[cmdIx!"ft.synupdate"] = BroadcastKind.gateOk;
+    t[cmdIx!"ft.spellcheck"] = BroadcastKind.ftSpell;
     t[cmdIx!"ft.search"] = BroadcastKind.ftSearch;
     t[cmdIx!"ft.info"] = BroadcastKind.ftInfo;
     t[cmdIx!"ft.aggregate"] = BroadcastKind.ftAggregate;
@@ -4600,7 +4609,16 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
     scatter(opcode, cmd, rawCmd);
 merge:
     // merge
-    if (kind == BroadcastKind.ftSearch || kind == BroadcastKind.ftInfo
+    if (kind == BroadcastKind.ftSpell)
+    {
+        import dreads.ftindex : ftSpellMerge;
+
+        const(ubyte)[][64] sreps;
+        foreach (uint sIdx; 0 .. n)
+            sreps[sIdx] = pend[sIdx].reply.data;
+        ftSpellMerge(sreps[0 .. n], o);
+    }
+    else if (kind == BroadcastKind.ftSearch || kind == BroadcastKind.ftInfo
             || kind == BroadcastKind.ftAggregate || kind == BroadcastKind.ftHybrid)
     {
         import dreads.ftindex : ftMergeSearch, ftInfoMerge;
@@ -4622,6 +4640,64 @@ merge:
         mergeBroadcast(kind, pend[0 .. n], o);
     foreach (uint sIdx; 0 .. n)
         releaseShardPending(pend[sIdx]);
+}
+
+/// FT.TAGVALS across shards: every array's bulks, sorted and deduped (an
+/// error reply wins). A RESP3 set comes back a set.
+private void mergeSortedUnion(ShardPending*[] pend, ref ByteBuffer o) nothrow
+{
+    import dreads.resp : parseValue, ParseStatus;
+    import dreads.mem : Arena;
+    import std.algorithm.sorting : sort;
+    import core.stdc.string : memcmp;
+
+    foreach (p; pend)
+        if (p.reply.data.length && p.reply.data[0] == '-')
+        {
+            o.append(p.reply.data);
+            return;
+        }
+    Arena ar;
+    size_t total = 0;
+    RVal[64] vs;
+    bool set3;
+    foreach (i, p; pend)
+    {
+        size_t pos = 0;
+        auto d = p.reply.data;
+        if (d.length && d[0] == '~')
+        {
+            // (a RESP3 set: read as an array)
+            set3 = true;
+            auto c = ar.allocArray!ubyte(d.length);
+            c[] = d[];
+            c[0] = '*';
+            d = c;
+        }
+        if (parseValue(d, pos, ar, vs[i]) != ParseStatus.ok)
+            continue;
+        total += vs[i].arr.length;
+    }
+    auto all = ar.allocArray!(const(char)[])(total + 1)[0 .. total];
+    size_t n = 0;
+    foreach (i; 0 .. pend.length)
+        foreach (ref e; vs[i].arr)
+            all[n++] = e.str;
+    sort!((x, y) {
+        immutable m = x.length < y.length ? x.length : y.length;
+        immutable c = m ? memcmp(x.ptr, y.ptr, m) : 0;
+        return c != 0 ? c < 0 : x.length < y.length;
+    })(all);
+    size_t u = 0;
+    foreach (k; 0 .. n)
+        if (u == 0 || all[k] != all[u - 1])
+            all[u++] = all[k];
+    if (set3)
+        repSetHeader(o, u);
+    else
+        repArrayHeader(o, u);
+    foreach (v; all[0 .. u])
+        repBulk(o, v);
 }
 
 // Merge the N partial RESP replies into `o` according to `kind`.
@@ -4718,7 +4794,21 @@ private void mergeBroadcast(BroadcastKind kind, ShardPending*[] pend, ref ByteBu
     case BroadcastKind.infoMerge:
         mergeInfoTexts(pend, o);
         break;
-    case BroadcastKind.ftSearch, BroadcastKind.ftInfo, BroadcastKind.ftAggregate, BroadcastKind.ftHybrid:
+    case BroadcastKind.ftSearch, BroadcastKind.ftInfo, BroadcastKind.ftAggregate, BroadcastKind.ftHybrid,
+            BroadcastKind.ftSpell:
+        break;
+    case BroadcastKind.firstReply:
+        foreach (p; pend)
+            if (p.reply.data.length && p.reply.data[0] == '-')
+            {
+                o.append(p.reply.data);
+                return;
+            }
+        if (pend.length)
+            o.append(pend[0].reply.data);
+        break;
+    case BroadcastKind.sortedUnion:
+        mergeSortedUnion(pend, o);
         break; // merged by broadcastCommand (needs the command's arguments)
     case BroadcastKind.sumPairs:
         // PUBSUB (SHARD)NUMSUB: every shard answers the SAME requested channels
@@ -7328,7 +7418,8 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             immutable hopOp = bk == BroadcastKind.ftSearch ? cmdIx!"dreads.ftsearchpart"
                 : bk == BroadcastKind.ftInfo ? cmdIx!"dreads.ftinfopart"
                 : bk == BroadcastKind.ftAggregate ? cmdIx!"dreads.ftaggpart"
-                : bk == BroadcastKind.ftHybrid ? cmdIx!"dreads.fthybpart" : shardOpcode;
+                : bk == BroadcastKind.ftHybrid ? cmdIx!"dreads.fthybpart"
+                : bk == BroadcastKind.ftSpell ? cmdIx!"dreads.ftspellpart" : shardOpcode;
             broadcastCommand(c, hopOp, cast(uint) c.dbp.db, cmd, rawCmd, bk, o);
             return true;
         }

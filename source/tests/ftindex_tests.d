@@ -514,3 +514,55 @@ unittest
     run(*ks, "FT.DROPINDEX", "z1").expect.to.equal("+OK\r\n"); // (drops ib)
     run(*ks, "FT._LIST").expect.to.equal("*1\r\n+ia\r\n");
 }
+
+@("FT.TAGVALS, FT.DICT*, FT.SYN*, FT.SPELLCHECK, FT.SUG* (redis:8 replies)")
+unittest
+{
+    hooks();
+    auto ks = &db0();
+    scope (exit)
+    {
+        run(*ks, "FT.DROPINDEX", "it");
+        run(*ks, "FT.DICTDEL", "dx", "helo", "hallo");
+        run(*ks, "FT.DICTDEL", "dy", "help");
+        ks.clear();
+    }
+    run(*ks, "FT.CREATE", "it", "PREFIX", "1", "d:", "SCHEMA", "t", "TEXT", "u", "TEXT", "g", "TAG")
+        .expect.to.equal("+OK\r\n");
+    run(*ks, "HSET", "d:1", "t", "hello world", "u", "running", "g", "Foo,bar");
+    run(*ks, "HSET", "d:2", "t", "help me hello", "u", "runs", "g", "baz,FOO");
+    run(*ks, "HSET", "d:3", "t", "hello there jello", "g", "  spaced  , x");
+    run(*ks, "HSET", "d:4", "t", "yellow");
+    run(*ks, "FT.TAGVALS", "it", "g").expect.to.equal(
+            "*5\r\n$3\r\nbar\r\n$3\r\nbaz\r\n$3\r\nfoo\r\n$6\r\nspaced\r\n$1\r\nx\r\n");
+    run(*ks, "FT.TAGVALS", "it", "t").expect.to.equal("-SEARCH_ATTR_BAD Not a tag field\r\n");
+    run(*ks, "FT.DICTADD", "dx", "helo", "hallo", "helo").expect.to.equal(":2\r\n");
+    run(*ks, "FT.DICTADD", "dy", "help").expect.to.equal(":1\r\n");
+    run(*ks, "FT.DICTDUMP", "dx").expect.to.equal("*2\r\n$5\r\nhallo\r\n$4\r\nhelo\r\n");
+    run(*ks, "FT.SPELLCHECK", "it", "helo").expect.to.equal(
+            "*1\r\n*3\r\n+TERM\r\n$4\r\nhelo\r\n*2\r\n*2\r\n$4\r\n0.75\r\n$5\r\nhello\r\n*2\r\n$4\r\n0.25\r\n$4\r\nhelp\r\n");
+    run(*ks, "FT.SPELLCHECK", "it", "helo", "TERMS", "INCLUDE", "dx", "TERMS", "EXCLUDE", "dy").expect.to.equal(
+            "*1\r\n*3\r\n+TERM\r\n$4\r\nhelo\r\n*3\r\n*2\r\n$4\r\n0.75\r\n$5\r\nhello\r\n*2\r\n$4\r\n0.25\r\n$4\r\nhelp\r\n"
+            ~ "*2\r\n$1\r\n0\r\n$4\r\nhelo\r\n");
+    run(*ks, "FT.SPELLCHECK", "it", "helo", "TERMS", "EXCLUDE", "dx").expect.to.equal("*0\r\n");
+    run(*ks, "FT.SPELLCHECK", "it", "helo", "DISTANCE", "5")
+        .expect.to.equal("-bad distance given, distance must be a natural number between 1 to 4\r\n");
+    run(*ks, "FT.SYNUPDATE", "it", "g1", "hello", "hi").expect.to.equal("+OK\r\n");
+    run(*ks, "FT.EXPLAIN", "it", "hi").expect.to.equal(
+            "$47\r\nUNION {\n  hi\n  ~g1(expanded)\n  +hi(expanded)\n}\n\r\n");
+    run(*ks, "FT.SEARCH", "it", "hi", "NOCONTENT").expect.to.contain(":3\r\n");
+    run(*ks, "FT.SYNADD", "it", "x", "y").expect.to.equal("-No longer supported, use FT.SYNUPDATE\r\n");
+    run(*ks, "FT.SUGADD", "ac", "hello", "1").expect.to.equal(":1\r\n");
+    run(*ks, "FT.SUGADD", "ac", "help", "2").expect.to.equal(":2\r\n");
+    run(*ks, "FT.SUGADD", "ac", "hello", "3", "INCR").expect.to.equal(":2\r\n");
+    run(*ks, "FT.SUGADD", "ac", "hello world", "1", "PAYLOAD", "pl").expect.to.equal(":3\r\n");
+    run(*ks, "FT.SUGGET", "ac", "HEL", "WITHSCORES", "WITHPAYLOADS").expect.to.equal(
+            "*9\r\n$5\r\nhello\r\n$17\r\n2.309401035308838\r\n$-1\r\n$4\r\nhelp\r\n$18\r\n1.4142135381698608\r\n$-1\r\n"
+            ~ "$11\r\nhello world\r\n$18\r\n0.3333333432674408\r\n$2\r\npl\r\n");
+    run(*ks, "FT.SUGGET", "ac", "hep", "FUZZY", "WITHSCORES", "MAX", "1")
+        .expect.to.equal("*2\r\n$5\r\nhello\r\n$19\r\n0.31254345178604126\r\n");
+    run(*ks, "TYPE", "ac").expect.to.equal("+trietype0\r\n");
+    run(*ks, "FT.SUGDEL", "ac", "help").expect.to.equal(":1\r\n");
+    run(*ks, "FT.SUGLEN", "ac").expect.to.equal(":2\r\n");
+    run(*ks, "FT.SUGADD", "ac", "x", "nan?").expect.to.equal("-ERR invalid score\r\n");
+}

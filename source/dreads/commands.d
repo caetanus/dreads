@@ -5246,6 +5246,79 @@ pragma(inline, false) private bool dispatchSearch(int cmdIdx, ref Keyspace ks, c
             ftAliasList(args, o);
             return true;
         }
+    case cmdIx!"ft.tagvals":
+        {
+            import dreads.ftindex : ftTagVals;
+
+            ftTagVals(args, o);
+            return true;
+        }
+    case cmdIx!"ft.dictadd", cmdIx!"ft.dictdel":
+        {
+            import dreads.ftindex : ftDictAddDel;
+
+            ftDictAddDel(args, o, cmdIdx == cmdIx!"ft.dictdel");
+            return true;
+        }
+    case cmdIx!"ft.dictdump":
+        {
+            import dreads.ftindex : ftDictDump;
+
+            ftDictDump(args, o);
+            return true;
+        }
+    case cmdIx!"ft.synupdate":
+        {
+            import dreads.ftindex : ftSynUpdate;
+
+            ftSynUpdate(args, o);
+            return true;
+        }
+    case cmdIx!"ft.syndump":
+        {
+            import dreads.ftindex : ftSynDump;
+
+            ftSynDump(args, o);
+            return true;
+        }
+    case cmdIx!"ft.synadd":
+        o.append("-No longer supported, use FT.SYNUPDATE\r\n");
+        return true;
+    case cmdIx!"ft.spellcheck", cmdIx!"dreads.ftspellpart":
+        {
+            import dreads.ftindex : ftSpellCheck;
+
+            ftSpellCheck(args, o, arena, cmdIdx == cmdIx!"dreads.ftspellpart");
+            return true;
+        }
+    case cmdIx!"ft.sugadd":
+        {
+            import dreads.ftsug : ftSugAdd;
+
+            ftSugAdd(ks, args, o);
+            return true;
+        }
+    case cmdIx!"ft.sugdel":
+        {
+            import dreads.ftsug : ftSugDel;
+
+            ftSugDel(ks, args, o);
+            return true;
+        }
+    case cmdIx!"ft.suglen":
+        {
+            import dreads.ftsug : ftSugLen;
+
+            ftSugLen(ks, args, o);
+            return true;
+        }
+    case cmdIx!"ft.sugget":
+        {
+            import dreads.ftsug : ftSugGet;
+
+            ftSugGet(ks, args, o, arena);
+            return true;
+        }
     case cmdIx!"ft.hybrid":
         {
             import dreads.ftagg : ftHybrid;
@@ -6344,6 +6417,7 @@ private bool typeNameKnown(scope const(char)[] name, out ObjType t) @nogc nothro
     if (eqICKeyword(name, "STREAM")) { t = ObjType.stream; return true; }
     if (eqICKeyword(name, "VECTORSET")) { t = ObjType.vectorset; return true; }
     if (name == "ReJSON-RL") { t = ObjType.json; return true; }
+    if (name == "trietype0") { t = ObjType.sug; return true; }
     return false;
 }
 
@@ -6625,7 +6699,10 @@ private void memoryCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @n
                 if (obj.jdoc !is null)
                     bytes += cast(long) jmemory(obj.jdoc);
                 break;
-            }
+            }        case ObjType.sug:
+            if (obj.sug !is null)
+                bytes += cast(long) obj.sug.memory();
+            break;
         }
         repInt(o, bytes);
         return;
@@ -6712,7 +6789,7 @@ public const(char)[] objEncoding(const RObj* obj) @nogc nothrow
         return "stream";
     case ObjType.vectorset:
         return "vectorset";
-    case ObjType.json:
+    case ObjType.json, ObjType.sug:
         return "raw"; // (redis:8 reports a module value so)
     }
 }
@@ -7217,7 +7294,8 @@ public bool isWriteCommand(scope const(char)[] uname) @nogc nothrow
     case "VADD", "VREM", "VSETATTR", "DREADS.VINIT", "DREADS.VADDRAW":
     case "DREADS.VINIT2", "DREADS.VNODE", "DREADS.VGRAPH":
     case "FT.CREATE", "FT.DROPINDEX": // index definitions are logged state
-    case "FT.ALTER", "FT.ALIASADD", "FT.ALIASUPDATE", "FT.ALIASDEL":
+    case "FT.ALTER", "FT.ALIASADD", "FT.ALIASUPDATE", "FT.ALIASDEL", "FT.DICTADD", "FT.DICTDEL",
+        "FT.SYNUPDATE", "FT.SUGADD", "FT.SUGDEL":
     case "JSON.SET", "JSON.MSET", "JSON.MERGE", "JSON.DEL", "JSON.FORGET", "JSON.CLEAR":
     case "JSON.TOGGLE", "JSON.STRAPPEND", "JSON.NUMINCRBY", "JSON.NUMMULTBY", "JSON.NUMPOWBY":
     case "JSON.ARRAPPEND", "JSON.ARRINSERT", "JSON.ARRPOP", "JSON.ARRTRIM":
@@ -7247,7 +7325,8 @@ public bool isDenyOomCommand(scope const(char)[] uname) @nogc nothrow
         "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZREMRANGEBYLEX":
     case "XDEL", "XTRIM", "XSETID", "XGROUP", "XREADGROUP", "XACK", "XCLAIM", "XAUTOCLAIM":
     case "VREM", "VSETATTR": // redis:8 flags neither denyoom (VSETATTR: Redis's call)
-    case "JSON.DEL", "JSON.FORGET", "JSON.CLEAR", "JSON.ARRPOP", "JSON.ARRTRIM", "FT.ALIASDEL":
+    case "JSON.DEL", "JSON.FORGET", "JSON.CLEAR", "JSON.ARRPOP", "JSON.ARRTRIM", "FT.ALIASDEL", "FT.DICTDEL",
+        "FT.SUGDEL":
         return false; // frees / neutral — allowed under OOM
     default:
         return true; // allocating write — denied under OOM

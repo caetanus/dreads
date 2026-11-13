@@ -14,6 +14,7 @@ import dreads.smallhash : SmallHash;
 import dreads.smallzset : SmallZSet;
 import dreads.vectorset : VectorSet;
 import dreads.json : JNode, jfree, jcopy;
+import dreads.sugdict : SugDict;
 import emplace.map : Map;
 import emplace.hashmap : HashMap;
 import dreads.alloc : KeyspaceAllocator;
@@ -31,6 +32,7 @@ public enum ObjType : ubyte
     stream,
     vectorset, // Redis 8 vector set (dreads.vectorset); appended — tags above don't move
     json, // RedisJSON document (dreads.json); appended
+    sug, // FT.SUGADD's auto-complete dictionary (dreads.ftsug, "trietype0"); appended
 }
 
 /// Coarse LRU clock in seconds, refreshed by the server's 1s timer — keeps
@@ -196,6 +198,7 @@ public struct RObj
         Stream stream;
         VectorSet vset; // one pointer: the union does not grow
         JNode* jdoc; // RedisJSON: the document's root
+        SugDict* sug; // FT.SUG*: the dictionary
     }
 
     void free() @nogc nothrow
@@ -226,6 +229,16 @@ public struct RObj
         case ObjType.json:
             jfree(jdoc);
             jdoc = null;
+            break;
+        case ObjType.sug:
+            if (sug !is null)
+            {
+                import core.stdc.stdlib : cfree = free;
+
+                sug.free();
+                cfree(sug);
+                sug = null;
+            }
             break;
         }
     }
@@ -282,6 +295,8 @@ public struct RObj
             return vset.length;
         case ObjType.json:
             return 0;
+        case ObjType.sug:
+            return sug is null ? 0 : sug.n;
         }
     }
 
@@ -369,6 +384,9 @@ public struct RObj
         case ObjType.json:
             c.jdoc = jdoc is null ? null : jcopy(jdoc);
             break;
+        case ObjType.sug:
+            c.sug = sug is null ? null : sug.dup();
+            break;
         }
         return c;
     }
@@ -393,6 +411,8 @@ public struct RObj
             return "vectorset";
         case ObjType.json:
             return "ReJSON-RL";
+        case ObjType.sug:
+            return "trietype0";
         }
     }
 }
@@ -705,6 +725,7 @@ public struct Keyspace
                 case ObjType.stream:
                 case ObjType.vectorset:
                 case ObjType.json:
+                case ObjType.sug:
                     break; // only hashes carry internal TTLs today
                 }
             }
