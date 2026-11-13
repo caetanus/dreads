@@ -566,3 +566,47 @@ unittest
     run(*ks, "FT.SUGLEN", "ac").expect.to.equal(":2\r\n");
     run(*ks, "FT.SUGADD", "ac", "x", "nan?").expect.to.equal("-ERR invalid score\r\n");
 }
+
+@("FT.CONFIG, legacy FT.ADD/GET/MGET/DEL/DROP, FT.PROFILE shape (redis:8 replies)")
+unittest
+{
+    hooks();
+    auto ks = &db0();
+    scope (exit)
+    {
+        run(*ks, "FT.DROPINDEX", "il");
+        run(*ks, "FT.CONFIG", "SET", "TIMEOUT", "500");
+        ks.clear();
+    }
+    run(*ks, "FT.CONFIG", "GET", "TIMEOUT").expect.to.equal("*1\r\n*2\r\n+TIMEOUT\r\n$3\r\n500\r\n");
+    run(*ks, "FT.CONFIG", "SET", "TIMEOUT", "600").expect.to.equal("+OK\r\n");
+    run(*ks, "FT.CONFIG", "GET", "timeout").expect.to.equal("*1\r\n*2\r\n+TIMEOUT\r\n$3\r\n600\r\n");
+    run(*ks, "FT.CONFIG", "SET", "NOPE", "1").expect.to.equal("-SEARCH_OPTION_INVALID Invalid option\r\n");
+    run(*ks, "FT.CONFIG", "SET", "EXTLOAD", "x").expect.to.equal("-SEARCH_OPTION_BAD Not modifiable at runtime\r\n");
+    run(*ks, "FT.CONFIG", "SET", "MINPREFIX", "x")
+        .expect.to.equal("-SEARCH_PARSE_ARGS Could not convert argument to expected type\r\n");
+    run(*ks, "FT.CONFIG", "SET", "DEFAULT_DIALECT", "5")
+        .expect.to.equal("-SEARCH_VALUE_BAD Default dialect version cannot be higher than 4\r\n");
+    run(*ks, "FT.CONFIG", "HELP", "TIMEOUT").expect.to.equal(
+            "*1\r\n*5\r\n+TIMEOUT\r\n+Description\r\n+Query (search) timeout\r\n+Value\r\n$3\r\n600\r\n");
+    run(*ks, "FT.CREATE", "il", "PREFIX", "1", "d:", "SCHEMA", "t", "TEXT", "n", "NUMERIC").expect.to.equal("+OK\r\n");
+    run(*ks, "HSET", "d:1", "t", "hello", "n", "1");
+    run(*ks, "FT.ADD", "il", "d:2", "0.5", "PAYLOAD", "pp", "FIELDS", "t", "world").expect.to.equal("+OK\r\n");
+    run(*ks, "FT.ADD", "il", "d:1", "1.0", "FIELDS", "t", "x")
+        .expect.to.equal("-SEARCH_DOCUMENT_EXISTS Document already exists\r\n");
+    run(*ks, "FT.ADD", "il", "d:3", "2", "FIELDS", "t", "x")
+        .expect.to.equal("-SEARCH_ADD_ARGS Score must be between 0 and 1\r\n");
+    run(*ks, "HGETALL", "d:2").expect.to.equal(
+            "*6\r\n$1\r\nt\r\n$5\r\nworld\r\n$7\r\n__score\r\n$3\r\n0.5\r\n$9\r\n__payload\r\n$2\r\npp\r\n");
+    run(*ks, "FT.GET", "il", "d:2").expect.to.equal("*2\r\n$1\r\nt\r\n$5\r\nworld\r\n");
+    run(*ks, "FT.MGET", "il", "d:1", "d:9").expect.to.equal("*2\r\n*4\r\n$1\r\nt\r\n$5\r\nhello\r\n$1\r\nn\r\n$1\r\n1\r\n$-1\r\n");
+    run(*ks, "FT.DEL", "il", "d:1").expect.to.equal(":1\r\n");
+    run(*ks, "EXISTS", "d:1").expect.to.equal(":0\r\n");
+    auto p = run(*ks, "FT.PROFILE", "il", "SEARCH", "QUERY", "world", "NOCONTENT");
+    p.expect.to.startWith("*2\r\n*2\r\n:1\r\n$3\r\nd:2\r\n*4\r\n+Shards\r\n*1\r\n*16\r\n+Total profile time\r\n");
+    p.expect.to.contain("+Iterators profile\r\n*10\r\n+Type\r\n+TEXT\r\n+Term\r\n$5\r\nworld\r\n");
+    run(*ks, "FT.PROFILE", "il", "FOO", "QUERY", "x").expect.to.equal("-No `SEARCH`, `AGGREGATE`, or `HYBRID` provided\r\n");
+    run(*ks, "FT.DROP", "il").expect.to.equal("+OK\r\n");
+    run(*ks, "EXISTS", "d:2").expect.to.equal(":0\r\n");
+    run(*ks, "FT.CREATE", "il", "SCHEMA", "t", "TEXT").expect.to.equal("+OK\r\n"); // (for the scope exit)
+}

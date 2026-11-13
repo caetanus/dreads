@@ -3797,7 +3797,8 @@ private bool raftFansOut(int opcode) @nogc nothrow pure @safe
     return opcode == cmdIx!"flushall" || opcode == cmdIx!"flushdb"
         || opcode == cmdIx!"ft.create" || opcode == cmdIx!"ft.dropindex" || opcode == cmdIx!"ft.alter"
         || opcode == cmdIx!"ft.aliasadd" || opcode == cmdIx!"ft.aliasupdate" || opcode == cmdIx!"ft.aliasdel"
-        || opcode == cmdIx!"ft.dictadd" || opcode == cmdIx!"ft.dictdel" || opcode == cmdIx!"ft.synupdate";
+        || opcode == cmdIx!"ft.dictadd" || opcode == cmdIx!"ft.dictdel" || opcode == cmdIx!"ft.synupdate"
+        || opcode == cmdIx!"ft.drop";
 }
 
 private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
@@ -4269,6 +4270,7 @@ private immutable BroadcastKind[gCmdCats.length] gBroadcastKind = () {
     t[cmdIx!"ft.dictdel"] = BroadcastKind.firstReply;
     t[cmdIx!"ft.tagvals"] = BroadcastKind.sortedUnion;
     t[cmdIx!"ft.synupdate"] = BroadcastKind.gateOk;
+    t[cmdIx!"ft.drop"] = BroadcastKind.gateOk;
     t[cmdIx!"ft.spellcheck"] = BroadcastKind.ftSpell;
     t[cmdIx!"ft.search"] = BroadcastKind.ftSearch;
     t[cmdIx!"ft.info"] = BroadcastKind.ftInfo;
@@ -4640,6 +4642,48 @@ merge:
         mergeBroadcast(kind, pend[0 .. n], o);
     foreach (uint sIdx; 0 .. n)
         releaseShardPending(pend[sIdx]);
+}
+
+/// FT.PROFILE on a sharded server: the inner command runs scattered like any
+/// FT.SEARCH / FT.AGGREGATE / FT.HYBRID, then the profile wraps its reply.
+private void ftProfileSharded(ref Conn c, const ref RVal cmd, ref ByteBuffer o, ref Arena arena) nothrow
+{
+    import dreads.aclcat : cmdIx;
+    import dreads.ftindex : ftProfileInner, ftProfileWrap;
+    import core.time : MonoTime;
+
+    RVal[] inner;
+    if (!ftProfileInner(cmd.arr[1 .. $], arena, o, inner))
+        return;
+    // the inner command as a request (raw RESP + its value)
+    ByteBuffer raw;
+    scope (exit)
+        raw.release();
+    repArrayHeader(raw, inner.length);
+    foreach (ref x; inner)
+        repBulk(raw, x.str);
+    // (a hop's arguments must point into its raw bytes: parse them back)
+    import dreads.resp : parseValue, ParseStatus;
+
+    RVal ic;
+    size_t ppos = 0;
+    if (parseValue(raw.data, ppos, arena, ic) != ParseStatus.ok || ic.type != RType.Array)
+    {
+        repError(o, "ERR FT.PROFILE: cannot lay out the inner command");
+        return;
+    }
+    immutable op = inner[0].str == "FT.SEARCH" ? cmdIx!"ft.search"
+        : inner[0].str == "FT.AGGREGATE" ? cmdIx!"ft.aggregate" : cmdIx!"ft.hybrid";
+    immutable bk = broadcastKindOf(op);
+    immutable hop = op == cmdIx!"ft.search" ? cmdIx!"dreads.ftsearchpart"
+        : op == cmdIx!"ft.aggregate" ? cmdIx!"dreads.ftaggpart" : cmdIx!"dreads.fthybpart";
+    ByteBuffer res;
+    scope (exit)
+        res.release();
+    immutable t0 = MonoTime.currTime;
+    broadcastCommand(c, hop, cast(uint) c.dbp.db, ic, raw.data, bk, res);
+    immutable ms = cast(double)(MonoTime.currTime - t0).total!"usecs" / 1000.0;
+    ftProfileWrap(cmd.arr[1 .. $], res.data, ms, o, arena);
 }
 
 /// FT.TAGVALS across shards: every array's bulks, sorted and deduped (an
@@ -7405,6 +7449,11 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         if (shardOpcode == cmdIx!"scan")
         {
             scanSharded(c, shardOpcode, cast(uint) c.dbp.db, cmd, o, arena);
+            return true;
+        }
+        if (shardOpcode == cmdIx!"ft.profile")
+        {
+            ftProfileSharded(c, cmd, o, arena);
             return true;
         }
         immutable bk = broadcastKindOf(shardOpcode);

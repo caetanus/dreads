@@ -524,6 +524,27 @@ caixa; score float = score/√(len(entrada) − len(prefixo) + 1) em caracteres,
 FUZZY × e^(−2·edições); AOF/rewrite como FT.SUGADD, DUMP/RESTORE (tipo RDB
 privado 0x42), RENAME/COPY/MEMORY USAGE/SCAN TYPE.
 
+F7c: `FT.CONFIG GET/SET/HELP` (`ftconfig.d`: os 69 parâmetros com nomes,
+descrições e valores do redis:8 — tabela levantada de `FT.CONFIG HELP *` no
+wire; validação por tipo: não alterável em runtime, inteiro ≥ 0, booleano,
+scorer, ON_TIMEOUT/ON_OOM, limite com −1 = `unlimited`, DEFAULT_DIALECT 1..4
+que comanda o dialeto padrão de fato; o resto é guardado e ecoado), os
+legados `FT.ADD/SAFEADD` (sobre HSET: REPLACE apaga antes, PARTIAL mescla;
+score ≠ 1 ou PARTIAL → `__score`, LANGUAGE → `__language`, PAYLOAD →
+`__payload`, mensagens do redis:8), `FT.GET/MGET` (o hash sem esses campos;
+nil fora do índice), `FT.DEL` (apaga a chave), `FT.DROP [KEEPDOCS]` e
+`FT.PROFILE SEARCH|AGGREGATE|HYBRID [LIMITED] QUERY ...` com a forma do
+redis:8 (resultado + `Shards`/`Coordinator`, árvore de iteradores
+TEXT/TAG/NUMERIC/UNION/INTERSECT/NOT/OPTIONAL/WILDCARD/EMPTY, processadores);
+num servidor com shards o comando interno roda espalhado e o perfil é montado
+no roteador.
+
+Divergências do F7c: FT.PROFILE — tempos são os do dreads, a árvore vem do
+índice do shard que roteia e os processadores são aproximados (Index/Scorer/
+Sorter/Threadsafe-Loader); FT.MGET com chaves em slots diferentes num
+dreads com shards → CROSSSLOT (como no Redis Cluster); FT.CONFIG SET não
+persiste (como no redis:8) e é do processo inteiro.
+
 Divergências do F7b: SYNDUMP lista na ordem de inserção (o redis:8, na do seu
 hash); scores e estatísticas logo depois de um rescan (SYNUPDATE/ALTER) — o
 redis:8 mantém as entradas antigas até o GC dele e reindexa preguiçosamente;

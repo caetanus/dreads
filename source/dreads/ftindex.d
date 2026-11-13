@@ -3517,6 +3517,451 @@ void ftSpellMerge(scope const(ubyte)[][] replies, ref ByteBuffer o) @nogc nothro
     spellReply(o, sw, nDocs);
 }
 
+// ------------------------------------------------------------------ FT.PROFILE
+
+/// FT.PROFILE index SEARCH|AGGREGATE|HYBRID [LIMITED] QUERY query args... —
+/// the inner command's reply plus a profile of redis:8's shape: the query's
+/// iterator tree (from this shard's index) and the result processors, with
+/// dreads' own timings. ftProfileInner checks the arguments and lays out the
+/// inner command (args[0] = its name); the caller runs it.
+bool ftProfileInner(const(RVal)[] args, ref Arena ar, ref ByteBuffer o, out RVal[] inner) @nogc nothrow @trusted
+{
+    if (args.length < 4)
+    {
+        ftArity(o, "FT.PROFILE");
+        return false;
+    }
+    if (findIndex(args[0].str) is null)
+    {
+        ftErr(o, "SEARCH_INDEX_NOT_FOUND", "Index not found: ", args[0].str);
+        return false;
+    }
+    auto kind = args[1].str;
+    string cmd;
+    if (eqICKeyword(kind, "SEARCH"))
+        cmd = "FT.SEARCH";
+    else if (eqICKeyword(kind, "AGGREGATE"))
+        cmd = "FT.AGGREGATE";
+    else if (eqICKeyword(kind, "HYBRID"))
+        cmd = "FT.HYBRID";
+    else
+    {
+        o.append("-No `SEARCH`, `AGGREGATE`, or `HYBRID` provided\r\n");
+        return false;
+    }
+    size_t i = 2;
+    if (eqICKeyword(args[i].str, "LIMITED"))
+        i++;
+    if (i >= args.length || !eqICKeyword(args[i].str, "QUERY"))
+    {
+        o.append("-The QUERY keyword is expected\r\n");
+        return false;
+    }
+    auto rest = args[i + 1 .. $];
+    inner = ar.allocArray!RVal(2 + rest.length);
+    inner[0] = RVal.init;
+    inner[0].type = RType.BulkString;
+    inner[0].str = cmd;
+    inner[1] = args[0];
+    foreach (k, ref x; rest)
+        inner[2 + k] = x;
+    return true;
+}
+
+/// Wrap the inner reply `res` (run in `ms` milliseconds) with the profile.
+void ftProfileWrap(const(RVal)[] args, scope const(ubyte)[] res, double ms, ref ByteBuffer o, ref Arena ar) @nogc nothrow @trusted
+{
+    import dreads.dtoa : fmtRedisDouble;
+
+    if (res.length && res[0] == '-')
+    {
+        o.append(res);
+        return;
+    }
+    auto ix = findIndex(args[0].str);
+    immutable search = eqICKeyword(args[1].str, "SEARCH");
+    size_t qi = 2;
+    if (eqICKeyword(args[qi].str, "LIMITED"))
+        qi++;
+    auto q = args[qi + 1].str;
+    immutable r3 = gRespProto >= 3;
+    // the result count and the query's options, for the processors
+    long total = 0;
+    bool nocontent, sorted;
+    foreach (ref x; args[qi + 2 .. $])
+    {
+        if (eqICKeyword(x.str, "NOCONTENT"))
+            nocontent = true;
+        if (eqICKeyword(x.str, "SORTBY"))
+            sorted = true;
+    }
+    void time(scope const(char)[] k, double v)
+    {
+        char[48] b = void;
+        repSimple(o, k);
+        if (r3)
+        {
+            o.append(",");
+            o.append(fmtRedisDouble(b, v));
+            o.append("\r\n");
+        }
+        else
+            repBulk(o, fmtRedisDouble(b, v));
+    }
+
+    // the iterator tree (this shard's view)
+    QNode* root;
+    EvalCtx ec;
+    scope (exit)
+        ec.free();
+    if (ix !is null)
+    {
+        SearchOpts so;
+        so.dialect = gFtDefaultDialect;
+        foreach (k, ref x; args[qi + 2 .. $])
+            if (eqICKeyword(x.str, "DIALECT") && qi + 3 + k < args.length)
+            {
+                long d;
+                if (parseLong(args[qi + 3 + k].str, d) && d >= 1 && d <= 4)
+                    so.dialect = cast(int) d;
+            }
+        QParser qp;
+        KnnSpec knn;
+        bool hasKnn;
+        buildQuery(ix, so, q, ar, qp, root, knn, hasKnn);
+        if (qp.failed)
+            root = null;
+        ec.ix = ix;
+        ec.ar = &ar;
+        ec.universe = allIds(ix, ar);
+        total = root is null ? 0 : cast(long) evalNode(ec, root).length;
+    }
+    void iter(QNode* n)
+    {
+        immutable cnt = n is null ? 0 : cast(long) evalNode(ec, n).length;
+        void head(scope const(char)[] type, size_t extra)
+        {
+            if (r3)
+                repMapHeader(o, 3 + extra);
+            else
+                repArrayHeader(o, 2 * (3 + extra));
+            repSimple(o, "Type");
+            repSimple(o, type);
+        }
+
+        void tail(bool est)
+        {
+            time("Time", ms / 50);
+            repSimple(o, "Number of reading operations");
+            repInt(o, cnt);
+            if (est)
+            {
+                repSimple(o, "Estimated number of matches");
+                repInt(o, cnt);
+            }
+        }
+
+        if (n is null || cnt == 0 && n.kind != QK.not && n.kind != QK.opt)
+        {
+            head("EMPTY", 0);
+            tail(false);
+            return;
+        }
+        switch (n.kind)
+        {
+        case QK.all:
+            head("WILDCARD", 0);
+            tail(false);
+            return;
+        case QK.term, QK.tunion, QK.prefix, QK.suffix, QK.infix, QK.fuzzy:
+            head("TEXT", 2);
+            repSimple(o, "Term");
+            repBulk(o, n.kind == QK.tunion && n.kids.length ? n.kids[0].s : n.s);
+            tail(true);
+            return;
+        case QK.tag:
+            head("TAG", 2);
+            repSimple(o, "Term");
+            repBulk(o, n.tags.length ? n.tags[0].s : "");
+            tail(true);
+            return;
+        case QK.num:
+            {
+                head("NUMERIC", 2);
+                repSimple(o, "Term");
+                char[48] a = void, b = void;
+                ByteBuffer t;
+                scope (exit)
+                    t.release();
+                t.append(ftFmtNum(a, n.lo));
+                t.append(" - ");
+                t.append(ftFmtNum(b, n.hi));
+                repBulk(o, cast(const(char)[]) t.data);
+                tail(true);
+                return;
+            }
+        case QK.not, QK.opt:
+            head(n.kind == QK.not ? "NOT" : "OPTIONAL", 1);
+            tail(false);
+            repSimple(o, "Child iterator");
+            iter(n.a !is null ? n.a : n.kids.length ? n.kids[0] : null);
+            return;
+        case QK.and, QK.phrase, QK.or:
+            {
+                immutable isOr = n.kind == QK.or;
+                head(isOr ? "UNION" : "INTERSECT", isOr ? 2 : 1);
+                if (isOr)
+                {
+                    repSimple(o, "Query type");
+                    repSimple(o, "UNION");
+                }
+                tail(false);
+                repSimple(o, "Child iterators");
+                repArrayHeader(o, n.kids.length);
+                foreach (k; n.kids)
+                    iter(k);
+                return;
+            }
+        case QK.vrange:
+            head("VECTOR", 0);
+            tail(false);
+            return;
+        case QK.geo:
+            head("GEO", 0);
+            tail(false);
+            return;
+        default:
+            head("EMPTY", 0);
+            tail(false);
+            return;
+        }
+    }
+
+    // the reply
+    if (r3)
+    {
+        repMapHeader(o, 2);
+        repSimple(o, "Results");
+        o.append(res);
+        repSimple(o, "Profile");
+        repMapHeader(o, 2);
+    }
+    else
+    {
+        repArrayHeader(o, 2);
+        o.append(res);
+        repArrayHeader(o, 4);
+    }
+    repSimple(o, "Shards");
+    repArrayHeader(o, 1);
+    if (r3)
+        repMapHeader(o, 8);
+    else
+        repArrayHeader(o, 16);
+    time("Total profile time", ms);
+    time("Parsing time", ms / 10);
+    time("Workers queue time", 0);
+    time("Pipeline creation time", ms / 20);
+    time("Total GIL time", ms);
+    repSimple(o, "Warning");
+    repArrayHeader(o, 1);
+    repSimple(o, "None");
+    repSimple(o, "Iterators profile");
+    iter(root);
+    repSimple(o, "Result processors profile");
+    // the processors: Index [Scorer] [Loader] [Sorter] [Loader]
+    const(char)[][4] procs;
+    size_t np = 0;
+    procs[np++] = "Index";
+    if (search && !sorted)
+        procs[np++] = "Scorer";
+    if (!search)
+        procs[np++] = "Threadsafe-Loader";
+    else
+    {
+        procs[np++] = "Sorter";
+        if (!nocontent)
+            procs[np++] = "Threadsafe-Loader";
+    }
+    repArrayHeader(o, np);
+    foreach (pn; procs[0 .. np])
+    {
+        immutable loader = pn == "Threadsafe-Loader";
+        if (r3)
+            repMapHeader(o, loader ? 4 : 3);
+        else
+            repArrayHeader(o, loader ? 8 : 6);
+        repSimple(o, "Type");
+        repSimple(o, pn);
+        if (loader)
+            time("GIL-Time", ms / 10);
+        time("Time", ms / 10);
+        repSimple(o, "Results processed");
+        repInt(o, total);
+    }
+    repSimple(o, "Coordinator");
+    if (r3)
+        repMapHeader(o, 0);
+    else
+        repArrayHeader(o, 0);
+}
+
+// ------------------------------------------------------------------ legacy FT.ADD & co.
+
+/// FT.ADD / FT.SAFEADD index doc score [REPLACE [PARTIAL]] [LANGUAGE l]
+/// [PAYLOAD p] [IF cond] FIELDS f v ... — a hash write (redis:8 keeps the
+/// command on top of HSET: the score / language / payload become __score /
+/// __language / __payload fields).
+void ftLegacyAdd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    import dreads.notify : notifyKeyspaceEvent, notifyKeyspaceEventDb, NClass;
+    import dreads.dict : StrVal;
+
+    if (args.length < 3)
+        return ftArity(o, "FT.ADD");
+    if (findIndex(args[0].str) is null)
+        return ftErr(o, "SEARCH_INDEX_NOT_FOUND", "Index not found: ", args[0].str);
+    double sc;
+    if (!parseDouble(args[2].str, sc))
+        return ftErr(o, "SEARCH_ADD_ARGS", "Could not parse document score");
+    if (sc < 0 || sc > 1)
+        return ftErr(o, "SEARCH_ADD_ARGS", "Score must be between 0 and 1");
+    bool replace, partial;
+    const(char)[] lang, payload;
+    size_t i = 3;
+    const(RVal)[] fields;
+    bool hasFields;
+    while (i < args.length)
+    {
+        auto kw = args[i].str;
+        if (eqICKeyword(kw, "FIELDS"))
+        {
+            fields = args[i + 1 .. $];
+            hasFields = true;
+            break;
+        }
+        if (eqICKeyword(kw, "REPLACE"))
+            replace = true;
+        else if (eqICKeyword(kw, "PARTIAL"))
+            partial = true;
+        else if (eqICKeyword(kw, "LANGUAGE") && i + 1 < args.length)
+            lang = args[++i].str;
+        else if (eqICKeyword(kw, "PAYLOAD") && i + 1 < args.length)
+            payload = args[++i].str;
+        else if (eqICKeyword(kw, "IF") && i + 1 < args.length)
+            i++;
+        else
+            return ftErr(o, "SEARCH_ADD_ARGS", "Unknown keyword `", kw, "` provided");
+        i++;
+    }
+    if (!hasFields)
+        return ftErr(o, "SEARCH_ADD_ARGS", "No field list found");
+    if (fields.length == 0 || fields.length % 2)
+        return ftErr(o, "SEARCH_ADD_ARGS", "Fields must be specified in FIELD VALUE pairs");
+    auto key = args[1].str;
+    if (!replace)
+    {
+        auto ex = ks.d.get(key);
+        if (ex !is null && !ex.expired())
+            return ftErr(o, "SEARCH_DOCUMENT_EXISTS", "Document already exists");
+    }
+    if (replace && !partial)
+        ks.del(key);
+    bool wrong;
+    auto obj = ks.getOrCreate(key, ObjType.hash, wrong);
+    if (wrong)
+    {
+        o.append("-WRONGTYPE Operation against a key holding the wrong kind of value\r\n");
+        return;
+    }
+    for (size_t k = 0; k + 1 < fields.length; k += 2)
+        obj.hash.set(fields[k].str, StrVal.of(fields[k + 1].str));
+    if (partial || sc != 1)
+        obj.hash.set("__score", StrVal.of(args[2].str));
+    if (lang.length)
+        obj.hash.set("__language", StrVal.of(lang));
+    if (payload.length)
+        obj.hash.set("__payload", StrVal.of(payload));
+    notifyKeyspaceEvent(NClass.hash, "hset", key);
+    repSimple(o, "OK");
+}
+
+/// A legacy document's fields (FT.GET / FT.MGET): the hash, without the
+/// __score / __language / __payload FT.ADD keeps there; nil when the index
+/// does not hold the key.
+private void legacyDoc(FtIndex* ix, ref Keyspace ks, scope const(char)[] key, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    auto obj = ks.d.get(key);
+    if (obj is null || obj.expired() || obj.type != ObjType.hash || ix.byKey.get(key) is null)
+        return repNullBulk(o);
+    size_t n = 0;
+    foreach (k, ref v; obj.hash)
+        if (k != "__score" && k != "__language" && k != "__payload")
+            n++;
+    repArrayHeader(o, 2 * n);
+    foreach (k, ref v; obj.hash)
+    {
+        if (k == "__score" || k == "__language" || k == "__payload")
+            continue;
+        char[24] sc = void;
+        repBulk(o, k);
+        repBulk(o, v.bytes(sc[]));
+    }
+}
+
+/// FT.GET index doc / FT.MGET index doc...
+void ftLegacyGet(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, bool multi) @nogc nothrow @trusted
+{
+    if (args.length < 2 || (!multi && args.length != 2))
+        return ftArity(o, multi ? "FT.MGET" : "FT.GET");
+    {
+        import dreads.notify : ftTakePendingKeys;
+
+        ftTakePendingKeys();
+        ftFlush();
+    }
+    auto ix = findIndex(args[0].str);
+    if (ix is null)
+        return ftErr(o, "SEARCH_INDEX_NOT_FOUND", "Index not found: ", args[0].str);
+    if (!multi)
+        return legacyDoc(ix, ks, args[1].str, o);
+    repArrayHeader(o, args.length - 1);
+    foreach (ref a; args[1 .. $])
+        legacyDoc(ix, ks, a.str, o);
+}
+
+/// FT.DEL index doc [DD] — the key goes (1 when it was there).
+void ftLegacyDel(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    import dreads.notify : notifyKeyspaceEvent, NClass;
+
+    if (args.length < 2 || args.length > 3)
+        return ftArity(o, "FT.DEL");
+    if (findIndex(args[0].str) is null)
+        return ftErr(o, "SEARCH_INDEX_NOT_FOUND", "Index not found: ", args[0].str);
+    immutable ok = ks.del(args[1].str);
+    if (ok)
+        notifyKeyspaceEvent(NClass.generic, "del", args[1].str);
+    repInt(o, ok ? 1 : 0);
+}
+
+/// FT.DROP index [KEEPDOCS] — FT.DROPINDEX, deleting the documents unless
+/// KEEPDOCS.
+void ftLegacyDrop(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    if (args.length < 1 || args.length > 2)
+        return ftArity(o, "FT.DROP");
+    immutable keep = args.length == 2 && eqICKeyword(args[1].str, "KEEPDOCS");
+    if (args.length == 2 && !keep)
+        return ftErr(o, "SEARCH_ARG_UNRECOGNIZED", "Unknown argument");
+    RVal[2] a;
+    a[0] = args[0];
+    a[1] = RVal.init;
+    a[1].type = RType.BulkString;
+    a[1].str = "DD";
+    ftDropIndex(ks, keep ? a[0 .. 1] : a[0 .. 2], o);
+}
+
 /// FT.ALIASDEL alias
 void ftAliasDel(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
 {

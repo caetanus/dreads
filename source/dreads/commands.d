@@ -5319,6 +5319,66 @@ pragma(inline, false) private bool dispatchSearch(int cmdIdx, ref Keyspace ks, c
             ftSugGet(ks, args, o, arena);
             return true;
         }
+    case cmdIx!"ft.add", cmdIx!"ft.safeadd":
+        {
+            import dreads.ftindex : ftLegacyAdd;
+
+            ftLegacyAdd(ks, args, o);
+            return true;
+        }
+    case cmdIx!"ft.get", cmdIx!"ft.mget":
+        {
+            import dreads.ftindex : ftLegacyGet;
+
+            ftLegacyGet(ks, args, o, cmdIdx == cmdIx!"ft.mget");
+            return true;
+        }
+    case cmdIx!"ft.del":
+        {
+            import dreads.ftindex : ftLegacyDel;
+
+            ftLegacyDel(ks, args, o);
+            return true;
+        }
+    case cmdIx!"ft.drop":
+        {
+            import dreads.ftindex : ftLegacyDrop;
+
+            ftLegacyDrop(ks, args, o);
+            return true;
+        }
+    case cmdIx!"ft.config":
+        {
+            import dreads.ftconfig : ftConfig;
+
+            ftConfig(args, o);
+            return true;
+        }
+    case cmdIx!"ft.profile":
+        {
+            // (a sharded server routes FT.PROFILE in server.d: this is the
+            // single-shard path)
+            import dreads.ftindex : ftProfileInner, ftProfileWrap, ftSearch;
+            import dreads.ftagg : ftAggregate, ftHybrid;
+            import core.time : MonoTime;
+
+            RVal[] inner;
+            if (!ftProfileInner(args, arena, o, inner))
+                return true;
+            ByteBuffer res;
+            scope (exit)
+                res.release();
+            immutable t0 = MonoTime.currTime;
+            if (inner[0].str == "FT.SEARCH")
+                ftSearch(inner[1 .. $], res, arena, false);
+            else if (inner[0].str == "FT.AGGREGATE")
+                ftAggregate(inner[1 .. $], res, arena, false);
+            else
+                ftHybrid(inner[1 .. $], res, arena, false);
+            immutable ms = cast(double)(MonoTime.currTime - t0).total!"usecs" / 1000.0;
+            ftProfileWrap(args, res.data, ms, o, arena);
+            return true;
+        }
     case cmdIx!"ft.hybrid":
         {
             import dreads.ftagg : ftHybrid;
@@ -7295,7 +7355,7 @@ public bool isWriteCommand(scope const(char)[] uname) @nogc nothrow
     case "DREADS.VINIT2", "DREADS.VNODE", "DREADS.VGRAPH":
     case "FT.CREATE", "FT.DROPINDEX": // index definitions are logged state
     case "FT.ALTER", "FT.ALIASADD", "FT.ALIASUPDATE", "FT.ALIASDEL", "FT.DICTADD", "FT.DICTDEL",
-        "FT.SYNUPDATE", "FT.SUGADD", "FT.SUGDEL":
+        "FT.SYNUPDATE", "FT.SUGADD", "FT.SUGDEL", "FT.ADD", "FT.SAFEADD", "FT.DEL", "FT.DROP":
     case "JSON.SET", "JSON.MSET", "JSON.MERGE", "JSON.DEL", "JSON.FORGET", "JSON.CLEAR":
     case "JSON.TOGGLE", "JSON.STRAPPEND", "JSON.NUMINCRBY", "JSON.NUMMULTBY", "JSON.NUMPOWBY":
     case "JSON.ARRAPPEND", "JSON.ARRINSERT", "JSON.ARRPOP", "JSON.ARRTRIM":
@@ -7326,7 +7386,7 @@ public bool isDenyOomCommand(scope const(char)[] uname) @nogc nothrow
     case "XDEL", "XTRIM", "XSETID", "XGROUP", "XREADGROUP", "XACK", "XCLAIM", "XAUTOCLAIM":
     case "VREM", "VSETATTR": // redis:8 flags neither denyoom (VSETATTR: Redis's call)
     case "JSON.DEL", "JSON.FORGET", "JSON.CLEAR", "JSON.ARRPOP", "JSON.ARRTRIM", "FT.ALIASDEL", "FT.DICTDEL",
-        "FT.SUGDEL":
+        "FT.SUGDEL", "FT.DEL", "FT.DROP":
         return false; // frees / neutral — allowed under OOM
     default:
         return true; // allocating write — denied under OOM
