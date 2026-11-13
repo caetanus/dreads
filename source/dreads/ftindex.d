@@ -8814,6 +8814,565 @@ private double scoreDoc(ref ScoreCtx c, ref EvalCtx ec, QNode* root, uint doc) @
     }
 }
 
+// ------------------------------------------------------------------ EXPLAINSCORE
+
+/// A node of a score's explanation (F2b): a line, and the lines it sums.
+private struct ExNode
+{
+    const(char)[] text;
+    ExNode*[] kids; // null: a leaf
+}
+
+private ExNode* exNew(ref Arena ar, const(char)[] text, ExNode*[] kids = null) @nogc nothrow @trusted
+{
+    auto e = cast(ExNode*) ar.alloc(ExNode.sizeof, ExNode.alignof);
+    e.text = text;
+    e.kids = kids;
+    return e;
+}
+
+/// printf into the arena.
+private const(char)[] exFmt(Args...)(ref Arena ar, const(char)* fmt, Args args) @nogc nothrow @trusted
+{
+    import core.stdc.stdio : snprintf;
+
+    char[1024] b = void;
+    immutable n = snprintf(b.ptr, b.length, fmt, args);
+    return ar.dupString(b[0 .. n < b.length ? n : b.length - 1]);
+}
+
+private bool isBm25Std(Scorer s) @nogc nothrow pure @safe
+{
+    return s == Scorer.bm25std || s == Scorer.bm25stdNorm || s == Scorer.bm25stdTanh;
+}
+
+/// A matched term's line (`n` documents hold it, frequency `f`).
+private ExNode* exLeaf(ref ScoreCtx c, ref Arena ar, scope const(char)[] term, double weight, double n,
+        double f, uint doc) @nogc nothrow @trusted
+{
+    immutable avg = c.totalLen / c.numDocs;
+    immutable v = leafScore(c, weight, n, f, doc);
+    char[300] tb = void;
+    immutable tl = term.length < 290 ? term.length : 290;
+    tb[0 .. tl] = term[0 .. tl];
+    tb[tl] = 0;
+    final switch (c.scorer)
+    {
+    case Scorer.bm25std, Scorer.bm25stdNorm, Scorer.bm25stdTanh:
+        return exNew(ar, exFmt(ar, "%s: (%.2f = Weight %.2f * IDF %.2f * (F %.2f * (k1 1.2 + 1)) / (F %.2f + k1 1.2 * (1 - b 0.75 + b 0.75 * Doc Len %lld / Average Doc Len %.2f)))",
+                tb.ptr, v, weight, idfStd(c.numDocs, n), f, f, cast(long) docLen(c, doc), avg));
+    case Scorer.tfidf, Scorer.tfidfDocnorm:
+        return exNew(ar, exFmt(ar, "(TFIDF %.2f = Weight %.2f * TF %lld * IDF %.2f)", v, weight,
+                cast(long) f, idfLogb(c.numDocs, n)));
+    case Scorer.bm25:
+        return exNew(ar, exFmt(ar, "(%.2f = Weight %.2f * IDF %.2f * F %lld / (F %lld + k1 1.2 * (1 - b 0.5 + b 0.5 * Average Len %.2f)))",
+                v, weight, idfLogb(c.numDocs, n), cast(long) f, cast(long) f, avg));
+    case Scorer.dismax:
+        return exNew(ar, exFmt(ar, "DISMAX %.2f = Weight %.2f * Frequency %lld", v, weight, cast(long) f));
+    case Scorer.docscore, Scorer.hamming:
+        return exNew(ar, "");
+    }
+}
+
+/// A NUMERIC / GEO match's line (a record of frequency 1 without IDF).
+private ExNode* exPlain(ref ScoreCtx c, ref Arena ar) @nogc nothrow @trusted
+{
+    immutable avg = c.totalLen / c.numDocs;
+    final switch (c.scorer)
+    {
+    case Scorer.bm25std, Scorer.bm25stdNorm, Scorer.bm25stdTanh:
+        return exNew(ar, "Irrelevant token -> score is 0");
+    case Scorer.tfidf, Scorer.tfidfDocnorm:
+        return exNew(ar, "(TFIDF 1.00 = Weight 1.00 * Frequency 1)");
+    case Scorer.bm25:
+        return exNew(ar, exFmt(ar, "(%.2f = Weight 1.00 * F 1 / (F 1 + k1 1.2 * (1 - b 0.5 + b 0.5 * Average Len %.2f)))",
+                plainScore(c, 1), avg));
+    case Scorer.dismax:
+        return exNew(ar, "DISMAX 1.00 = Weight 1.00 * Frequency 1");
+    case Scorer.docscore, Scorer.hamming:
+        return exNew(ar, "");
+    }
+}
+
+/// A virtual record's line (a negation's, an optional clause that did not
+/// match): frequency 0.
+private ExNode* exVirtual(ref ScoreCtx c, ref Arena ar) @nogc nothrow @trusted
+{
+    final switch (c.scorer)
+    {
+    case Scorer.bm25std, Scorer.bm25stdNorm, Scorer.bm25stdTanh:
+        return exNew(ar, "Irrelevant token -> score is 0");
+    case Scorer.tfidf, Scorer.tfidfDocnorm:
+        return exNew(ar, "(TFIDF 0.00 = Weight 1.00 * Frequency 0)");
+    case Scorer.bm25:
+        return exNew(ar, "Frequency 0 -> value 0");
+    case Scorer.dismax:
+        return exNew(ar, "DISMAX 0.00 = Weight 1.00 * Frequency 0");
+    case Scorer.docscore, Scorer.hamming:
+        return exNew(ar, "");
+    }
+}
+
+/// An optional clause the document does not match: a virtual record of
+/// weight 0 and frequency 1 (redis:8 on the wire).
+private ExNode* exOptMiss(ref ScoreCtx c, ref Arena ar) @nogc nothrow @trusted
+{
+    final switch (c.scorer)
+    {
+    case Scorer.bm25std, Scorer.bm25stdNorm, Scorer.bm25stdTanh:
+        return exNew(ar, "Irrelevant token -> score is 0");
+    case Scorer.tfidf, Scorer.tfidfDocnorm:
+        return exNew(ar, "(TFIDF 0.00 = Weight 0.00 * Frequency 1)");
+    case Scorer.bm25:
+        return exNew(ar, exFmt(ar, "(0.00 = Weight 0.00 * F 1 / (F 1 + k1 1.2 * (1 - b 0.5 + b 0.5 * Average Len %.2f)))",
+                c.totalLen / c.numDocs));
+    case Scorer.dismax:
+        return exNew(ar, "DISMAX 0.00 = Weight 0.00 * Frequency 1");
+    case Scorer.docscore, Scorer.hamming:
+        return exNew(ar, "");
+    }
+}
+
+/// An inner node's line over its children's sum `s`.
+private ExNode* exInner(ref ScoreCtx c, ref Arena ar, double weight, double s, ExNode*[] kids) @nogc nothrow @trusted
+{
+    if (c.scorer == Scorer.tfidf || c.scorer == Scorer.tfidfDocnorm)
+        return exNew(ar, exFmt(ar, "(Weight %.2f * total children TFIDF %.2f)", weight, s), kids);
+    if (c.scorer == Scorer.dismax)
+        return exNew(ar, exFmt(ar, "%.2f = Weight %.2f * children DISMAX %.2f", weight * s, weight, s), kids);
+    return exNew(ar, exFmt(ar, "(Weight %.2f * children BM25 %.2f)", weight, s), kids);
+}
+
+/// A node's estimated match count across the whole index (a scattered
+/// query's shards agree on it): a term's document frequency, a union's sum;
+/// anything else this shard's count.
+private double exEst(ref ScoreCtx c, QNode* nd) @nogc nothrow @trusted
+{
+    switch (nd.kind)
+    {
+    case QK.term:
+        {
+            double local = 0;
+            if (c.ix.txt !is null)
+                if (auto id = c.ix.txt.dict.get(nd.s))
+                    local = c.ix.txt.posts[*id].live;
+            char[256] kb = void;
+            if (!c.global || nd.s.length >= kb.length - 1)
+                return local;
+            kb[0] = 't';
+            kb[1 .. nd.s.length + 1] = nd.s[];
+            return dfOf(c, kb[0 .. nd.s.length + 1], 0);
+        }
+    case QK.tunion, QK.or:
+        {
+            double t = 0;
+            foreach (k; nd.kids)
+                t += exEst(c, k);
+            return t;
+        }
+    case QK.opt:
+        return c.numDocs; // (an optional clause yields every document)
+    case QK.tag:
+        {
+            // (scattered: each exact tag's global document count)
+            if (!c.global)
+                return cast(double) nd.est;
+            double t = 0;
+            foreach (ref tg; nd.tags)
+            {
+                if (tg.mode != TagMode.exact)
+                    return cast(double) nd.est;
+                char[300] kb = void;
+                import core.stdc.stdio : snprintf;
+
+                immutable h = snprintf(kb.ptr, 16, "g%d:", nd.field);
+                if (h + tg.s.length > kb.length)
+                    return cast(double) nd.est;
+                kb[h .. h + tg.s.length] = tg.s[];
+                t += dfOf(c, kb[0 .. h + tg.s.length], 0);
+            }
+            return t;
+        }
+    case QK.num:
+        {
+            // redis:8 estimates a range by its numeric tree's leaves: a field
+            // of at most 16 distinct values is one leaf, every entry (deeper
+            // trees: this shard's exact count — the explanation's line order
+            // may differ, FT-PLAN.md F2b; scattered, the shard's share scaled
+            // up — approximate too)
+            auto f = &c.ix.fields[nd.field];
+            if (f.type != FtType.numeric || f.nums is null)
+                return cast(double) nd.est;
+            double[16] seen = void;
+            size_t ns = 0, entries = 0;
+            bool small = true;
+            auto col = (*f.nums)[];
+            auto more = f.more !is null ? (*f.more)[] : null;
+            foreach (i, v; col)
+            {
+                if (c.ix.keyOf[i].ptr is null)
+                    continue;
+                bool add(double x)
+                {
+                    if (x != x)
+                        return true; // (NaN: no value)
+                    entries++;
+                    foreach (y; seen[0 .. ns])
+                        if (y == x)
+                            return true;
+                    if (ns == seen.length)
+                        return false;
+                    seen[ns++] = x;
+                    return true;
+                }
+                if (!add(v))
+                {
+                    small = false;
+                    break;
+                }
+                if (i < more.length)
+                    foreach (x; more[i])
+                        if (!add(x))
+                        {
+                            small = false;
+                            break;
+                        }
+                if (!small)
+                    break;
+            }
+            if (!small)
+                return cast(double) nd.est;
+            // (scattered: this shard's share, scaled to the whole index)
+            if (c.global && c.ix.numDocs > 0)
+                return cast(double) entries * c.numDocs / cast(double) c.ix.numDocs;
+            return cast(double) entries;
+        }
+    case QK.not:
+        if (c.global && nd.a !is null)
+        {
+            // (the complement across the whole index)
+            immutable r = c.numDocs - exEst(c, nd.a);
+            return r > 0 ? r : 0;
+        }
+        return cast(double) nd.est;
+    default:
+        return cast(double) nd.est;
+    }
+}
+
+/// The explanation of `nd`'s part of `doc`'s score (null: no part).
+private ExNode* explainNode(ref ScoreCtx c, QNode* nd, uint doc, ref Arena ar) @nogc nothrow @trusted
+{
+    ExNode*[] kidsOf(QNode*[] ks)
+    {
+        auto out_ = ar.allocArray!(ExNode*)(ks.length + 1);
+        size_t n = 0;
+        foreach (k; ks)
+            if (auto e = explainNode(c, k, doc, ar))
+                out_[n++] = e;
+        return out_[0 .. n];
+    }
+
+    switch (nd.kind)
+    {
+    case QK.term:
+        {
+            auto tx = c.ix.txt;
+            if (tx is null)
+                return null;
+            auto id = tx.dict.get(nd.s);
+            if (id is null)
+                return null;
+            auto p = &tx.posts[*id];
+            auto e = tx.find(*p, doc);
+            if (e is null || !(e.mask & nd.mask))
+                return null;
+            double n = p.live;
+            char[256] kb = void;
+            if (c.global && nd.s.length < kb.length - 1)
+            {
+                kb[0] = 't';
+                kb[1 .. nd.s.length + 1] = nd.s[];
+                n = dfOf(c, kb[0 .. nd.s.length + 1], n);
+            }
+            return exLeaf(c, ar, nd.s, c.noWeights ? 1.0 : nd.weight, n, e.freq, doc);
+        }
+    case QK.tunion, QK.or:
+        {
+            if (!contains(nd.set, doc))
+                return null;
+            // (a union over one term the index holds is that term)
+            size_t live = 0;
+            QNode* only;
+            foreach (k; nd.kids)
+                if (k.kind == QK.term || c.global ? exEst(c, k) > 0 : k.set.length > 0)
+                {
+                    live++;
+                    only = k;
+                }
+            if (live == 1)
+                return explainNode(c, only, doc, ar);
+            auto ks = kidsOf(nd.kids);
+            return exInner(c, ar, c.noWeights ? 1.0 : nd.weight, scoreNode(c, nd, doc) / (c.noWeights ? 1.0 : nd.weight), ks);
+        }
+    case QK.and, QK.phrase:
+        {
+            if (!contains(nd.set, doc))
+                return null;
+            QNode*[64] ord = void;
+            immutable n = nd.kids.length < ord.length ? nd.kids.length : ord.length;
+            ord[0 .. n] = nd.kids[0 .. n];
+            if (nd.kind == QK.and)
+            {
+                double[64] es = void;
+                foreach (i; 0 .. n)
+                    es[i] = exEst(c, ord[i]);
+                foreach (i; 1 .. n)
+                {
+                    auto x = ord[i];
+                    immutable xe = es[i];
+                    size_t j = i;
+                    while (j > 0 && es[j - 1] > xe)
+                    {
+                        ord[j] = ord[j - 1];
+                        es[j] = es[j - 1];
+                        j--;
+                    }
+                    ord[j] = x;
+                    es[j] = xe;
+                }
+            }
+            auto ks = kidsOf(ord[0 .. n]);
+            immutable w = c.noWeights ? 1.0 : nd.weight;
+            return exInner(c, ar, w, scoreNode(c, nd, doc) / w, ks);
+        }
+    case QK.opt:
+        if (nd.a is null || !contains(nd.a.set, doc))
+            return exOptMiss(c, ar);
+        return explainNode(c, nd.a, doc, ar);
+    case QK.not:
+        return exVirtual(c, ar);
+    case QK.prefix, QK.suffix, QK.infix, QK.fuzzy:
+        {
+            auto tx = c.ix.txt;
+            if (tx is null)
+                return null;
+            immutable nterms = c.global ? globalExpansions(c, nd) : nd.terms.length;
+            immutable w = nterms > 1 && !c.noWeights ? nd.weight : 1.0;
+            foreach (t; nd.terms)
+            {
+                auto id = tx.dict.get(t);
+                if (id is null)
+                    continue;
+                auto p = &tx.posts[*id];
+                auto e = tx.find(*p, doc);
+                if (e is null || !(e.mask & nd.mask))
+                    continue;
+                double n = p.live;
+                char[256] kb = void;
+                if (c.global && t.length < kb.length - 1)
+                {
+                    kb[0] = 't';
+                    kb[1 .. t.length + 1] = t[];
+                    n = dfOf(c, kb[0 .. t.length + 1], n);
+                }
+                return exLeaf(c, ar, t, w, n, e.freq, doc);
+            }
+            return null;
+        }
+    case QK.tag:
+        {
+            if (c.tagPlain)
+                return null;
+            auto ix = c.ix;
+            if (nd.field < 0 || ix.fields[nd.field].type != FtType.tag)
+                return null;
+            auto f = &ix.fields[nd.field];
+            ExNode*[16] got;
+            size_t ng = 0;
+            void one(scope const(char)[] key, ref Posting ps)
+            {
+                if (!contains(ps.ids[], doc) || ng >= got.length)
+                    return;
+                double n = ps.ids.n;
+                if (c.global)
+                {
+                    char[300] kb = void;
+                    import core.stdc.stdio : snprintf;
+
+                    immutable h = snprintf(kb.ptr, 16, "g%d:", nd.field);
+                    if (h + key.length <= kb.length)
+                    {
+                        kb[h .. h + key.length] = key[];
+                        n = dfOf(c, kb[0 .. h + key.length], n);
+                    }
+                }
+                got[ng++] = exLeaf(c, ar, key, 1, n, 1, doc);
+            }
+
+            if (f.tags !is null)
+                foreach (ref t; nd.tags)
+                {
+                    if (t.mode != TagMode.exact)
+                        continue;
+                    if (auto ps = f.tags.get(t.s))
+                        one(t.s, *ps);
+                }
+            if (ng == 0)
+                return null;
+            if (ng == 1)
+                return got[0];
+            auto ks = ar.allocArray!(ExNode*)(ng);
+            ks[] = got[0 .. ng];
+            return exInner(c, ar, 1, scoreNode(c, nd, doc), ks);
+        }
+    case QK.num, QK.geo:
+        return exPlain(c, ar);
+    default:
+        return null;
+    }
+}
+
+/// `doc`'s whole explanation as RESP (simple strings); BM25STD.NORM leaves
+/// out its top line (the best score is known after every document).
+private const(char)[] explainDoc(ref ScoreCtx c, ref EvalCtx ec, QNode* root, uint doc, ref Arena ar) @nogc nothrow @trusted
+{
+    double ds = c.docScore;
+    if (doc < c.ix.docScore.n && c.ix.docScore[doc] == c.ix.docScore[doc])
+        ds = c.ix.docScore[doc];
+    ExNode* top;
+    if (c.scorer == Scorer.docscore)
+        top = exNew(ar, exFmt(ar, "Document's score is %.2f", ds));
+    else if (c.scorer == Scorer.tfidf && docMaxF(c, doc) == 0)
+        top = exNew(ar, "Document max frequency is 0");
+    else if (c.scorer == Scorer.tfidfDocnorm && docLen(c, doc) == 0)
+        top = exNew(ar, "Document length is 0");
+    else if (c.scorer == Scorer.hamming)
+        top = exNew(ar, "Payloads provided to scorer vary in length");
+    else
+    {
+        ExNode* inner;
+        double words;
+        if (root.kind == QK.all)
+        {
+            if (isBm25Std(c.scorer))
+            {
+                immutable avg = c.totalLen / c.numDocs;
+                words = starScore(c, doc);
+                inner = exNew(ar, exFmt(ar, "*: (%.2f = Weight 1.00 * IDF 1.00 * (F 1.00 * (k1 1.2 + 1)) / (F 1.00 + k1 1.2 * (1 - b 0.75 + b 0.75 * Doc Len %lld / Average Doc Len %.2f)))",
+                        words, cast(long) docLen(c, doc), avg));
+            }
+            else
+            {
+                words = plainScore(c, 1);
+                inner = exPlain(c, ar);
+            }
+        }
+        else
+        {
+            words = scoreNode(c, root, doc);
+            inner = explainNode(c, root, doc, ar);
+            if (inner is null)
+                inner = root.kind == QK.opt ? exOptMiss(c, ar) : exVirtual(c, ar);
+        }
+        ExNode*[] one = ar.allocArray!(ExNode*)(1);
+        one[0] = inner;
+        final switch (c.scorer)
+        {
+        case Scorer.bm25std:
+            top = exNew(ar, exFmt(ar, "Final BM25 : words BM25 %.2f * document score %.2f", words, ds), one);
+            break;
+        case Scorer.bm25stdNorm:
+            top = inner;
+            break;
+        case Scorer.bm25stdTanh:
+            {
+                auto mid = exNew(ar, exFmt(ar, "Final BM25 : words BM25 %.2f * document score %.2f", words, ds), one);
+                auto two = ar.allocArray!(ExNode*)(1);
+                two[0] = mid;
+                top = exNew(ar, exFmt(ar, "Final Normalized BM25 : tanh(stretch factor 1/4 * Final BM25 %.2f)", words * ds), two);
+                break;
+            }
+        case Scorer.tfidf, Scorer.tfidfDocnorm:
+            {
+                immutable norm = c.scorer == Scorer.tfidf ? docMaxF(c, doc) : docLen(c, doc);
+                top = exNew(ar, exFmt(ar, "Final TFIDF : words TFIDF %.2f * document score %.2f / norm %lld / slop %lld",
+                        words, ds, cast(long) norm, cast(long) querySlop(ec, root, doc)), one);
+                break;
+            }
+        case Scorer.bm25:
+            top = exNew(ar, exFmt(ar, "Final BM25 : words BM25 %.2f * document score %.2f / slop %lld", words, ds,
+                    cast(long) querySlop(ec, root, doc)), one);
+            break;
+        case Scorer.dismax:
+            top = inner;
+            break;
+        case Scorer.docscore, Scorer.hamming:
+            break;
+        }
+    }
+    ByteBuffer b;
+    scope (exit)
+        b.release();
+    void put(ExNode* e)
+    {
+        if (e.kids is null)
+        {
+            repSimple(b, e.text);
+            return;
+        }
+        repArrayHeader(b, 2);
+        repSimple(b, e.text);
+        repArrayHeader(b, e.kids.length);
+        foreach (k; e.kids)
+            put(k);
+    }
+
+    put(top);
+    return ar.dupString(cast(const(char)[]) b.data);
+}
+
+/// The reply's score entry: the score, or [score, explanation] (BM25STD.NORM
+/// gets its top line here, over the best score).
+private void repScoreEx(ref ByteBuffer o, ref const SearchOpts so, double score, double raw,
+        scope const(char)[] ex, double maxRaw) @nogc nothrow @trusted
+{
+    char[48] sb = void;
+    if (!so.explainscore)
+    {
+        if (gRespProto >= 3)
+        {
+            o.append(",");
+            o.append(fmtScore(sb, score));
+            o.append("\r\n");
+        }
+        else
+            repBulk(o, fmtScore(sb, score));
+        return;
+    }
+    repArrayHeader(o, 2);
+    if (gRespProto >= 3)
+    {
+        o.append(",");
+        o.append(fmtScore(sb, score));
+        o.append("\r\n");
+    }
+    else
+        repBulk(o, fmtScore(sb, score));
+    if (so.scorer == Scorer.bm25stdNorm)
+    {
+        import core.stdc.stdio : snprintf;
+
+        char[160] t = void;
+        immutable n = snprintf(t.ptr, t.length, "Final BM25STD.NORM: %.2f = Original Score: %.2f / Max Score: %.2f",
+                score, raw, maxRaw);
+        repArrayHeader(o, 2);
+        repSimple(o, t[0 .. n]);
+        repArrayHeader(o, 1);
+    }
+    o.append(ex);
+}
+
 /// TFIDF / BM25's "slop": how spread the query's words are in the document
 /// (the shortest window holding one of each, less the words beyond the
 /// first two; at least 1). Exact for two words; with three or more redis:8's
@@ -8825,6 +9384,9 @@ private double querySlop(ref EvalCtx c, QNode* root, uint doc) @nogc nothrow @tr
     // d*d, and the slop is the integer part of the square root (2 terms: the
     // distance). Children without positions are stepped over. Any
     // aggregate counts: AND, phrase, OR and a word's stem union alike.
+    // (an optional root the document matches is its aggregate)
+    while (root.kind == QK.opt && root.a !is null && contains(root.a.set, doc))
+        root = root.a;
     if (root.kind != QK.and && root.kind != QK.phrase && root.kind != QK.or && root.kind != QK.tunion)
         return 1;
     c.lists.n = 0;
@@ -9498,6 +10060,7 @@ struct SearchOpts
     long sumFrags = 3, sumLen = 20;
     const(char)[] sumSep = "... ";
     HlTerms hlq; // the query's terms (set by the search)
+    double maxRaw = 0; // EXPLAINSCORE under BM25STD.NORM: the best score (set by the search)
     void* hlRoot; // the query (QNode*), for each document's matched terms
     bool verbatim, nostopwords, inorder;
     bool tagPlain; // FT.HYBRID's text branch: a TAG match scores 0
@@ -9932,6 +10495,11 @@ bool parseSearchOpts(const(RVal)[] a, ref SearchOpts so, ref ByteBuffer o) @nogc
             return false;
         }
     }
+    if (so.explainscore && !so.withscores)
+    {
+        ftErr(o, "SEARCH_PARSE_ARGS", "EXPLAINSCORE must be accompanied with WITHSCORES");
+        return false;
+    }
     return true;
 }
 
@@ -9945,6 +10513,8 @@ private struct Hit
     const(char)[] str; // kind 1 with str set: ordered by number, shown as `$str`
     double kd = double.nan; // KNN distance (KNN queries)
     double score = double.nan; // the scorer's (no TEXT field: nan)
+    const(char)[] ex; // EXPLAINSCORE: the explanation (RESP; BM25STD.NORM: its inner part)
+    double raw = double.nan; // (BM25STD.NORM: the score before the division)
 }
 
 /// BM25STD.NORM: every score over the best one.
@@ -10482,10 +11052,7 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
             if (so.withscores)
             {
                 repSimple(o, "score");
-                char[48] sb = void;
-                o.append(",");
-                o.append(fmtScore(sb, h.score));
-                o.append("\r\n");
+                repScoreEx(o, so, h.score, h.raw, h.ex, so.maxRaw);
             }
         }
         if (so.withpayloads)
@@ -10513,10 +11080,7 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
     {
         repBulk(o, key);
         if (so.withscores)
-        {
-            char[48] sb = void;
-            repBulk(o, fmtScore(sb, h.score));
-        }
+            repScoreEx(o, so, h.score, h.raw, h.ex, so.maxRaw);
     }
     if (so.withpayloads)
         repPayload(o, ix, obj, key);
@@ -11078,6 +11642,14 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
             cast(void) parseDouble(ix.scoreText, sc.docScore);
         foreach (ref h; hits)
             h.score = scoreDoc(sc, ec, root, h.id);
+        if (so.explainscore)
+            foreach (ref h; hits)
+            {
+                h.raw = h.score;
+                h.ex = explainDoc(sc, ec, root, h.id, ar);
+                if (h.score > so.maxRaw)
+                    so.maxRaw = h.score;
+            }
         if (so.scorer == Scorer.bm25stdNorm && !partial)
             normalizeScores(hits);
     }
@@ -11108,7 +11680,7 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
         // A KNN shard sends ALL its k hits: the router picks the global k.
         immutable size_t m = hasKnn ? hits.length
             : cast(size_t)(want < cast(long) hits.length ? want : hits.length);
-        repArrayHeader(o, 3 + 7 * m);
+        repArrayHeader(o, 3 + 8 * m);
         repInt(o, total);
         repInt(o, cast(long) m);
         repInt(o, hasKnn ? knn.k : -1);
@@ -11163,6 +11735,7 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
                 o.append(flds.data);
             else
                 o.append("*1\r\n:0\r\n");
+            repBulk(o, h.ex); // EXPLAINSCORE's explanation (RESP), or empty
         }
         one.release();
         return;
@@ -11226,6 +11799,8 @@ void ftMergeSearch(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
         double score;
         const(RVal)[] fields; // :fixed, then name, value pairs
         const(char)[] key;
+        const(char)[] ex; // EXPLAINSCORE (RESP)
+        double raw; // the score before BM25STD.NORM's division
     }
 
     Arena ar;
@@ -11256,8 +11831,8 @@ void ftMergeSearch(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
         immutable m = cast(size_t) v.arr[1].integer;
         foreach (k; 0 .. m)
         {
-            immutable b = 3 + 7 * k;
-            if (b + 6 >= v.arr.length)
+            immutable b = 3 + 8 * k;
+            if (b + 7 >= v.arr.length)
                 break;
             auto sk = v.arr[b].str;
             MHit h;
@@ -11285,6 +11860,8 @@ void ftMergeSearch(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
             h.key = v.arr[b + 4].str;
             h.doc = v.arr[b + 5].str;
             h.fields = v.arr[b + 6].arr;
+            h.ex = v.arr[b + 7].str;
+            h.raw = h.score;
             hs[n++] = h;
         }
     }
@@ -11329,10 +11906,10 @@ void ftMergeSearch(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
     scope (exit)
         look.free();
     immutable r3 = gRespProto >= 3;
+    double mx = 0;
     if (so.scorer == Scorer.bm25stdNorm)
     {
         // the best score of the whole result (every shard's)
-        double mx = 0;
         foreach (ref h; hits)
             if (h.score > mx)
                 mx = h.score;
@@ -11351,16 +11928,14 @@ void ftMergeSearch(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
             if (so.withscores)
             {
                 repSimple(o, "score");
-                o.append(",");
-                o.append(fmtScore(sb, hits[k].score));
-                o.append("\r\n");
+                repScoreEx(o, so, hits[k].score, hits[k].raw, hits[k].ex, mx);
             }
         }
         else
         {
             repBulk(o, hits[k].key);
             if (so.withscores)
-                repBulk(o, fmtScore(sb, hits[k].score));
+                repScoreEx(o, so, hits[k].score, hits[k].raw, hits[k].ex, mx);
         }
         o.append(hits[k].doc);
         if (so.nocontent)

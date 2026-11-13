@@ -484,7 +484,7 @@ Fatos do wire (redis 8.10.2) que o F5 segue:
   (Grisu2; RESP3 double).
 
 Divergências conhecidas do F5 (documentadas):
-- `EXPLAINSCORE` é aceito e ignorado (a árvore de explicação vem com o F2b);
+- `EXPLAINSCORE` é aceito e ignorado (a árvore de explicação veio no F2b, só no FT.SEARCH);
   `WITHCURSOR` (o redis:8 devolve um cursor por subconsulta) é recusado.
 - Erro de expressão no pós-processamento: o `total_results` do redis:8 conta as
   linhas que ele percorreu antes de parar (depende da ordem interna dos ramos);
@@ -587,6 +587,27 @@ ordem de texto, cada um seguido do separador; campo sem match: o texto sem a
 Divergências do F2b: SUMMARIZE é aproximado — o redis:8 conta pontuação nas
 janelas e pontua fragmentos de um jeito que não reproduzimos (o harness conta
 essas diferenças à parte); FRAGS 0 devolve restos estranhos no redis:8.
+
+**F2b — EXPLAINSCORE (2026-11-13).** `ftindex.d` (seção EXPLAINSCORE). A
+árvore de explicação de cada scorer, linha a linha como o redis:8 no fio:
+folhas BM25STD/TFIDF/BM25/DISMAX com seus números, nós internos (`children
+BM25`, `total children TFIDF`, `children DISMAX`), embrulhos finais (`Final
+BM25`, `Final Normalized BM25 : tanh(...)`, `Final BM25STD.NORM: ... / Max
+Score`, `/ norm / slop`, DOCSCORE, HAMMING), registros virtuais (NOT:
+frequência 0; OPTIONAL não casado: peso 0 e frequência 1). A ordem dos filhos
+de um AND segue a estimativa de tamanho do redis:8 (df do termo, soma na
+união, OPTIONAL = índice inteiro, NOT = complemento, NUMERIC com ≤16 valores
+distintos = folha única com todas as entradas); união com um só filho
+existente colapsa nele. Sharded: estimativas e colapso pelas stats GLOBAIS
+(df de termo e de tag somados nos shards), o shard manda a explicação como 8º
+elemento do hit parcial. Corrigido junto: o slop de uma raiz OPTIONAL casada
+(`~hello world`) é o do seu agregado (TFIDF/BM25 davam slop 1). Harness
+`test/conformance/ft_explain_diff.py`: 433/0 em s1 e s4 (seeds 1–9).
+Divergências: NUMERIC em árvore com >16 valores distintos — o redis:8 estima
+pelas folhas da sua árvore, nós usamos a contagem exata (só muda a ORDEM das
+linhas da explicação); raro: ordem dos filhos de uma união num doc específico
+(seed 10, 1 doc de 23) sem padrão observável de fora; FT.HYBRID EXPLAINSCORE
+ainda aceito e ignorado.
 
 Achado colateral (RESP, não mudado — pede decisão): o ZSCORE/ZINCRBY do dreads
 formata double com `%.17g` (`0.1` → `0.10000000000000001`); o redis:8 usa Grisu2
