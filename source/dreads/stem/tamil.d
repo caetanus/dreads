@@ -122,7 +122,7 @@ struct Z
     }
 
     // Replace the slice bra .. ket with s (<-); the cursor follows.
-    bool replace(const(dchar)[] s)
+    bool replace(scope const(dchar)[] s)
     {
         immutable old = ket - bra;
         immutable nl = l - old + s.length;
