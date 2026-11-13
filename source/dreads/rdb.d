@@ -55,6 +55,9 @@ enum ubyte RDB_TYPE_HASH_2 = 22; // len + N (field, value, expiry-ms 8B); 0 = no
 /// sets as an opaque module type, so DUMP payloads do not cross between the two;
 /// 0x40 sits clear of every Redis/Valkey type byte.
 enum ubyte RDB_TYPE_DREADS_VSET = 0x40;
+/// dreads-PRIVATE: a RedisJSON document, as its JSON text (the aof dumpKey's
+/// JSON.SET); Redis keeps it as an opaque module type.
+enum ubyte RDB_TYPE_DREADS_JSON = 0x41;
 
 // length-encoding prefixes (top 2 bits of the first byte)
 private enum ubyte RDB_6BITLEN = 0;
@@ -496,7 +499,8 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
         hash,
         zset,
         stream,
-        vset
+        vset,
+        json
     }
 
     Kind kind = Kind.none;
@@ -644,6 +648,13 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
                     kind = Kind.stream;
             }
         }
+        else if (verb == "JSON.SET")
+        {
+            if (kind != Kind.none || cmd.arr.length != 4)
+                return false;
+            kind = Kind.json;
+            strVal = cmd.arr[3].str;
+        }
         else if (verb == "DREADS.VINIT" || verb == "DREADS.VADDRAW" || verb == "DREADS.VINIT2"
                 || verb == "DREADS.VNODE" || verb == "DREADS.VGRAPH")
         {
@@ -664,6 +675,10 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
     {
     case Kind.none:
         return false;
+    case Kind.json:
+        w.u8(RDB_TYPE_DREADS_JSON);
+        w.saveRawString(strVal);
+        break;
     case Kind.vset:
         {
             w.u8(RDB_TYPE_DREADS_VSET);
@@ -846,6 +861,18 @@ bool rdbToCommands(scope const(char)[] key, scope const(ubyte)[] body_, ref Byte
         return decodeStream(r, key, type == RDB_TYPE_STREAM_LISTPACKS_3, sink);
     case RDB_TYPE_DREADS_VSET:
         return decodeVset(r, key, sink);
+    case RDB_TYPE_DREADS_JSON:
+        {
+            const(char)[] js;
+            if (!r.loadString(js))
+                return false;
+            repArrayHeader(sink, 4);
+            repBulk(sink, "JSON.SET");
+            repBulk(sink, key);
+            repBulk(sink, "$");
+            repBulk(sink, js);
+            return true;
+        }
     default:
         return false; // ziplist/zipmap/quicklist-v1 / ZSET(3 ascii) / LZF: phase 2b
     }

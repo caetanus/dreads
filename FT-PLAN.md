@@ -396,6 +396,56 @@ Divergências conhecidas do F3 (documentadas):
   de geohash dele (o mesmo `[0 99]` e `[0 0]` dão slops diferentes); o dreads não
   conta filtros sem posição no slop. BM25STD (o padrão) não usa slop: exato.
 
+**F6 — feito (2026-11-13).** RedisJSON in-house: `json.d` (árvore @nogc,
+parser com as mensagens do serde — `trailing comma at line L column C` —,
+números estreitados, FPHA BF16/FP16/FP32/FP64 em streaming, double no menor
+número de dígitos), `jregex.d` (regex de backtracking para `=~`), `jpath.d`
+(JSONPath + caminho legado, erros no texto do redis:8), `jsonops.d` (os 25
+`JSON.*`, RESP2/RESP3, notificações `json.<cmd>`), tipo `ReJSON-RL` no keyspace
+(AOF via JSON.SET, DUMP/RESTORE, MEMORY USAGE, SCAN TYPE, ACL @json).
+`FT.CREATE ON JSON` em `ftjson.d` + `ftindex.d`. `test/conformance/json_diff.py`
+**3010/0** (s1 e s4, `--tag`), `ft_json_diff.py` **111/0** (seeds 1–5, s1 e s4);
+`source/tests/json_tests.d`; RedisVL: só o teste de alias (F7) falha a mais que
+no redis:8; langchain-redis: só FT.ALTER (F7). A/B 2151/2052/2247 (=).
+
+Fatos do wire (redis 8.10.2) que o F6 segue:
+- Caminho: JSONPath sse `$` sozinho ou `$.` `$[` `$~`; o resto é legado
+  (`.x`/`[..]` → `$`+caminho, senão `$.`+caminho). Legado responde o 1º match
+  (erro se nenhum); JSONPath responde array por match (nil onde o tipo não
+  serve). Funções (`length`, `keys`, `min`, ...) só com uma entrada.
+- Valores de campo ON JSON: TEXT/TAG/GEO strings (array de strings/nulls
+  achata; TAG aceita booleanos), NUMERIC números (idem), VECTOR array da
+  dimensão; outro tipo derruba o documento com a mensagem do redis:8
+  (`SEARCH_JSON_TYPE_INVALID ...`). Array vazio num campo SORTABLE →
+  `SEARCH_GENERIC Failed to get value from iterator`.
+- SORTABLE em ON JSON é sempre UNF (TEXT/TAG também). O valor ordenável é o 1º
+  match; de um array, o 1º elemento — e um array ordena ANTES de toda string
+  simples (os liderados por null primeiro), comparando só esse elemento. Um
+  NUMERIC liderado por não-número vira nil que não se compara com número
+  (`Error converting string`).
+- RETURN/LOAD: atributo SORTABLE com valor escalar devolve o valor ordenável
+  (número formatado como no FT.AGGREGATE: `3.0` → `3`); array devolve o texto
+  JSON (no dialeto 2 com SORTBY nesse campo, o 1º elemento). Null: nil no
+  dialeto 2 (ausente no 3 e como campo do SORTBY). Dialeto 3: array JSON de
+  todos os matches. LOAD de número escalar é número (string contra número no
+  SORTBY = `Error converting string`).
+- Sort key numérica (`WITHSORTKEYS`) é `#%.17g` — também em HASH (o dreads
+  mostrava o menor texto); RETURN de NUMERIC SORTABLE em HASH é `%.12g` como no
+  FT.AGGREGATE (era até 17 dígitos) — ambos corrigidos.
+- Documento expirado sai do resultado no FT.SEARCH/FT.AGGREGATE (também HASH:
+  o dreads devolvia o documento até o próximo acesso à chave).
+
+Divergências conhecidas do F6 (documentadas):
+- `JSON.DEBUG MEMORY` / `MEMORY USAGE`: tamanhos do layout próprio.
+- JSON.GET com vários caminhos: o redis:8 ordena as chaves do objeto pelo hash
+  interno dele; o dreads, na ordem pedida (mesmo conteúdo).
+- Respostas de caminho legado com vários matches em alguns comandos de array
+  (ARRINSERT) e as listas de "expected one of" de erros de caminho mais raros
+  são aproximadas.
+- O redis 8.10.2 derruba o processo em alguns comandos (ex.:
+  `JSON.SET k 's[0][0]' '{"c":null}'`, `JSON.SET j $[0] '""'` em certos
+  documentos); o dreads responde normalmente.
+
 Achado colateral (RESP, não mudado — pede decisão): o ZSCORE/ZINCRBY do dreads
 formata double com `%.17g` (`0.1` → `0.10000000000000001`); o redis:8 usa Grisu2
 (`0.1`). O formatador exato agora existe (`dtoa.d`).
@@ -407,7 +457,7 @@ Divergências conhecidas (por design / adiado):
 - Sharded: FT.SEARCH dentro de MULTI/Lua vê só o shard local (o scatter-gather é
   do caminho normal de comando).
 - DIALECT 4: o Redis reporta `total` diferente (otimização dele); não emulado.
-- ON JSON e SVS-VAMANA: recusados com erro explícito até F6/F7.
+- SVS-VAMANA: recusado com erro explícito até o F7.
 - `FT.SEARCH ... "@t:{"` (tag vazia sem `}`) no dialeto 1 respondia 0 docs; o
   redis:8 dá erro de sintaxe — corrigido no F4.
 - Build do índice vetorial mais lento que o redis:8 (ele insere no HNSW em

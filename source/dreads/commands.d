@@ -5256,6 +5256,192 @@ pragma(inline, false) private bool dispatchSearch(int cmdIdx, ref Keyspace ks, c
             return true;
         }
     default:
+        return dispatchJson(cmdIdx, ks, args, o, arena);
+    }
+}
+
+/// JSON.* (RedisJSON, F6); false = not one of them.
+pragma(inline, false) private bool dispatchJson(int cmdIdx, ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
+        ref Arena arena) @nogc nothrow
+{
+    switch (cmdIdx)
+    {
+    case cmdIx!"json.arrappend":
+        {
+            import dreads.jsonops : jsonArrappend;
+
+            jsonArrappend(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.arrindex":
+        {
+            import dreads.jsonops : jsonArrindex;
+
+            jsonArrindex(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.arrinsert":
+        {
+            import dreads.jsonops : jsonArrinsert;
+
+            jsonArrinsert(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.arrlen":
+        {
+            import dreads.jsonops : jsonArrlen;
+
+            jsonArrlen(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.arrpop":
+        {
+            import dreads.jsonops : jsonArrpop;
+
+            jsonArrpop(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.arrtrim":
+        {
+            import dreads.jsonops : jsonArrtrim;
+
+            jsonArrtrim(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.clear":
+        {
+            import dreads.jsonops : jsonClear;
+
+            jsonClear(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.debug":
+        {
+            import dreads.jsonops : jsonDebug;
+
+            jsonDebug(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.merge":
+        {
+            import dreads.jsonops : jsonMerge;
+
+            jsonMerge(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.mget":
+        {
+            import dreads.jsonops : jsonMget;
+
+            jsonMget(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.mset":
+        {
+            import dreads.jsonops : jsonMset;
+
+            jsonMset(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.numincrby":
+        {
+            import dreads.jsonops : jsonNumincrby;
+
+            jsonNumincrby(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.nummultby":
+        {
+            import dreads.jsonops : jsonNummultby;
+
+            jsonNummultby(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.numpowby":
+        {
+            import dreads.jsonops : jsonNumpowby;
+
+            jsonNumpowby(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.objkeys":
+        {
+            import dreads.jsonops : jsonObjkeys;
+
+            jsonObjkeys(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.objlen":
+        {
+            import dreads.jsonops : jsonObjlen;
+
+            jsonObjlen(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.resp":
+        {
+            import dreads.jsonops : jsonResp;
+
+            jsonResp(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.set":
+        {
+            import dreads.jsonops : jsonSet;
+
+            jsonSet(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.strappend":
+        {
+            import dreads.jsonops : jsonStrappend;
+
+            jsonStrappend(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.strlen":
+        {
+            import dreads.jsonops : jsonStrlen;
+
+            jsonStrlen(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.toggle":
+        {
+            import dreads.jsonops : jsonToggle;
+
+            jsonToggle(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.type":
+        {
+            import dreads.jsonops : jsonType;
+
+            jsonType(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.get":
+        {
+            import dreads.jsonops : jsonGet;
+
+            jsonGet(ks, args, o, arena);
+            return true;
+        }
+    case cmdIx!"json.del":
+        {
+            import dreads.jsonops : jsonDel;
+
+            jsonDel(ks, args, o, arena, false);
+            return true;
+        }
+    case cmdIx!"json.forget":
+        {
+            import dreads.jsonops : jsonDel;
+
+            jsonDel(ks, args, o, arena, true);
+            return true;
+        }
+    default:
         return false;
     }
 }
@@ -6113,6 +6299,7 @@ private bool typeNameKnown(scope const(char)[] name, out ObjType t) @nogc nothro
     if (eqICKeyword(name, "HASH")) { t = ObjType.hash; return true; }
     if (eqICKeyword(name, "STREAM")) { t = ObjType.stream; return true; }
     if (eqICKeyword(name, "VECTORSET")) { t = ObjType.vectorset; return true; }
+    if (name == "ReJSON-RL") { t = ObjType.json; return true; }
     return false;
 }
 
@@ -6387,6 +6574,14 @@ private void memoryCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @n
                         bytes += cast(long)(n.name.length + n.attr.length + 48);
             }
             break;
+        case ObjType.json:
+            {
+                import dreads.json : jmemory;
+
+                if (obj.jdoc !is null)
+                    bytes += cast(long) jmemory(obj.jdoc);
+                break;
+            }
         }
         repInt(o, bytes);
         return;
@@ -6473,6 +6668,8 @@ public const(char)[] objEncoding(const RObj* obj) @nogc nothrow
         return "stream";
     case ObjType.vectorset:
         return "vectorset";
+    case ObjType.json:
+        return "raw"; // (redis:8 reports a module value so)
     }
 }
 

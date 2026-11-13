@@ -13,6 +13,7 @@ import dreads.smallset : SmallSet;
 import dreads.smallhash : SmallHash;
 import dreads.smallzset : SmallZSet;
 import dreads.vectorset : VectorSet;
+import dreads.json : JNode, jfree, jcopy;
 import emplace.map : Map;
 import emplace.hashmap : HashMap;
 import dreads.alloc : KeyspaceAllocator;
@@ -28,7 +29,8 @@ public enum ObjType : ubyte
     set,
     zset,
     stream,
-    vectorset // Redis 8 vector set (dreads.vectorset); appended — tags above don't move
+    vectorset, // Redis 8 vector set (dreads.vectorset); appended — tags above don't move
+    json, // RedisJSON document (dreads.json); appended
 }
 
 /// Coarse LRU clock in seconds, refreshed by the server's 1s timer — keeps
@@ -193,6 +195,7 @@ public struct RObj
         SmallZSet zset;
         Stream stream;
         VectorSet vset; // one pointer: the union does not grow
+        JNode* jdoc; // RedisJSON: the document's root
     }
 
     void free() @nogc nothrow
@@ -219,6 +222,10 @@ public struct RObj
             break;
         case ObjType.vectorset:
             vset.free();
+            break;
+        case ObjType.json:
+            jfree(jdoc);
+            jdoc = null;
             break;
         }
     }
@@ -273,6 +280,8 @@ public struct RObj
             return stream.length;
         case ObjType.vectorset:
             return vset.length;
+        case ObjType.json:
+            return 0;
         }
     }
 
@@ -357,6 +366,9 @@ public struct RObj
         case ObjType.vectorset:
             c.vset = vset.dup(); // fresh nodes / rows / names / attributes
             break;
+        case ObjType.json:
+            c.jdoc = jdoc is null ? null : jcopy(jdoc);
+            break;
         }
         return c;
     }
@@ -379,6 +391,8 @@ public struct RObj
             return "stream";
         case ObjType.vectorset:
             return "vectorset";
+        case ObjType.json:
+            return "ReJSON-RL";
         }
     }
 }
@@ -690,6 +704,7 @@ public struct Keyspace
                 case ObjType.zset:
                 case ObjType.stream:
                 case ObjType.vectorset:
+                case ObjType.json:
                     break; // only hashes carry internal TTLs today
                 }
             }

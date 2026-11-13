@@ -33,6 +33,7 @@ import dreads.mem : Arena, ByteBuffer;
 import dreads.resp;
 import dreads.commands : eqICKeyword, parseDouble, parseLong;
 import dreads.ftindex;
+import dreads.obj : RObj;
 
 // ------------------------------------------------------------------ values
 
@@ -49,6 +50,8 @@ struct AVal
 {
     VK k;
     bool raw; // a document's bytes as loaded (not a sortable value)
+    bool jarr; // ON JSON: a sortable array's first string (orders before plain strings)
+    bool jbad; // ON JSON: a NUMERIC array not led by a number (nil; no number compares to it)
     double n = 0;
     const(char)[] s;
     const(AVal)[] a;
@@ -1406,7 +1409,7 @@ bool parsePlan(FtIndex* ix, const(RVal)[] a, ref Plan pl, ref Arena ar, ref Byte
                         le.src = ix.fields[fi].type == FtType.numeric ? Src.sortv : Src.field;
                         le.field = fi;
                         immutable fl = ix.fields[fi].flags;
-                        hashed = !((fl & FF_SORTABLE) && (ix.fields[fi].type == FtType.numeric
+                        hashed = ix.onJson || !((fl & FF_SORTABLE) && (ix.fields[fi].type == FtType.numeric
                                 || (fl & FF_UNF)));
                     }
                     else
@@ -2241,10 +2244,17 @@ private bool toNumArith(ref const AVal v, out double d) @nogc nothrow
 private bool cmpVals(ref const AVal a, ref const AVal b, out int c) @nogc nothrow @trusted
 {
     c = 0;
+    if ((a.jbad && b.k == VK.num) || (b.jbad && a.k == VK.num))
+        return false;
     immutable an = a.k == VK.nul || a.k == VK.none, bn = b.k == VK.nul || b.k == VK.none;
     if (an || bn)
     {
         c = an && bn ? 0 : an ? -1 : 1;
+        return true;
+    }
+    if (a.jarr != b.jarr && a.k == VK.str && b.k == VK.str)
+    {
+        c = a.jarr ? -1 : 1;
         return true;
     }
     if (a.k == VK.num && b.k == VK.num)
@@ -3770,6 +3780,51 @@ struct OutRow
 
 // ------------------------------------------------------------------ root rows
 
+/// A RedisJSON document's value of schema field `fi` in a row (redis:8, black
+/// box): `sortv` = the sortable value an expression or SORTBY reads (see
+/// JSortV: an array is its first element); else what LOAD reads — a SORTABLE
+/// scalar its sortable value (a NUMERIC scalar a number), anything else the
+/// first match's text, a null a nil.
+private AVal jsonVal(FtIndex* ix, int fi, RObj* obj, ref Arena ar, bool sortv) @nogc nothrow @trusted
+{
+    import dreads.ftjson : jsonSortVal, jsonReturnText;
+    import dreads.obj : ObjType;
+
+    AVal v;
+    if (obj is null || obj.type != ObjType.json)
+        return v;
+    auto f = &ix.fields[fi];
+    auto sv = jsonSortVal(jftOf(f.type), f.ident, obj.jdoc, ar);
+    // (a NUMERIC field's scalar number loads as a number, SORTABLE or not)
+    if (((f.flags & FF_SORTABLE) && (sortv || !sv.arr)) || (sv.kind == 1 && !sv.arr))
+    {
+        switch (sv.kind)
+        {
+        case 1:
+            return mkNum(sv.num);
+        case 2:
+            return mkStr(sv.s);
+        case 3:
+            v = mkStr(sv.s);
+            v.jarr = true;
+            return v;
+        case 4:
+            return mkNul();
+        case 5:
+            v = mkNul();
+            v.jbad = true;
+            return v;
+        default:
+            return sv.nul && !sortv ? mkNul() : v;
+        }
+    }
+    bool found, isNull;
+    auto t = jsonReturnText(f.ident, obj.jdoc, 2, ar, found, isNull);
+    if (!found)
+        return v;
+    return isNull ? mkNul() : mkRaw(t);
+}
+
 /// Fill the first segment's source slots of a document's row.
 private void extractRow(ref Plan pl, ref Arena ar, uint id, size_t mi, ref const AggMatch m,
         ref Row r) @nogc nothrow @trusted
@@ -3813,6 +3868,11 @@ private void extractRow(ref Plan pl, ref Arena ar, uint id, size_t mi, ref const
         case Src.sortv, Src.field:
             {
                 auto f = &ix.fields[k.field];
+                if (ix.onJson && ((f.flags & FF_SORTABLE) || f.type != FtType.numeric))
+                {
+                    v = jsonVal(ix, k.field, obj, ar, k.src == Src.sortv && (f.flags & FF_SORTABLE));
+                    break;
+                }
                 if (f.type == FtType.numeric)
                 {
                     immutable d = ftNumOf(ix, k.field, id);
@@ -3863,6 +3923,11 @@ private void extractRow(ref Plan pl, ref Arena ar, uint id, size_t mi, ref const
             case Src.sortv, Src.field:
                 {
                     auto f = &ix.fields[le.field];
+                    if (ix.onJson)
+                    {
+                        lv[q] = jsonVal(ix, le.field, obj, ar, false);
+                        continue;
+                    }
                     if (f.type == FtType.numeric)
                     {
                         immutable d = ftNumOf(ix, le.field, id);

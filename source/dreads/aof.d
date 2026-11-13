@@ -487,6 +487,25 @@ public void dumpKey(ref ByteBuffer buf, scope const(char)[] key, RObj* obj, bool
                 }
                 break;
             }
+        case ObjType.json:
+            {
+                // the document as text: JSON.SET re-parses it exactly (shortest
+                // round-trip doubles, u64, -0.0); FPHA array types are not kept
+                import dreads.json : serializePlain;
+
+                if (obj.jdoc is null)
+                    break;
+                ByteBuffer jb;
+                scope (exit)
+                    jb.release();
+                serializePlain(jb, obj.jdoc);
+                repArrayHeader(buf, 4);
+                repBulk(buf, "JSON.SET");
+                repBulk(buf, key);
+                repBulk(buf, "$");
+                repBulk(buf, cast(const(char)[]) jb.data);
+                break;
+            }
         case ObjType.vectorset:
             {
                 // NATIVE restore (D3): ids, the free-id stack in order, every

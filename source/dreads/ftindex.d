@@ -42,6 +42,7 @@ import dreads.obj : Keyspace, ObjType, RObj;
 import dreads.resp;
 import dreads.commands : eqICKeyword, parseDouble, parseLong;
 import dreads.vectorset : VectorSet, VQuant, VQuery, VMetric, Cand, fromHalf;
+import dreads.ftjson : JFV;
 
 // ------------------------------------------------------------------ basics
 
@@ -566,6 +567,9 @@ struct FtField
 
     MVec!(GShape*)* shapes; // GEOSHAPE: the parsed shape by doc id (null = none)
     bool flat; // GEOSHAPE FLAT (else SPHERICAL)
+    // ON JSON: a document's further values (the first lives in nums / geo):
+    // malloc'd arrays by doc id (NUMERIC: values; GEO: lon/lat pairs)
+    MVec!(double[])* more;
     VecDef* vec; // VECTOR
     ulong failures;
     const(char)[] lastErr, lastErrKey; // this field's newest failure
@@ -594,6 +598,9 @@ struct FtIndex
     MVec!(const(char)[]) keyOf; // doc id -> owned key; ptr null = free id
     MVec!(ubyte*) tagsOf; // doc id -> serialized TAG values (removal), or null
     MVec!ulong seqOf; // doc id -> global indexing sequence (tie order, see gFtSeq)
+    MVec!ulong expAt; // doc id -> its key's expiry (ms; 0 none): an expired
+                      // document leaves the results at once (redis:8)
+    ulong withTtl; // documents with an expiry
     MVec!uint freeIds;
     HashMap!uint byKey;
     ulong numDocs, maxDocId, failures, numRecords, uses;
@@ -739,6 +746,8 @@ private void clearDocs(FtIndex* ix) @nogc nothrow @trusted
     ix.keyOf.free();
     ix.tagsOf.free();
     ix.seqOf.free();
+    ix.expAt.free();
+    ix.withTtl = 0;
     ix.freeIds.free();
     ix.byKey.free();
     foreach (ref f; ix.fields)
@@ -754,6 +763,13 @@ private void clearDocs(FtIndex* ix) @nogc nothrow @trusted
             foreach (sp; (*f.shapes)[])
                 freeShape(sp);
             f.shapes.free();
+        }
+        if (f.more !is null)
+        {
+            foreach (m; (*f.more)[])
+                if (m.ptr !is null)
+                    free(m.ptr);
+            f.more.free();
         }
         f.miss.free();
         if (f.vec !is null)
@@ -778,6 +794,8 @@ private void freeIndex(FtIndex* ix) @nogc nothrow @trusted
             free(f.geo);
         if (f.shapes !is null)
             free(f.shapes);
+        if (f.more !is null)
+            free(f.more);
         if (f.vec !is null)
         {
             f.vec.vs.free();
@@ -1164,7 +1182,7 @@ private bool isStopword(FtIndex* ix, scope const(char)[] w) @nogc nothrow
 }
 
 /// Index doc `id`'s TEXT fields (the doc is already registered).
-private void textAddDoc(FtIndex* ix, uint id, RObj* o) @nogc nothrow @trusted
+private void textAddDoc(FtIndex* ix, uint id, RObj* o, const(JFV)[] jv = null) @nogc nothrow @trusted
 {
     import dreads.fttext : eachRawToken, lowerUtf8, stemEnglish;
 
@@ -1213,14 +1231,27 @@ private void textAddDoc(FtIndex* ix, uint id, RObj* o) @nogc nothrow @trusted
         acc.occ.put((cast(ulong) s << 32) | p);
     }
 
-    foreach (ref f; ix.fields)
+    foreach (fi, ref f; ix.fields)
     {
         if (f.type != FtType.text || (f.flags & FF_NOINDEX))
             continue;
-        char[24] sc = void;
-        bool found;
-        auto raw = hashField(o, f.ident, sc, found);
-        if (!found || raw.length == 0)
+        // the field's texts: one hash field, or a JSON path's strings
+        const(char)[][1] one;
+        const(char)[][] texts;
+        if (jv !is null)
+            texts = (cast(const(char)[][]) jv[fi].strs)[0 .. jv[fi].ns];
+        else
+        {
+            char[24] sc0 = void;
+            bool found0;
+            one[0] = hashField(o, f.ident, sc0, found0);
+            if (!found0 || one[0].length == 0)
+                continue;
+            texts = one[];
+        }
+        foreach (raw; texts)
+        {
+        if (raw.length == 0)
             continue;
         if (scratch.length < raw.length)
         {
@@ -1259,6 +1290,7 @@ private void textAddDoc(FtIndex* ix, uint id, RObj* o) @nogc nothrow @trusted
         }
 
         eachRawToken(raw, scratch, &onTok);
+        }
     }
     tx.dlen[id] = cast(float) dl;
     tx.totalLen += cast(float) dl;
@@ -1424,6 +1456,12 @@ private void removeDoc(FtIndex* ix, uint id) @nogc nothrow @trusted
             (*f.shapes)[id] = null;
         }
     foreach (ref f; ix.fields)
+        if (f.more !is null && id < f.more.n && (*f.more)[id].ptr !is null)
+        {
+            free((*f.more)[id].ptr);
+            (*f.more)[id] = null;
+        }
+    foreach (ref f; ix.fields)
         if (f.geo !is null && 2 * id + 1 < f.geo.n)
         {
             if ((*f.geo)[2 * id] == (*f.geo)[2 * id] && !(f.flags & FF_NOINDEX) && ix.numRecords)
@@ -1437,6 +1475,11 @@ private void removeDoc(FtIndex* ix, uint id) @nogc nothrow @trusted
     if (ix.txt !is null)
         textRemoveDoc(ix, id);
     sfree(ix.keyOf[id]);
+    if (id < ix.expAt.n && ix.expAt[id])
+    {
+        ix.expAt[id] = 0;
+        ix.withTtl--;
+    }
     ix.freeIds.put(id);
     ix.numDocs--;
 }
@@ -1548,7 +1591,11 @@ private void addDoc(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc nothrow
         ix.keyOf.put(null);
         ix.tagsOf.put(null);
         ix.seqOf.put(0);
+        ix.expAt.put(0);
     }
+    ix.expAt[id] = o.expireAtMs;
+    if (o.expireAtMs)
+        ix.withTtl++;
     {
         import core.atomic : atomicOp;
 
@@ -1690,6 +1737,257 @@ private void addDoc(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc nothrow
     blob.release();
 }
 
+/// A schema type as ftjson knows it.
+package auto jftOf(FtType ty) @nogc nothrow pure @safe
+{
+    import dreads.ftjson : JFT;
+
+    final switch (ty)
+    {
+    case FtType.text:
+        return JFT.text;
+    case FtType.tag:
+        return JFT.tag;
+    case FtType.numeric:
+        return JFT.numeric;
+    case FtType.geo:
+        return JFT.geo;
+    case FtType.vector:
+        return JFT.vector;
+    case FtType.geoshape:
+        return JFT.geoshape;
+    }
+}
+
+/// Index a RedisJSON document (ON JSON): every field's path values, under
+/// redis:8's type rules (a refused value keeps the whole document out).
+private void addJsonDoc(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc nothrow @trusted
+{
+    import dreads.ftjson : JFT, JVec, jsonFieldValues;
+    import dreads.ftgeo : parseGeoValue, geoCellCenter;
+    import dreads.json : JNode;
+
+    if (o.jdoc is null)
+        return;
+    Arena ar;
+    auto vals = ar.allocArray!JFV(ix.fields.length + 1)[0 .. ix.fields.length];
+    foreach (ref v; vals)
+        v = JFV.init;
+    foreach (fi, ref f; ix.fields)
+    {
+        immutable t = jftOf(f.type);
+        JVec jv;
+        if (f.type == FtType.vector)
+        {
+            jv.dim = f.vec.dim;
+            jv.vtype = cast(ubyte) f.vec.vtype;
+        }
+        char[160] mb = void;
+        const(char)[] msg;
+        if (!jsonFieldValues(t, f.ident, jv, o.jdoc, ar, vals[fi], mb, msg, (f.flags & FF_SORTABLE) != 0))
+        {
+            setLastErr(ix, &f, msg, key);
+            return;
+        }
+        if (f.type == FtType.geo)
+            foreach (gs; vals[fi].strs[0 .. vals[fi].ns])
+            {
+                double lon, lat;
+                char[256] gb = void;
+                const(char)[] gmsg;
+                if (!parseGeoValue(gs, lon, lat, gb, gmsg))
+                {
+                    setLastErr(ix, &f, gmsg, key);
+                    return;
+                }
+            }
+    }
+    uint id;
+    if (ix.freeIds.n)
+    {
+        id = ix.freeIds[ix.freeIds.n - 1];
+        ix.freeIds.n--;
+    }
+    else
+    {
+        id = cast(uint) ix.keyOf.n;
+        ix.keyOf.put(null);
+        ix.tagsOf.put(null);
+        ix.seqOf.put(0);
+        ix.expAt.put(0);
+    }
+    ix.expAt[id] = o.expireAtMs;
+    if (o.expireAtMs)
+        ix.withTtl++;
+    {
+        import core.atomic : atomicOp;
+
+        ix.seqOf[id] = atomicOp!"+="(gFtSeq, 1);
+    }
+    ix.keyOf[id] = sdup(key);
+    if (ix.keyOf[id].ptr is null)
+        ix.keyOf[id] = "";
+    ix.byKey.set(key, id);
+    ix.numDocs++;
+    ix.maxDocId++;
+
+    ByteBuffer blob;
+    blob.append((cast(ubyte*)&id)[0 .. 4]);
+    foreach (fi, ref f; ix.fields)
+    {
+        auto v = &vals[fi];
+        if (!v.present && (f.flags & FF_INDEXMISSING))
+            postingAdd(f.miss, id);
+        void more(const(double)[] extra)
+        {
+            if (f.more is null)
+                f.more = cast(MVec!(double[])*) calloc(1, (MVec!(double[])).sizeof);
+            while (f.more.n <= id)
+                f.more.put(null);
+            auto m = cast(double*) malloc(extra.length * double.sizeof);
+            m[0 .. extra.length] = extra[];
+            (*f.more)[id] = m[0 .. extra.length];
+        }
+
+        final switch (f.type)
+        {
+        case FtType.numeric:
+            {
+                auto col = f.nums;
+                while (col.n <= id)
+                    col.put(double.nan);
+                double first = double.nan;
+                if (v.nn)
+                {
+                    first = v.nums[0];
+                    if (!(f.flags & FF_NOINDEX))
+                        ix.numRecords += v.nn;
+                    if (v.nn > 1)
+                        more(v.nums[1 .. v.nn]);
+                }
+                (*col)[id] = first;
+                break;
+            }
+        case FtType.geo:
+            {
+                auto col = f.geo;
+                while (col.n <= 2 * id + 1)
+                    col.put(double.nan);
+                double clon = double.nan, clat = double.nan;
+                double[64] extra = void;
+                size_t ne = 0;
+                foreach (k, gs; v.strs[0 .. v.ns])
+                {
+                    double lon, lat, cl, ca;
+                    char[256] gb = void;
+                    const(char)[] gmsg;
+                    if (!parseGeoValue(gs, lon, lat, gb, gmsg))
+                        continue;
+                    geoCellCenter(lon, lat, cl, ca);
+                    if (k == 0)
+                    {
+                        clon = cl;
+                        clat = ca;
+                    }
+                    else if (ne + 2 <= extra.length)
+                    {
+                        extra[ne++] = cl;
+                        extra[ne++] = ca;
+                    }
+                    if (!(f.flags & FF_NOINDEX))
+                        ix.numRecords++;
+                }
+                (*col)[2 * id] = clon;
+                (*col)[2 * id + 1] = clat;
+                if (ne)
+                    more(extra[0 .. ne]);
+                break;
+            }
+        case FtType.vector:
+            if (v.nb)
+                vecInsert(f.vec, id, cast(const(char)[]) v.blobs[0]);
+            break;
+        case FtType.geoshape:
+            {
+                import dreads.ftgeo : GShape, GErr, parseWkt, validateShape;
+
+                auto col = f.shapes;
+                while (col.n <= id)
+                    col.put(null);
+                if (v.ns && !(f.flags & FF_NOINDEX))
+                {
+                    GShape sh;
+                    GErr ge;
+                    if (parseWkt(v.strs[0], sh, ge) && validateShape(sh, !f.flat, ge))
+                    {
+                        auto g = cast(GShape*) malloc(GShape.sizeof);
+                        *g = sh;
+                        (*col)[id] = g;
+                    }
+                    else
+                        sh.free();
+                }
+                break;
+            }
+        case FtType.tag:
+            {
+                if (f.flags & FF_NOINDEX)
+                    break;
+                auto pf = &f;
+                immutable fidx = cast(ushort) fi;
+                void addTag(scope const(char)[] t) @nogc nothrow
+                {
+                    auto bd = blob.data;
+                    size_t p = 4;
+                    while (p < bd.length)
+                    {
+                        immutable bfi = *cast(ushort*)(bd.ptr + p);
+                        immutable bl = *cast(uint*)(bd.ptr + p + 2);
+                        if (bfi == fidx && bl == t.length && memcmp(bd.ptr + p + 6, t.ptr, t.length) == 0)
+                            return;
+                        p += 6 + bl;
+                    }
+                    auto ps = pf.tags.get(t);
+                    if (ps is null)
+                    {
+                        pf.tags.set(t, Posting.init);
+                        ps = pf.tags.get(t);
+                    }
+                    postingAdd(*ps, id);
+                    blob.append((cast(ubyte*)&fidx)[0 .. 2]);
+                    uint l = cast(uint) t.length;
+                    blob.append((cast(ubyte*)&l)[0 .. 4]);
+                    blob.append(t);
+                    ix.numRecords++;
+                }
+
+                foreach (ts; v.strs[0 .. v.ns])
+                {
+                    if (ts.length == 0 && (f.flags & FF_INDEXEMPTY))
+                        addTag("");
+                    else
+                        eachTag(ts, f.sep, (f.flags & FF_CASESENS) != 0, &addTag);
+                }
+                break;
+            }
+        case FtType.text:
+            break;
+        }
+    }
+    if (ix.txt !is null)
+        textAddDoc(ix, id, o, vals);
+    if (blob.length > 4)
+    {
+        uint total = cast(uint) blob.length;
+        auto m = cast(ubyte*) malloc(total);
+        assert(m !is null, "out of memory");
+        memcpy(m, blob.data.ptr, total);
+        *cast(uint*) m = total;
+        ix.tagsOf[id] = m;
+    }
+    blob.release();
+}
+
 /// Re-read `key` and bring `ix` in line with it (drop, add, or replace).
 private void reindexKey(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc nothrow
 {
@@ -1698,7 +1996,15 @@ private void reindexKey(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc not
         removeDoc(ix, *old);
         ix.byKey.remove(key);
     }
-    if (o is null || o.type != ObjType.hash || ix.onJson)
+    if (o is null)
+        return;
+    if (ix.onJson)
+    {
+        if (o.type == ObjType.json)
+            addJsonDoc(ix, key, o);
+        return;
+    }
+    if (o.type != ObjType.hash)
         return;
     addDoc(ix, key, o);
 }
@@ -1724,6 +2030,8 @@ private void rebuild(FtIndex* ix) @nogc nothrow
             continue;
         if (v.type == ObjType.hash && !ix.onJson)
             addDoc(ix, k, &v);
+        else if (v.type == ObjType.json && ix.onJson)
+            addJsonDoc(ix, k, &v);
     }
 }
 
@@ -2009,8 +2317,6 @@ void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
     }
     if ((opts & IO_MAXTEXTFIELDS) && (opts & IO_NOFIELDS))
         return ftErr(o, "SEARCH_QUERY_BAD", "MAXTEXTFIELDS cannot be used with NOFIELDS");
-    if (onJson) // RedisJSON documents arrive with F6 — refuse rather than index nothing
-        return ftErr(o, "ERR", "dreads: ON JSON is not supported yet");
     if (i >= args.length)
         return ftArity(o, "FT.CREATE");
 
@@ -2098,7 +2404,7 @@ void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
             if (eqICKeyword(op, "SORTABLE"))
             {
                 f.flags |= FF_SORTABLE;
-                if (f.type == FtType.numeric)
+                if (f.type == FtType.numeric || onJson) // (ON JSON: every sortable is UNF)
                     f.flags |= FF_UNF;
                 phaseB = afterSortable = true;
                 i++;
@@ -5738,6 +6044,28 @@ private bool isWordChar(char c) @nogc nothrow pure @safe
 /// Sorted, unique doc ids (arena-owned).
 private alias IdSet = const(uint)[];
 
+/// `ids` without the documents whose key has expired (not yet reaped).
+private IdSet dropExpired(FtIndex* ix, IdSet ids, ref Arena ar) @nogc nothrow @trusted
+{
+    if (ix.withTtl == 0 || ids.length == 0)
+        return ids;
+    import dreads.det : detNow = now;
+
+    immutable now = detNow();
+    size_t bad;
+    foreach (id; ids)
+        if (id < ix.expAt.n && ix.expAt[id] && ix.expAt[id] <= now)
+            bad++;
+    if (bad == 0)
+        return ids;
+    auto o = ar.allocArray!uint(ids.length - bad + 1);
+    size_t n = 0;
+    foreach (id; ids)
+        if (!(id < ix.expAt.n && ix.expAt[id] && ix.expAt[id] <= now))
+            o[n++] = id;
+    return o[0 .. n];
+}
+
 private IdSet allIds(FtIndex* ix, ref Arena ar) @nogc nothrow @trusted
 {
     auto out_ = ar.allocArray!uint(ix.numDocs ? cast(size_t) ix.numDocs : 1);
@@ -5828,9 +6156,22 @@ private IdSet numRange(FtIndex* ix, int fi, double lo, double hi, bool loEx, boo
     auto col = (*f.nums)[];
     auto out_ = ar.allocArray!uint(col.length + 1);
     size_t n = 0;
+    auto more = f.more !is null ? (*f.more)[] : null;
     foreach (i, v; col)
-        if (inRange(v, lo, hi, loEx, hiEx) && ix.keyOf[i].ptr !is null)
+    {
+        if (ix.keyOf[i].ptr is null)
+            continue;
+        bool hit = inRange(v, lo, hi, loEx, hiEx);
+        if (!hit && i < more.length)
+            foreach (x; more[i])
+                if (inRange(x, lo, hi, loEx, hiEx))
+                {
+                    hit = true;
+                    break;
+                }
+        if (hit)
             out_[n++] = cast(uint) i;
+    }
     return out_[0 .. n];
 }
 
@@ -5854,12 +6195,21 @@ private IdSet geoSet(FtIndex* ix, int fi, double lon, double lat, double radius,
     immutable nd = col.length / 2;
     auto out_ = ar.allocArray!uint(nd + 1);
     size_t n = 0;
+    auto more = f.more !is null ? (*f.more)[] : null;
     foreach (i; 0 .. nd)
     {
         immutable clon = col[2 * i];
         if (clon != clon || ix.keyOf[i].ptr is null)
             continue;
-        if (geoWithin(lon, lat, meters, clon, col[2 * i + 1]))
+        bool hit = geoWithin(lon, lat, meters, clon, col[2 * i + 1]);
+        if (!hit && i < more.length)
+            for (size_t k = 0; k + 1 < more[i].length; k += 2)
+                if (geoWithin(lon, lat, meters, more[i][k], more[i][k + 1]))
+                {
+                    hit = true;
+                    break;
+                }
+        if (hit)
             out_[n++] = cast(uint) i;
     }
     return out_[0 .. n];
@@ -7920,7 +8270,7 @@ private struct Hit
 {
     uint id;
     ulong seq; // tie order
-    ubyte kind; // 0 missing, 1 number, 2 string
+    ubyte kind; // 0 missing, 1 number, 2 string, 3 JSON array led by `str`, 4 JSON array led by a null
     double num;
     const(char)[] str; // kind 1 with str set: ordered by number, shown as `$str`
     double kd = double.nan; // KNN distance (KNN queries)
@@ -7969,8 +8319,15 @@ private int cmpHit(ref const Hit x, ref const Hit y, bool desc) @nogc nothrow pu
     if (x.kind == 0 || y.kind == 0)
         return (x.kind == 0) - (y.kind == 0);
     int c;
+    // (ON JSON an array's value orders before every plain one: one led by a
+    // null first, the others by their first string)
+    immutable rx = x.kind == 4 ? 0 : x.kind == 3 ? 1 : 2, ry = y.kind == 4 ? 0 : y.kind == 3 ? 1 : 2;
     if (x.kind == 1 && y.kind == 1)
         c = x.num < y.num ? -1 : x.num > y.num ? 1 : 0;
+    else if (rx != ry)
+        c = rx < ry ? -1 : 1;
+    else if (rx == 0)
+        c = 0;
     else
     {
         auto a = x.str, b = y.str;
@@ -8002,7 +8359,7 @@ private void sortHits(Hit[] h, bool desc) @nogc nothrow
 /// Sort-key bytes for the wire (WITHSORTKEYS): `#<num>` / `$<str>`.
 private void repSortKey(ref ByteBuffer o, ref const Hit h) @nogc nothrow
 {
-    if (h.kind == 0)
+    if (h.kind == 0 || h.kind == 4)
     {
         repNullBulk(o);
         return;
@@ -8010,7 +8367,10 @@ private void repSortKey(ref ByteBuffer o, ref const Hit h) @nogc nothrow
     char[48] b = void;
     if (h.kind == 1 && h.str is null)
     {
-        auto s = ftFmtNum(b, h.num);
+        // (redis:8 shows a numeric sort key "%.17g")
+        import core.stdc.stdio : snprintf;
+
+        auto s = b[0 .. snprintf(b.ptr, b.length, "%.17g", h.num)];
         o.append("$");
         appendNum(o, s.length + 1);
         o.append("\r\n#");
@@ -8119,6 +8479,16 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
             pairs++;
         }
 
+        void pairNil(scope const(char)[] k)
+        {
+            repBulk(pb, k);
+            if (fieldsOut !is null)
+                pb.append("$-1\r\n"); // (to the router: RESP2 whatever the client)
+            else
+                repNullBulk(pb);
+            pairs++;
+        }
+
         if (obj !is null && obj.type == ObjType.hash && so.hasReturn)
         {
             // RETURN name [AS alias] ... (a schema attribute reads its field)
@@ -8152,9 +8522,84 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
                     // a SORTABLE number comes back normalized (`1e3` -> 1000)
                     double dv;
                     if (parseNumField(v, dv))
-                        v = ftFmtNum(nb, dv);
+                    {
+                        import dreads.ftagg : fmtAgg;
+
+                        v = fmtAgg(nb, dv);
+                    }
                 }
                 pair(outName, v);
+            }
+            fixed = pairs;
+        }
+        else if (obj !is null && obj.type == ObjType.json)
+        {
+            // a RedisJSON document: RETURN names read their paths (an
+            // attribute its identifier); without RETURN, "$" is the document
+            import dreads.ftjson : jsonReturnText, jsonDocText, jsonSortVal;
+            import dreads.ftagg : fmtAgg;
+
+            Arena jar;
+            // one value as redis:8 shows it (black box): a SORTABLE
+            // attribute's scalar is its sortable value (a number formatted;
+            // a null nil in dialect 2 — absent in 3 and as the SORTBY field),
+            // an array its first element
+            // only as the dialect-2 SORTBY field; the rest is the path's text
+            // (dialect 2: the first match, a null nil; 3: a JSON array of all)
+            void jsonPair(scope const(char)[] outName, scope const(char)[] src, int fi)
+            {
+                if (fi >= 0 && (ix.fields[fi].flags & FF_SORTABLE))
+                {
+                    auto sv = jsonSortVal(jftOf(ix.fields[fi].type), src, obj.jdoc, jar);
+                    if (!sv.arr || (so.dialect < 3 && fi == sortField))
+                    {
+                        char[48] nb = void;
+                        if (sv.kind == 1)
+                            pair(outName, fmtAgg(nb, sv.num));
+                        else if (sv.kind == 2 || sv.kind == 3)
+                            pair(outName, sv.s);
+                        else if (sv.kind != 0 || (sv.nul && so.dialect < 3 && fi != sortField))
+                        {
+                            pairNil(outName);
+                        }
+                        return;
+                    }
+                }
+                bool found, isNull;
+                auto v = jsonReturnText(src, obj.jdoc, so.dialect, jar, found, isNull);
+                if (!found)
+                    return;
+                if (isNull)
+                    pairNil(outName);
+                else
+                    pair(outName, v);
+            }
+
+            foreach (k; 0 .. nyv)
+                if (!so.hasReturn || inReturn(yn[k]))
+                    pair(yn[k], yv[k]);
+            if (so.hasReturn)
+            {
+                for (size_t i = 0; i < so.ret.length; i++)
+                {
+                    const(char)[] nm = so.ret[i].str;
+                    const(char)[] outName = nm;
+                    if (i + 2 < so.ret.length && eqICKeyword(so.ret[i + 1].str, "AS"))
+                    {
+                        outName = so.ret[i + 2].str;
+                        i += 2;
+                    }
+                    if (isYield(nm))
+                        continue;
+                    immutable fi = ix.fieldByAttr(nm);
+                    jsonPair(outName, fi >= 0 ? ix.fields[fi].ident : nm, fi);
+                }
+            }
+            else
+            {
+                if (sortField >= 0)
+                    jsonPair(ix.fields[sortField].attr, ix.fields[sortField].ident, sortField);
+                pair("$", jsonDocText(obj.jdoc, so.dialect, jar));
             }
             fixed = pairs;
         }
@@ -8600,6 +9045,7 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
     scope (exit)
         ec.free();
     IdSet ids = root is null ? null : evalNode(ec, root);
+    ids = dropExpired(ix, ids, ar);
     if (so.hasInkeys)
     {
         auto ks = ar.allocArray!uint(so.inkeys.length + 1);
@@ -8632,6 +9078,7 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
     immutable want = so.offset + so.num; // what this shard must contribute
     // hits: sort keys when SORTBY
     Hit[] hits = ar.allocArray!Hit(ids.length + 1)[0 .. ids.length];
+    bool jsonBadNum, anyNum; // (ON JSON: a non-number met numbers)
     foreach (k, id; ids)
     {
         hits[k] = Hit(id, ix.seqOf[id], 0, 0, null);
@@ -8654,6 +9101,48 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
         if (sortField < 0)
             continue;
         auto f = &ix.fields[sortField];
+        if (ix.onJson)
+        {
+            // a RedisJSON document: the sortable value redis:8 keeps (see
+            // JSortV), or the first match as loaded
+            import dreads.ftjson : jsonSortVal, jsonReturnText;
+
+            auto obj = liveObj(ks0, ix.keyOf[id]);
+            if (obj is null || obj.type != ObjType.json)
+                continue;
+            if (f.flags & FF_SORTABLE)
+            {
+                auto sv = jsonSortVal(jftOf(f.type), f.ident, obj.jdoc, ar);
+                hits[k].kind = sv.kind == 5 ? 4 : sv.kind;
+                hits[k].num = sv.num;
+                hits[k].str = sv.s;
+                if (sv.kind == 5)
+                    jsonBadNum = true;
+                else if (sv.kind == 1)
+                    anyNum = true;
+                continue;
+            }
+            bool found, isNull;
+            auto t = jsonReturnText(f.ident, obj.jdoc, 2, ar, found, isNull);
+            if (!found || isNull)
+                continue;
+            double d;
+            if (f.type == FtType.numeric && parseNumField(t, d))
+            {
+                hits[k].kind = 1;
+                hits[k].num = d;
+                hits[k].str = t;
+                anyNum = true;
+            }
+            else
+            {
+                hits[k].kind = 2;
+                hits[k].str = t;
+                if (f.type == FtType.numeric)
+                    jsonBadNum = true;
+            }
+            continue;
+        }
         if (f.type == FtType.numeric)
         {
             // ordered by value; a non-SORTABLE field shows its raw text
@@ -8676,11 +9165,12 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
             continue;
         }
         auto obj = liveObj(ks0, ix.keyOf[id]);
-        if (obj is null || obj.type != ObjType.hash)
+        if (obj is null || (obj.type != ObjType.hash && obj.type != ObjType.json))
             continue;
         char[24] sc = void;
         bool found;
-        auto raw = hashField(obj, f.ident, sc, found);
+        const(char)[] raw;
+        raw = hashField(obj, f.ident, sc, found);
         if (!found)
             continue;
         hits[k].kind = 2;
@@ -8702,6 +9192,13 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
         }
         else
             hits[k].str = ar.dupString(raw);
+    }
+    if (jsonBadNum && anyNum)
+    {
+        // what redis:8 answers when SORTBY compares a document's
+        // non-number (an array) with a number
+        o.append("-Error converting string\r\n");
+        return;
     }
     // scores (the default scorer, BM25STD): with no TEXT field redis:8's
     // average document length is 0 and every score is nan; a KNN scores 0,
@@ -8771,20 +9268,23 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
         {
             auto h = &hits[k];
             // order key: 'n' + 8 raw bytes of the double | 's' + bytes | '-'
+            // | ON JSON: 'a' + an array's first string | 'A' (led by a null)
             if (h.kind == 1)
             {
                 o.append("$9\r\nn");
                 o.append((cast(ubyte*)&h.num)[0 .. 8]);
                 o.append("\r\n");
             }
-            else if (h.kind == 2)
+            else if (h.kind == 2 || h.kind == 3)
             {
                 o.append("$");
                 appendNum(o, h.str.length + 1);
-                o.append("\r\ns");
+                o.append(h.kind == 2 ? "\r\ns" : "\r\na");
                 o.append(h.str);
                 o.append("\r\n");
             }
+            else if (h.kind == 4)
+                o.append("$1\r\nA\r\n");
             else
                 o.append("$1\r\n-\r\n");
             repInt(o, cast(long) h.seq);
@@ -8915,11 +9415,13 @@ void ftMergeSearch(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
                 h.kind = 1;
                 memcpy(&h.num, sk.ptr + 1, 8);
             }
-            else if (sk.length >= 1 && sk[0] == 's')
+            else if (sk.length >= 1 && (sk[0] == 's' || sk[0] == 'a'))
             {
-                h.kind = 2;
+                h.kind = sk[0] == 's' ? 2 : 3;
                 h.str = sk[1 .. $];
             }
+            else if (sk == "A")
+                h.kind = 4;
             h.seq = cast(ulong) v.arr[b + 1].integer;
             auto kb = v.arr[b + 2].str;
             h.kd = double.nan;
@@ -9030,17 +9532,25 @@ void ftMergeSearch(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
             repMapHeader(o, np);
         else
             repArrayHeader(o, np * 2);
+        void val(ref const RVal x)
+        {
+            if (x.type == RType.Null)
+                repNullBulk(o); // (ON JSON: a null shows as a nil)
+            else
+                repBulk(o, x.str);
+        }
+
         foreach (i; 0 .. fixed)
         {
             repBulk(o, f[1 + 2 * i].str);
-            repBulk(o, f[2 + 2 * i].str);
+            val(f[2 + 2 * i]);
         }
         foreach (nm; look[])
             foreach (i; fixed .. np)
                 if (f[1 + 2 * i].str == nm)
                 {
                     repBulk(o, nm);
-                    repBulk(o, f[2 + 2 * i].str);
+                    val(f[2 + 2 * i]);
                     break;
                 }
         if (r3)
@@ -9435,6 +9945,7 @@ package bool ftAggMatch(FtIndex* ix, ref SearchOpts so, const(char)[] q, const(R
     scope (exit)
         ec.free();
     IdSet ids = root is null ? null : evalNode(ec, root);
+    ids = dropExpired(ix, ids, ar);
     const(VHit)[] knnHits;
     if (hasKnn)
     {
@@ -9533,11 +10044,13 @@ private void aggPermute(T)(ref T[] arr, const(size_t)[] perm, ref Arena ar) @nog
     arr = t;
 }
 
-/// A document's live hash (null: gone or not a hash).
+/// A document's live object (null: gone or not of the index's kind).
 package RObj* ftDocObj(FtIndex* ix, uint id) @nogc nothrow @trusted
 {
     auto o = liveObj(db0(), ix.keyOf[id]);
-    return o !is null && o.type == ObjType.hash ? o : null;
+    if (o is null)
+        return null;
+    return o.type == (ix.onJson ? ObjType.json : ObjType.hash) ? o : null;
 }
 
 package const(char)[] ftDocKey(FtIndex* ix, uint id) @nogc nothrow @trusted
@@ -9550,6 +10063,16 @@ package bool ftHashGet(RObj* o, scope const(char)[] name, ref Arena ar, out cons
 {
     if (o is null)
         return false;
+    if (o.type == ObjType.json)
+    {
+        // a JSON document: `name` is a path (an attribute passes its
+        // identifier); the first match's text
+        import dreads.ftjson : jsonReturnText;
+
+        bool found;
+        v = jsonReturnText(name, o.jdoc, 2, ar, found);
+        return found;
+    }
     char[24] sc = void;
     bool found;
     auto raw = hashField(o, name, sc, found);
@@ -9565,6 +10088,13 @@ package void ftHashEach(RObj* o, ref Arena ar,
 {
     if (o is null)
         return;
+    if (o.type == ObjType.json)
+    {
+        import dreads.ftjson : jsonDocText;
+
+        sink("$", jsonDocText(o.jdoc, 2, ar));
+        return;
+    }
     foreach (k, ref v; o.hash)
     {
         char[24] sc = void;

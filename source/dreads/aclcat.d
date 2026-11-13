@@ -31,6 +31,7 @@ enum AclCat : uint
     transaction = 1u << 23,
     write = 1u << 24,
     search = 1u << 25, // Redis 8 Query Engine (FT.*)
+    json = 1u << 26, // RedisJSON (JSON.*)
 }
 
 /// A command's canonical name (lowercase) and its category bitmask.
@@ -351,6 +352,33 @@ immutable CmdCats[] gCmdCats = [
     {"ft.cursor", AclCat.read | AclCat.search},
     {"dreads.ftaggpart", AclCat.admin | AclCat.dangerous | AclCat.read | AclCat.search},
 
+    // F6: RedisJSON (@json)
+    {"json.arrappend", AclCat.write | AclCat.json},
+    {"json.arrindex", AclCat.read | AclCat.json},
+    {"json.arrinsert", AclCat.write | AclCat.json},
+    {"json.arrlen", AclCat.read | AclCat.json},
+    {"json.arrpop", AclCat.write | AclCat.json},
+    {"json.arrtrim", AclCat.write | AclCat.json},
+    {"json.clear", AclCat.write | AclCat.json},
+    {"json.debug", AclCat.read | AclCat.json},
+    {"json.del", AclCat.write | AclCat.json},
+    {"json.forget", AclCat.write | AclCat.json},
+    {"json.get", AclCat.read | AclCat.json},
+    {"json.merge", AclCat.write | AclCat.json},
+    {"json.mget", AclCat.read | AclCat.json},
+    {"json.mset", AclCat.write | AclCat.json},
+    {"json.numincrby", AclCat.write | AclCat.json},
+    {"json.nummultby", AclCat.write | AclCat.json},
+    {"json.numpowby", AclCat.write | AclCat.json},
+    {"json.objkeys", AclCat.read | AclCat.json},
+    {"json.objlen", AclCat.read | AclCat.json},
+    {"json.resp", AclCat.read | AclCat.json},
+    {"json.set", AclCat.write | AclCat.json},
+    {"json.strappend", AclCat.write | AclCat.json},
+    {"json.strlen", AclCat.read | AclCat.json},
+    {"json.toggle", AclCat.write | AclCat.json},
+    {"json.type", AclCat.read | AclCat.json},
+
 ];
 
 /// Category name (without '@') -> its AclCat bit, or 0 if unknown.
@@ -384,6 +412,7 @@ uint aclCatBit(scope const(char)[] name) @safe nothrow @nogc
     case "transaction": return AclCat.transaction;
     case "write": return AclCat.write;
     case "search": return AclCat.search;
+    case "json": return AclCat.json;
     default: return 0;
     }
 }
