@@ -287,6 +287,14 @@ struct VecDef
     uint dim;
     VMetric metric;
     uint m = 16, efc = 200, efr = 10;
+    // SVS-VAMANA (F7): served by the HNSW graph (M = GRAPH_MAX_DEGREE / 2,
+    // EF_CONSTRUCTION = CONSTRUCTION_WINDOW_SIZE, EF_RUNTIME = SEARCH_WINDOW_SIZE);
+    // FT.INFO echoes the Vamana parameters. Every compression reports
+    // GlobalSQ8, as Redis OSS does.
+    bool svs;
+    uint gmd = 32, cws = 200;
+    bool sq8;
+    uint train = 10240;
     double eps = 0.01;
     VectorSet vs;
     MVec!uint vidOf; // doc id -> vector id + 1 (0 = the doc has no vector)
@@ -603,6 +611,10 @@ struct FtIndex
                       // document leaves the results at once (redis:8)
     ulong withTtl; // documents with an expiry
     MVec!uint freeIds;
+    MVec!float docScore; // doc id -> its SCORE_FIELD value (or FT.ADD's score); NaN = none
+    HashMap!LegacyMeta legacy; // key -> FT.ADD's score / payload (the document table's)
+    long tempSecs; // TEMPORARY: idle seconds before the index goes (0 = never)
+    long lastUse; // (monotonic seconds, TEMPORARY)
     HashMap!uint byKey;
     ulong numDocs, maxDocId, failures, numRecords, uses;
     ulong[4] dialectUse;
@@ -664,6 +676,14 @@ struct FtSyn
         groups.free();
         byTerm.free();
     }
+}
+
+/// What FT.ADD gave a document beyond its fields (redis:8 keeps them in its
+/// document table, not in the hash).
+struct LegacyMeta
+{
+    float score = float.nan;
+    const(char)[] payload; // malloc'd, null = none
 }
 
 /// FT.DICTADD: a named set of terms (global, not per index).
@@ -738,11 +758,41 @@ private FtIndex* findIndex(scope const(char)[] name) @nogc nothrow @trusted
 /// An index by its own name only.
 private FtIndex* findIndexExact(scope const(char)[] name) @nogc nothrow @trusted
 {
+    expireTemporary();
     auto sh = &me();
     foreach (i; 0 .. sh.n)
         if (sh.list[i].name == name)
+        {
+            sh.list[i].lastUse = monoSecs();
             return sh.list[i];
+        }
     return null;
+}
+
+private long monoSecs() @nogc nothrow @trusted
+{
+    import core.time : MonoTime;
+
+    return MonoTime.currTime.ticks / MonoTime.ticksPerSecond;
+}
+
+/// TEMPORARY indexes idle past their seconds go (with their aliases).
+private void expireTemporary() @nogc nothrow @trusted
+{
+    auto sh = &me();
+    immutable now = monoSecs();
+    for (size_t i = 0; i < sh.n;)
+    {
+        auto ix = sh.list[i];
+        if (ix.tempSecs > 0 && now - ix.lastUse > ix.tempSecs)
+        {
+            unregisterIndex(ix);
+            dropAliasesOf(ix);
+            freeIndex(ix);
+            continue; // (the list was compacted into slot i)
+        }
+        i++;
+    }
 }
 
 private ptrdiff_t aliasAt(scope const(char)[] name) @nogc nothrow @trusted
@@ -882,6 +932,10 @@ private void clearDocs(FtIndex* ix) @nogc nothrow @trusted
 private void freeIndex(FtIndex* ix) @nogc nothrow @trusted
 {
     clearDocs(ix);
+    ix.docScore.free();
+    foreach (k, ref lm; ix.legacy)
+        sfree(lm.payload);
+    ix.legacy.free();
     if (ix.syn !is null)
     {
         ix.syn.free();
@@ -1686,6 +1740,14 @@ private void addDoc(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc nothrow
             return;
         }
     }
+    // the index's FILTER: a document it rejects is simply not indexed
+    if (ix.filter.length)
+    {
+        import dreads.ftagg : ftDocFilter;
+
+        if (!ftDocFilter(ix, ix.filter, o, key))
+            return;
+    }
     uint id;
     if (ix.freeIds.n)
     {
@@ -1699,6 +1761,23 @@ private void addDoc(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc nothrow
         ix.tagsOf.put(null);
         ix.seqOf.put(0);
         ix.expAt.put(0);
+    }
+    {
+        // the document's own score: SCORE_FIELD (default __score)
+        while (ix.docScore.n <= id)
+            ix.docScore.put(float.nan);
+        char[24] ssc = void;
+        bool sf;
+        double dsv;
+        ix.docScore[id] = float.nan;
+        if (ix.scoreField.length)
+        {
+            auto sv = hashField(o, ix.scoreField, ssc, sf);
+            if (sf && parseDouble(sv, dsv) && dsv >= 0 && dsv <= 1)
+                ix.docScore[id] = cast(float) dsv;
+        }
+        else if (auto lm = ix.legacy.get(key))
+            ix.docScore[id] = lm.score;
     }
     ix.expAt[id] = o.expireAtMs;
     if (o.expireAtMs)
@@ -2104,7 +2183,14 @@ private void reindexKey(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc not
         ix.byKey.remove(key);
     }
     if (o is null)
+    {
+        if (auto lm = ix.legacy.get(key))
+        {
+            sfree(lm.payload);
+            ix.legacy.remove(key);
+        }
         return;
+    }
     if (ix.onJson)
     {
         if (o.type == ObjType.json)
@@ -2402,6 +2488,7 @@ private void ftCreateEx(const(RVal)[] args, ref ByteBuffer o, bool alter, FtInde
     bool hasStop;
     const(char)[] filter, lang, langField, scoreField, payloadField, scoreText;
     uint opts;
+    long tempSecs;
     size_t i = 1;
     for (;;)
     {
@@ -2483,6 +2570,8 @@ private void ftCreateEx(const(RVal)[] args, ref ByteBuffer o, bool alter, FtInde
         else if (eqICKeyword(kw, "TEMPORARY") && need(1))
         {
             opts |= IO_TEMPORARY;
+            if (!parseLong(args[i + 1].str, tempSecs) || tempSecs < 0)
+                return ftErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for TEMPORARY: Could not convert argument to expected type");
             i += 2;
         }
         else if (eqICKeyword(kw, "NOOFFSETS"))
@@ -2734,6 +2823,8 @@ private void ftCreateEx(const(RVal)[] args, ref ByteBuffer o, bool alter, FtInde
     ix.payloadField = sdup(payloadField);
     ix.scoreText = sdup(scoreText);
     ix.opts = opts;
+    ix.tempSecs = tempSecs;
+    ix.lastUse = monoSecs();
     ix.customStop = hasStop;
     ix.stopwords = dupList(stop);
     foreach (ref w; ix.stopwords)
@@ -2810,6 +2901,21 @@ private void ftCreateEx(const(RVal)[] args, ref ByteBuffer o, bool alter, FtInde
         }
         ix.createCmd = sdup(cast(const(char)[]) cb.data);
         cb.release();
+    }
+    if (ix.filter.length)
+    {
+        // the FILTER must parse (redis:8 refuses the FT.CREATE)
+        import dreads.ftagg : ftFilterCheck;
+
+        ByteBuffer eb;
+        scope (exit)
+            eb.release();
+        if (!ftFilterCheck(ix, ix.filter, eb))
+        {
+            freeIndex(ix);
+            o.append(eb.data);
+            return;
+        }
     }
     registerIndex(ix);
     if (made !is null)
@@ -3882,6 +3988,20 @@ void ftLegacyAdd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc no
         obj.hash.set("__language", StrVal.of(lang));
     if (payload.length)
         obj.hash.set("__payload", StrVal.of(payload));
+    {
+        // the document table's score / payload (this index's)
+        auto ix = findIndex(args[0].str);
+        bool existed;
+        auto lm = ix.legacy.upsert(key, existed);
+        if (!existed)
+            *lm = LegacyMeta.init;
+        lm.score = cast(float) sc;
+        if (payload.length)
+        {
+            sfree(lm.payload);
+            lm.payload = sdup(payload);
+        }
+    }
     notifyKeyspaceEvent(NClass.hash, "hset", key);
     repSimple(o, "OK");
 }
@@ -4015,15 +4135,16 @@ private bool parseVectorDef(const(RVal)[] args, ref size_t i, ref VecDef vd, ref
         vd.algo = VAlgo.flat;
     else if (eqICKeyword(al, "SVS-VAMANA"))
     {
-        ftErr(o, "ERR", "dreads: vector algorithm SVS-VAMANA is not supported yet");
-        return false;
+        vd.algo = VAlgo.hnsw;
+        vd.svs = true;
     }
     else
     {
         ftErr(o, "SEARCH_PARSE_ARGS", pre, "algorithm: Unknown argument");
         return false;
     }
-    immutable string an = vd.algo == VAlgo.hnsw ? "HNSW" : "FLAT";
+    immutable string an = vd.svs ? "SVS-VAMANA" : vd.algo == VAlgo.hnsw ? "HNSW" : "FLAT";
+    bool hasTrain, hasReduce, leanVec;
     i++;
     if (i >= args.length)
     {
@@ -4039,6 +4160,16 @@ private bool parseVectorDef(const(RVal)[] args, ref size_t i, ref VecDef vd, ref
     i++;
     if (cast(size_t) cnt > args.length - i)
     {
+        if (vd.svs)
+        {
+            char[64] b = void;
+            import core.stdc.stdio : snprintf;
+
+            immutable n = snprintf(b.ptr, b.length, "Expected %lld parameters but got %llu", cnt,
+                    cast(ulong)(args.length - i));
+            ftErr(o, "SEARCH_PARSE_ARGS", b[0 .. n]);
+            return false;
+        }
         ftErr(o, "SEARCH_PARSE_ARGS", pre[0 .. $ - 1], ": not enough arguments");
         return false;
     }
@@ -4136,19 +4267,73 @@ private bool parseVectorDef(const(RVal)[] args, ref size_t i, ref VecDef vd, ref
             if (!num("BLOCK_SIZE", v, 1, long.max, r))
                 return false;
         }
-        else if (vd.algo == VAlgo.hnsw && eqICKeyword(k, "M"))
+        else if (vd.svs && eqICKeyword(k, "GRAPH_MAX_DEGREE"))
+        {
+            if (!num("GRAPH_MAX_DEGREE", v, 1, 4096, r))
+                return false;
+            vd.gmd = cast(uint) r;
+            vd.m = r >= 4 ? cast(uint)(r / 2) : 2;
+        }
+        else if (vd.svs && eqICKeyword(k, "CONSTRUCTION_WINDOW_SIZE"))
+        {
+            if (!num("CONSTRUCTION_WINDOW_SIZE", v, 1, 4096, r))
+                return false;
+            vd.cws = cast(uint) r;
+            vd.efc = cast(uint) r;
+        }
+        else if (vd.svs && eqICKeyword(k, "SEARCH_WINDOW_SIZE"))
+        {
+            if (!num("SEARCH_WINDOW_SIZE", v, 1, 4096, r))
+                return false;
+            vd.efr = cast(uint) r;
+        }
+        else if (vd.svs && eqICKeyword(k, "COMPRESSION"))
+        {
+            static immutable string[6] comps = ["LVQ8", "LVQ4", "LVQ4X4", "LVQ4X8", "LEANVEC4X8", "LEANVEC8X8"];
+            bool ok;
+            foreach (cn; comps)
+                if (eqICKeyword(v, cn))
+                    ok = true;
+            if (!ok)
+            {
+                bad("COMPRESSION", "Unknown argument");
+                return false;
+            }
+            vd.sq8 = true;
+            leanVec = eqICKeyword(v, "LEANVEC4X8") || eqICKeyword(v, "LEANVEC8X8");
+        }
+        else if (vd.svs && eqICKeyword(k, "TRAINING_THRESHOLD"))
+        {
+            if (!num("TRAINING_THRESHOLD", v, 0, long.max, r))
+                return false;
+            hasTrain = true;
+            vd.train = cast(uint) r;
+        }
+        else if (vd.svs && eqICKeyword(k, "REDUCE"))
+        {
+            if (!num("REDUCE", v, 1, long.max, r))
+                return false;
+            hasReduce = true;
+        }
+        else if (vd.svs && eqICKeyword(k, "LEANVEC_DIM"))
+        {
+            if (!num("LEANVEC_DIM", v, 1, long.max, r))
+                return false;
+            hasReduce = true;
+        }
+        else if (vd.algo == VAlgo.hnsw && !vd.svs && eqICKeyword(k, "M"))
         {
             if (!num("M", v, 1, 512, r))
                 return false;
             vd.m = cast(uint) r;
         }
-        else if (vd.algo == VAlgo.hnsw && eqICKeyword(k, "EF_CONSTRUCTION"))
+        else if (vd.algo == VAlgo.hnsw && !vd.svs && eqICKeyword(k, "EF_CONSTRUCTION"))
         {
             if (!num("EF_CONSTRUCTION", v, 1, 4096, r))
                 return false;
             vd.efc = cast(uint) r;
         }
-        else if (vd.algo == VAlgo.hnsw && eqICKeyword(k, "EF_RUNTIME"))
+        else if (vd.algo == VAlgo.hnsw && !vd.svs && eqICKeyword(k, "EF_RUNTIME"))
         {
             if (!num("EF_RUNTIME", v, 1, 4096, r))
                 return false;
@@ -4182,6 +4367,29 @@ private bool parseVectorDef(const(RVal)[] args, ref size_t i, ref VecDef vd, ref
         ftErr(o, "SEARCH_PARSE_ARGS", "Missing mandatory parameter: cannot create ", an,
                 " index without specifying ", miss, " argument");
         return false;
+    }
+    if (vd.svs)
+    {
+        if (vd.vtype != VType.float32 && vd.vtype != VType.float16)
+        {
+            ftErr(o, "SEARCH_PARSE_ARGS", "Not supported data type is given. Expected: FLOAT16, FLOAT32");
+            return false;
+        }
+        if (hasTrain && !vd.sq8)
+        {
+            ftErr(o, "SEARCH_PARSE_ARGS", "TRAINING_THRESHOLD is irrelevant when compression was not requested");
+            return false;
+        }
+        if (hasTrain && vd.train < 1024)
+        {
+            ftErr(o, "SEARCH_PARSE_ARGS", "Invalid TRAINING_THRESHOLD: cannot be lower than DEFAULT_BLOCK_SIZE (1024)");
+            return false;
+        }
+        if (hasReduce && !leanVec)
+        {
+            ftErr(o, "SEARCH_PARSE_ARGS", "REDUCE is irrelevant when compression is not of type LeanVec");
+            return false;
+        }
     }
     return true;
 }
@@ -4262,6 +4470,7 @@ void ftList(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
 {
     if (args.length != 0)
         return ftArity(o, "FT._LIST");
+    expireTemporary();
     auto sh = &me();
     if (gRespProto >= 3)
         repSetHeader(o, sh.n);
@@ -4553,8 +4762,8 @@ private void renderInfo(FtIndex* ix, ref const FtInfoSums s, ref ByteBuffer o) @
         if (f.type == FtType.vector)
         {
             auto vd = f.vec;
-            immutable hn = vd.algo == VAlgo.hnsw;
-            immutable pairs = 7 + (hn ? 3 : 0);
+            immutable hn = vd.algo == VAlgo.hnsw && !vd.svs;
+            immutable pairs = 7 + (hn ? 3 : 0) + (vd.svs ? 3 + (vd.sq8 ? 1 : 0) : 0);
             if (r3)
                 repMapHeader(o, pairs + 1);
             else
@@ -4566,7 +4775,7 @@ private void renderInfo(FtIndex* ix, ref const FtInfoSums s, ref ByteBuffer o) @
             kv(o, "type");
             kv(o, "VECTOR");
             kv(o, "algorithm");
-            kv(o, hn ? "HNSW" : "FLAT");
+            kv(o, vd.svs ? "SVS-VAMANA" : hn ? "HNSW" : "FLAT");
             kv(o, "data_type");
             kv(o, gVTypeName[vd.vtype]);
             kv(o, "dim");
@@ -4581,6 +4790,20 @@ private void renderInfo(FtIndex* ix, ref const FtInfoSums s, ref ByteBuffer o) @
                 repInt(o, vd.efc);
                 kv(o, "ef_runtime");
                 repInt(o, vd.efr);
+            }
+            if (vd.svs)
+            {
+                kv(o, "graph_max_degree");
+                repInt(o, vd.gmd);
+                kv(o, "construction_window_size");
+                repInt(o, vd.cws);
+                kv(o, "compression");
+                kv(o, vd.sq8 ? "GlobalSQ8" : "NO_COMPRESSION");
+                if (vd.sq8)
+                {
+                    kv(o, "training_threshold");
+                    repInt(o, vd.train);
+                }
             }
             if (r3)
             {
@@ -6907,7 +7130,7 @@ private struct QParser
 
     static bool isVecAttr(scope const(char)[] nm) @nogc nothrow
     {
-        return eqICKeyword(nm, "EF_RUNTIME") || eqICKeyword(nm, "EPSILON")
+        return eqICKeyword(nm, "EF_RUNTIME") || eqICKeyword(nm, "EPSILON") || eqICKeyword(nm, "SEARCH_WINDOW_SIZE")
             || eqICKeyword(nm, "HYBRID_POLICY") || eqICKeyword(nm, "BATCH_SIZE")
             || eqICKeyword(nm, "YIELD_DISTANCE_AS");
     }
@@ -7110,7 +7333,7 @@ private struct QParser
                 if (ix.fields[fi].vec.algo == VAlgo.flat
                         && (eqICKeyword(a.name, "EF_RUNTIME") || eqICKeyword(a.name, "EPSILON")))
                     return vecErr("SEARCH_OPTION_INVALID", "Invalid option");
-                if (eqICKeyword(a.name, "EF_RUNTIME"))
+                if (eqICKeyword(a.name, "EF_RUNTIME") || eqICKeyword(a.name, "SEARCH_WINDOW_SIZE"))
                 {
                     long v;
                     if (!parseLong(a.value, v) || v <= 0)
@@ -8526,7 +8749,9 @@ private double starScore(ref ScoreCtx c, uint doc) @nogc nothrow @trusted
 /// divided by the best one afterwards).
 private double scoreDoc(ref ScoreCtx c, ref EvalCtx ec, QNode* root, uint doc) @nogc nothrow @trusted
 {
-    immutable ds = c.docScore;
+    double ds = c.docScore;
+    if (doc < c.ix.docScore.n && c.ix.docScore[doc] == c.ix.docScore[doc])
+        ds = c.ix.docScore[doc];
     switch (c.scorer)
     {
     case Scorer.docscore:
@@ -10079,7 +10304,7 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
         if (so.withpayloads)
         {
             repSimple(o, "payload");
-            repNullBulk(o);
+            repPayload(o, ix, obj, key);
         }
         if (so.withsortkeys)
         {
@@ -10107,11 +10332,32 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
         }
     }
     if (so.withpayloads)
-        repNullBulk(o);
+        repPayload(o, ix, obj, key);
     if (so.withsortkeys)
         repSortKey(o, h);
     if (!so.nocontent)
         emitFields();
+}
+
+/// WITHPAYLOADS: the document's PAYLOAD_FIELD (default __payload), or nil.
+private void repPayload(ref ByteBuffer o, FtIndex* ix, RObj* obj, scope const(char)[] key) @nogc nothrow @trusted
+{
+    if (obj is null || obj.type != ObjType.hash)
+        return repNullBulk(o);
+    if (!ix.payloadField.length)
+    {
+        // (no PAYLOAD_FIELD: FT.ADD's PAYLOAD, if any)
+        auto lm = ix.legacy.get(key);
+        if (lm is null || lm.payload is null)
+            return repNullBulk(o);
+        return repBulk(o, lm.payload);
+    }
+    char[24] sc = void;
+    bool found;
+    auto v = hashField(obj, ix.payloadField, sc, found);
+    if (!found)
+        return repNullBulk(o);
+    repBulk(o, v);
 }
 
 /// A RESP3 document map's entry count.

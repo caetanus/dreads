@@ -1022,6 +1022,7 @@ struct Plan
     bool hybrid; // FT.HYBRID: no implicit sortable values in expressions
     bool hideKey, hideScore; // FT.HYBRID with LOAD: __key / __score not shown unless loaded
     bool expand; // FT.HYBRID FORMAT EXPAND: numbers typed (an integer, a double)
+    bool rawDoc; // an index FILTER: every field LOADs raw from the document
 }
 
 /// A slot is used by the step being parsed.
@@ -1442,7 +1443,7 @@ bool parsePlan(FtIndex* ix, const(RVal)[] a, ref Plan pl, ref Arena ar, ref Byte
                         le.src = ix.fields[fi].type == FtType.numeric ? Src.sortv : Src.field;
                         le.field = fi;
                         immutable fl = ix.fields[fi].flags;
-                        hashed = ix.onJson || pl.hybrid || !((fl & FF_SORTABLE) && (ix.fields[fi].type == FtType.numeric
+                        hashed = ix.onJson || pl.hybrid || pl.rawDoc || !((fl & FF_SORTABLE) && (ix.fields[fi].type == FtType.numeric
                                 || (fl & FF_UNF)));
                     }
                     else
@@ -5818,4 +5819,115 @@ bool ftHybStatsCmd(ref const RVal cmd, ref ByteBuffer raw, ref Arena ar, out RVa
     cmd1.type = RType.Array;
     cmd1.arr = arr[0 .. na];
     return true;
+}
+
+// ------------------------------------------------------------------ an index's FILTER
+
+/// FT.CREATE ... FILTER expr: whether hash `o` (key `key`) passes the
+/// expression — redis:8's aggregation expression language over the
+/// document's raw fields (`@__key` is its key). An expression that does not
+/// parse, or fails on the document, keeps it out.
+/// The plan of an index FILTER: LOADs of the names it reads, then the FILTER.
+private bool filterPlan(FtIndex* ix, scope const(char)[] expr, ref Arena ar, ref Plan pl, ref ByteBuffer eb) @nogc nothrow @trusted
+{
+    AList!RVal args;
+    AList!(const(char)[]) names;
+    for (size_t i = 0; i < expr.length; i++)
+    {
+        if (expr[i] != '@')
+            continue;
+        size_t e = i + 1;
+        while (e < expr.length && isNameByte(expr[e]))
+            e++;
+        if (e > i + 1)
+        {
+            auto nm = expr[i .. e];
+            bool dup;
+            foreach (x; names[])
+                if (x == nm)
+                    dup = true;
+            if (!dup)
+                names.put(ar, nm);
+        }
+        i = e - 1;
+    }
+    char[24] nb = void;
+    void put(scope const(char)[] s)
+    {
+        RVal v;
+        v.type = RType.BulkString;
+        v.str = ar.dupString(s);
+        args.put(ar, v);
+    }
+
+    if (names.length)
+    {
+        put("LOAD");
+        put(nb[0 .. snprintf(nb.ptr, nb.length, "%zu", names.length)]);
+        foreach (x; names[])
+            put(x);
+    }
+    put("FILTER");
+    put(expr);
+    initPlan(pl, ix, "", null, ar);
+    pl.rawDoc = true;
+    return parsePlan(ix, args[], pl, ar, eb);
+}
+
+/// FT.CREATE's check of its FILTER (false: the error is in `o`).
+package bool ftFilterCheck(FtIndex* ix, scope const(char)[] expr, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    Arena ar;
+    Plan pl;
+    return filterPlan(ix, expr, ar, pl, o);
+}
+
+package bool ftDocFilter(FtIndex* ix, scope const(char)[] expr, RObj* o, scope const(char)[] key) @nogc nothrow @trusted
+{
+    Arena ar;
+    Plan pl;
+    ByteBuffer eb;
+    scope (exit)
+        eb.release();
+    if (!filterPlan(ix, expr, ar, pl, eb))
+        return false;
+    // the one row: every slot and load read raw from the document
+    auto lk = &pl.segs[0];
+    immutable nk = lk.keys.length;
+    Row r;
+    r.v = ar.allocArray!AVal(nk + 1)[0 .. nk];
+    AVal readRaw(Src src, int field, scope const(char)[] hname)
+    {
+        AVal v;
+        if (src == Src.key)
+            return mkRaw(ar.dupString(key));
+        const(char)[] nm = field >= 0 ? ix.fields[field].ident : hname;
+        if (nm == "__key")
+            return mkRaw(ar.dupString(key));
+        const(char)[] s;
+        if (nm.length && ftHashGet(o, nm, ar, s))
+            v = mkRaw(s);
+        return v;
+    }
+
+    foreach (q, ref k; lk.keys[])
+        r.v[q] = k.src == Src.none || k.src == Src.yield || k.src == Src.score ? AVal.init
+            : readRaw(k.src, k.field, k.hname.length ? k.hname : k.name);
+    if (pl.lents.length)
+    {
+        auto lv = ar.allocArray!AVal(pl.lents.length + 1)[0 .. pl.lents.length];
+        foreach (q, ref le; pl.lents[])
+            lv[q] = readRaw(le.src, le.field, le.hname);
+        r.lv = lv;
+    }
+    Row[1] rows = [r];
+    AList!OutRow outs;
+    ByteBuffer enc;
+    scope (exit)
+        enc.release();
+    long endCounter;
+    Exec x;
+    if (!runPipeline(pl, ar, rows[], false, 0, outs, enc, endCounter, x) || x.err != EErr.none)
+        return false;
+    return outs.length == 1;
 }

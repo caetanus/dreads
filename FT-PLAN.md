@@ -545,6 +545,22 @@ Sorter/Threadsafe-Loader); FT.MGET com chaves em slots diferentes num
 dreads com shards → CROSSSLOT (como no Redis Cluster); FT.CONFIG SET não
 persiste (como no redis:8) e é do processo inteiro.
 
+F7d: `SVS-VAMANA` aceito com a gramática e os erros do redis:8 (só FLOAT16/
+FLOAT32; GRAPH_MAX_DEGREE, CONSTRUCTION/SEARCH_WINDOW_SIZE, EPSILON,
+COMPRESSION LVQ*/LeanVec* → `GlobalSQ8` como no Redis OSS, TRAINING_THRESHOLD
+≥ 1024 só com compressão, REDUCE só com LeanVec; FT.INFO com
+graph_max_degree/construction_window_size/compression) — servido pelo grafo
+HNSW do dreads (M = GRAPH_MAX_DEGREE/2, EF = janelas), `SEARCH_WINDOW_SIZE`
+como atributo de KNN. FT.CREATE: `FILTER expr` aplicado (a linguagem de
+expressões do FT.AGGREGATE sobre os campos crus do hash, `@__key` incluso;
+expressão inválida recusa o FT.CREATE), `SCORE_FIELD` (score por documento
+multiplica o do scorer), `PAYLOAD_FIELD` (WITHPAYLOADS), o score/payload do
+FT.ADD (tabela de documentos, não os campos `__score`/`__payload` do hash) e
+`TEMPORARY n` (o índice ocioso por n segundos some, com seus aliases).
+
+Divergências do F7d: SVS-VAMANA não é um grafo Vamana nem comprime (mesmos
+resultados de um HNSW); LANGUAGE_FIELD e LANGUAGE ≠ english esperam o F2c.
+
 Divergências do F7b: SYNDUMP lista na ordem de inserção (o redis:8, na do seu
 hash); scores e estatísticas logo depois de um rescan (SYNUPDATE/ALTER) — o
 redis:8 mantém as entradas antigas até o GC dele e reindexa preguiçosamente;
