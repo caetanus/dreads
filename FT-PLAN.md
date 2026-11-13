@@ -610,6 +610,18 @@ pelas folhas da sua árvore, nós usamos a contagem exata (só muda a ORDEM das
 linhas da explicação); raro: ordem dos filhos de uma união num doc específico
 (seed 10, 1 doc de 23) sem padrão observável de fora.
 
+**F8 — escala (2026-11-13).** `bench/fulltext/ftsbench.py` +
+`bench/fulltext/RESULTS-2026-11-13.md` (o bench vetorial é o do F1,
+`bench/vector/ftbench.py`). 200k docs: build 19–22k docs/s (redis:8 15k);
+latência de query pesada 2–9× menor em s8; FT.AGGREGATE 5× a vazão; o redis:8
+(16 workers em 32 cores) ainda serve mais queries leves/s que o s8 em 8 cores.
+Corrigidos: expansão de prefixo (índice ordenado de termos), score de padrão
+(primeiro termo por doc no evalNode), score/posições de termo (cursor na
+posting), stats globais (ordenadas uma vez por query). Pendentes de storage:
+memória +58% vs redis:8 (postings de 16 bytes sem compressão + índice direto
+posicional); FT.DROPINDEX de 370MB bloqueia ~25ms (redis:8 libera em
+background, 6ms) — candidato a lazyfree.
+
 **F2c — LANGUAGE (2026-11-13).** `ftstem.d` (Lang, parseLang, stemFor) +
 `source/dreads/stem/<idioma>.d`: os 27 stemmers Snowball além do inglês
 (árabe, armênio, basco, catalão, dinamarquês, holandês, finlandês, francês,
