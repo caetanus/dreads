@@ -1143,10 +1143,14 @@ struct TextIx
     double totalLen = 0;
     uint genNext = 1;
     ulong records, offsets;
+    // the live term ids in byte order (prefix expansion), rebuilt on demand
+    MVec!uint sortedIds;
+    bool sortedDirty = true;
 
     void free() @nogc nothrow @trusted
     {
         dict.free();
+        sortedIds.free();
         foreach (i; 0 .. posts.n)
             posts[i].free();
         posts.free();
@@ -1234,6 +1238,7 @@ struct TextIx
         if (termOf[id].ptr is null)
             termOf[id] = ""; // (never: terms are not empty)
         dict.set(t, id);
+        sortedDirty = true;
         return id;
     }
 
@@ -1251,6 +1256,7 @@ struct TextIx
         if (w == 0)
         {
             dict.remove(termOf[tid]);
+            sortedDirty = true;
             sfree(termOf[tid]);
             termOf[tid] = null;
             p.free();
@@ -1267,6 +1273,48 @@ private enum FWD_HDR = 4, FWD_ENT = 12;
 private size_t fwdPositions(const(ubyte)* b, uint tid, ref MVec!uint outp) @nogc nothrow @trusted
 {
     outp.n = 0;
+    return fwdAppend(b, tid, outp);
+}
+
+/// A term node's live entry for `doc` in its posting (evalNode resolved it),
+/// through a cursor: documents come in ascending order, so it moves forward
+/// (out of order: it starts over).
+private const(TEnt)* cursorFind(TextIx* tx, QNode* nd, uint doc) @nogc nothrow @trusted
+{
+    auto a = nd.tp.e[];
+    size_t i = nd.tcur;
+    if (i > a.length || (i > 0 && a[i - 1].doc >= doc))
+        i = 0;
+    if (i < a.length && a[i].doc < doc)
+    {
+        // gallop, then binary search the last stretch
+        size_t step = 1, j = i;
+        while (j + step < a.length && a[j + step].doc < doc)
+        {
+            j += step;
+            step <<= 1;
+        }
+        size_t lo = j + 1, hi = j + step < a.length ? j + step : a.length;
+        while (lo < hi)
+        {
+            immutable mid = (lo + hi) / 2;
+            if (a[mid].doc < doc)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        i = lo;
+    }
+    nd.tcur = i;
+    for (; i < a.length && a[i].doc == doc; i++)
+        if (tx.isLive(a[i]))
+            return &a[i];
+    return null;
+}
+
+/// fwdPositions, appending to `outp`.
+private size_t fwdAppend(const(ubyte)* b, uint tid, ref MVec!uint outp) @nogc nothrow @trusted
+{
     if (b is null)
         return 0;
     immutable nt = *cast(const(uint)*) b;
@@ -5165,6 +5213,16 @@ struct QNode
     double est = 0; // redis:8's size estimate (an intersection sums its kids in that order)
     const(TPost)*[] posts; // term-ish leaves: the postings matched (scoring)
     const(char)[][] terms; // ... and their terms (sharded stats)
+    // a pattern's matches, aligned with `set`: the first term (index into
+    // `terms`) holding each document, its frequency there and that term's
+    // document count — the expansion's score reads these
+    uint[] pTerm;
+    float[] pFreq, pN;
+    // a term: its posting (evalNode) and a scoring cursor into it — documents
+    // are scored in ascending order, so the cursor only moves forward
+    TPost* tp;
+    size_t tcur;
+    long gexp = -1; // a pattern's expansions across every shard (globalExpansions' cache)
     import dreads.ftgeo : GShape;
 
     GShape* gs; // gshape: the query shape (arena)
@@ -8048,6 +8106,43 @@ private const(char)[][] patternTerms(TextIx* tx, QNode* nd, ref Arena ar) @nogc 
         hits.free();
     if (nd.kind == QK.prefix && key.length < 2)
         return null; // MINPREFIX
+    if (nd.kind == QK.prefix)
+    {
+        // the dictionary in byte order: the prefix's terms are one run of it
+        import std.algorithm.sorting : sort;
+
+        if (tx.sortedDirty)
+        {
+            tx.sortedIds.n = 0;
+            foreach (t, ref id; tx.dict)
+                tx.sortedIds.put(id);
+            auto to = tx.termOf[];
+            sort!((a, b) => cmpBytes(to[a], to[b]) < 0)(tx.sortedIds[]);
+            tx.sortedDirty = false;
+        }
+        auto ids = tx.sortedIds[];
+        size_t lo = 0, hi = ids.length;
+        while (lo < hi)
+        {
+            immutable mid = (lo + hi) / 2;
+            if (cmpBytes(tx.termOf[ids[mid]], key) < 0)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        size_t e = lo;
+        while (e < ids.length && e - lo < 200)
+        {
+            auto t = tx.termOf[ids[e]];
+            if (t.length < key.length || t[0 .. key.length] != key)
+                break;
+            e++;
+        }
+        auto out_ = ar.allocArray!(const(char)[])(e - lo + 1);
+        foreach (k; lo .. e)
+            out_[k - lo] = ar.dupString(tx.termOf[ids[k]]);
+        return out_[0 .. e - lo];
+    }
     foreach (t, ref id; tx.dict)
     {
         // (`+stem` entries are dictionary terms too: a fuzzy or suffix
@@ -8184,6 +8279,14 @@ private void positionsOf(ref EvalCtx c, QNode* nd, uint doc, ref MVec!uint outp)
         switch (n.kind)
         {
         case QK.term:
+            if (n.tp !is null)
+            {
+                // (the posting evalNode resolved, through its cursor)
+                auto e = cursorFind(tx, n, doc);
+                if (e !is null && (e.mask & n.mask))
+                    fwdAppend(tx.fwd[doc], cast(uint)(n.tp - &tx.posts[0]), outp); // (its term id)
+                break;
+            }
             leaf(n.s, n.mask);
             break;
         case QK.prefix, QK.suffix, QK.infix, QK.fuzzy:
@@ -8420,9 +8523,14 @@ private IdSet evalNode(ref EvalCtx c, QNode* nd) @nogc nothrow @trusted
         r = vrangeEval(ix, nd, *c.ar);
         break;
     case QK.term:
+        nd.tp = null;
+        nd.tcur = 0;
         if (ix.txt !is null)
             if (auto p = ix.txt.post(nd.s))
+            {
                 r = postingDocs(ix.txt, *p, nd.mask, *c.ar);
+                nd.tp = p;
+            }
         break;
     case QK.phrase:
         {
@@ -8445,9 +8553,57 @@ private IdSet evalNode(ref EvalCtx c, QNode* nd) @nogc nothrow @trusted
         if (ix.txt !is null)
         {
             nd.terms = patternTerms(ix.txt, nd, *c.ar);
+            // every (document, first term holding it) at once: the union
+            // and what scoring needs, with no per-document lookups later
+            static struct PE
+            {
+                uint doc, ti;
+                float f, n;
+            }
+
+            size_t total = 0;
             foreach (t; nd.terms)
                 if (auto p = ix.txt.post(t))
-                    r = unite(r, postingDocs(ix.txt, *p, nd.mask, *c.ar), *c.ar);
+                {
+                    ix.txt.settle(*p);
+                    total += p.e.n;
+                }
+            auto pe = c.ar.allocArray!PE(total + 1);
+            size_t np = 0;
+            foreach (ti, t; nd.terms)
+                if (auto p = ix.txt.post(t))
+                {
+                    uint last = uint.max;
+                    foreach (ref e; p.e[])
+                    {
+                        // (the document's first live entry decides, as a lookup would)
+                        if (e.doc == last || !ix.txt.isLive(e))
+                            continue;
+                        last = e.doc;
+                        if (e.mask & nd.mask)
+                            pe[np++] = PE(e.doc, cast(uint) ti, e.freq, cast(float) p.live);
+                    }
+                }
+            import std.algorithm.sorting : sort;
+
+            auto ps = pe[0 .. np];
+            sort!((a, b) => a.doc < b.doc || (a.doc == b.doc && a.ti < b.ti))(ps);
+            size_t nu = 0;
+            foreach (k; 0 .. np)
+                if (nu == 0 || ps[nu - 1].doc != ps[k].doc)
+                    ps[nu++] = ps[k];
+            auto ids = c.ar.allocArray!uint(nu + 1)[0 .. nu];
+            nd.pTerm = c.ar.allocArray!uint(nu + 1)[0 .. nu];
+            nd.pFreq = c.ar.allocArray!float(nu + 1)[0 .. nu];
+            nd.pN = c.ar.allocArray!float(nu + 1)[0 .. nu];
+            foreach (k; 0 .. nu)
+            {
+                ids[k] = ps[k].doc;
+                nd.pTerm[k] = ps[k].ti;
+                nd.pFreq[k] = ps[k].f;
+                nd.pN[k] = ps[k].n;
+            }
+            r = ids;
         }
         break;
     }
@@ -8513,7 +8669,12 @@ private struct ScoreCtx
     Scorer scorer;
     double docScore = 1; // the index's SCORE (default document score)
     bool tagPlain; // FT.HYBRID: a TAG match scores 0
+    bool gordBuilt; // tlsGOrd indexes this query's gstats (dfOf)
 }
+
+/// The global stats of the query being scored, their names in byte order
+/// (indices into gstats' pairs): dfOf searches them instead of scanning.
+private MVec!uint tlsGOrd;
 
 /// k1 is a float in redis:8's BM25STD (1.2f, written out exactly: D may fold
 /// a float literal at higher precision); b = 0.75.
@@ -8536,17 +8697,37 @@ private double idfStd(double N, double n) @nogc nothrow
 }
 
 /// The document frequency of a stats key ("t" + term, or "g<field>:" + tag).
-private double dfOf(ref ScoreCtx c, scope const(char)[] key, double local) @nogc nothrow
+private double dfOf(ref ScoreCtx c, scope const(char)[] key, double local) @nogc nothrow @trusted
 {
     if (!c.global)
         return local;
-    for (size_t i = 0; i + 1 < c.gstats.length; i += 2)
-        if (c.gstats[i].str == key)
-        {
-            long v;
-            cast(void) parseLong(c.gstats[i + 1].str, v);
-            return v;
-        }
+    auto g = c.gstats;
+    if (!c.gordBuilt)
+    {
+        import std.algorithm.sorting : sort;
+
+        tlsGOrd.n = 0;
+        for (size_t i = 0; i + 1 < g.length; i += 2)
+            tlsGOrd.put(cast(uint) i);
+        sort!((a, b) => cmpBytes(g[a].str, g[b].str) < 0)(tlsGOrd[]);
+        c.gordBuilt = true;
+    }
+    auto o = tlsGOrd[];
+    size_t lo = 0, hi = o.length;
+    while (lo < hi)
+    {
+        immutable mid = (lo + hi) / 2;
+        if (cmpBytes(g[o[mid]].str, key) < 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo < o.length && g[o[lo]].str == key)
+    {
+        long v;
+        cast(void) parseLong(g[o[lo] + 1].str, v);
+        return v;
+    }
     return local;
 }
 
@@ -8620,6 +8801,25 @@ private double scoreNode(ref ScoreCtx c, QNode* nd, uint doc) @nogc nothrow @tru
     switch (nd.kind)
     {
     case QK.term:
+        if (nd.tp !is null)
+        {
+            auto e = cursorFind(c.ix.txt, nd, doc);
+            if (e !is null)
+                {
+                    if (!(e.mask & nd.mask))
+                        return 0;
+                    double n = nd.tp.live;
+                    char[256] kb = void;
+                    if (c.global && nd.s.length < kb.length - 1)
+                    {
+                        kb[0] = 't';
+                        kb[1 .. nd.s.length + 1] = nd.s[];
+                        n = dfOf(c, kb[0 .. nd.s.length + 1], n);
+                    }
+                    return leafScore(c, c.noWeights ? 1.0 : nd.weight, n, e.freq, doc);
+                }
+            return 0;
+        }
         return termScore(c, nd.s, nd.mask, doc, c.noWeights ? 1.0 : nd.weight);
     case QK.tunion, QK.or:
         {
@@ -8696,6 +8896,35 @@ private double scoreNode(ref ScoreCtx c, QNode* nd, uint doc) @nogc nothrow @tru
             // query counts the terms every shard expanded)
             immutable nterms = c.global ? globalExpansions(c, nd) : nd.terms.length;
             immutable w = nterms > 1 && !c.noWeights ? nd.weight : 1.0;
+            if (nd.pTerm.length == nd.set.length && nd.set.length)
+            {
+                // (evalNode noted each document's first term)
+                auto st = nd.set;
+                size_t lo = 0, hi = st.length;
+                while (lo < hi)
+                {
+                    immutable mid = (lo + hi) / 2;
+                    if (st[mid] < doc)
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                if (lo >= st.length || st[lo] != doc)
+                    return 0;
+                double n = nd.pN[lo];
+                auto t = nd.terms[nd.pTerm[lo]];
+                char[256] kb = void;
+                if (c.global && t.length < kb.length - 1)
+                {
+                    kb[0] = 't';
+                    kb[1 .. t.length + 1] = t[];
+                    n = dfOf(c, kb[0 .. t.length + 1], n);
+                }
+                immutable v = leafScore(c, 1, n, nd.pFreq[lo], doc);
+                if (v != 0)
+                    return w * v;
+                // (a zero score: the lookup would try the next term — rare; fall through)
+            }
             foreach (t; nd.terms)
             {
                 immutable v = termScore(c, t, nd.mask, doc, 1);
@@ -8734,6 +8963,8 @@ private double plainScore(ref ScoreCtx c, double w) @nogc nothrow @trusted
 /// global statistics list every expanded term once).
 private size_t globalExpansions(ref ScoreCtx c, QNode* nd) @nogc nothrow @trusted
 {
+    if (nd.gexp >= 0)
+        return cast(size_t) nd.gexp; // (counted once per query)
     size_t n = 0;
     for (size_t i = 0; i + 1 < c.gstats.length; i += 2)
     {
@@ -8743,6 +8974,7 @@ private size_t globalExpansions(ref ScoreCtx c, QNode* nd) @nogc nothrow @truste
         if (patternMatches(nd, k[1 .. $]))
             n++;
     }
+    nd.gexp = n;
     return n;
 }
 
