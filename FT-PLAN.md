@@ -568,6 +568,26 @@ FUZZY nas bordas (casamento mais curto que o prefixo, caixa mista) e score ≤ 0
 — o redis:8 devolve valores não inicializados ali; empates de SUGGET depois
 de uma atualização de score (o redis:8 segue a ordem da trie dele).
 
+**F2b — HIGHLIGHT / SUMMARIZE (2026-11-13).** `fthl.d`. HIGHLIGHT
+`[FIELDS n f...] [TAGS open close]`: marca os tokens que o documento casou —
+os termos da consulta que têm o documento nos campos do nó (de um padrão
+`prefix*`, só a primeira expansão em ordem de dicionário que o tem), e um
+token casa por si ou pelo `+stem` com que foi indexado (≥ 4 bytes) — em
+todos os campos TEXT pedidos (sem FIELDS: todos), mantendo os bytes e a
+caixa do texto; FIELDS listados vêm primeiro no documento.
+`test/conformance/ft_hl_diff.py`: HIGHLIGHT **0 diferenças** (s1 e s4).
+SUMMARIZE `[FIELDS] [FRAGS n] [LEN n] [SEPARATOR s]`: janela levantada no
+wire — contexto total T = 3·⌊LEN/2⌋ − 1 tokens (⌊T/2⌋ antes, ⌈T/2⌉ depois),
+matches a ≤ 8 tokens se juntam (cada 2 tokens entre eles custam 3 do
+contexto), o 1º token e o último colado ao fim do texto nunca são contexto,
+fragmentos não passam do match vizinho, os FRAGS com mais matches saem em
+ordem de texto, cada um seguido do separador; campo sem match: o texto sem a
+última palavra que o termina (com HIGHLIGHT junto, inteiro).
+
+Divergências do F2b: SUMMARIZE é aproximado — o redis:8 conta pontuação nas
+janelas e pontua fragmentos de um jeito que não reproduzimos (o harness conta
+essas diferenças à parte); FRAGS 0 devolve restos estranhos no redis:8.
+
 Achado colateral (RESP, não mudado — pede decisão): o ZSCORE/ZINCRBY do dreads
 formata double com `%.17g` (`0.1` → `0.10000000000000001`); o redis:8 usa Grisu2
 (`0.1`). O formatador exato agora existe (`dtoa.d`).

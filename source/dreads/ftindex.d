@@ -43,6 +43,7 @@ import dreads.resp;
 import dreads.commands : eqICKeyword, parseDouble, parseLong;
 import dreads.vectorset : VectorSet, VQuant, VQuery, VMetric, Cand, fromHalf;
 import dreads.ftjson : JFV;
+import dreads.fthl : HlTerms;
 
 // ------------------------------------------------------------------ basics
 
@@ -9490,6 +9491,14 @@ private const(char)[] fmtDist(return ref char[48] b, double d) @nogc nothrow @tr
 struct SearchOpts
 {
     bool nocontent, withscores, withsortkeys, withpayloads, explainscore;
+    // HIGHLIGHT / SUMMARIZE (F2b)
+    bool hl, sum;
+    const(RVal)[] hlFields, sumFields; // empty: every TEXT field
+    const(char)[] hlOpen = "<b>", hlClose = "</b>";
+    long sumFrags = 3, sumLen = 20;
+    const(char)[] sumSep = "... ";
+    HlTerms hlq; // the query's terms (set by the search)
+    void* hlRoot; // the query (QNode*), for each document's matched terms
     bool verbatim, nostopwords, inorder;
     bool tagPlain; // FT.HYBRID's text branch: a TAG match scores 0
     int slop = -1;
@@ -9746,7 +9755,12 @@ bool parseSearchOpts(const(RVal)[] a, ref SearchOpts so, ref ByteBuffer o) @nogc
         }
         else if (eqICKeyword(kw, "SUMMARIZE") || eqICKeyword(kw, "HIGHLIGHT"))
         {
-            // F2 (TEXT): accepted for grammar, no effect on TAG/NUMERIC fields
+            immutable isHl = eqICKeyword(kw, "HIGHLIGHT");
+            immutable string what = isHl ? "HIGHLIGHT" : "SUMMARIZE";
+            if (isHl)
+                so.hl = true;
+            else
+                so.sum = true;
             i++;
             while (i < a.length)
             {
@@ -9754,20 +9768,52 @@ bool parseSearchOpts(const(RVal)[] a, ref SearchOpts so, ref ByteBuffer o) @nogc
                 if (eqICKeyword(s, "FIELDS"))
                 {
                     long n;
-                    if (i + 1 >= a.length || !parseLong(a[i + 1].str, n) || n < 0)
-                        break;
+                    if (i + 1 >= a.length || !parseLong(a[i + 1].str, n) || n < 0 || i + 2 + n > a.length)
+                    {
+                        ftErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for ", what);
+                        return false;
+                    }
+                    (isHl ? so.hlFields : so.sumFields) = a[i + 2 .. i + 2 + cast(size_t) n];
                     i += 2 + cast(size_t) n;
                 }
-                else if (eqICKeyword(s, "FRAGS") || eqICKeyword(s, "LEN")
-                        || eqICKeyword(s, "SEPARATOR"))
+                else if (!isHl && (eqICKeyword(s, "FRAGS") || eqICKeyword(s, "LEN")))
+                {
+                    long n;
+                    if (i + 1 >= a.length || !parseLong(a[i + 1].str, n) || n < 0)
+                    {
+                        ftErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for ", what);
+                        return false;
+                    }
+                    if (eqICKeyword(s, "FRAGS"))
+                        so.sumFrags = n;
+                    else
+                        so.sumLen = n;
                     i += 2;
-                else if (eqICKeyword(s, "TAGS"))
+                }
+                else if (!isHl && eqICKeyword(s, "SEPARATOR"))
+                {
+                    if (i + 1 >= a.length)
+                    {
+                        ftErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for ", what);
+                        return false;
+                    }
+                    so.sumSep = a[i + 1].str;
+                    i += 2;
+                }
+                else if (isHl && eqICKeyword(s, "TAGS"))
+                {
+                    if (i + 2 >= a.length)
+                    {
+                        ftErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for ", what);
+                        return false;
+                    }
+                    so.hlOpen = a[i + 1].str;
+                    so.hlClose = a[i + 2].str;
                     i += 3;
+                }
                 else
                     break;
             }
-            if (i > a.length)
-                i = a.length;
         }
         else if (eqICKeyword(kw, "SLOP"))
         {
@@ -10039,6 +10085,108 @@ private struct FieldOrder
     }
 }
 
+/// HIGHLIGHT / SUMMARIZE of one field's value (unchanged when neither asks
+/// for this field, or it is no TEXT field).
+private const(char)[] hlValue(FtIndex* ix, ref const SearchOpts so, scope const(char)[] field,
+        const(char)[] v, ref Arena ar, ref const HlTerms q) @nogc nothrow @trusted
+{
+    import dreads.fthl : highlightText, summarizeText;
+
+    if (!so.hl && !so.sum)
+        return v;
+    int fi = -1;
+    foreach (i, ref f; ix.fields)
+        if (f.ident == field || f.attr == field)
+            fi = cast(int) i;
+    if (fi < 0 || ix.fields[fi].type != FtType.text)
+        return v;
+    bool listed(const(RVal)[] fs)
+    {
+        if (fs.length == 0)
+            return true;
+        foreach (ref x; fs)
+            if (x.str == ix.fields[fi].attr || x.str == ix.fields[fi].ident)
+                return true;
+        return false;
+    }
+
+    immutable doHl = so.hl && listed(so.hlFields);
+    immutable doSum = so.sum && listed(so.sumFields);
+    if (doSum)
+        return summarizeText(v, q, so.sumFrags, so.sumLen, so.sumSep, doHl, so.hlOpen, so.hlClose, ar);
+    if (doHl)
+        return highlightText(v, q, so.hlOpen, so.hlClose, ar);
+    return v;
+}
+
+/// The terms a document matched the query with (what HIGHLIGHT marks, as
+/// redis:8 does: a term holding the document in the node's fields; of a
+/// pattern, its first expansion holding it).
+private HlTerms docMatchedTerms(FtIndex* ix, QNode* root, uint doc, ref Arena ar) @nogc nothrow @trusted
+{
+    MVec!(const(char)[]) got;
+    scope (exit)
+        got.free();
+    auto tx = ix.txt;
+    bool has(scope const(char)[] t, uint mask)
+    {
+        auto id = tx.dict.get(t);
+        if (id is null)
+            return false;
+        auto e = tx.find(tx.posts[*id], doc);
+        return e !is null && (e.mask & mask) != 0;
+    }
+
+    void walk(QNode* n)
+    {
+        if (n is null || n.kind == QK.not)
+            return;
+        if (n.kind == QK.term)
+        {
+            if (has(n.s, n.mask))
+                got.put(n.s);
+        }
+        else if (n.kind == QK.prefix || n.kind == QK.suffix || n.kind == QK.infix || n.kind == QK.fuzzy)
+        {
+            foreach (t; patternTerms(tx, n, ar))
+                if (has(t, n.mask))
+                {
+                    got.put(t);
+                    break;
+                }
+        }
+        foreach (k; n.kids)
+            walk(k);
+        walk(n.a);
+        walk(n.b);
+    }
+
+    HlTerms r;
+    if (tx is null)
+        return r;
+    walk(root);
+    auto t = ar.allocArray!(const(char)[])(got.n + 1)[0 .. got.n];
+    t[] = got.p[0 .. got.n];
+    r.terms = t;
+    return r;
+}
+
+/// The query's terms for HIGHLIGHT / SUMMARIZE (negated parts left out).
+private void collectHlTerms(QNode* n, ref Arena ar, ref MVec!(const(char)[]) terms,
+        ref MVec!(const(char)[]) prefixes) @nogc nothrow @trusted
+{
+    if (n is null || n.kind == QK.not)
+        return;
+    if (n.kind == QK.term)
+        terms.put(n.s);
+    else if (n.kind == QK.prefix)
+        prefixes.put(n.s);
+    foreach (k; n.kids)
+        collectHlTerms(k, ar, terms, prefixes);
+    collectHlTerms(n.a, ar, terms, prefixes);
+    collectHlTerms(n.b, ar, terms, prefixes);
+}
+
 /// Render one document's reply part (key included) in the client protocol.
 private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, int sortField,
         Keyspace* ks, ref ByteBuffer o, const(VYield)[] ys = null, const(VHit)[] knn = null,
@@ -10086,6 +10234,10 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
 
     auto obj = liveObj(ks, key);
     immutable r3 = gRespProto >= 3;
+    Arena hlar; // (HIGHLIGHT / SUMMARIZE's texts)
+    HlTerms hlTerms;
+    if ((so.hl || so.sum) && so.hlRoot !is null)
+        hlTerms = docMatchedTerms(ix, cast(QNode*) so.hlRoot, h.id, hlar);
     // the content fields: collected as (name, value) pairs — the first
     // `fixed` stay where they are (yields, the sort field, a RETURN list), the
     // others follow the reply's field lookup (FieldOrder): here, or at the
@@ -10139,6 +10291,8 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
                 auto v = hashField(obj, src, sc, found);
                 if (!found)
                     continue;
+                if (so.hl || so.sum)
+                    v = hlValue(ix, so, src, v, hlar, hlTerms);
                 char[48] nb = void;
                 if (fi >= 0 && ix.fields[fi].type == FtType.numeric
                         && (ix.fields[fi].flags & FF_SORTABLE))
@@ -10248,27 +10402,60 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
                 pair(ix.fields[sortField].attr, hashField(obj, first, sc, found));
             }
             fixed = pairs;
+            // HIGHLIGHT / SUMMARIZE FIELDS come first (as redis:8 lists them)
+            const(char)[][16] lead;
+            size_t nlead = 0;
+            foreach (fl; [so.hlFields, so.sumFields])
+                foreach (ref x; fl)
+                {
+                    bool dup = first.length && x.str == first;
+                    foreach (y; lead[0 .. nlead])
+                        if (y == x.str)
+                            dup = true;
+                    if (!dup && nlead < lead.length)
+                    {
+                        char[24] sc = void;
+                        bool found;
+                        cast(void) hashField(obj, x.str, sc, found);
+                        if (found)
+                            lead[nlead++] = x.str;
+                    }
+                }
+            bool isLead(scope const(char)[] k)
+            {
+                foreach (y; lead[0 .. nlead])
+                    if (y == k)
+                        return true;
+                return false;
+            }
+
+            foreach (fk; lead[0 .. nlead])
+            {
+                char[24] sc = void;
+                bool found;
+                pair(fk, hlValue(ix, so, fk, hashField(obj, fk, sc, found), hlar, hlTerms));
+            }
             if (fo !is null)
             {
                 fo.note(obj);
                 foreach (fk; fo.names[])
                 {
-                    if (first.length && fk == first)
+                    if ((first.length && fk == first) || isLead(fk))
                         continue;
                     char[24] sc = void;
                     bool found;
                     auto v = hashField(obj, fk, sc, found);
                     if (found)
-                        pair(fk, v);
+                        pair(fk, hlValue(ix, so, fk, v, hlar, hlTerms));
                 }
             }
             else
                 foreach (fk, ref fv; obj.hash)
                 {
-                    if (first.length && fk == first)
+                    if ((first.length && fk == first) || isLead(fk))
                         continue;
                     char[24] sc = void;
-                    pair(fk, fv.bytes(sc[]));
+                    pair(fk, hlValue(ix, so, fk, fv.bytes(sc[]), hlar, hlTerms));
                 }
         }
         if (fieldsOut !is null)
@@ -10636,6 +10823,24 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
     buildQuery(ix, so, args[1].str, ar, qp, root, knn, hasKnn);
     if (qp.failed)
         return ftErr(o, qp.errCode, qp.emsg[0 .. qp.elen]);
+    if (so.hl || so.sum)
+    {
+        // what HIGHLIGHT / SUMMARIZE mark: the query's terms and prefixes
+        MVec!(const(char)[]) ht, hp;
+        scope (exit)
+        {
+            ht.free();
+            hp.free();
+        }
+        collectHlTerms(root, ar, ht, hp);
+        auto t = ar.allocArray!(const(char)[])(ht.n + 1)[0 .. ht.n];
+        t[] = ht.p[0 .. ht.n];
+        auto pf = ar.allocArray!(const(char)[])(hp.n + 1)[0 .. hp.n];
+        pf[] = hp.p[0 .. hp.n];
+        so.hlq.terms = t;
+        so.hlq.prefixes = pf;
+        so.hlRoot = cast(void*) root;
+    }
     foreach (ref g; so.geos[0 .. so.ngeos])
     {
         if (g.lon < -180 || g.lon > 180 || g.lat < -90 || g.lat > 90)
