@@ -6,7 +6,11 @@
 # a TAG filter + term, and an FT.AGGREGATE GROUPBY. Each class runs with one
 # client (latency) and with --clients processes (throughput).
 #
-#   ftsbench.py --target redis:16380 --target dreads-s4:17754 --docs 200000
+#   ftsbench.py --target redis:16380 --target dreads-s4:17754:<pid> --docs 200000
+#
+# Memory is the process RSS growth over the load (index + documents): redis'
+# used_memory_rss, or /proc/<pid>/status when the target names its pid (dreads'
+# used_memory counts only the keyspace allocator, not the search index).
 import argparse
 import json
 import multiprocessing as mp
@@ -16,7 +20,7 @@ import time
 import redis
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--target", action="append", required=True, help="name:port")
+ap.add_argument("--target", action="append", required=True, help="name:port[:pid]")
 ap.add_argument("--docs", type=int, default=200000)
 ap.add_argument("--words", type=int, default=40, help="words per document")
 ap.add_argument("--vocab", type=int, default=50000)
@@ -53,13 +57,20 @@ def conn(port):
     return redis.Redis(port=port, protocol=2, socket_timeout=600)
 
 
-def load(port):
+def rss(c, pid):
+    if pid:
+        with open("/proc/%d/status" % pid) as f:
+            return int([ln for ln in f if ln.startswith("VmRSS")][0].split()[1]) * 1024
+    return int(c.info("memory")["used_memory_rss"])
+
+
+def load(port, pid=0):
     c = conn(port)
     try:
         c.execute_command("FT.DROPINDEX", "fts", "DD")
     except redis.ResponseError:
         pass
-    before = int(c.info("memory")["used_memory"])
+    before = rss(c, pid)
     c.execute_command("FT.CREATE", "fts", "PREFIX", 1, "fts:", "SCHEMA", "body", "TEXT", "tag", "TAG",
                       "n", "NUMERIC", "SORTABLE")
     r = random.Random(7)
@@ -80,7 +91,7 @@ def load(port):
             break
         time.sleep(0.05)
     build = time.time() - t0
-    after = int(c.info("memory")["used_memory"])
+    after = rss(c, pid)
     return build, after - before
 
 
@@ -143,12 +154,13 @@ def bench(port):
 def main():
     res = {}
     for t in args.target:
-        name, port = t.split(":")
-        port = int(port)
+        parts = t.split(":")
+        name, port = parts[0], int(parts[1])
+        pid = int(parts[2]) if len(parts) > 2 else 0
         print("== %s (port %d): %d docs x %d words, vocab %d" % (name, port, args.docs, args.words, args.vocab),
               flush=True)
-        build, mem = load(port)
-        print("  build %.1fs (%.0f docs/s)  memory +%.1f MB" % (build, args.docs / build, mem / 1e6), flush=True)
+        build, mem = load(port, pid)
+        print("  build %.1fs (%.0f docs/s)  rss +%.1f MB" % (build, args.docs / build, mem / 1e6), flush=True)
         res[name] = {"build_s": build, "mem_bytes": mem, "queries": {} if args.load_only else bench(port)}
         if not args.keep:
             conn(port).execute_command("FT.DROPINDEX", "fts", "DD")

@@ -59,9 +59,11 @@ struct MVec(T)
     {
         if (need <= cap)
             return;
-        size_t nc = cap ? cap * 2 : 8;
+        // doubling while small, then x1.5: postings are the bulk of an index
+        // and doubling leaves ~40% of their capacity unused on average
+        size_t nc = cap ? (cap < 64 ? cap * 2 : cap + cap / 2) : 8;
         while (nc < need)
-            nc *= 2;
+            nc += nc / 2;
         auto np = cast(T*) realloc(p, nc * T.sizeof);
         assert(np !is null, "out of memory");
         p = np;
@@ -1096,14 +1098,14 @@ private void eachTag(scope const(char)[] raw, char sep, bool caseSens,
 
 // ------------------------------------------------------------------ TEXT (F2)
 
-/// One document in a term's posting: its id, the generation it was indexed
-/// under (an entry whose generation is not the doc's current one is dead —
-/// removal is lazy), the term frequency (weighted by the fields' WEIGHT; a
-/// `+stem` entry counts plain occurrences, as redis:8 does) and the mask of
-/// the TEXT fields holding it.
+/// One document in a term's posting: its id, the term frequency (weighted by
+/// the fields' WEIGHT; a `+stem` entry counts plain occurrences, as redis:8
+/// does) and the mask of the TEXT fields holding it — never 0 for a live entry:
+/// removing the document zeroes it in place (the doc's forward blob names its
+/// terms), and the dead entry stays until the posting is compacted.
 struct TEnt
 {
-    uint doc, gen;
+    uint doc;
     float freq;
     uint mask;
 }
@@ -1189,13 +1191,37 @@ struct TextIx
         import std.algorithm.sorting : sort;
 
         auto a = p.e[];
-        sort!((x, y) => x.doc < y.doc || (x.doc == y.doc && x.gen < y.gen))(a);
+        sort!((x, y) => x.doc < y.doc)(a);
         p.sorted = cast(uint) a.length;
     }
 
     bool isLive(ref const TEnt t) const @nogc nothrow
     {
-        return t.doc < gen.n && gen[t.doc] == t.gen;
+        return t.mask != 0;
+    }
+
+    /// Kill doc's live entry in posting `tid` (sorted first); false if none.
+    bool kill(uint tid, uint doc) @nogc nothrow @trusted
+    {
+        auto p = &posts[tid];
+        settle(*p);
+        auto a = p.e[];
+        size_t lo = 0, hi = a.length;
+        while (lo < hi)
+        {
+            immutable mid = (lo + hi) / 2;
+            if (a[mid].doc < doc)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        for (; lo < a.length && a[lo].doc == doc; lo++)
+            if (a[lo].mask != 0)
+            {
+                a[lo].mask = 0;
+                return true;
+            }
+        return false;
     }
 
     /// The live entry of `doc` in `p` (sorted), or null.
@@ -1265,9 +1291,53 @@ struct TextIx
     }
 }
 
-// forward blob: u32 nterms, then nterms x {u32 tid, u32 npos, u32 off} sorted
-// by tid (off = byte offset of the positions, LEB128 deltas from 0)
-private enum FWD_HDR = 4, FWD_ENT = 12;
+// forward blob: u32 header (term count; bit 31 = wide offsets), the term ids
+// (u32 x n, ascending), then n + 1 offsets (u16, or u32 when wide) into the
+// position bytes that follow: term k's positions are LEB128 deltas from 0 in
+// [off[k], off[k+1]) — their count is the number of bytes without bit 7.
+private enum uint FWD_WIDE = 0x8000_0000;
+
+private struct Fwd
+{
+    const(ubyte)* b;
+    uint n;
+    bool wide;
+
+    this(const(ubyte)* blob) @nogc nothrow @trusted
+    {
+        b = blob;
+        immutable h = *cast(const(uint)*) blob;
+        n = h & ~FWD_WIDE;
+        wide = (h & FWD_WIDE) != 0;
+    }
+
+    uint tid(size_t k) const @nogc nothrow @trusted
+    {
+        return (cast(const(uint)*)(b + 4))[k];
+    }
+
+    size_t off(size_t k) const @nogc nothrow @trusted
+    {
+        auto t = b + 4 + 4 * cast(size_t) n;
+        return wide ? (cast(const(uint)*) t)[k] : (cast(const(ushort)*) t)[k];
+    }
+
+    const(ubyte)* pos() const @nogc nothrow @trusted
+    {
+        return b + 4 + 4 * cast(size_t) n + (wide ? 4 : 2) * (cast(size_t) n + 1);
+    }
+
+    /// Term k's position count.
+    uint npos(size_t k) const @nogc nothrow @trusted
+    {
+        auto p = pos();
+        uint c = 0;
+        foreach (i; off(k) .. off(k + 1))
+            if (!(p[i] & 0x80))
+                c++;
+        return c;
+    }
+}
 
 /// The positions of term `tid` in doc blob `b` (decoded into `outp`; count).
 private size_t fwdPositions(const(ubyte)* b, uint tid, ref MVec!uint outp) @nogc nothrow @trusted
@@ -1317,28 +1387,29 @@ private size_t fwdAppend(const(ubyte)* b, uint tid, ref MVec!uint outp) @nogc no
 {
     if (b is null)
         return 0;
-    immutable nt = *cast(const(uint)*) b;
-    size_t lo = 0, hi = nt;
+    auto f = Fwd(b);
+    size_t lo = 0, hi = f.n;
     while (lo < hi)
     {
         immutable mid = (lo + hi) / 2;
-        if (*cast(const(uint)*)(b + FWD_HDR + mid * FWD_ENT) < tid)
+        if (f.tid(mid) < tid)
             lo = mid + 1;
         else
             hi = mid;
     }
-    if (lo >= nt || *cast(const(uint)*)(b + FWD_HDR + lo * FWD_ENT) != tid)
+    if (lo >= f.n || f.tid(lo) != tid)
         return 0;
-    auto ent = b + FWD_HDR + lo * FWD_ENT;
-    immutable np = *cast(const(uint)*)(ent + 4);
-    size_t off = *cast(const(uint)*)(ent + 8);
+    auto p = f.pos();
+    size_t i = f.off(lo);
+    immutable end = f.off(lo + 1);
     uint cur = 0;
-    foreach (k; 0 .. np)
+    size_t np = 0;
+    while (i < end)
     {
         uint v = 0, sh = 0;
         for (;;)
         {
-            immutable c = b[off++];
+            immutable c = p[i++];
             v |= (c & 0x7F) << sh;
             if (!(c & 0x80))
                 break;
@@ -1346,6 +1417,7 @@ private size_t fwdAppend(const(ubyte)* b, uint tid, ref MVec!uint outp) @nogc no
         }
         cur += v;
         outp.put(cur);
+        np++;
     }
     return np;
 }
@@ -1361,12 +1433,15 @@ private struct DocAcc
     MVec!ulong occ; // (slot << 32) | position
     ByteBuffer bytes; // term bytes (slots point here by offset)
     MVec!uint toff, tlen;
+    ByteBuffer pbuf; // forward blob: position bytes
+    MVec!uint offs; // forward blob: per-term offsets into pbuf
 
     void reset() @nogc nothrow
     {
         idx.clear();
-        freq.n = mask.n = tid.n = occ.n = toff.n = tlen.n = 0;
+        freq.n = mask.n = tid.n = occ.n = toff.n = tlen.n = offs.n = 0;
         bytes.clear();
+        pbuf.clear();
     }
 }
 
@@ -1561,7 +1636,8 @@ private void textAddDoc(FtIndex* ix, uint id, RObj* o, const(JFV)[] jv = null) @
         acc.tid.put(tid);
         auto p = &tx.posts[tid];
         immutable inOrder = p.sorted == p.e.n && (p.e.n == 0 || p.e[p.e.n - 1].doc < id);
-        p.e.put(TEnt(id, g, acc.freq[s], acc.mask[s]));
+        assert(acc.mask[s] != 0); // (0 marks a dead entry)
+        p.e.put(TEnt(id, acc.freq[s], acc.mask[s]));
         p.fmask |= acc.mask[s];
         if (inOrder)
             p.sorted++;
@@ -1587,25 +1663,16 @@ private void textAddDoc(FtIndex* ix, uint id, RObj* o, const(JFV)[] jv = null) @
         start[cast(size_t)(o2 >> 32) + 1]++;
     foreach (s; 0 .. nt)
         start[s + 1] += start[s];
-    ByteBuffer fb;
-    uint ntu = cast(uint) nt;
-    fb.append((cast(ubyte*)&ntu)[0 .. 4]);
-    fb.reserve(FWD_HDR + nt * FWD_ENT + acc.occ.n * 2);
-    foreach (k; 0 .. nt)
-    {
-        ubyte[FWD_ENT] z = 0;
-        fb.append(z[]);
-    }
+    // the position bytes first (their size picks the offset width)
+    auto pb = &acc.pbuf;
+    acc.offs.reserve(nt + 1);
+    auto offs = acc.offs.p;
     foreach (k; 0 .. nt)
     {
         immutable s = order[k];
-        immutable a = start[s], b = start[s + 1];
-        auto ent = cast(uint*)(fb.data.ptr + FWD_HDR + k * FWD_ENT);
-        ent[0] = tids[s];
-        ent[1] = b - a;
-        ent[2] = cast(uint) fb.length;
+        offs[k] = cast(uint) pb.length;
         uint prev = 0;
-        foreach (j; a .. b)
+        foreach (j; start[s] .. start[s + 1])
         {
             immutable ps = cast(uint)(acc.occ[j] & 0xFFFF_FFFF);
             uint d = ps - prev;
@@ -1621,10 +1688,31 @@ private void textAddDoc(FtIndex* ix, uint id, RObj* o, const(JFV)[] jv = null) @
                 vb[vn++] = c;
             }
             while (d);
-            fb.append(vb[0 .. vn]);
-            ent = cast(uint*)(fb.data.ptr + FWD_HDR + k * FWD_ENT); // (may move)
+            pb.append(vb[0 .. vn]);
         }
     }
+    offs[nt] = cast(uint) pb.length;
+    immutable wide = pb.length > ushort.max;
+    ByteBuffer fb;
+    fb.reserve(4 + nt * 4 + (nt + 1) * (wide ? 4 : 2) + pb.length);
+    uint hdr = cast(uint) nt | (wide ? FWD_WIDE : 0);
+    fb.append((cast(ubyte*)&hdr)[0 .. 4]);
+    foreach (k; 0 .. nt)
+    {
+        uint t = tids[order[k]];
+        fb.append((cast(ubyte*)&t)[0 .. 4]);
+    }
+    foreach (k; 0 .. nt + 1)
+    {
+        if (wide)
+            fb.append((cast(ubyte*)&offs[k])[0 .. 4]);
+        else
+        {
+            ushort o16 = cast(ushort) offs[k];
+            fb.append((cast(ubyte*)&o16)[0 .. 2]);
+        }
+    }
+    fb.append(pb.data[0 .. pb.length]);
     auto m = cast(ubyte*) malloc(fb.length);
     assert(m !is null, "out of memory");
     memcpy(m, fb.data.ptr, fb.length);
@@ -1634,7 +1722,7 @@ private void textAddDoc(FtIndex* ix, uint id, RObj* o, const(JFV)[] jv = null) @
     tx.offsets += acc.occ.n;
 }
 
-/// Forget doc `id` in the inverted index (entries die lazily).
+/// Forget doc `id` in the inverted index (its entries are marked dead).
 private void textRemoveDoc(FtIndex* ix, uint id) @nogc nothrow @trusted
 {
     auto tx = ix.txt;
@@ -1646,15 +1734,16 @@ private void textRemoveDoc(FtIndex* ix, uint id) @nogc nothrow @trusted
     tx.dlen[id] = 0;
     if (b !is null)
     {
-        immutable nt = *cast(uint*) b;
-        foreach (k; 0 .. nt)
+        auto f = Fwd(b);
+        foreach (k; 0 .. f.n)
         {
-            auto ent = cast(uint*)(b + FWD_HDR + k * FWD_ENT);
-            immutable tid = ent[0];
+            immutable tid = f.tid(k);
             auto p = &tx.posts[tid];
+            immutable killed = tx.kill(tid, id);
+            assert(killed, "posting entry missing");
             p.dead++;
             tx.records--;
-            tx.offsets -= ent[1];
+            tx.offsets -= f.npos(k);
             if (p.dead * 2 >= p.e.n)
                 tx.compact(tid);
         }

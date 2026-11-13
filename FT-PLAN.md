@@ -617,10 +617,16 @@ latência de query pesada 2–9× menor em s8; FT.AGGREGATE 5× a vazão; o redi
 (16 workers em 32 cores) ainda serve mais queries leves/s que o s8 em 8 cores.
 Corrigidos: expansão de prefixo (índice ordenado de termos), score de padrão
 (primeiro termo por doc no evalNode), score/posições de termo (cursor na
-posting), stats globais (ordenadas uma vez por query). Pendentes de storage:
-memória +58% vs redis:8 (postings de 16 bytes sem compressão + índice direto
-posicional); FT.DROPINDEX de 370MB bloqueia ~25ms (redis:8 libera em
-background, 6ms) — candidato a lazyfree.
+posting), stats globais (ordenadas uma vez por query). Memória (RSS; o
+`used_memory` do dreads não conta o índice — o "+58%" anterior estava errado):
+corpus do bench s1 726 → 468 MB vs redis:8 238 (índice 323 → 223 vs 105;
+documentos 245 vs 104). Feito: entrada de posting 16 → 12 bytes (remoção zera
+a entrada na hora, sem geração), blob direto 12 → 6 bytes/termo, postings
+crescem ×1,5; HashMap começa com 4 slots (hash de 3 campos com valor longo
+1.305 → 537 bytes). Pendentes (decisão do usuário): o slot de 208 bytes do
+keyspace (RObj inline, ~650 bytes/chave num SET vs ~60 no redis:8); postings
+em blocos varint; FT.DROPINDEX de 370MB bloqueia ~25ms (redis:8 6ms) — liberar
+fora do loop contraria o modelo do lazyfree ("thread não toca allocator").
 
 **F2c — LANGUAGE (2026-11-13).** `ftstem.d` (Lang, parseLang, stemFor) +
 `source/dreads/stem/<idioma>.d`: os 27 stemmers Snowball além do inglês
