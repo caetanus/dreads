@@ -239,12 +239,14 @@ Divergências conhecidas do F2 (documentadas):
 - `df` estável: o redis:8 conta documentos apagados até o fork-GC rodar; o dreads
   usa sempre os vivos (= redis:8 depois do GC).
 - TFIDF/BM25 legados com ≥3 termos: o "slop" do redis:8 segue o percurso dos
-  registros dele; o dreads usa a menor janela.
+  registros dele; o dreads usa a menor janela. (F2b: grande parte disso era a
+  ORDEM — a interseção percorre os filhos por estimativa — e os filhos sem
+  distância; corrigido, ver PHONETIC.)
 - Depois de um restart o índice é reconstruído na ordem do keyspace: empates de
   score podem trocar de ordem (o redis:8 reindexa na ordem do AOF).
 - `num_terms` do FT.INFO em modo sharded é a soma por shard.
-- PHONETIC e LANGUAGE ≠ english: erro explícito (F2b/F2c); HIGHLIGHT/SUMMARIZE e
-  EXPLAINSCORE: aceitos/ignorados (F2b).
+- LANGUAGE ≠ english: erro explícito (F2c). PHONETIC, HIGHLIGHT/SUMMARIZE e
+  EXPLAINSCORE: feitos no F2b.
 
 **F4 — FT.AGGREGATE feito (2026-11-12).** `source/dreads/ftagg.d`:
 FT.AGGREGATE (LOAD n/`*`/AS/`@__key`, APPLY, FILTER, GROUPBY com COUNT,
@@ -607,6 +609,38 @@ Divergências: NUMERIC em árvore com >16 valores distintos — o redis:8 estima
 pelas folhas da sua árvore, nós usamos a contagem exata (só muda a ORDEM das
 linhas da explicação); raro: ordem dos filhos de uma união num doc específico
 (seed 10, 1 doc de 23) sem padrão observável de fora.
+
+**F2b — PHONETIC (2026-11-13).** `ftphon.d` (Double Metaphone, escrito a
+partir das regras públicas do algoritmo de Lawrence Philips — validado contra o
+redis:8 pelo FT.EXPLAIN em 50.031 palavras do dicionário: só divergem as 32
+stopwords, que o redis nem expande) + `ftindex.d`. Fatos do fio (caixa-preta):
+- só o código PRIMÁRIO (≤4), como termo `<CODE`; `dm:en|fr|pt|es` = o mesmo
+  algoritmo; FT.INFO não mostra PHONETIC;
+- índice: token ≥3 bytes (MIN_PHONETIC_TERM_LEN) gera `<CODE` com o peso do
+  campo, na posição do token, fora do doc len; token mais curto (não-stopword)
+  REINDEXA o código anterior do mesmo campo (`abbey x` → `<AP` TF 2); código
+  vazio zera;
+- query: termo num campo fonético que também stemiza expande `palavra,
+  ~sinônimo, <CODE, +stem, stem` (VERBATIM, frase, prefixo e campo NOSTEM não
+  expandem — nem sinônimo); `$phonetic: false` desliga; `$phonetic` num termo
+  cujos campos não são fonéticos, ou num índice sem campo fonético →
+  `SEARCH_QUERY_BAD field does not support phonetics` (termo que some — stopword,
+  campo inexistente, VERBATIM — não reclama); valor inválido → `SEARCH_SYNTAX
+  Invalid value (x) for `phonetic`` só se o termo expande.
+Corrigidos junto (achados pelo harness): sinônimo não levava o peso do campo;
+slop: interseção percorre os filhos na ordem de estimativa; sem par com
+distância > 0 o slop é (filhos do registro − 1), contando NOT/OPTIONAL
+virtuais e TAG/NUMERIC; filho de união que não casa o doc não entra nas
+posições; NOT/OPTIONAL de algo que o índice não tem some da interseção
+(explicação e slop); termo nunca indexado nos campos da query = iterador vazio
+(máscara de campos por posting); NOT/OPTIONAL estimam o índice inteiro;
+prefixo com várias expansões embrulha a folha. ft_text_diff caiu de 45/53 para
+35/44 diferenças. Harness `test/conformance/ft_phon_diff.py` (0 diffs seeds
+1,4,5,7–10,13 em s1).
+Divergências: com muitas expansões o redis:8 usa um heap no iterador de união —
+a ordem dos filhos na explicação e, num doc com várias expansões de um
+prefixo, qual delas pontua (BM25/TFIDF) seguem esse heap; sharded, a máscara
+de campos do termo é a do shard.
 
 **F2b — FT.HYBRID EXPLAINSCORE (2026-11-13).** `ftagg.d` hybExplain +
 `ftindex.d` ftHybTextExplain. A linha `score` abre a linha do resultado com

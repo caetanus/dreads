@@ -1111,6 +1111,7 @@ struct TPost
 {
     MVec!TEnt e;
     uint sorted, dead;
+    uint fmask; // every field it was ever indexed in (redis:8 keeps such a mask too)
 
     uint live() const @nogc nothrow
     {
@@ -1418,6 +1419,9 @@ private void textAddDoc(FtIndex* ix, uint id, RObj* o, const(JFV)[] jv = null) @
             lbuf = (cast(char*) realloc(lbuf.ptr, raw.length * 2 + 8))[0 .. raw.length * 2 + 8];
         }
         immutable nostem = (f.flags & FF_NOSTEM) != 0;
+        immutable phon = (f.flags & FF_PHONETIC) != 0;
+        char[16] pcode = void;
+        size_t pcodeLen = 0;
         // redis:8 applies WEIGHT as a whole number, at least 1 (0.5 -> 1,
         // 2.5 -> 2) — to the frequencies and to the document length
         immutable double iw = f.weight >= 2 ? cast(double)(cast(long) f.weight) : 1.0;
@@ -1431,9 +1435,28 @@ private void textAddDoc(FtIndex* ix, uint id, RObj* o, const(JFV)[] jv = null) @
             pos++;
             dl += iw;
             add(lw, w, bit, pos);
+            // PHONETIC: the token's Double Metaphone primary code as `<CODE`,
+            // from 3 bytes up (MIN_PHONETIC_TERM_LEN), weighted as the token;
+            // a shorter token indexes the field's previous code again
+            // (redis:8 on the wire)
+            if (phon)
+            {
+                import dreads.ftphon : doubleMetaphone;
+
+                if (lw.length >= 3)
+                {
+                    auto code = doubleMetaphone(lw, pcode[1 .. $]);
+                    pcodeLen = code.length;
+                }
+                if (pcodeLen)
+                {
+                    pcode[0] = '<';
+                    add(pcode[0 .. pcodeLen + 1], w, bit, pos);
+                }
+            }
             if (ix.syn !is null)
                 foreach (gt; ix.syn.groupsOf(lw))
-                    add(gt, 1, bit, pos); // (a synonym: no length of its own)
+                    add(gt, w, bit, pos); // (a synonym: the field's weight, no length of its own)
             // (redis:8 stems a document token only from 4 bytes up — the
             // query side always expands)
             if (!nostem && lw.length >= 4)
@@ -1475,6 +1498,7 @@ private void textAddDoc(FtIndex* ix, uint id, RObj* o, const(JFV)[] jv = null) @
         auto p = &tx.posts[tid];
         immutable inOrder = p.sorted == p.e.n && (p.e.n == 0 || p.e[p.e.n - 1].doc < id);
         p.e.put(TEnt(id, g, acc.freq[s], acc.mask[s]));
+        p.fmask |= acc.mask[s];
         if (inOrder)
             p.sorted++;
     }
@@ -2764,7 +2788,8 @@ private void ftCreateEx(const(RVal)[] args, ref ByteBuffer o, bool alter, FtInde
                         || !(eqICKeyword(m[3 .. 5], "EN") || eqICKeyword(m[3 .. 5], "FR")
                             || eqICKeyword(m[3 .. 5], "PT") || eqICKeyword(m[3 .. 5], "ES")))
                     return ftErr(o, "SEARCH_QUERY_BAD", "Matcher Format: <2 chars algorithm>:<2 chars language>. Support algorithms: double metaphone (dm). Supported languages: English (en), French (fr), Portuguese (pt) and Spanish (es)");
-                return ftErr(o, "ERR", "dreads: PHONETIC is not supported yet");
+                f.flags |= FF_PHONETIC;
+                i += 2;
             }
             else if ((f.type == FtType.tag || f.type == FtType.text) && eqICKeyword(op, "WITHSUFFIXTRIE"))
             {
@@ -5103,6 +5128,8 @@ struct QNode
     ubyte expand; // term: 0 the word, 1 `+stem(expanded)`, 2 `stem(expanded)`
     bool word; // a query word still to expand (finalize)
     bool noStem; // never expanded (a number, from dialect 2)
+    ubyte phon; // `$phonetic`: 0 unset, 1 true, 2 false
+    const(char)[] phonBad; // an invalid `$phonetic` value (refused where the word expands)
     const(char)[] raw; // a pattern as written (FT.EXPLAIN prints it)
     bool paren; // written as ( ... )
     uint emask; // an explicit field modifier's TEXT mask (0 = none)
@@ -6316,6 +6343,12 @@ private struct QParser
             }
             else if (eqICKeyword(a.name, "PHONETIC"))
             {
+                if (eqICKeyword(a.value, "TRUE") || a.value == "1")
+                    n.phon = 1;
+                else if (eqICKeyword(a.value, "FALSE") || a.value == "0")
+                    n.phon = 2;
+                else
+                    n.phonBad = a.value.length ? a.value : " "; // (a word that vanishes never says)
             }
             else
             {
@@ -8142,8 +8175,15 @@ private void positionsOf(ref EvalCtx c, QNode* nd, uint doc, ref MVec!uint outp)
             }
             break;
         case QK.tunion, QK.or, QK.and, QK.phrase:
+            // (only what matches the document: a union's other branches
+            // hold no part of its record)
             foreach (k; n.kids)
-                walk(k);
+                if (k.kind == QK.term || contains(k.set, doc))
+                    walk(k);
+            break;
+        case QK.opt:
+            if (n.a !is null && contains(n.a.set, doc))
+                walk(n.a);
             break;
         default:
             break;
@@ -8401,9 +8441,10 @@ private double estimate(ref EvalCtx c, QNode* nd) @nogc nothrow @trusted
     switch (nd.kind)
     {
     case QK.term:
+        // (a term never indexed in the node's fields has no iterator)
         if (c.ix.txt !is null)
             if (auto id = c.ix.txt.dict.get(nd.s))
-                return c.ix.txt.posts[*id].live;
+                return c.ix.txt.posts[*id].fmask & nd.mask ? c.ix.txt.posts[*id].live : 0;
         return 0;
     case QK.tunion, QK.or:
         {
@@ -8429,6 +8470,8 @@ private double estimate(ref EvalCtx c, QNode* nd) @nogc nothrow @trusted
                         s += c.ix.txt.posts[*id].live;
             return s;
         }
+    case QK.not, QK.opt:
+        return cast(double) c.universe.length; // (redis:8: the whole index)
     default:
         return cast(double) nd.set.length;
     }
@@ -8992,7 +9035,12 @@ private double exEst(ref ScoreCtx c, QNode* nd) @nogc nothrow @trusted
             double local = 0;
             if (c.ix.txt !is null)
                 if (auto id = c.ix.txt.dict.get(nd.s))
+                {
+                    // (a term never indexed in the query's fields: no iterator)
+                    if (!c.global && !(c.ix.txt.posts[*id].fmask & nd.mask))
+                        return 0;
                     local = c.ix.txt.posts[*id].live;
+                }
             char[256] kb = void;
             if (!c.global || nd.s.length >= kb.length - 1)
                 return local;
@@ -9006,6 +9054,20 @@ private double exEst(ref ScoreCtx c, QNode* nd) @nogc nothrow @trusted
             foreach (k; nd.kids)
                 t += exEst(c, k);
             return t;
+        }
+    case QK.and, QK.phrase:
+        {
+            // (redis:8's estimate of an intersection: its smallest child's)
+            double m = double.infinity;
+            foreach (k; nd.kids)
+                if (k.kind == QK.term || k.kind == QK.tunion || k.kind == QK.or || k.kind == QK.and
+                        || k.kind == QK.phrase)
+                {
+                    immutable e = exEst(c, k);
+                    if (e < m)
+                        m = e;
+                }
+            return m == double.infinity ? cast(double) nd.est : m;
         }
     case QK.opt:
         return c.numDocs; // (an optional clause yields every document)
@@ -9085,13 +9147,7 @@ private double exEst(ref ScoreCtx c, QNode* nd) @nogc nothrow @trusted
             return cast(double) entries;
         }
     case QK.not:
-        if (c.global && nd.a !is null)
-        {
-            // (the complement across the whole index)
-            immutable r = c.numDocs - exEst(c, nd.a);
-            return r > 0 ? r : 0;
-        }
-        return cast(double) nd.est;
+        return c.numDocs; // (a negation estimates the whole index, as an optional clause)
     default:
         return cast(double) nd.est;
     }
@@ -9142,7 +9198,7 @@ private ExNode* explainNode(ref ScoreCtx c, QNode* nd, uint doc, ref Arena ar) @
             size_t live = 0;
             QNode* only;
             foreach (k; nd.kids)
-                if (k.kind == QK.term || c.global ? exEst(c, k) > 0 : k.set.length > 0)
+                if (exEst(c, k) > 0) // (redis:8's estimate: an iterator that can match)
                 {
                     live++;
                     only = k;
@@ -9157,8 +9213,19 @@ private ExNode* explainNode(ref ScoreCtx c, QNode* nd, uint doc, ref Arena ar) @
             if (!contains(nd.set, doc))
                 return null;
             QNode*[64] ord = void;
-            immutable n = nd.kids.length < ord.length ? nd.kids.length : ord.length;
-            ord[0 .. n] = nd.kids[0 .. n];
+            size_t n = 0;
+            foreach (k; nd.kids)
+            {
+                // (a negation or an optional clause of what the index lacks
+                // is no child of the intersection: redis:8 drops it)
+                if (nd.kind == QK.and && (k.kind == QK.not || k.kind == QK.opt) && k.a !is null
+                        && exEst(c, k.a) == 0)
+                    continue;
+                if (n < ord.length)
+                    ord[n++] = k;
+            }
+            if (nd.kind == QK.and && n == 1)
+                return explainNode(c, ord[0], doc, ar);
             if (nd.kind == QK.and)
             {
                 double[64] es = void;
@@ -9213,7 +9280,14 @@ private ExNode* explainNode(ref ScoreCtx c, QNode* nd, uint doc, ref Arena ar) @
                     kb[1 .. t.length + 1] = t[];
                     n = dfOf(c, kb[0 .. t.length + 1], n);
                 }
-                return exLeaf(c, ar, t, w, n, e.freq, doc);
+                auto leaf = exLeaf(c, ar, t, w, n, e.freq, doc);
+                if (nterms < 2)
+                    return leaf;
+                // (expanded to several terms: the union's node over the
+                // first one the document holds)
+                auto one = ar.allocArray!(ExNode*)(1);
+                one[0] = leaf;
+                return exInner(c, ar, 1, scoreNode(c, nd, doc), one);
             }
             return null;
         }
@@ -9425,10 +9499,34 @@ private double querySlop(ref EvalCtx c, QNode* root, uint doc) @nogc nothrow @tr
         root = root.a;
     if (root.kind != QK.and && root.kind != QK.phrase && root.kind != QK.or && root.kind != QK.tunion)
         return 1;
+    // (an intersection walks its children in redis:8's order: by size
+    // estimate, as its explanation lists them)
+    QNode*[64] ord = void;
+    immutable nkid = root.kids.length < ord.length ? root.kids.length : ord.length;
+    ord[0 .. nkid] = root.kids[0 .. nkid];
+    if (root.kind == QK.and)
+        foreach (i; 1 .. nkid)
+        {
+            auto x = ord[i];
+            size_t j = i;
+            while (j > 0 && ord[j - 1].est > x.est)
+            {
+                ord[j] = ord[j - 1];
+                j--;
+            }
+            ord[j] = x;
+        }
     c.lists.n = 0;
     c.starts.n = 0;
-    foreach (k; root.kids)
+    // the children the document's record holds: an intersection's all (a
+    // negation or an unmatched optional as a virtual one), a union's matches
+    size_t inRec = 0;
+    foreach (k; ord[0 .. nkid])
     {
+        // (a negation of what the index lacks leaves no record)
+        if (root.kind == QK.and || root.kind == QK.phrase
+                ? !((k.kind == QK.not || k.kind == QK.opt) && k.a !is null && k.a.est == 0) : contains(k.set, doc))
+            inRec++;
         if (k.kind == QK.opt)
         {
             if (!contains(k.a.set, doc))
@@ -9436,6 +9534,9 @@ private double querySlop(ref EvalCtx c, QNode* root, uint doc) @nogc nothrow @tr
             k = k.a;
         }
         if (k.kind == QK.not || !hasPositions(k))
+            continue;
+        // (a child that does not match the document has no part)
+        if (k.kind != QK.term && k.set !is null && !contains(k.set, doc))
             continue;
         positionsOf(c, k, doc, c.pa);
         if (c.pa.n == 0)
@@ -9446,7 +9547,7 @@ private double querySlop(ref EvalCtx c, QNode* root, uint doc) @nogc nothrow @tr
     }
     immutable nk = c.starts.n;
     if (nk < 2)
-        return 1;
+        return inRec > 1 ? cast(double)(inRec - 1) : 1;
     c.starts.put(cast(uint) c.lists.n);
     auto L = c.lists[];
     auto S = c.starts[];
@@ -9475,6 +9576,11 @@ private double querySlop(ref EvalCtx c, QNode* root, uint doc) @nogc nothrow @tr
     }
     import core.stdc.math : sqrt;
 
+    // (no pair apart — a word, its phonetic code and its stem on one
+    // position; a word beside negations — counts one per child of the
+    // record past the first: redis:8 on the wire)
+    if (sum == 0)
+        return cast(double)(inRec > nk ? inRec - 1 : nk - 1);
     immutable sl = cast(long) sqrt(sum);
     return sl < 1 ? 1 : cast(double) sl;
 }
@@ -9483,9 +9589,23 @@ private double querySlop(ref EvalCtx c, QNode* root, uint doc) @nogc nothrow @tr
 
 /// Resolve field modifiers into each node's mask, expand query words into
 /// their stems (unless VERBATIM), drop stopwords.
+/// An error finalizeNode found (this thread's query; null: none):
+/// SEARCH_QUERY_BAD's text, or with SEARCH_SYNTAX the invalid `$phonetic`.
+private const(char)[] tlsQueryErr, tlsQueryErrCode;
+
 private QNode* finalizeNode(FtIndex* ix, ref Arena ar, QNode* n, uint mask, bool hasMod,
-        bool verbatim) @nogc nothrow @trusted
+        bool verbatim, ubyte phon = 0) @nogc nothrow @trusted
 {
+    // (`$phonetic` on a term checks its fields; on a group it only passes down)
+    immutable ownPhon = n.kind == QK.term && n.phon != 0;
+    if (n.kind == QK.term && n.word && n.phonBad.length)
+    {
+        tlsQueryErrCode = "SEARCH_SYNTAX";
+        tlsQueryErr = n.phonBad;
+        return n;
+    }
+    if (n.phon)
+        phon = n.phon;
     if (n.hasMod)
     {
         mask = hasMod ? (mask & n.emask) : n.emask;
@@ -9500,13 +9620,13 @@ private QNode* finalizeNode(FtIndex* ix, ref Arena ar, QNode* n, uint mask, bool
         n.word = false;
         if (n.noStem)
             return n;
-        return expandWord(ix, ar, n, mask, hasMod, verbatim);
+        return expandWord(ix, ar, n, mask, hasMod, verbatim, phon, ownPhon);
     case QK.and, QK.or:
         {
             size_t w = 0;
             foreach (k; n.kids)
             {
-                auto x = finalizeNode(ix, ar, k, mask, hasMod, verbatim);
+                auto x = finalizeNode(ix, ar, k, mask, hasMod, verbatim, phon);
                 if (x.kind != QK.empty)
                     n.kids[w++] = x;
             }
@@ -9523,7 +9643,7 @@ private QNode* finalizeNode(FtIndex* ix, ref Arena ar, QNode* n, uint mask, bool
             return n;
         }
     case QK.not, QK.opt:
-        n.a = finalizeNode(ix, ar, n.a, mask, hasMod, verbatim);
+        n.a = finalizeNode(ix, ar, n.a, mask, hasMod, verbatim, phon);
         if (n.a.kind == QK.empty)
             return n.a;
         if (n.kind == QK.not && n.a.kind == QK.not)
@@ -9539,20 +9659,50 @@ private QNode* finalizeNode(FtIndex* ix, ref Arena ar, QNode* n, uint mask, bool
 }
 
 private QNode* expandWord(FtIndex* ix, ref Arena ar, QNode* n, uint mask, bool hasMod,
-        bool verbatim) @nogc nothrow @trusted
+        bool verbatim, ubyte phon = 0, bool ownPhon = false) @nogc nothrow @trusted
 {
     import dreads.fttext : stemEnglish;
+    import dreads.ftphon : doubleMetaphone;
 
+    uint stemMask = 0, phonMask = 0;
+    foreach (ref f; ix.fields)
+        if (f.type == FtType.text)
+        {
+            if (!(f.flags & FF_NOSTEM))
+                stemMask |= f.tbit;
+            if (f.flags & FF_PHONETIC)
+                phonMask |= f.tbit;
+        }
+    immutable sm = hasMod ? (mask & stemMask) : stemMask;
+    // (a field that does not stem expands no phonetic code either)
+    immutable pm = hasMod ? (mask & phonMask & stemMask) : (phonMask & stemMask);
+    // (`$phonetic` where no phonetic field can answer; a modifier naming no
+    // TEXT field matches nothing instead)
+    if (!(hasMod && mask == 0) && ((ownPhon && (hasMod ? (mask & phonMask) : phonMask) == 0)
+            || (phon != 0 && phonMask == 0)))
+    {
+        if (!verbatim) // (VERBATIM expands nothing: nothing to refuse)
+            tlsQueryErr = "field does not support phonetics";
+        return n;
+    }
     if (verbatim || ix.txt is null)
         return n;
-    uint stemMask = 0;
-    foreach (ref f; ix.fields)
-        if (f.type == FtType.text && !(f.flags & FF_NOSTEM))
-            stemMask |= f.tbit;
-    immutable sm = hasMod ? (mask & stemMask) : stemMask;
     auto syns = ix.syn !is null ? ix.syn.groupsOf(n.s) : null;
-    if (sm == 0 && syns.length == 0)
-        return n;
+    // PHONETIC: the word's Double Metaphone code as `<CODE` (unless
+    // `$phonetic: false`), after the word itself
+    const(char)[] pcode;
+    if (pm != 0 && phon != 2)
+    {
+        auto pb = cast(char*) ar.alloc(16, 1);
+        auto code = doubleMetaphone(n.s, pb[1 .. 16]);
+        if (code.length)
+        {
+            pb[0] = '<';
+            pcode = pb[0 .. code.length + 1];
+        }
+    }
+    if (sm == 0)
+        return n; // (no field that stems: no synonym, no phonetic code either)
     auto sb = cast(char*) ar.alloc(n.s.length + 8, 1);
     auto st = stemEnglish(n.s, sb[1 .. n.s.length + 8]);
     sb[0] = '+';
@@ -9572,12 +9722,14 @@ private QNode* expandWord(FtIndex* ix, ref Arena ar, QNode* n, uint mask, bool h
     u.kind = QK.tunion;
     u.mask = n.mask;
     immutable same = st == n.s;
-    auto ks = cast(QNode**) ar.alloc((3 + syns.length) * (QNode*).sizeof, (QNode*).alignof);
+    auto ks = cast(QNode**) ar.alloc((4 + syns.length) * (QNode*).sizeof, (QNode*).alignof);
     size_t nk = 0;
     ks[nk++] = n;
-    // the word's synonym groups, then its stems
+    // the word's synonym groups, its phonetic code, then its stems
     foreach (gt; syns)
         ks[nk++] = mkT(gt, 1, hasMod ? mask : uint.max);
+    if (pcode.length)
+        ks[nk++] = mkT(pcode, 1, hasMod ? mask : uint.max);
     if (sm != 0)
     {
         ks[nk++] = mkT(sb[0 .. st.length + 1], 1, hasMod ? sm : uint.max);
@@ -11308,7 +11460,17 @@ private void buildQuery(FtIndex* ix, ref SearchOpts so, const(char)[] q, ref Are
     }
     if (qp.failed || root is null)
         return;
+    tlsQueryErr = null;
+    tlsQueryErrCode = null;
     root = finalizeNode(ix, ar, root, uint.max, false, so.verbatim);
+    if (tlsQueryErr !is null)
+    {
+        if (tlsQueryErrCode !is null)
+            qp.fail(tlsQueryErrCode, "Invalid value (", tlsQueryErr == " " ? "" : tlsQueryErr, ") for `phonetic`");
+        else
+            qp.fail("SEARCH_QUERY_BAD", tlsQueryErr);
+        return;
+    }
     if (so.hasInfields && ix.txt !is null && !forExplain)
     {
         uint m = 0;
