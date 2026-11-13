@@ -5211,6 +5211,29 @@ pragma(inline, false) private bool dispatchSearch(int cmdIdx, ref Keyspace ks, c
             ftExplain(args, o, arena, cmdIdx == cmdIx!"ft.explaincli");
             return true;
         }
+    case cmdIx!"ft.aggregate":
+        {
+            import dreads.ftagg : ftAggregate;
+
+            ftAggregate(args, o, arena, false);
+            return true;
+        }
+    case cmdIx!"dreads.ftaggpart":
+        {
+            // one shard's rows of a scattered FT.AGGREGATE (the router runs
+            // the pipeline over the merged rows: ftAggMerge)
+            import dreads.ftagg : ftAggregate;
+
+            ftAggregate(args, o, arena, true);
+            return true;
+        }
+    case cmdIx!"ft.cursor":
+        {
+            import dreads.ftagg : ftCursor;
+
+            ftCursor(args, o);
+            return true;
+        }
     case cmdIx!"dreads.ftstatspart":
         {
             import dreads.ftindex : ftStats;

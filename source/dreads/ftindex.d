@@ -2397,6 +2397,11 @@ void ftDropIndex(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc no
                 notifyKeyspaceEventDb(0, NClass.generic, "del", key);
         }
     }
+    {
+        import dreads.ftagg : ftDropCursors;
+
+        ftDropCursors(args[0].str); // its cursors die with it
+    }
     freeIndex(ix);
     repSimple(o, "OK");
 }
@@ -4437,12 +4442,12 @@ private struct QParser
             skipWs();
             if (atEnd())
             {
-                if (dialect >= 2)
+                if (dialect >= 2 || nt == 0)
                 {
                     syntaxAt(open, nearAt(open));
                     return mk(QK.none);
                 }
-                break; // dialect 1 tolerates the missing '}'
+                break; // dialect 1 tolerates the missing '}' (not an empty `{`)
             }
             if (q[p] == '}')
             {
@@ -7928,8 +7933,9 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
             hits[k].str = ar.dupString(raw);
     }
     // scores (the default scorer, BM25STD): with no TEXT field redis:8's
-    // average document length is 0 and every score is nan
-    if (hasKnn || (vecQ && ix.txt is null))
+    // average document length is 0 and every score is nan; a KNN scores 0,
+    // unless its filter is a query of its own (then that query's score)
+    if ((hasKnn && (root is null || root.kind == QK.all)) || (vecQ && ix.txt is null))
         foreach (ref h; hits)
             h.score = 0;
     else if (ix.txt !is null && root !is null)
@@ -8358,7 +8364,16 @@ bool ftNeedsStats(const(RVal)[] args) @nogc nothrow @trusted
     auto ix = findIndex(args[0].str);
     if (ix is null || ix.txt is null)
         return false;
-    return knnArrow(args[1].str) == size_t.max;
+    // a KNN scores its filter query (a `*` filter scores 0)
+    immutable arrow = knnArrow(args[1].str);
+    if (arrow == size_t.max)
+        return true;
+    auto pre = args[1].str[0 .. arrow];
+    while (pre.length && isWs(pre[0]))
+        pre = pre[1 .. $];
+    while (pre.length && isWs(pre[$ - 1]))
+        pre = pre[0 .. $ - 1];
+    return !isStarQuery(pre, 2);
 }
 
 /// Phase 1 on one shard (dreads.ftstatspart index query [opts]): this shard's
@@ -8379,8 +8394,18 @@ void ftStats(const(RVal)[] args, ref ByteBuffer o, ref Arena ar) @nogc nothrow @
     ByteBuffer eb;
     scope (exit)
         eb.release();
-    if (!parseSearchOpts(args[2 .. $], so, eb))
-        return repArrayHeader(o, 0);
+    {
+        import dreads.ftagg : FT_AGG_STATS, ftAggSearchOpts;
+
+        // an aggregation's phase 1 carries its own options after a marker
+        if (args.length > 2 && args[2].str == FT_AGG_STATS)
+        {
+            if (!ftAggSearchOpts(ix, args[3 .. $], so, ar))
+                return repArrayHeader(o, 0);
+        }
+        else if (!parseSearchOpts(args[2 .. $], so, eb))
+            return repArrayHeader(o, 0);
+    }
     QParser qp;
     QNode* root;
     KnnSpec knn;
@@ -8564,4 +8589,251 @@ void ftMergeStats(ref const RVal cmd, scope const(ubyte)[][] replies, ref ByteBu
     cmd2 = RVal.init;
     cmd2.type = RType.Array;
     cmd2.arr = arr[0 .. na];
+}
+
+// ------------------------------------------------------------------ FT.AGGREGATE (F4)
+// The query stage of an aggregation (ftagg.d runs the pipeline): the matching
+// documents of this shard in redis:8's root order — indexing order, or nearest
+// first when the query's root is a vector query (KNN, VECTOR_RANGE) — with
+// their scores (ADDSCORES) and yielded distances.
+
+package struct AggMatch
+{
+    uint[] ids; // root order
+    ulong[] seq; // the indexing sequence of each (merge order across shards)
+    double[] dist; // the vector root's distance (merge order), nan when none
+    double[] score; // the scorer's (only when asked)
+    const(char)[][] yNames; // yielded distance names, in redis:8's row order
+    double[][] yVals; // yVals[y][row]; nan = not yielded for that row
+    bool byDist; // root ordered by distance
+    long knnK = -1; // KNN's k (the router keeps the global k nearest)
+}
+
+/// Run `q` against `ix` for FT.AGGREGATE. false = error written to `o`.
+package bool ftAggMatch(FtIndex* ix, ref SearchOpts so, const(char)[] q, const(RVal)[] gstats,
+        bool scores, bool partial, ref Arena ar, ref AggMatch m, ref ByteBuffer o) @nogc nothrow @trusted
+{
+    {
+        import dreads.notify : ftTakePendingKeys;
+
+        ftTakePendingKeys();
+        ftFlush();
+    }
+    QParser qp;
+    QNode* root;
+    KnnSpec knn;
+    bool hasKnn;
+    buildQuery(ix, so, q, ar, qp, root, knn, hasKnn);
+    if (qp.failed)
+    {
+        ftErr(o, qp.errCode, qp.emsg[0 .. qp.elen]);
+        return false;
+    }
+    VYield[17] yl;
+    size_t nyl = 0;
+    const(char)[] knnName;
+    if (hasKnn)
+    {
+        knnName = knn.asName.length ? knn.asName : knn.yieldName;
+        if (knnName.length == 0)
+        {
+            auto attr = ix.fields[knn.field].attr;
+            auto b = ar.allocArray!char(attr.length + 8);
+            b[0 .. 2] = "__";
+            b[2 .. 2 + attr.length] = attr;
+            b[2 + attr.length .. 8 + attr.length] = "_score";
+            knnName = b[0 .. attr.length + 8];
+        }
+        yl[nyl++] = VYield(knnName, null);
+    }
+    foreach (ref y; qp.yields[0 .. qp.ny])
+        yl[nyl++] = y;
+    ix.uses++;
+    ix.dialectUse[so.dialect - 1]++;
+
+    auto universe = allIds(ix, ar);
+    EvalCtx ec;
+    ec.ix = ix;
+    ec.ar = &ar;
+    ec.universe = universe;
+    ec.slop = so.slop;
+    ec.inorder = so.inorder;
+    scope (exit)
+        ec.free();
+    IdSet ids = root is null ? null : evalNode(ec, root);
+    const(VHit)[] knnHits;
+    if (hasKnn)
+    {
+        auto kh = knnEval(ix, knn, ids, ar);
+        knnHits = kh;
+        m.knnK = knn.k;
+        auto kids = ar.allocArray!uint(kh.length + 1);
+        foreach (k, ref h; kh)
+            kids[k] = h.doc;
+        ids = kids[0 .. kh.length]; // nearest first
+    }
+    immutable n = ids.length;
+    m.ids = ar.allocArray!uint(n + 1)[0 .. n];
+    m.seq = ar.allocArray!ulong(n + 1)[0 .. n];
+    m.dist = ar.allocArray!double(n + 1)[0 .. n];
+    foreach (k, id; ids)
+    {
+        m.ids[k] = id;
+        m.seq[k] = ix.seqOf[id];
+        m.dist[k] = double.nan;
+    }
+    m.yNames = ar.allocArray!(const(char)[])(nyl + 1)[0 .. nyl];
+    m.yVals = ar.allocArray!(double[])(nyl + 1)[0 .. nyl];
+    foreach (y; 0 .. nyl)
+    {
+        m.yNames[y] = yl[y].name;
+        auto vs = ar.allocArray!double(n + 1)[0 .. n];
+        foreach (k, id; m.ids)
+        {
+            double d;
+            vs[k] = yieldOf(yl[y], knnHits, id, d) ? d : double.nan;
+        }
+        m.yVals[y] = vs;
+    }
+    // root order: KNN nearest first; anything else (VECTOR_RANGE too) by
+    // indexing order
+    if (hasKnn)
+    {
+        m.byDist = true;
+        foreach (k; 0 .. n)
+            m.dist[k] = m.yVals[0][k];
+    }
+    {
+        import std.algorithm.sorting : sort;
+
+        auto perm = ar.allocArray!size_t(n + 1)[0 .. n];
+        foreach (k; 0 .. n)
+            perm[k] = k;
+        if (m.byDist)
+            sort!((a, b) => m.dist[a] < m.dist[b] || (m.dist[a] == m.dist[b]
+                    && m.seq[a] < m.seq[b]))(perm);
+        else
+            sort!((a, b) => m.seq[a] < m.seq[b])(perm);
+        aggPermute(m.ids, perm, ar);
+        aggPermute(m.seq, perm, ar);
+        aggPermute(m.dist, perm, ar);
+        foreach (ref vs; m.yVals)
+            aggPermute(vs, perm, ar);
+    }
+    if (scores)
+    {
+        m.score = ar.allocArray!double(n + 1)[0 .. n];
+        if (ix.txt is null || root is null || (hasKnn && root.kind == QK.all))
+            m.score[] = 0;
+        else
+        {
+            ScoreCtx sc;
+            sc.ix = ix;
+            sc.numDocs = cast(double) ix.numDocs;
+            sc.totalLen = ix.txt.totalLen;
+            if (gstats.length >= 2)
+            {
+                sc.global = true;
+                double v;
+                if (parseDouble(gstats[0].str, v))
+                    sc.numDocs = v;
+                if (parseDouble(gstats[1].str, v))
+                    sc.totalLen = v;
+                sc.gstats = gstats[2 .. $];
+            }
+            sc.scorer = so.scorer;
+            if (ix.scoreText.length)
+                cast(void) parseDouble(ix.scoreText, sc.docScore);
+            foreach (k, id; m.ids)
+                m.score[k] = scoreDoc(sc, ec, root, id);
+        }
+    }
+    return true;
+}
+
+private void aggPermute(T)(ref T[] arr, const(size_t)[] perm, ref Arena ar) @nogc nothrow
+{
+    auto t = ar.allocArray!T(perm.length + 1)[0 .. perm.length];
+    foreach (k, p; perm)
+        t[k] = arr[p];
+    arr = t;
+}
+
+package bool ftIndexHasText(FtIndex* ix) @nogc nothrow
+{
+    return ix.txt !is null;
+}
+
+/// A document's live hash (null: gone or not a hash).
+package RObj* ftDocObj(FtIndex* ix, uint id) @nogc nothrow @trusted
+{
+    auto o = liveObj(db0(), ix.keyOf[id]);
+    return o !is null && o.type == ObjType.hash ? o : null;
+}
+
+package const(char)[] ftDocKey(FtIndex* ix, uint id) @nogc nothrow @trusted
+{
+    return ix.keyOf[id];
+}
+
+/// A hash field's bytes copied into `ar` (false: absent).
+package bool ftHashGet(RObj* o, scope const(char)[] name, ref Arena ar, out const(char)[] v) @nogc nothrow @trusted
+{
+    if (o is null)
+        return false;
+    char[24] sc = void;
+    bool found;
+    auto raw = hashField(o, name, sc, found);
+    if (!found)
+        return false;
+    v = raw.length ? ar.dupString(raw) : "";
+    return true;
+}
+
+/// Every field of a hash, in its iteration order (LOAD *).
+package void ftHashEach(RObj* o, ref Arena ar,
+        scope void delegate(const(char)[] k, const(char)[] v) @nogc nothrow sink) @nogc nothrow @trusted
+{
+    if (o is null)
+        return;
+    foreach (k, ref v; o.hash)
+    {
+        char[24] sc = void;
+        auto raw = v.bytes(sc[]);
+        sink(ar.dupString(k), raw.length ? ar.dupString(raw) : "");
+    }
+}
+
+/// A NUMERIC field's indexed value (nan: none).
+package double ftNumOf(FtIndex* ix, int fi, uint id) @nogc nothrow @trusted
+{
+    auto f = &ix.fields[fi];
+    if (f.nums is null || id >= f.nums.length)
+        return double.nan;
+    return (*f.nums)[id];
+}
+
+package FtIndex* ftFindIndex(scope const(char)[] name) @nogc nothrow @trusted
+{
+    return findIndex(name);
+}
+
+package void ftError(ref ByteBuffer o, scope const(char)[] code, scope const(char)[] a,
+        scope const(char)[] b = null, scope const(char)[] c = null,
+        scope const(char)[] d = null, scope const(char)[] e = null) @nogc nothrow
+{
+    ftErr(o, code, a, b, c, d, e);
+}
+
+package bool ftKnownScorer(scope const(char)[] s, out Scorer sc) @nogc nothrow
+{
+    static immutable string[9] names = ["BM25STD", "TFIDF", "TFIDF.DOCNORM", "BM25",
+        "BM25STD.NORM", "BM25STD.TANH", "DISMAX", "DOCSCORE", "HAMMING"];
+    foreach (i, nm; names)
+        if (eqICKeyword(s, nm))
+        {
+            sc = cast(Scorer) i;
+            return true;
+        }
+    return false;
 }

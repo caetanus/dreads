@@ -4239,6 +4239,7 @@ enum BroadcastKind : ubyte
     infoMerge, // INFO — per-field numeric aggregation of the N section texts
     ftSearch, // FT.SEARCH — merge the shards' partial result lists (ftindex)
     ftInfo, // FT.INFO — sum the shards' document counters (ftindex)
+    ftAggregate, // FT.AGGREGATE — merge the shards' rows, run the pipeline (ftagg)
 }
 
 // CTFE opcode → BroadcastKind (indexed by aclCmdIndex, like gRouteFirstKey).
@@ -4256,6 +4257,7 @@ private immutable BroadcastKind[gCmdCats.length] gBroadcastKind = () {
     t[cmdIx!"ft.dropindex"] = BroadcastKind.gateOk;
     t[cmdIx!"ft.search"] = BroadcastKind.ftSearch;
     t[cmdIx!"ft.info"] = BroadcastKind.ftInfo;
+    t[cmdIx!"ft.aggregate"] = BroadcastKind.ftAggregate;
     // deferred: publish (dual pub/sub delivery path) — see the pub/sub phase.
     return t;
 }();
@@ -4534,18 +4536,49 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
             goto merge;
         }
     }
+    // a scoring FT.AGGREGATE (ADDSCORES) needs the same global statistics
+    if (kind == BroadcastKind.ftAggregate)
+    {
+        import dreads.aclcat : cmdIx;
+        import dreads.ftagg : ftAggNeedsStats, ftAggStatsCmd;
+        import dreads.ftindex : ftMergeStats;
+        import dreads.mem : Arena;
+
+        if (ftAggNeedsStats(cmd.arr[1 .. $]))
+        {
+            ByteBuffer raw1, raw2;
+            Arena sar;
+            RVal cmd1, cmd2;
+            ftAggStatsCmd(cmd, raw1, sar, cmd1);
+            scatter(cmdIx!"dreads.ftstatspart", cmd1, raw1.data);
+            const(ubyte)[][64] sreps;
+            foreach (uint sIdx; 0 .. n)
+                sreps[sIdx] = pend[sIdx].reply.data;
+            ftMergeStats(cmd, sreps[0 .. n], raw2, sar, cmd2);
+            foreach (uint sIdx; 0 .. n)
+                releaseShardPending(pend[sIdx]);
+            scatter(opcode, cmd2, raw2.data);
+            raw1.release();
+            raw2.release();
+            goto merge;
+        }
+    }
     scatter(opcode, cmd, rawCmd);
 merge:
     // merge
-    if (kind == BroadcastKind.ftSearch || kind == BroadcastKind.ftInfo)
+    if (kind == BroadcastKind.ftSearch || kind == BroadcastKind.ftInfo
+            || kind == BroadcastKind.ftAggregate)
     {
         import dreads.ftindex : ftMergeSearch, ftInfoMerge;
+        import dreads.ftagg : ftAggMerge;
 
         const(ubyte)[][64] reps;
         foreach (uint sIdx; 0 .. n)
             reps[sIdx] = pend[sIdx].reply.data;
         if (kind == BroadcastKind.ftSearch)
             ftMergeSearch(cmd.arr[1 .. $], reps[0 .. n], o);
+        else if (kind == BroadcastKind.ftAggregate)
+            ftAggMerge(cmd.arr[1 .. $], reps[0 .. n], o);
         else
             ftInfoMerge(cmd.arr[1 .. $], reps[0 .. n], o);
     }
@@ -4649,7 +4682,7 @@ private void mergeBroadcast(BroadcastKind kind, ShardPending*[] pend, ref ByteBu
     case BroadcastKind.infoMerge:
         mergeInfoTexts(pend, o);
         break;
-    case BroadcastKind.ftSearch, BroadcastKind.ftInfo:
+    case BroadcastKind.ftSearch, BroadcastKind.ftInfo, BroadcastKind.ftAggregate:
         break; // merged by broadcastCommand (needs the command's arguments)
     case BroadcastKind.sumPairs:
         // PUBSUB (SHARD)NUMSUB: every shard answers the SAME requested channels
@@ -7257,7 +7290,8 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         {
             // a scattered FT.SEARCH / FT.INFO hops as its internal partial form
             immutable hopOp = bk == BroadcastKind.ftSearch ? cmdIx!"dreads.ftsearchpart"
-                : bk == BroadcastKind.ftInfo ? cmdIx!"dreads.ftinfopart" : shardOpcode;
+                : bk == BroadcastKind.ftInfo ? cmdIx!"dreads.ftinfopart"
+                : bk == BroadcastKind.ftAggregate ? cmdIx!"dreads.ftaggpart" : shardOpcode;
             broadcastCommand(c, hopOp, cast(uint) c.dbp.db, cmd, rawCmd, bk, o);
             return true;
         }

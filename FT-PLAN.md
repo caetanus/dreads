@@ -246,6 +246,78 @@ Divergências conhecidas do F2 (documentadas):
 - PHONETIC e LANGUAGE ≠ english: erro explícito (F2b/F2c); HIGHLIGHT/SUMMARIZE e
   EXPLAINSCORE: aceitos/ignorados (F2b).
 
+**F4 — FT.AGGREGATE feito (2026-11-12).** `source/dreads/ftagg.d`:
+FT.AGGREGATE (LOAD n/`*`/AS/`@__key`, APPLY, FILTER, GROUPBY com COUNT,
+COUNT_DISTINCT, COUNT_DISTINCTISH, SUM, MIN, MAX, AVG, STDDEV, QUANTILE, TOLIST,
+FIRST_VALUE [BY], RANDOM_SAMPLE, COLLECT 8.8; SORTBY/MAX, LIMIT, ADDSCORES,
+SCORER, WITHSCORES, VERBATIM, PARAMS, DIALECT, KNN/VECTOR_RANGE com distâncias),
+a linguagem de expressões inteira (32 funções) e FT.CURSOR READ/DEL/GC. O estágio
+de consulta é o do FT.SEARCH (`ftindex.ftAggMatch`); cada valor que o pipeline
+vai ler de um documento é extraído na raiz, e o pipeline é uma cadeia de
+processadores pull — a forma do redis:8, porque o `total` e as linhas que um erro
+deixa passar dependem dela. Sharded: o roteador parseia o mesmo plano, cada shard
+extrai suas linhas (`dreads.ftaggpart`), o roteador as junta na ordem da raiz
+(sequência de indexação; distância num KNN, que guarda os k globais) e roda o
+pipeline uma vez; ADDSCORES usa as estatísticas globais em duas fases (como o
+FT.SEARCH de texto). `test/conformance/ft_agg_diff.py`: pipelines aleatórios
+(corpus, LOAD/APPLY/FILTER/GROUPBY/SORTBY/LIMIT, cursores, RESP3, erros) —
+~700 checagens por semente, 0 a 2 diferenças em s1 e s4, todas dependentes da
+ordem de hash dos grupos do redis:8 (ver abaixo). `dub test` 623/623 (teste
+`ft.aggregate`), conformidade `--quick` PASS, A/B instr/op RESP SET/GET/INCR
+2150/2051/2246 (= F2). RedisVL: nenhuma falha vem de agregação — mas o fixture
+dos testes de agregação usa GEO, então eles só rodam com o F3.
+
+Fatos do wire (redis 8.10.2) que o F4 segue:
+- `total` (RESP2) = um contador: a raiz soma cada linha, FILTER desconta o que
+  descarta, GROUPBY o redefine para o nº de grupos; é lido quando a 1ª linha
+  chega à resposta (no fim, se nenhuma chega). RESP3: lido no fim, e o erro que
+  encerrou as linhas vira `warning`. Sem LOAD/SORTBY/GROUPBY o total costuma ser 1.
+- Um erro de avaliação (propriedade ausente, número inválido, comparar texto com
+  número) ENCERRA as linhas; é a resposta só se nenhuma linha saiu. LOAD, SORTBY e
+  GROUPBY bufferizam: um erro durante o enchimento perde o lote (vira a resposta).
+- LOAD só é estágio se ler o documento (campo SORTABLE NUMERIC/UNF, ou já lido
+  antes por GROUPBY/SORTBY/REDUCE, não lê — exceto depois de um `LOAD *`). O 1º
+  lote do LOAD tem `off+num` linhas se um LIMIT com offset vem depois; os
+  seguintes leem tudo. Cursor: lotes do tamanho de COUNT.
+- SORTBY e LIMIT de um mesmo segmento (entre GROUPBYs) viram UM estágio, na
+  posição do primeiro; 2 SORTBY = erro; MAX depois de LIMIT troca o `num`;
+  `MAX 0` = o default (10); `LIMIT 0 0` = só contar (aí o SORTBY nem é resolvido);
+  `LIMIT x 0` com x>0 = SEARCH_LIMIT_OVER. Empate: ordem de chegada, invertida
+  quando a ÚLTIMA chave é DESC; ausente vai ao fim nos dois sentidos; NULL é o menor.
+- Colunas de uma linha = slots na ordem em que o PLANO os usa (distâncias e
+  `__score` primeiro); `LOAD *` cria os campos desconhecidos na ordem em que as
+  linhas passam, e troca os valores de campos do documento pelo texto cru.
+- Valores: NUMERIC (SORTABLE ou LOAD) vira número; TAG/TEXT SORTABLE sem UNF
+  vale o valor normalizado (minúsculo) até um LOAD trazer o texto cru. Números:
+  inteiro (cabendo em long) por extenso, senão `%.12g`; nan com sinal (`-nan`).
+- Expressões: `||` < `&&` < `!` < comparações (não-associativas) < `+ -` <
+  `* / %` < `^` (à direita); `+N`/`-N` colados são LITERAIS (`1+2` é erro);
+  `!!x` = x; caracteres desconhecidos são pulados; erro "Syntax error at offset
+  N near 'último literal'". Propriedade ausente lida ANTES do LOAD que a lê:
+  "...for (null)".
+- Reducers: ausentes são ignorados (SUM/AVG de nada = nan; MIN/MAX começam no 1º
+  valor, nan gruda); COUNT_DISTINCT ignora NULL, TOLIST não; FIRST_VALUE BY: a
+  1ª linha dá o valor, o 1º BY visto só vira referência, depois troca quem tiver
+  BY melhor; QUANTILE = rank ceil(q·n) (exato até onde o stream do redis:8 o é).
+  Alias padrão `__generated_alias<fn><args>` minúsculo, sem `@`, args por vírgula.
+- KNN no aggregate sai por distância (VECTOR_RANGE: ordem de indexação); um KNN
+  com filtro de texto pontua o filtro (no FT.SEARCH também: ele dava 0 —
+  corrigido no F4, com as estatísticas globais em sharded).
+- Cursor: o contador zera a cada READ; um erro adiado sai no READ seguinte.
+
+Divergências conhecidas do F4 (documentadas):
+- Ordem de saída dos grupos (e de TOLIST): o redis:8 segue o hash interno dele; o
+  dreads, a ordem de chegada. O conjunto é o mesmo; o que depende da ordem também
+  diverge (FIRST_VALUE/TOLIST sobre grupos, LIMIT/MAX sobre grupos empatados, qual
+  erro aparece primeiro).
+- COUNT_DISTINCTISH: o dreads conta exato (o redis:8 estima com HyperLogLog).
+  QUANTILE em grupos grandes: exato no dreads (o redis:8 usa um stream aproximado).
+- `total` das páginas de cursor com LOAD: o redis:8 dimensiona cada lote pelo que
+  aquele READ precisa; as linhas são as mesmas.
+- BM25STD.NORM no aggregate: o redis:8 reordena as linhas; o dreads mantém a raiz.
+- `geodistance` com 3 argumentos numéricos (geohash): NULL no dreads.
+- RANDOM_SAMPLE: amostra própria (aleatória nos dois).
+
 Achado colateral (RESP, não mudado — pede decisão): o ZSCORE/ZINCRBY do dreads
 formata double com `%.17g` (`0.1` → `0.10000000000000001`); o redis:8 usa Grisu2
 (`0.1`). O formatador exato agora existe (`dtoa.d`).
@@ -259,6 +331,8 @@ Divergências conhecidas (por design / adiado):
 - DIALECT 4: o Redis reporta `total` diferente (otimização dele); não emulado.
 - Tipos GEO/GEOSHAPE, ON JSON e SVS-VAMANA: recusados com erro explícito
   até F3/F6/F7.
+- `FT.SEARCH ... "@t:{"` (tag vazia sem `}`) no dialeto 1 respondia 0 docs; o
+  redis:8 dá erro de sintaxe — corrigido no F4.
 - Build do índice vetorial mais lento que o redis:8 (ele insere no HNSW em
   threads de fundo; o dreads paraleliza por shard) — F8.
 

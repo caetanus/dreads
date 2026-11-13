@@ -241,6 +241,79 @@ version (unittest)
                 "*3\r\n:1\r\n$3\r\nq:1\r\n$17\r\n1.089231294979177\r\n");
     }
 
+    @("ft.aggregate")
+    unittest
+    {
+        // F4: FT.AGGREGATE — the pull pipeline's reply `total`, the rows an
+        // evaluation error lets through, the expression language's
+        // precedences and number format, GROUPBY / SORTBY / LIMIT, cursors
+        // (values pinned against redis:8; the wire contract lives in
+        // test/conformance/ft_agg_diff.py)
+        hooks();
+        auto ks = &db0();
+        scope (exit)
+        {
+            run(*ks, "FT.DROPINDEX", "ua");
+            ks.clear();
+        }
+        run(*ks, "FT.CREATE", "ua", "PREFIX", "1", "e:", "SCHEMA", "t", "TEXT", "n", "NUMERIC",
+                "SORTABLE", "g", "TAG", "SORTABLE").expect.to.equal("+OK\r\n");
+        foreach (i, g; ["x", "y", "x", "y", "x", "y", "x", "z"])
+        {
+            import std.conv : to;
+
+            if (i == 6) // e:7 has no n
+                run(*ks, "HSET", "e:7", "t", "a", "g", g);
+            else
+                run(*ks, "HSET", "e:" ~ (i + 1).to!string, "t", i == 3 ? "5" : "a",
+                        "n", (i + 1).to!string, "g", g);
+        }
+        string row(string k, string v)
+        {
+            import std.conv : to;
+
+            return "*2\r\n$" ~ k.length.to!string ~ "\r\n" ~ k ~ "\r\n$"
+                ~ v.length.to!string ~ "\r\n" ~ v ~ "\r\n";
+        }
+        // the sorter takes everything (total 8), MAX keeps 3
+        run(*ks, "FT.AGGREGATE", "ua", "*", "SORTBY", "2", "@n", "DESC", "MAX", "3")
+            .expect.to.equal("*4\r\n:8\r\n" ~ row("n", "8") ~ row("n", "6") ~ row("n", "5"));
+        // a FILTER un-counts what it drops; e:7 (no n) ends the rows
+        run(*ks, "FT.AGGREGATE", "ua", "*", "FILTER", "@n > 2").expect.to.equal(
+                "*5\r\n:1\r\n" ~ row("n", "3") ~ row("n", "4") ~ row("n", "5") ~ row("n", "6"));
+        // ...but behind a LOAD (it buffers) the error is the whole reply
+        run(*ks, "FT.AGGREGATE", "ua", "*", "APPLY", "@n", "AS", "m", "LOAD", "1", "@t")
+            .expect.to.equal("-SEARCH_VALUE_NOT_FOUND Could not find the value for a "
+                    ~ "parameter name, consider using EXISTS if applicable for n\r\n");
+        run(*ks, "FT.AGGREGATE", "ua", "*", "LIMIT", "3", "2")
+            .expect.to.equal("*3\r\n:4\r\n*0\r\n*0\r\n");
+        run(*ks, "FT.AGGREGATE", "ua", "*", "GROUPBY", "1", "@g", "REDUCE", "COUNT", "0", "AS",
+                "c", "SORTBY", "2", "@g", "ASC").expect.to.equal("*4\r\n:3\r\n"
+                ~ "*4\r\n$1\r\ng\r\n$1\r\nx\r\n$1\r\nc\r\n$1\r\n4\r\n"
+                ~ "*4\r\n$1\r\ng\r\n$1\r\ny\r\n$1\r\nc\r\n$1\r\n3\r\n"
+                ~ "*4\r\n$1\r\ng\r\n$1\r\nz\r\n$1\r\nc\r\n$1\r\n1\r\n");
+        // the expression language: precedences, signed literals, formats
+        run(*ks, "FT.AGGREGATE", "ua", "*", "APPLY", "2 + 3 * 4", "AS", "x", "APPLY", "1/3",
+                "AS", "y", "APPLY", "!!3", "AS", "z", "LIMIT", "0", "1").expect.to.equal(
+                "*2\r\n:1\r\n*6\r\n$1\r\nx\r\n$2\r\n14\r\n$1\r\ny\r\n$14\r\n"
+                ~ "0.333333333333\r\n$1\r\nz\r\n$1\r\n3\r\n");
+        run(*ks, "FT.AGGREGATE", "ua", "*", "APPLY", "1+2", "AS", "x").expect.to.equal(
+                "-SEARCH_EXPR Syntax error at offset 1 near '+2'\r\n");
+        // a cursor: pages of 3, then 0
+        auto c1 = run(*ks, "FT.AGGREGATE", "ua", "*", "SORTBY", "2", "@n", "ASC", "MAX", "5",
+                "WITHCURSOR", "COUNT", "3");
+        import std.algorithm.searching : startsWith;
+        import std.string : lastIndexOf;
+
+        c1.startsWith("*2\r\n*4\r\n:8\r\n").expect.to.equal(true);
+        auto idAt = c1.lastIndexOf(':');
+        auto id = c1[idAt + 1 .. $ - 2];
+        run(*ks, "FT.CURSOR", "READ", "ua", id).expect.to.equal(
+                "*2\r\n*3\r\n:0\r\n" ~ row("n", "4") ~ row("n", "5") ~ ":0\r\n");
+        run(*ks, "FT.CURSOR", "READ", "ua", id).expect.to.equal(
+                "-Cursor not found, id: " ~ id ~ "\r\n");
+    }
+
     @("ft.rewrite_and_dd")
     unittest
     {
