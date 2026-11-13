@@ -606,8 +606,29 @@ elemento do hit parcial. Corrigido junto: o slop de uma raiz OPTIONAL casada
 Divergências: NUMERIC em árvore com >16 valores distintos — o redis:8 estima
 pelas folhas da sua árvore, nós usamos a contagem exata (só muda a ORDEM das
 linhas da explicação); raro: ordem dos filhos de uma união num doc específico
-(seed 10, 1 doc de 23) sem padrão observável de fora; FT.HYBRID EXPLAINSCORE
-ainda aceito e ignorado.
+(seed 10, 1 doc de 23) sem padrão observável de fora.
+
+**F2b — FT.HYBRID EXPLAINSCORE (2026-11-13).** `ftagg.d` hybExplain +
+`ftindex.d` ftHybTextExplain. A linha `score` abre a linha do resultado com
+[score, árvore]: `final score: …` (RRF `1 / (constant C + rank r)`, LINEAR
+`alpha * t`, `0 [text: no match]`, `= %.17g`) → `Hybrid score (RRF: window=,
+constant=)` / `(LINEAR: alpha=, beta=, window=)` → `text rank = r` /
+`text contribution = a * t = x` → `Text scorer: X` (LINEAR: `normalized text
+score`) → a árvore do FT.SEARCH (BM25STD.NORM sob `Final BM25STD.NORM: … /
+Max Score`); `vector branch (KNN)` / `(RANGE: radius=)` → `matched within
+radius = true|false`, `vector rank` / `vector contribution` + `normalized
+vector score`. TAG no ramo de texto: folha de peso 0. Sharded: a explicação do
+texto viaja no candidato (`\0ex`). Corrigidos junto: (1) FT.HYBRID com SCORER
+BM25STD.NORM não normalizava o score de texto (redis:8: sobre o melhor);
+(2) o stats phase do FT.HYBRID sharded não resolvia `$param` (rodava em
+dialeto 1) — df local; (3) FT.SEARCH dialeto 1: `$param` dentro de tag é erro
+de sintaxe no redis:8 (offset/near como ele), `a$` descarta o `$`, `a$*` é erro
+em todo dialeto. Harness `ft_hybrid_diff.py` sorteia EXPLAINSCORE e os scorers
+NORM/TANH: 656/0 s1+s4.
+Divergência: range NUMERIC que cruza mais de uma folha da árvore numérica do
+redis:8 (campo com >16 valores distintos) vira união lá — um nó a mais na
+explicação (FT.SEARCH e FT.HYBRID; scores idênticos). O harness compara esses
+casos sem EXPLAINSCORE e conta à parte.
 
 Achado colateral (RESP, não mudado — pede decisão): o ZSCORE/ZINCRBY do dreads
 formata double com `%.17g` (`0.1` → `0.10000000000000001`); o redis:8 usa Grisu2

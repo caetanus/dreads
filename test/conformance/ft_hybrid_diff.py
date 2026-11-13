@@ -64,7 +64,8 @@ def query():
     q = search_q()
     a.append(q)
     if rnd.random() < 0.2:
-        a += ["SCORER", rnd.choice(["TFIDF", "BM25", "BM25STD", "DISMAX", "TFIDF.DOCNORM"])]
+        a += ["SCORER", rnd.choice(["TFIDF", "BM25", "BM25STD", "DISMAX", "TFIDF.DOCNORM", "BM25STD.NORM",
+                                    "BM25STD.TANH"])]
     if rnd.random() < 0.3:
         a += ["YIELD_SCORE_AS", "ts"]
     a += ["VSIM", rnd.choice(["@v", "@w"]), "$qv"]
@@ -117,6 +118,8 @@ def query():
         tail += ["GROUPBY", 1, "@g", "REDUCE", "COUNT", 0, "AS", "c"]
     elif rnd.random() < 0.25:
         tail += ["SORTBY", 2, rnd.choice(["@n", "@__key", "@__score"]), rnd.choice(["ASC", "DESC"])]
+    if not grouped and rnd.random() < 0.3:
+        tail += ["EXPLAINSCORE"]
     if rnd.random() < 0.6:
         # (groups come in redis:8's hash order: a page of them is not comparable)
         tail += ["LIMIT", 0, 20] if grouped else ["LIMIT", rnd.randint(0, 5), rnd.randint(1, 15)]
@@ -192,7 +195,7 @@ def norm(v, grouped, loadall=False):
 
 def main():
     rp, dp = int(sys.argv[1]), int(sys.argv[2])
-    fails = total = 0
+    fails = total = known = 0
     for c in (Raw(rp), Raw(dp)):
         c.cmd("FT.DROPINDEX", "hy")
         for k in DOCS:
@@ -218,6 +221,14 @@ def main():
                 if VERBOSE:
                     print("ok  ", a)
                 continue
+            if "EXPLAINSCORE" in a and "@n:[" in str(a[2]):
+                # (a NUMERIC range over more than one leaf of redis:8's
+                # numeric tree is a union there: one more node in its
+                # explanation — FT-PLAN.md F2b. The rest must still match.)
+                b = [x for x in a if x != "EXPLAINSCORE"]
+                if norm(R.cmd("FT.HYBRID", *b), grouped, la) == norm(D.cmd("FT.HYBRID", *b), grouped, la):
+                    known += 1
+                    continue
             fails += 1
             shown = [x if not isinstance(x, bytes) else "<blob>" for x in a]
             print("DIFF RESP%d %s" % (proto, " ".join(str(x) for x in shown)))
@@ -236,7 +247,8 @@ def main():
             c.cmd("FT.DROPINDEX", "hy")
             for k in DOCS:
                 c.cmd("DEL", k)
-    print("ft_hybrid_diff: %d checks, %d diffs" % (total, fails))
+    print("ft_hybrid_diff: %d checks, %d diffs (EXPLAINSCORE over a NUMERIC text query, known: %d)"
+          % (total, fails, known))
     sys.exit(1 if fails else 0)
 
 

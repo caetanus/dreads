@@ -3846,6 +3846,7 @@ struct OutRow
     size_t off, len; // in the encoded buffer
     long counter; // the count when this row reached the reply
     double score;
+    ulong seq; // its document's indexing sequence
 }
 
 // ------------------------------------------------------------------ root rows
@@ -4090,6 +4091,7 @@ private bool runPipeline(ref Plan pl, ref Arena ar, Row[] rows, bool cursorMode,
         {
             OutRow orow;
             orow.counter = x.counter;
+            orow.seq = r.seq;
             orow.off = enc.length;
             orow.score = pl.scoreKey >= 0 && lastSeg == 0 ? getv(r, pl.scoreKey).n : double.nan;
             repRow(enc, r, lk, pl.hybrid, pl.hideKey && lastSeg == 0, pl.hideScore && lastSeg == 0, pl.expand);
@@ -5304,6 +5306,8 @@ private struct HCand
     long tr, vr; // 1-based ranks (0: outside the window)
     double score = 0;
     Row row;
+    const(char)[] tex; // EXPLAINSCORE: the text branch's explanation tree
+    double traw = 0; // the text score before BM25STD.NORM
 }
 
 /// The vector branch's query: KNN k (capped by the window) or VECTOR_RANGE,
@@ -5371,6 +5375,7 @@ private bool hybBranches(FtIndex* ix, ref Hyb h, ref Plan pl, const(RVal)[] gsta
 
     // the text branch: its matches by score (ties: indexing order), the window
     AggMatch mt;
+    mt.explain = h.explain;
     auto so = pl.so;
     so.tagPlain = true;
     if (!ftAggMatch(ix, so, h.query, gstats, true, partial, ar, mt, o))
@@ -5420,6 +5425,8 @@ private bool hybBranches(FtIndex* ix, ref Hyb h, ref Plan pl, const(RVal)[] gsta
             auto c = &cands.d[at(mt.ids[q], mt.seq[q])];
             c.inT = true;
             c.ts = mt.score[q];
+            if (mt.ex.length)
+                c.tex = mt.ex[q];
         }
     }
     {
@@ -5479,6 +5486,18 @@ private void hybFinish(ref ByteBuffer o, ref Hyb h, ref Plan pl, ref Arena ar, H
 {
     import std.algorithm.sorting : sort;
 
+    // BM25STD.NORM: the text scores over the best one (every shard's)
+    double maxRaw = 0;
+    foreach (ref c; cands)
+    {
+        c.traw = c.ts;
+        if (c.inT && c.ts > maxRaw)
+            maxRaw = c.ts;
+    }
+    if (h.scorer == Scorer.bm25stdNorm)
+        foreach (ref c; cands)
+            if (c.inT)
+                c.ts = maxRaw > 0 ? c.ts / maxRaw : 0;
     // ranks: the text branch by score, the vector one by distance, each
     // within the window (KNN: its k)
     {
@@ -5571,7 +5590,35 @@ private void hybFinish(ref ByteBuffer o, ref Hyb h, ref Plan pl, ref Arena ar, H
     repSimple(o, "results");
     repArrayHeader(o, to - from);
     foreach (ref r; outs[][from .. to])
-        o.append(enc.data[r.off .. r.off + r.len]);
+    {
+        auto row = cast(const(char)[]) enc.data[r.off .. r.off + r.len];
+        const(HCand)* c;
+        if (h.explain)
+            foreach (ref cx; cands)
+                if (cx.seq == r.seq && (cx.tr || cx.vr))
+                {
+                    c = &cx;
+                    break;
+                }
+        if (c is null || row.length < 4)
+        {
+            o.append(row);
+            continue;
+        }
+        // EXPLAINSCORE: the row opens with "score" [score, explanation]
+        size_t p = 1;
+        long cnt = 0;
+        while (p < row.length && row[p] >= '0' && row[p] <= '9')
+            cnt = cnt * 10 + (row[p++] - '0');
+        p += 2;
+        if (row[0] == '%')
+            repMapHeader(o, cnt + 1);
+        else
+            repArrayHeader(o, cnt + 2);
+        repSimple(o, "score");
+        hybExplain(o, h, *c, maxRaw);
+        o.append(row[p .. $]);
+    }
     repSimple(o, "warnings");
     if (warn.length)
     {
@@ -5597,6 +5644,100 @@ private void hybFinish(ref ByteBuffer o, ref Hyb h, ref Plan pl, ref Arena ar, H
     }
     else
         repBulk(o, ts);
+}
+
+/// FT.HYBRID EXPLAINSCORE: [score, explanation] of a fused candidate
+/// (redis:8 on the wire, black box).
+private void hybExplain(ref ByteBuffer o, ref const Hyb h, ref const HCand c, double maxRaw) @nogc nothrow @trusted
+{
+    import dreads.dtoa : fmtRedisDouble;
+
+    char[48] sb = void;
+    repArrayHeader(o, 2);
+    auto sc = fmtRedisDouble(sb, c.score);
+    if (gRespProto >= 3)
+    {
+        o.append(",");
+        o.append(sc);
+        o.append("\r\n");
+    }
+    else
+        repBulk(o, sc);
+    char[200] b = void;
+    const(char)[] line(A...)(const(char)* f, A a)
+    {
+        immutable n = snprintf(b.ptr, b.length, f, a);
+        return b[0 .. n < b.length ? n : b.length - 1];
+    }
+
+    ByteBuffer t;
+    scope (exit)
+        t.release();
+    immutable vs = c.vr ? hybVecScore(h, c.vd) : 0.0;
+    // the final line
+    t.append("final score: ");
+    if (c.tr)
+        t.append(h.linear ? line("%.4f * %.4f", h.alpha, c.ts) : line("1 / (constant %.2f + rank %lld)", h.C, c.tr));
+    else
+        t.append("0 [text: no match]");
+    t.append(" + ");
+    if (c.vr)
+        t.append(h.linear ? line("%.4f * %.4f", h.beta, vs) : line("1 / (constant %.2f + rank %lld)", h.C, c.vr));
+    else
+        t.append("0 [vector: no match]");
+    t.append(line(" = %.17g", c.score));
+    repArrayHeader(o, 2);
+    repSimple(o, cast(const(char)[]) t.data);
+    repArrayHeader(o, 1);
+    repArrayHeader(o, 2);
+    if (h.linear)
+        repSimple(o, line("Hybrid score (LINEAR: alpha=%.4f, beta=%.4f, window=%lld)", h.alpha, h.beta, h.window));
+    else
+        repSimple(o, line("Hybrid score (RRF: window=%lld, constant=%.2f)", h.window, h.C));
+    repArrayHeader(o, 2);
+    // the text branch
+    if (!c.tr)
+        repSimple(o, h.linear ? "text contribution = <no match>" : "text rank = <no match>");
+    else
+    {
+        repArrayHeader(o, 2);
+        if (h.linear)
+            repSimple(o, line("text contribution = %.4f * %.4f = %.4f", h.alpha, c.ts, h.alpha * c.ts));
+        else
+            repSimple(o, line("text rank = %lld", c.tr));
+        repArrayHeader(o, 1);
+        if (c.tex.length)
+            ftHybTextExplain(o, h.scorer, c.tex, c.ts, c.traw, maxRaw, h.linear);
+        else
+            repSimple(o, "");
+    }
+    // the vector branch
+    repArrayHeader(o, 2);
+    if (h.range)
+    {
+        double rad = 0;
+        cast(void) parseDouble(h.radius, rad);
+        repSimple(o, line("vector branch (RANGE: radius=%.4f)", rad));
+    }
+    else
+        repSimple(o, "vector branch (KNN)");
+    repArrayHeader(o, (h.range ? 1 : 0) + (h.linear && c.vr ? 2 : 1));
+    if (h.range)
+        repSimple(o, c.vr ? "matched within radius = true" : "matched within radius = false");
+    if (h.linear)
+    {
+        if (c.vr)
+        {
+            repSimple(o, line("vector contribution = %.4f * %.4f = %.4f", h.beta, vs, h.beta * vs));
+            repSimple(o, line("normalized vector score = %.4f", vs));
+        }
+        else
+            repSimple(o, "vector contribution = <no match>");
+    }
+    else if (c.vr)
+        repSimple(o, line("vector rank = %lld", c.vr));
+    else
+        repSimple(o, "vector rank = <no match>");
 }
 
 private long hybNowUs() @nogc nothrow @trusted
@@ -5633,8 +5774,9 @@ void ftHybrid(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
     hybFinish(o, h, pl, ar, cands[], t0);
 }
 
-/// A shard's candidates: *n of *(4 + 2·nv) :seq $flags $ts8 $vd8 then the
-/// row's values by slot name (as FT.AGGREGATE's parts).
+/// A shard's candidates: *n of *(4 + 2·nv) :seq $flags $ts8 $vd8 then
+/// (EXPLAINSCORE) "\0ex" and the text explanation, then the row's values by
+/// slot name (as FT.AGGREGATE's parts).
 private void hybEncodePart(ref ByteBuffer o, ref Plan pl, HCand[] cands) @nogc nothrow @trusted
 {
     auto lk = &pl.segs[0];
@@ -5647,7 +5789,8 @@ private void hybEncodePart(ref ByteBuffer o, ref Plan pl, HCand[] cands) @nogc n
                 nv++;
         immutable nlv = c.row.lv.length;
         immutable ndyn = c.row.dyn.length / 2;
-        repArrayHeader(o, 4 + 2 * nv + (nlv ? 2 + nlv : 0) + (ndyn ? 2 + 2 * ndyn : 0));
+        immutable hasEx = c.tex.length != 0;
+        repArrayHeader(o, 4 + (hasEx ? 2 : 0) + 2 * nv + (nlv ? 2 + nlv : 0) + (ndyn ? 2 + 2 * ndyn : 0));
         repInt(o, cast(long) c.seq);
         repInt(o, (c.inT ? 1 : 0) | (c.inV ? 2 : 0));
         foreach (d; [c.ts, c.vd])
@@ -5655,6 +5798,11 @@ private void hybEncodePart(ref ByteBuffer o, ref Plan pl, HCand[] cands) @nogc n
             o.append("$8\r\n");
             o.append((cast(ubyte*)&d)[0 .. 8]);
             o.append("\r\n");
+        }
+        if (hasEx)
+        {
+            repBulk(o, "\x00ex");
+            repBulk(o, c.tex);
         }
         foreach (q, ref v; c.row.v)
         {
@@ -5732,6 +5880,11 @@ void ftHybridMerge(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
             for (size_t q = 4; q + 1 < rr.arr.length; q += 2)
             {
                 auto nm = rr.arr[q].str;
+                if (nm == "\x00ex")
+                {
+                    c.tex = ar.dupString(rr.arr[q + 1].str);
+                    continue;
+                }
                 if (nm == "\x00lv")
                 {
                     immutable cnt = cast(size_t) rr.arr[q + 1].integer;
@@ -5789,7 +5942,7 @@ bool ftHybStatsCmd(ref const RVal cmd, ref ByteBuffer raw, ref Arena ar, out RVa
             if (parseNArgs(a[j + 1].str, n) && j + 2 + n <= a.length)
                 params = a[j .. j + 2 + cast(size_t) n];
         }
-    immutable na0 = 4 + params.length;
+    immutable na0 = 6 + params.length;
     auto offs = ar.allocArray!size_t(na0 + 1);
     auto lens = ar.allocArray!size_t(na0 + 1);
     size_t na = 0;
@@ -5805,6 +5958,8 @@ bool ftHybStatsCmd(ref const RVal cmd, ref ByteBuffer raw, ref Arena ar, out RVa
     put(a[1].str);
     put(a[3].str);
     put(FT_AGG_STATS);
+    put("DIALECT"); // (FT.HYBRID's SEARCH is dialect 2: `$name` parameters)
+    put("2");
     foreach (ref p; params)
         put(p.str);
     auto arr = ar.allocArray!RVal(na + 1);

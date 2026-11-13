@@ -6682,6 +6682,43 @@ private struct QParser
                         lastLit = n;
                         continue;
                     }
+                    if (q[p] == '$' && dialect >= 2 && n > 0 && p + 1 < q.length && q[p + 1] == '*')
+                    {
+                        syntaxAt(p + 1, buf[0 .. n]); // (`a$*`, every dialect)
+                        return mk(QK.none);
+                    }
+                    if (q[p] == '$' && dialect < 2)
+                    {
+                        // (dialect 1: a `$param` in a tag is a syntax error
+                        // at its `$`, near its name; a bare `$` opening the
+                        // value, at what follows)
+                        immutable at = p;
+                        size_t e = p + 1;
+                        while (e < q.length && !isWs(q[e]) && q[e] != '|' && q[e] != '}' && q[e] != '*')
+                            e++;
+                        if (lead && n == 0)
+                        {
+                            syntaxAt(at - 1, lastStr); // (`*$...`: at the `*`)
+                            return mk(QK.none);
+                        }
+                        if (e > p + 1)
+                        {
+                            syntaxAt(at, q[p + 1 .. e]);
+                            return mk(QK.none);
+                        }
+                        if (n == 0)
+                        {
+                            syntaxAt(at + 1, lastStr);
+                            return mk(QK.none);
+                        }
+                        if (e < q.length && q[e] == '*')
+                        {
+                            syntaxAt(e, buf[0 .. n]); // (`a$*`)
+                            return mk(QK.none);
+                        }
+                        p++; // (a `$` closing a value is dropped)
+                        continue;
+                    }
                     buf[n++] = q[p++];
                 }
                 // trim trailing blanks (not escaped ones)
@@ -9182,8 +9219,7 @@ private ExNode* explainNode(ref ScoreCtx c, QNode* nd, uint doc, ref Arena ar) @
         }
     case QK.tag:
         {
-            if (c.tagPlain)
-                return null;
+            // (FT.HYBRID's text branch: a TAG leaf of weight 0)
             auto ix = c.ix;
             if (nd.field < 0 || ix.fields[nd.field].type != FtType.tag)
                 return null;
@@ -9207,7 +9243,7 @@ private ExNode* explainNode(ref ScoreCtx c, QNode* nd, uint doc, ref Arena ar) @
                         n = dfOf(c, kb[0 .. h + key.length], n);
                     }
                 }
-                got[ng++] = exLeaf(c, ar, key, 1, n, 1, doc);
+                got[ng++] = exLeaf(c, ar, key, c.tagPlain ? 0 : 1, n, 1, doc);
             }
 
             if (f.tags !is null)
@@ -12317,6 +12353,8 @@ package struct AggMatch
     double[][] yVals; // yVals[y][row]; nan = not yielded for that row
     bool byDist; // root ordered by distance
     long knnK = -1; // KNN's k (the router keeps the global k nearest)
+    bool explain; // (in) EXPLAINSCORE: each scored document's explanation
+    const(char)[][] ex; // its tree (RESP), with `score`
 }
 
 /// Run `q` against `ix` for FT.AGGREGATE. false = error written to `o`.
@@ -12458,6 +12496,12 @@ package bool ftAggMatch(FtIndex* ix, ref SearchOpts so, const(char)[] q, const(R
                 cast(void) parseDouble(ix.scoreText, sc.docScore);
             foreach (k, id; m.ids)
                 m.score[k] = scoreDoc(sc, ec, root, id);
+            if (m.explain)
+            {
+                m.ex = ar.allocArray!(const(char)[])(n + 1)[0 .. n];
+                foreach (k, id; m.ids)
+                    m.ex[k] = explainDoc(sc, ec, root, id, ar);
+            }
         }
     }
     return true;
@@ -12551,10 +12595,36 @@ package void ftError(ref ByteBuffer o, scope const(char)[] code, scope const(cha
     ftErr(o, code, a, b, c, d, e);
 }
 
+private static immutable string[9] scorerNames = ["BM25STD", "TFIDF", "TFIDF.DOCNORM", "BM25",
+    "BM25STD.NORM", "BM25STD.TANH", "DISMAX", "DOCSCORE", "HAMMING"];
+
+/// FT.HYBRID EXPLAINSCORE: the text branch's node for a document — the
+/// scorer, (LINEAR) the normalized score, then its explanation tree `ex`
+/// (BM25STD.NORM: under its top line, over the best raw score).
+package void ftHybTextExplain(ref ByteBuffer o, Scorer sc, scope const(char)[] ex, double ts, double raw,
+        double maxRaw, bool linear) @nogc nothrow @trusted
+{
+    import core.stdc.stdio : snprintf;
+
+    char[200] t = void;
+    repArrayHeader(o, 2);
+    repSimple(o, t[0 .. snprintf(t.ptr, t.length, "Text scorer: %s", scorerNames[sc].ptr)]);
+    repArrayHeader(o, linear ? 2 : 1);
+    if (linear)
+        repSimple(o, t[0 .. snprintf(t.ptr, t.length, "normalized text score = %.4f", ts)]);
+    if (sc == Scorer.bm25stdNorm)
+    {
+        repArrayHeader(o, 2);
+        repSimple(o, t[0 .. snprintf(t.ptr, t.length,
+                "Final BM25STD.NORM: %.2f = Original Score: %.2f / Max Score: %.2f", ts, raw, maxRaw)]);
+        repArrayHeader(o, 1);
+    }
+    o.append(ex);
+}
+
 package bool ftKnownScorer(scope const(char)[] s, out Scorer sc) @nogc nothrow
 {
-    static immutable string[9] names = ["BM25STD", "TFIDF", "TFIDF.DOCNORM", "BM25",
-        "BM25STD.NORM", "BM25STD.TANH", "DISMAX", "DOCSCORE", "HAMMING"];
+    alias names = scorerNames;
     foreach (i, nm; names)
         if (eqICKeyword(s, nm))
         {
