@@ -383,10 +383,8 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
             });
             repBulk(o, "groups");
             repArrayHeader(o, obj.stream.groups.length);
-            foreach (i; 0 .. obj.stream.groups.capacity)
+            foreach (i; sortSlotsInto(obj.stream.groups, arena.allocArray!size_t(obj.stream.groups.length)))
             {
-                if (!obj.stream.groups.slotLive(i))
-                    continue;
                 auto g = obj.stream.groups.valAt(i);
                 repArrayHeader(o, 14); // 7 pairs
                 repBulk(o, "name");
@@ -482,10 +480,8 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
     if (eqICKeyword(args[0].str, "GROUPS"))
     {
         repArrayHeader(o, obj.stream.groups.length);
-        foreach (i; 0 .. obj.stream.groups.capacity)
+        foreach (i; sortSlotsInto(obj.stream.groups, arena.allocArray!size_t(obj.stream.groups.length)))
         {
-            if (!obj.stream.groups.slotLive(i))
-                continue;
             auto g = obj.stream.groups.valAt(i);
             repArrayHeader(o, 12);
             repBulk(o, "name");
@@ -551,17 +547,29 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
 /// Redis stores consumers in a rax, so XINFO iterates them in name order.
 private size_t[] sortedConsumers(ref Group g, ref Arena arena) @nogc nothrow
 {
-    auto idx = arena.allocArray!size_t(g.consumers.length);
+    return sortConsumersInto(g, arena.allocArray!size_t(g.consumers.length));
+}
+
+/// sortedConsumers into a caller buffer of g.consumers.length slots.
+private size_t[] sortConsumersInto(ref Group g, size_t[] idx) @nogc nothrow
+{
+    return sortSlotsInto(g.consumers, idx);
+}
+
+/// The live slot indices of hash map `m`, sorted by key, into `idx` (m.length
+/// slots) — Redis keeps consumers and groups in a rax (name order).
+private size_t[] sortSlotsInto(M)(ref M m, size_t[] idx) @nogc nothrow
+{
     size_t n = 0;
-    foreach (i; 0 .. g.consumers.capacity)
-        if (g.consumers.slotLive(i))
+    foreach (i; 0 .. m.capacity)
+        if (m.slotLive(i))
             idx[n++] = i;
     foreach (a; 1 .. n) // insertion sort by name (consumer counts are small)
     {
         auto v = idx[a];
-        auto vn = g.consumers.keyAt(v);
+        auto vn = m.keyAt(v);
         size_t b = a;
-        while (b > 0 && g.consumers.keyAt(idx[b - 1]) > vn)
+        while (b > 0 && m.keyAt(idx[b - 1]) > vn)
         {
             idx[b] = idx[b - 1];
             b--;
@@ -1034,26 +1042,25 @@ public void xpending(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nog
         }
         repStreamId(o, g.pending[0].id);
         repStreamId(o, g.pending[$ - 1].id);
-        // per-consumer counts
+        // per-consumer counts, consumers in name order (Redis keeps them in a rax)
+        import core.stdc.stdlib : malloc, free;
+
+        auto mem = cast(size_t*) malloc((g.consumers.length + 1) * size_t.sizeof);
+        assert(mem !is null, "out of memory");
+        scope (exit)
+            free(mem);
+        auto order = sortConsumersInto(*g, mem[0 .. g.consumers.length]);
         size_t nconsumers = 0;
-        foreach (ci; 0 .. g.consumers.capacity)
-        {
-            if (!g.consumers.slotLive(ci))
-                continue;
+        foreach (ci; order)
             foreach (ref pe; g.pending)
-            {
                 if (pe.consumer == g.consumers.keyAt(ci))
                 {
                     nconsumers++;
                     break;
                 }
-            }
-        }
         repArrayHeader(o, nconsumers);
-        foreach (ci; 0 .. g.consumers.capacity)
+        foreach (ci; order)
         {
-            if (!g.consumers.slotLive(ci))
-                continue;
             long cnt = 0;
             foreach (ref pe; g.pending)
             {
