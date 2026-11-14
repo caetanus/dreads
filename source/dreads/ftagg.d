@@ -3900,11 +3900,17 @@ private AVal jsonVal(FtIndex* ix, int fi, RObj* obj, ref Arena ar, bool sortv) @
 private void extractRow(ref Plan pl, ref Arena ar, uint id, size_t mi, ref const AggMatch m,
         ref Row r) @nogc nothrow @trusted
 {
+    extractRowOf(pl, ar, id, ftDocObj(pl.ix, id), mi, m, r);
+}
+
+/// extractRow for a document already looked up (`obj`, or null).
+private void extractRowOf(ref Plan pl, ref Arena ar, uint id, RObj* obj, size_t mi,
+        ref const AggMatch m, ref Row r) @nogc nothrow @trusted
+{
     import dreads.fttext : lowerUtf8;
 
     auto ix = pl.ix;
     auto lk = &pl.segs[0];
-    auto obj = ftDocObj(ix, id);
     immutable nk = lk.keys.length;
     r.v = ar.allocArray!AVal(nk + 1)[0 .. nk];
     foreach (q, ref k; lk.keys[])
@@ -4583,10 +4589,19 @@ void ftAggregate(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partia
     }
     immutable n = m.ids.length;
     auto rows = ar.allocArray!Row(n + 1)[0 .. n];
+    // the documents first, each container's box prefetched: the table and box
+    // misses of many rows overlap instead of coming one after the other
+    auto objs = ar.allocArray!(RObj*)(n + 1);
+    foreach (k; 0 .. n)
+    {
+        objs[k] = ftDocObj(pl.ix, m.ids[k]);
+        if (objs[k] !is null)
+            objs[k].prefetchBox();
+    }
     foreach (k; 0 .. n)
     {
         rows[k] = Row.init; // (arena memory is not zeroed)
-        extractRow(pl, ar, m.ids[k], k, m, rows[k]);
+        extractRowOf(pl, ar, m.ids[k], objs[k], k, m, rows[k]);
         rows[k].seq = m.seq[k];
         rows[k].dist = m.dist[k];
     }

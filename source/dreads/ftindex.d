@@ -1203,24 +1203,485 @@ struct TEnt
     uint mask;
 }
 
-/// A term's posting: entries[0 .. sorted] ascend by doc id (later appends may
-/// not — recycled ids — and are merged in before a read); `dead` counts the
-/// entries of removed documents still in place (compacted when they reach half).
+// A term's posting: sealed blocks of PB_SEAL..PB_MAX entries, encoded by
+// column, then a tail of the newest entries kept plain. Always in doc order: a
+// recycled (lower) doc id is inserted into its block. A block's bytes:
+//   u8 b       bits per doc delta (deltas from the previous doc; entry 0's is 0)
+//   u8 mmode   0: every mask equal (u32 follows), 1: u8 per entry, 2: u32 per entry
+//   u8 fmode   0: freqs integral < 256 (u8 each), 1: < 65536 (u16), 2: float each
+//   the deltas packed LSB-first in b bits, then the masks, then the freqs
+// (+8 bytes of slack: unpacking reads 64 bits at a time). A dead entry (mask 0)
+// stays until the posting is compacted.
+private enum uint PB_SEAL = 128, PB_MAX = 256;
+
+private void prefetchRead(const(void)* p) @nogc nothrow @trusted
+{
+    version (LDC)
+    {
+        import ldc.intrinsics : llvm_prefetch;
+
+        llvm_prefetch(cast(void*) p, 0, 3, 1);
+    }
+}
+
+/// A sealed block: `n` entries from doc `first` to doc `last`.
+struct PBlk
+{
+    uint first, last, n, len;
+    ubyte* data; // malloc'd, `len` bytes
+}
+
 struct TPost
 {
-    MVec!TEnt e;
-    uint sorted, dead;
+    MVec!PBlk blk; // ascending; blk[i].last <= blk[i+1].first
+    MVec!TEnt tail; // ascending; every doc > the last block's last
+    uint n, dead; // entries (live + dead), dead ones
     uint fmask; // every field it was ever indexed in (redis:8 keeps such a mask too)
 
     uint live() const @nogc nothrow
     {
-        return cast(uint)(e.n - dead);
+        return n - dead;
     }
 
-    void free() @nogc nothrow
+    void free() @nogc nothrow @trusted
     {
-        e.free();
+        foreach (ref b; blk[])
+            .free(b.data);
+        blk.free();
+        tail.free();
+        n = dead = 0;
     }
+}
+
+/// Encode `a` (ascending, 1..PB_MAX entries) as a block.
+private PBlk pbEncode(scope const(TEnt)[] a) @nogc nothrow @trusted
+{
+    import core.bitop : bsr;
+
+    uint maxd = 0, mmax = 0;
+    bool meq = true, fint = true;
+    float fmax = 0;
+    foreach (i, ref e; a)
+    {
+        if (i)
+        {
+            immutable d = e.doc - a[i - 1].doc;
+            if (d > maxd)
+                maxd = d;
+        }
+        if (e.mask != a[0].mask)
+            meq = false;
+        if (e.mask > mmax)
+            mmax = e.mask;
+        immutable f = e.freq;
+        if (!(f >= 0 && f < 65536.0f && cast(float)(cast(uint) f) == f))
+            fint = false;
+        else if (f > fmax)
+            fmax = f;
+    }
+    immutable ubyte b = maxd == 0 ? 0 : cast(ubyte)(bsr(maxd) + 1);
+    immutable ubyte mm = meq ? 0 : (mmax < 256 ? 1 : 2);
+    immutable ubyte fm = !fint ? 2 : (fmax < 256 ? 0 : 1);
+    immutable n = a.length;
+    immutable dbytes = (n * b + 7) / 8;
+    immutable mbytes = mm == 0 ? 4 : (mm == 1 ? n : 4 * n);
+    immutable fbytes = fm == 0 ? n : (fm == 1 ? 2 * n : 4 * n);
+    immutable len = 3 + dbytes + mbytes + fbytes;
+    auto d = cast(ubyte*) calloc(len + 8, 1);
+    assert(d !is null, "out of memory");
+    d[0] = b;
+    d[1] = mm;
+    d[2] = fm;
+    auto q = d + 3;
+    if (b) // entry i's delta at bit i*b (entry 0's slot stays 0); b <= 32, so
+        // one 64-bit word always holds it
+        foreach (i; 1 .. n)
+        {
+            immutable ulong v = a[i].doc - a[i - 1].doc;
+            immutable pos = i * b;
+            ulong cur = void;
+            memcpy(&cur, q + (pos >> 3), 8);
+            cur |= v << (pos & 7);
+            memcpy(q + (pos >> 3), &cur, 8);
+        }
+    q += dbytes;
+    if (mm == 0)
+    {
+        memcpy(q, &a[0].mask, 4);
+        q += 4;
+    }
+    else
+        foreach (ref e; a)
+        {
+            if (mm == 1)
+                *q++ = cast(ubyte) e.mask;
+            else
+            {
+                memcpy(q, &e.mask, 4);
+                q += 4;
+            }
+        }
+    foreach (ref e; a)
+    {
+        if (fm == 0)
+            *q++ = cast(ubyte) cast(uint) e.freq;
+        else if (fm == 1)
+        {
+            immutable ushort v = cast(ushort) cast(uint) e.freq;
+            memcpy(q, &v, 2);
+            q += 2;
+        }
+        else
+        {
+            memcpy(q, &e.freq, 4);
+            q += 4;
+        }
+    }
+    PBlk r;
+    r.first = a[0].doc;
+    r.last = a[$ - 1].doc;
+    r.n = cast(uint) n;
+    r.len = cast(uint) len;
+    r.data = d;
+    return r;
+}
+
+/// The common block shape (one mask, u8 freqs) in one pass, the delta
+/// width a constant.
+private void pbDecodeU(uint B)(const(ubyte)* q, uint first, uint n, uint m, const(ubyte)* fq, TEnt* o) @nogc nothrow @trusted
+{
+    uint doc = first;
+    foreach (i; 0 .. n)
+    {
+        static if (B > 0)
+        {
+            if (i)
+            {
+                enum ulong MSK = B == 32 ? 0xFFFF_FFFFUL : (1UL << B) - 1;
+                immutable pos = i * B;
+                ulong w = void;
+                memcpy(&w, q + (pos >> 3), 8);
+                doc += cast(uint)((w >> (pos & 7)) & MSK);
+            }
+        }
+        o[i].doc = doc;
+        o[i].mask = m;
+        o[i].freq = fq[i];
+    }
+}
+
+private void pbDocsU(uint B)(const(ubyte)* q, uint first, uint n, uint* o) @nogc nothrow @trusted
+{
+    uint doc = first;
+    static if (B == 0)
+    {
+        foreach (i; 0 .. n)
+            o[i] = doc;
+    }
+    else
+    {
+        // entry i's delta at bit i*B (entry 0's is 0): 8 entries are B bytes,
+        // so within a group every offset is a constant
+        enum ulong MSK = B == 32 ? 0xFFFF_FFFFUL : (1UL << B) - 1;
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8)
+        {
+            auto g = q + (i / 8) * B;
+            static foreach (k; 0 .. 8)
+            {
+                {
+                    enum off = k * B;
+                    ulong w = void;
+                    memcpy(&w, g + off / 8, 8);
+                    doc += cast(uint)((w >> (off % 8)) & MSK);
+                    o[i + k] = doc;
+                }
+            }
+        }
+        for (; i < n; i++)
+        {
+            immutable pos = i * B;
+            ulong w = void;
+            memcpy(&w, q + (pos >> 3), 8);
+            doc += cast(uint)((w >> (pos & 7)) & MSK);
+            o[i] = doc;
+        }
+    }
+}
+
+/// A sealed block's mask / freq columns, for reading one entry by index.
+private struct PView
+{
+    const(ubyte)* mcol, fcol;
+    uint m; // the block's one mask (mmode 0)
+    ubyte mm, fm;
+
+    uint mask(size_t i) const @nogc nothrow @trusted
+    {
+        if (mm == 0)
+            return m;
+        if (mm == 1)
+            return mcol[i];
+        uint v = void;
+        memcpy(&v, mcol + 4 * i, 4);
+        return v;
+    }
+
+    float freq(size_t i) const @nogc nothrow @trusted
+    {
+        if (fm == 0)
+            return fcol[i];
+        if (fm == 1)
+        {
+            ushort v = void;
+            memcpy(&v, fcol + 2 * i, 2);
+            return v;
+        }
+        float f = void;
+        memcpy(&f, fcol + 4 * i, 4);
+        return f;
+    }
+}
+
+/// Block `b`'s docs into `docs` (b.n entries).
+private void pbDocsAll(ref const PBlk b, uint* docs) @nogc nothrow @trusted
+{
+    const(ubyte)* d = b.data;
+    switch (d[0])
+    {
+        static foreach (B; 0 .. 33)
+        {
+    case B:
+            pbDocsU!B(d + 3, b.first, b.n, docs);
+            return;
+        }
+    default:
+        assert(false, "bad block");
+    }
+}
+
+/// Block `b`'s mask / freq columns, read in place.
+private PView pbCols(ref const PBlk b) @nogc nothrow @trusted
+{
+    const(ubyte)* d = b.data;
+    PView v;
+    v.mm = d[1];
+    v.fm = d[2];
+    auto mq = d + 3 + (b.n * d[0] + 7) / 8;
+    if (v.mm == 0)
+    {
+        memcpy(&v.m, mq, 4);
+        v.fcol = mq + 4;
+    }
+    else
+    {
+        v.mcol = mq;
+        v.fcol = mq + (v.mm == 1 ? b.n : 4 * b.n);
+    }
+    return v;
+}
+
+/// Decode block `b` into `o` (PB_MAX entries); its entry count.
+private uint pbDecode(ref const PBlk b, TEnt* o) @nogc nothrow @trusted
+{
+    const(ubyte)* d = b.data;
+    immutable uint bits = d[0], mm = d[1], fm = d[2];
+    immutable n = b.n;
+    auto q = d + 3;
+    if (mm == 0 && fm == 0)
+    {
+        auto mq = q + (n * bits + 7) / 8;
+        uint m1 = void;
+        memcpy(&m1, mq, 4);
+        switch (bits)
+        {
+            static foreach (B; 0 .. 33)
+            {
+        case B:
+                pbDecodeU!B(q, b.first, n, m1, mq + 4, o);
+                return n;
+            }
+        default:
+            assert(false, "bad block");
+        }
+    }
+    uint doc = b.first;
+    o[0].doc = doc;
+    if (bits == 0)
+        foreach (i; 1 .. n)
+            o[i].doc = doc;
+    else
+    {
+        immutable ulong msk = bits == 32 ? 0xFFFF_FFFF : (1UL << bits) - 1;
+        size_t pos = bits;
+        foreach (i; 1 .. n)
+        {
+            ulong w = void;
+            memcpy(&w, q + (pos >> 3), 8);
+            doc += cast(uint)((w >> (pos & 7)) & msk);
+            o[i].doc = doc;
+            pos += bits;
+        }
+    }
+    q += (n * bits + 7) / 8;
+    if (mm == 0)
+    {
+        uint m = void;
+        memcpy(&m, q, 4);
+        q += 4;
+        foreach (i; 0 .. n)
+            o[i].mask = m;
+    }
+    else if (mm == 1)
+    {
+        foreach (i; 0 .. n)
+            o[i].mask = q[i];
+        q += n;
+    }
+    else
+    {
+        foreach (i; 0 .. n)
+            memcpy(&o[i].mask, q + 4 * i, 4);
+        q += 4 * n;
+    }
+    if (fm == 0)
+        foreach (i; 0 .. n)
+            o[i].freq = q[i];
+    else if (fm == 1)
+        foreach (i; 0 .. n)
+        {
+            ushort v = void;
+            memcpy(&v, q + 2 * i, 2);
+            o[i].freq = v;
+        }
+    else
+        foreach (i; 0 .. n)
+            memcpy(&o[i].freq, q + 4 * i, 4);
+    return n;
+}
+
+@("ftindex.posting_block_roundtrip")
+@nogc nothrow unittest // every column mode, deltas up to 2^32-1, dead entries
+{
+    uint seed = 12345;
+    uint rnd() @nogc nothrow
+    {
+        seed = seed * 1103515245 + 12345;
+        return seed >> 1;
+    }
+
+    TEnt[PB_MAX] a = void, o = void;
+    foreach (round; 0 .. 400)
+    {
+        immutable n = 1 + rnd() % PB_MAX;
+        uint doc = rnd() % 1000;
+        immutable dmode = round % 5, mmode = round % 3, fmode = round % 4;
+        foreach (i; 0 .. n)
+        {
+            if (i)
+            {
+                immutable room = uint.max - doc;
+                uint d = dmode == 0 ? 0 : dmode == 1 ? rnd() % 3 : dmode == 2 ? rnd() % 100000
+                    : dmode == 3 ? rnd() : (i == n - 1 ? room : 0);
+                if (d > room)
+                    d = room;
+                doc += d;
+            }
+            a[i].doc = doc;
+            a[i].mask = mmode == 0 ? 1 : mmode == 1 ? rnd() % 256 : rnd();
+            a[i].freq = fmode == 0 ? rnd() % 50 : fmode == 1 ? rnd() % 60000 : fmode == 2
+                ? (rnd() % 1000) * 0.25f : cast(float)(rnd() % 3) * 1.5e9f;
+        }
+        auto b = pbEncode(a[0 .. n]);
+        assert(pbDecode(b, o.ptr) == n);
+        foreach (i; 0 .. n)
+            assert(o[i] == a[i]);
+        // every entry's doc
+        uint[PB_MAX] ed = void;
+        pbDocsAll(b, ed.ptr);
+        foreach (i; 0 .. n)
+            assert(ed[i] == a[i].doc);
+        .free(b.data);
+    }
+}
+
+// Decoded-block cache (this thread's): scoring reads a term's entry per
+// document, in doc order, so the block in hand is the one asked for next.
+// Direct-mapped by block data pointer; any posting change bumps the epoch.
+private struct PCacheEnt
+{
+    const(ubyte)* data;
+    uint epoch, n;
+    TEnt[PB_MAX] e;
+}
+
+private enum size_t PCACHE = 64;
+private uint tlsPostEpoch = 1;
+private PCacheEnt* tlsPCache;
+
+private const(TEnt)[] pbCached(ref const PBlk b) @nogc nothrow @trusted
+{
+    if (tlsPCache is null)
+    {
+        tlsPCache = cast(PCacheEnt*) calloc(PCACHE, PCacheEnt.sizeof);
+        assert(tlsPCache !is null, "out of memory");
+    }
+    auto c = &tlsPCache[(cast(size_t) b.data >> 4) & (PCACHE - 1)];
+    if (c.data !is b.data || c.epoch != tlsPostEpoch)
+    {
+        c.n = pbDecode(b, c.e.ptr);
+        c.data = b.data;
+        c.epoch = tlsPostEpoch;
+    }
+    return c.e[0 .. c.n];
+}
+
+/// The first index of `a` whose doc is >= `doc`.
+private size_t lowerDoc(scope const(TEnt)[] a, uint doc) @nogc nothrow
+{
+    size_t lo = 0, hi = a.length;
+    while (lo < hi)
+    {
+        immutable mid = (lo + hi) / 2;
+        if (a[mid].doc < doc)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+/// The first block of `p` whose last doc is >= `doc` (blk.n when none).
+private size_t blockOf(ref const TPost p, uint doc) @nogc nothrow
+{
+    size_t lo = 0, hi = p.blk.n;
+    while (lo < hi)
+    {
+        immutable mid = (lo + hi) / 2;
+        if (p.blk[mid].last < doc)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+/// Every entry of `p` (dead ones too) in doc order; stops when dg returns
+/// non-zero.
+private int eachEnt(ref const TPost p, scope int delegate(ref const TEnt) @nogc nothrow dg) @nogc nothrow @trusted
+{
+    TEnt[PB_MAX] buf = void;
+    foreach (ref b; p.blk[])
+    {
+        immutable k = pbDecode(b, buf.ptr);
+        foreach (i; 0 .. k)
+            if (auto r = dg(buf[i]))
+                return r;
+    }
+    foreach (ref e; p.tail[])
+        if (auto r = dg(e))
+            return r;
+    return 0;
 }
 
 /// The inverted index of one FtIndex (this shard's documents).
@@ -1265,27 +1726,13 @@ struct TextIx
         records = offsets = 0;
     }
 
-    /// The live posting of `term`, sorted and compact enough to read.
+    /// The posting of `term`, or null.
     TPost* post(scope const(char)[] term) @nogc nothrow @trusted
     {
         auto id = dict.get(term);
         if (id is null)
             return null;
-        auto p = &posts[*id];
-        settle(*p);
-        return p;
-    }
-
-    /// Merge out-of-order appends into the sorted prefix.
-    void settle(ref TPost p) @nogc nothrow @trusted
-    {
-        if (p.sorted == p.e.n)
-            return;
-        import std.algorithm.sorting : sort;
-
-        auto a = p.e[];
-        sort!((x, y) => x.doc < y.doc)(a);
-        p.sorted = cast(uint) a.length;
+        return &posts[*id];
     }
 
     bool isLive(ref const TEnt t) const @nogc nothrow
@@ -1293,47 +1740,114 @@ struct TextIx
         return t.mask != 0;
     }
 
-    /// Kill doc's live entry in posting `tid` (sorted first); false if none.
+    /// Add entry `x` to posting `tid`, in doc order (after the entries of the
+    /// same doc already there).
+    void add(uint tid, TEnt x) @nogc nothrow @trusted
+    {
+        auto p = &posts[tid];
+        tlsPostEpoch++;
+        p.n++;
+        if (p.blk.n == 0 || x.doc > p.blk[p.blk.n - 1].last)
+        {
+            if (p.tail.n == 0 || p.tail[p.tail.n - 1].doc <= x.doc)
+                p.tail.put(x);
+            else
+            {
+                size_t i = lowerDoc(p.tail[], x.doc + 1);
+                p.tail.insertAt(i, x);
+            }
+            if (p.tail.n >= PB_SEAL)
+            {
+                p.blk.put(pbEncode(p.tail[]));
+                p.tail.n = 0;
+            }
+            return;
+        }
+        // a recycled id: into its block
+        immutable bi = blockOf(*p, x.doc);
+        auto b = &p.blk[bi];
+        TEnt[PB_MAX + 1] buf = void;
+        immutable k = pbDecode(*b, buf.ptr);
+        size_t i = lowerDoc(buf[0 .. k], x.doc + 1);
+        foreach_reverse (j; i .. k)
+            buf[j + 1] = buf[j];
+        buf[i] = x;
+        .free(b.data);
+        if (k + 1 <= PB_MAX)
+        {
+            *b = pbEncode(buf[0 .. k + 1]);
+            return;
+        }
+        // split, not between entries of one doc
+        size_t m = (k + 1) / 2;
+        while (m < k + 1 && buf[m].doc == buf[m - 1].doc)
+            m++;
+        if (m == k + 1)
+        {
+            m = (k + 1) / 2;
+            while (m > 1 && buf[m].doc == buf[m - 1].doc)
+                m--;
+        }
+        *b = pbEncode(buf[0 .. m]);
+        p.blk.insertAt(bi + 1, pbEncode(buf[m .. k + 1]));
+    }
+
+    /// Kill doc's live entry in posting `tid`; false if none.
     bool kill(uint tid, uint doc) @nogc nothrow @trusted
     {
         auto p = &posts[tid];
-        settle(*p);
-        auto a = p.e[];
-        size_t lo = 0, hi = a.length;
-        while (lo < hi)
+        tlsPostEpoch++;
+        if (p.tail.n && doc >= p.tail[0].doc)
         {
-            immutable mid = (lo + hi) / 2;
-            if (a[mid].doc < doc)
-                lo = mid + 1;
-            else
-                hi = mid;
+            for (size_t i = lowerDoc(p.tail[], doc); i < p.tail.n && p.tail[i].doc == doc; i++)
+                if (p.tail[i].mask != 0)
+                {
+                    p.tail[i].mask = 0;
+                    return true;
+                }
+            return false;
         }
-        for (; lo < a.length && a[lo].doc == doc; lo++)
-            if (a[lo].mask != 0)
-            {
-                a[lo].mask = 0;
-                return true;
-            }
+        TEnt[PB_MAX] buf = void;
+        for (size_t bi = blockOf(*p, doc); bi < p.blk.n && p.blk[bi].first <= doc; bi++)
+        {
+            auto b = &p.blk[bi];
+            immutable k = pbDecode(*b, buf.ptr);
+            for (size_t i = lowerDoc(buf[0 .. k], doc); i < k && buf[i].doc == doc; i++)
+                if (buf[i].mask != 0)
+                {
+                    buf[i].mask = 0;
+                    .free(b.data);
+                    *b = pbEncode(buf[0 .. k]);
+                    return true;
+                }
+        }
         return false;
     }
 
-    /// The live entry of `doc` in `p` (sorted), or null.
-    const(TEnt)* find(ref TPost p, uint doc) const @nogc nothrow @trusted
+    /// The live entry of `doc` in `p`, into `e`; false if none.
+    bool find(ref const TPost p, uint doc, out TEnt e) const @nogc nothrow @trusted
     {
-        auto a = p.e[];
-        size_t lo = 0, hi = a.length;
-        while (lo < hi)
+        if (p.tail.n && doc >= p.tail[0].doc)
         {
-            immutable mid = (lo + hi) / 2;
-            if (a[mid].doc < doc)
-                lo = mid + 1;
-            else
-                hi = mid;
+            for (size_t i = lowerDoc(p.tail[], doc); i < p.tail.n && p.tail[i].doc == doc; i++)
+                if (p.tail[i].mask != 0)
+                {
+                    e = p.tail[i];
+                    return true;
+                }
+            return false;
         }
-        for (; lo < a.length && a[lo].doc == doc; lo++)
-            if (isLive(a[lo]))
-                return &a[lo];
-        return null;
+        for (size_t bi = blockOf(p, doc); bi < p.blk.n && p.blk[bi].first <= doc; bi++)
+        {
+            auto a = pbCached(p.blk[bi]);
+            for (size_t i = lowerDoc(a, doc); i < a.length && a[i].doc == doc; i++)
+                if (a[i].mask != 0)
+                {
+                    e = a[i];
+                    return true;
+                }
+        }
+        return false;
     }
 
     uint termId(scope const(char)[] t) @nogc nothrow @trusted
@@ -1364,14 +1878,25 @@ struct TextIx
     void compact(uint tid) @nogc nothrow @trusted
     {
         auto p = &posts[tid];
-        settle(*p);
-        size_t w = 0;
-        foreach (i; 0 .. p.e.n)
-            if (isLive(p.e[i]))
-                p.e[w++] = p.e[i];
-        p.e.n = w;
-        p.sorted = cast(uint) w;
-        p.dead = 0;
+        tlsPostEpoch++;
+        MVec!TEnt keep;
+        keep.reserve(p.n - p.dead + 1);
+        eachEnt(*p, (ref const TEnt e) {
+            if (e.mask != 0)
+                keep.put(e);
+            return 0;
+        });
+        immutable fm = p.fmask;
+        p.free();
+        p.fmask = fm;
+        immutable w = keep.n;
+        size_t i = 0;
+        for (; i + PB_SEAL <= w; i += PB_SEAL)
+            p.blk.put(pbEncode(keep[][i .. i + PB_SEAL]));
+        foreach (j; i .. w)
+            p.tail.put(keep[j]);
+        keep.free();
+        p.n = cast(uint) w;
         if (w == 0)
         {
             dict.remove(termOf[tid]);
@@ -1440,19 +1965,19 @@ private size_t fwdPositions(const(ubyte)* b, uint tid, ref MVec!uint outp) @nogc
 }
 
 /// A term node's live entry for `doc` in its posting (evalNode resolved it),
-/// through a cursor: documents come in ascending order, so it moves forward
+/// through its cursor: documents come in ascending order, so it moves forward
 /// (out of order: it starts over).
-private const(TEnt)* cursorFind(TextIx* tx, QNode* nd, uint doc) @nogc nothrow @trusted
+pragma(inline, true) private bool cursorFind(TextIx* tx, QNode* nd, uint doc, out TEnt e) @nogc nothrow @trusted
 {
-    auto a = nd.tp.e[];
+    auto a = nd.edocs;
     size_t i = nd.tcur;
-    if (i > a.length || (i > 0 && a[i - 1].doc >= doc))
+    if (i > a.length || (i > 0 && a[i - 1] >= doc))
         i = 0;
-    if (i < a.length && a[i].doc < doc)
+    if (i < a.length && a[i] < doc)
     {
         // gallop, then binary search the last stretch
         size_t step = 1, j = i;
-        while (j + step < a.length && a[j + step].doc < doc)
+        while (j + step < a.length && a[j + step] < doc)
         {
             j += step;
             step <<= 1;
@@ -1461,7 +1986,7 @@ private const(TEnt)* cursorFind(TextIx* tx, QNode* nd, uint doc) @nogc nothrow @
         while (lo < hi)
         {
             immutable mid = (lo + hi) / 2;
-            if (a[mid].doc < doc)
+            if (a[mid] < doc)
                 lo = mid + 1;
             else
                 hi = mid;
@@ -1469,10 +1994,73 @@ private const(TEnt)* cursorFind(TextIx* tx, QNode* nd, uint doc) @nogc nothrow @
         i = lo;
     }
     nd.tcur = i;
-    for (; i < a.length && a[i].doc == doc; i++)
-        if (tx.isLive(a[i]))
-            return &a[i];
-    return null;
+    if (i >= a.length || a[i] != doc)
+        return false;
+    // the common case: inside the block in hand, one mask, u8 freqs (one
+    // entry per doc there: a doc's second entry follows a dead one)
+    if (i >= nd.cbeg && i < nd.cend && (nd.cv.mm | nd.cv.fm) == 0)
+    {
+        if (nd.cv.m == 0)
+            return false;
+        e = TEnt(doc, nd.cv.fcol[i - nd.cbeg], nd.cv.m);
+        return true;
+    }
+    return cursorEntry(nd, i, doc, e);
+}
+
+/// Entry `i` (and the ones after it of the same doc) of a term node's
+/// posting: its live one, by its block's columns.
+pragma(inline, false) private bool cursorEntry(QNode* nd, size_t i, uint doc, out TEnt e) @nogc nothrow @trusted
+{
+    auto p = nd.tp;
+    auto a = nd.edocs;
+    immutable nb = p.blk.n;
+    for (; i < a.length && a[i] == doc; i++)
+    {
+        if (i >= nd.bstart[nb])
+        {
+            auto t = &p.tail[i - nd.bstart[nb]];
+            if (t.mask != 0)
+            {
+                e = *t;
+                return true;
+            }
+            continue;
+        }
+        size_t cb = nd.cb;
+        if (cb >= nb || i < nd.bstart[cb] || i >= nd.bstart[cb + 1])
+        {
+            if (cb < nb && i >= nd.bstart[cb + 1] && cb + 1 < nb && i < nd.bstart[cb + 2])
+                cb++;
+            else
+            {
+                size_t lo = 0, hi = nb; // the last block starting at or before i
+                while (hi - lo > 1)
+                {
+                    immutable mid = (lo + hi) / 2;
+                    if (nd.bstart[mid] <= i)
+                        lo = mid;
+                    else
+                        hi = mid;
+                }
+                cb = lo;
+            }
+            nd.cv = pbCols(p.blk[cb]);
+            if (cb + 1 < nb)
+                prefetchRead(p.blk[cb + 1].data);
+            nd.cb = cast(uint) cb;
+            nd.cbeg = nd.bstart[cb];
+            nd.cend = nd.bstart[cb + 1];
+        }
+        immutable j = i - nd.bstart[cb];
+        immutable m = nd.cv.mask(j);
+        if (m != 0)
+        {
+            e = TEnt(doc, nd.cv.freq(j), m);
+            return true;
+        }
+    }
+    return false;
 }
 
 /// fwdPositions, appending to `outp`.
@@ -1727,13 +2315,9 @@ private void textAddDoc(FtIndex* ix, uint id, RObj* o, const(JFV)[] jv = null) @
         auto t = cast(const(char)[]) acc.bytes.data[acc.toff[s] .. acc.toff[s] + acc.tlen[s]];
         immutable tid = tx.termId(t);
         acc.tid.put(tid);
-        auto p = &tx.posts[tid];
-        immutable inOrder = p.sorted == p.e.n && (p.e.n == 0 || p.e[p.e.n - 1].doc < id);
         assert(acc.mask[s] != 0); // (0 marks a dead entry)
-        p.e.put(TEnt(id, acc.freq[s], acc.mask[s]));
-        p.fmask |= acc.mask[s];
-        if (inOrder)
-            p.sorted++;
+        tx.add(tid, TEnt(id, acc.freq[s], acc.mask[s]));
+        tx.posts[tid].fmask |= acc.mask[s];
     }
     // forward blob: slots ordered by term id, positions grouped by slot
     import std.algorithm.sorting : sort;
@@ -1837,7 +2421,7 @@ private void textRemoveDoc(FtIndex* ix, uint id) @nogc nothrow @trusted
             p.dead++;
             tx.records--;
             tx.offsets -= f.npos(k);
-            if (p.dead * 2 >= p.e.n)
+            if (p.dead * 2 >= p.n)
                 tx.compact(tid);
         }
         free(b);
@@ -5400,10 +5984,16 @@ struct QNode
     // document count — the expansion's score reads these
     uint[] pTerm;
     float[] pFreq, pN;
-    // a term: its posting (evalNode) and a scoring cursor into it — documents
-    // are scored in ascending order, so the cursor only moves forward
+    // a term: its posting (evalNode), its docs decoded once per query, and a
+    // scoring cursor into them — documents are scored in ascending order, so
+    // the cursor only moves forward; an entry's mask / freq are read from its
+    // block's columns
     TPost* tp;
+    const(uint)[] edocs; // every entry's doc, in order (query arena)
+    const(uint)* bstart; // block b's first index into edocs (blk.n + 1)
     size_t tcur;
+    PView cv; // the masks / freqs of block cb, which spans edocs[cbeg .. cend]
+    uint cb = uint.max, cbeg, cend;
     long gexp = -1; // a pattern's expansions across every shard (globalExpansions' cache)
     import dreads.ftgeo : GShape;
 
@@ -8266,14 +8856,59 @@ private bool contains(IdSet s, uint id) @nogc nothrow
     return lo < s.length && s[lo] == id;
 }
 
-/// The live docs of posting `p` whose entry carries a field of `mask`.
-private IdSet postingDocs(TextIx* tx, ref TPost p, uint mask, ref Arena ar) @nogc nothrow @trusted
+/// Posting `p` read for a query: every entry's doc into `edocs` (dead ones
+/// too, in order) and each block's first index into `bstart`; returns the
+/// live docs whose entry carries a field of `mask` (edocs itself when every
+/// entry qualifies — the common case).
+private IdSet postingIds(ref const TPost p, uint mask, ref Arena ar, out const(uint)[] edocs,
+        out const(uint)* bstart) @nogc nothrow @trusted
 {
-    tx.settle(p);
-    auto out_ = ar.allocArray!uint(p.e.n + 1);
+    auto ed = ar.allocArray!uint(p.n + 1);
+    auto bs = ar.allocArray!uint(p.blk.n + 1);
+    size_t k = 0;
+    bool all = true;
+    foreach (bi, ref b; p.blk[])
+    {
+        bs[bi] = cast(uint) k;
+        if (bi + 2 < p.blk.n) // (blocks are separate allocations: hide the next misses)
+            prefetchRead(p.blk[bi + 2].data);
+        pbDocsAll(b, ed.ptr + k);
+        if (all)
+        {
+            auto v = pbCols(b);
+            if (v.mm != 0 || !(v.m & mask))
+                all = false;
+        }
+        k += b.n;
+    }
+    bs[p.blk.n] = cast(uint) k;
+    foreach (ref e; p.tail[])
+    {
+        ed[k++] = e.doc;
+        if (!(e.mask & mask))
+            all = false;
+    }
+    edocs = ed[0 .. k];
+    bstart = bs.ptr;
+    if (all)
+        return ed[0 .. k]; // (a 0 delta only follows a dead entry: none here)
+    // filter: the mask of each entry, through its block's columns
+    auto out_ = ar.allocArray!uint(k + 1);
     size_t n = 0;
-    foreach (ref e; p.e[])
-        if (tx.isLive(e) && (e.mask & mask) && (n == 0 || out_[n - 1] != e.doc))
+    size_t i = 0;
+    foreach (bi, ref b; p.blk[])
+    {
+        auto v = pbCols(b);
+        foreach (j; 0 .. b.n)
+        {
+            immutable d = ed[i + j];
+            if ((v.mask(j) & mask) && (n == 0 || out_[n - 1] != d))
+                out_[n++] = d;
+        }
+        i += b.n;
+    }
+    foreach (ref e; p.tail[])
+        if ((e.mask & mask) && (n == 0 || out_[n - 1] != e.doc))
             out_[n++] = e.doc;
     return out_[0 .. n];
 }
@@ -8446,8 +9081,8 @@ private void positionsOf(ref EvalCtx c, QNode* nd, uint doc, ref MVec!uint outp)
         if (id is null)
             return;
         auto p = &tx.posts[*id];
-        auto e = tx.find(*p, doc);
-        if (e is null || !(e.mask & mask))
+        TEnt e;
+        if (!tx.find(*p, doc, e) || !(e.mask & mask))
             return;
         MVec!uint tmp;
         fwdPositions(tx.fwd[doc], *id, tmp);
@@ -8464,8 +9099,8 @@ private void positionsOf(ref EvalCtx c, QNode* nd, uint doc, ref MVec!uint outp)
             if (n.tp !is null)
             {
                 // (the posting evalNode resolved, through its cursor)
-                auto e = cursorFind(tx, n, doc);
-                if (e !is null && (e.mask & n.mask))
+                TEnt e;
+                if (cursorFind(tx, n, doc, e) && (e.mask & n.mask))
                     fwdAppend(tx.fwd[doc], cast(uint)(n.tp - &tx.posts[0]), outp); // (its term id)
                 break;
             }
@@ -8706,11 +9341,13 @@ private IdSet evalNode(ref EvalCtx c, QNode* nd) @nogc nothrow @trusted
         break;
     case QK.term:
         nd.tp = null;
-        nd.tcur = 0;
+        nd.cb = uint.max;
         if (ix.txt !is null)
             if (auto p = ix.txt.post(nd.s))
             {
-                r = postingDocs(ix.txt, *p, nd.mask, *c.ar);
+                r = postingIds(*p, nd.mask, *c.ar, nd.edocs, nd.bstart);
+                nd.tcur = 0;
+                nd.cbeg = nd.cend = 0;
                 nd.tp = p;
             }
         break;
@@ -8746,25 +9383,23 @@ private IdSet evalNode(ref EvalCtx c, QNode* nd) @nogc nothrow @trusted
             size_t total = 0;
             foreach (t; nd.terms)
                 if (auto p = ix.txt.post(t))
-                {
-                    ix.txt.settle(*p);
-                    total += p.e.n;
-                }
+                    total += p.n;
             auto pe = c.ar.allocArray!PE(total + 1);
             size_t np = 0;
             foreach (ti, t; nd.terms)
                 if (auto p = ix.txt.post(t))
                 {
                     uint last = uint.max;
-                    foreach (ref e; p.e[])
-                    {
+                    immutable lv = cast(float) p.live;
+                    eachEnt(*p, (ref const TEnt e) {
                         // (the document's first live entry decides, as a lookup would)
                         if (e.doc == last || !ix.txt.isLive(e))
-                            continue;
+                            return 0;
                         last = e.doc;
                         if (e.mask & nd.mask)
-                            pe[np++] = PE(e.doc, cast(uint) ti, e.freq, cast(float) p.live);
-                    }
+                            pe[np++] = PE(e.doc, cast(uint) ti, e.freq, lv);
+                        return 0;
+                    });
                 }
             import std.algorithm.sorting : sort;
 
@@ -8921,8 +9556,8 @@ private double termScore(ref ScoreCtx c, scope const(char)[] term, uint mask, ui
     if (id is null)
         return 0;
     auto p = &tx.posts[*id];
-    auto e = tx.find(*p, doc);
-    if (e is null || !(e.mask & mask))
+    TEnt e;
+    if (!tx.find(*p, doc, e) || !(e.mask & mask))
         return 0;
     char[256] kb = void;
     double n = p.live;
@@ -8985,8 +9620,8 @@ private double scoreNode(ref ScoreCtx c, QNode* nd, uint doc) @nogc nothrow @tru
     case QK.term:
         if (nd.tp !is null)
         {
-            auto e = cursorFind(c.ix.txt, nd, doc);
-            if (e !is null)
+            TEnt e;
+            if (cursorFind(c.ix.txt, nd, doc, e))
                 {
                     if (!(e.mask & nd.mask))
                         return 0;
@@ -9613,8 +10248,8 @@ private ExNode* explainNode(ref ScoreCtx c, QNode* nd, uint doc, ref Arena ar) @
             if (id is null)
                 return null;
             auto p = &tx.posts[*id];
-            auto e = tx.find(*p, doc);
-            if (e is null || !(e.mask & nd.mask))
+            TEnt e;
+            if (!tx.find(*p, doc, e) || !(e.mask & nd.mask))
                 return null;
             double n = p.live;
             char[256] kb = void;
@@ -9705,8 +10340,8 @@ private ExNode* explainNode(ref ScoreCtx c, QNode* nd, uint doc, ref Arena ar) @
                 if (id is null)
                     continue;
                 auto p = &tx.posts[*id];
-                auto e = tx.find(*p, doc);
-                if (e is null || !(e.mask & nd.mask))
+                TEnt e;
+                if (!tx.find(*p, doc, e) || !(e.mask & nd.mask))
                     continue;
                 double n = p.live;
                 char[256] kb = void;
@@ -11344,8 +11979,8 @@ private HlTerms docMatchedTerms(FtIndex* ix, QNode* root, uint doc, ref Arena ar
         auto id = tx.dict.get(t);
         if (id is null)
             return false;
-        auto e = tx.find(tx.posts[*id], doc);
-        return e !is null && (e.mask & mask) != 0;
+        TEnt e;
+        return tx.find(tx.posts[*id], doc, e) && (e.mask & mask) != 0;
     }
 
     void walk(QNode* n)

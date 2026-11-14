@@ -239,6 +239,19 @@ public struct RObj
         SugDict* sug; // FT.SUG*: the dictionary
     }
 
+    /// Hint the CPU to fetch this container's box (a batch loop issues it
+    /// for the objects ahead, so their second cache line overlaps).
+    void prefetchBox() const @nogc nothrow @trusted
+    {
+        version (LDC)
+        {
+            import ldc.intrinsics : llvm_prefetch;
+
+            if (type >= ObjType.list && type <= ObjType.stream && list_ !is null)
+                llvm_prefetch(cast(void*) list_, 0, 3, 1);
+        }
+    }
+
     mixin Boxed!(DList, "list");
     mixin Boxed!(SmallHash, "hash");
     mixin Boxed!(SmallSet, "set");
