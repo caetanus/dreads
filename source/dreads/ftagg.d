@@ -4116,6 +4116,10 @@ private bool runPipeline(ref Plan pl, ref Arena ar, Row[] rows, bool cursorMode,
 private void writePage(ref ByteBuffer o, const(OutRow)[] rows, ref const ByteBuffer enc,
         long total, bool withScores, scope const(char)[] warn = null) @nogc nothrow
 {
+    // redis:8 keeps the counter in 32 unsigned bits: a page whose FILTER drops
+    // more rows than the page read reports 4294967295 for -1 (RESP2 and RESP3)
+    if (total < 0)
+        total = cast(uint) total;
     if (gRespProto >= 3)
     {
         repMapHeader(o, 5);
