@@ -180,26 +180,70 @@ void gatherRObjLazy(void* ctx, ref BatchSink sink) @nogc nothrow @trusted
     Mallocator.instance.deallocate((cast(void*) ro)[0 .. RObj.sizeof]);
 }
 
+/// A container's out-of-line home (KeyspaceAllocator, zero-filled: a zeroed
+/// container is a valid empty one).
+private T* boxNew(T)() @nogc nothrow @trusted
+{
+    import core.stdc.string : memset;
+
+    auto b = KeyspaceAllocator.instance.allocate(T.sizeof);
+    assert(b.ptr !is null, "out of memory");
+    memset(b.ptr, 0, T.sizeof);
+    return cast(T*) b.ptr;
+}
+
+private void boxFree(T)(ref T* p) @nogc nothrow @trusted
+{
+    KeyspaceAllocator.instance.deallocate((cast(void*) p)[0 .. T.sizeof]);
+    p = null;
+}
+
+/// `ref T name()`: the container in its box. A container RObj is boxed when
+/// it is made (`RObj.empty`), so the accessor is a plain load.
+private mixin template Boxed(T, string name)
+{
+    mixin("ref T " ~ name ~ "() return @nogc nothrow @trusted { assert(" ~ name
+            ~ "_ !is null, \"unboxed container\"); return *" ~ name ~ "_; }");
+    mixin("ref const(T) " ~ name ~ "() const return @nogc nothrow @trusted { assert(" ~ name
+            ~ "_ !is null, \"unboxed container\"); return *" ~ name ~ "_; }");
+}
+
 public struct RObj
 {
+    // Layout: the keyspace table holds an RObj inline in every slot (capacity
+    // a power of two, so up to 2.6 slots per key), hence 64 bytes: strings live
+    // inline in the union (SET/GET/INCR touch no other line); the containers
+    // (24..128 bytes each) live in a box the union points to (`list`, `hash`,
+    // `set`, `zset`, `stream` are ref accessors); make one with RObj.empty.
     ObjType type;
+    uint subExpireSlot; // this container's index in its sub-expiry bucket (O(1) removal)
     ulong expireAtMs; // 0 = no expiry; absolute epoch ms otherwise
     uint lruSecs; // last access, in lruClock units
     uint expireSlot; // active expiry: this key's index in its deadline bucket (O(1) removal within it)
     ulong subExpireAt; // secondary index: the container's currently-registered nearest internal deadline (0 = none)
-    uint subExpireSlot; // this container's index in its sub-expiry bucket (O(1) removal)
+    // Padding to 64 bytes (table slot 104): a 56-byte RObj makes the slot 96
+    // bytes, and slot addressing becomes lea+shl instead of one imul — +1
+    // instruction per probe (A/B: GET +3, INCR +2 instr/op; at 64 GET/INCR equal
+    // the 168-byte layout and SET is -12).
+    private ulong pad_;
     union
     {
         StrVal str;
-        DList list;
-        SmallHash hash;
-        SmallSet set;
-        SmallZSet zset;
-        Stream stream;
+        DList* list_;
+        SmallHash* hash_;
+        SmallSet* set_;
+        SmallZSet* zset_;
+        Stream* stream_;
         VectorSet vset; // one pointer: the union does not grow
         JNode* jdoc; // RedisJSON: the document's root
         SugDict* sug; // FT.SUG*: the dictionary
     }
+
+    mixin Boxed!(DList, "list");
+    mixin Boxed!(SmallHash, "hash");
+    mixin Boxed!(SmallSet, "set");
+    mixin Boxed!(SmallZSet, "zset");
+    mixin Boxed!(Stream, "stream");
 
     void free() @nogc nothrow
     {
@@ -209,19 +253,39 @@ public struct RObj
             str.free();
             break;
         case ObjType.list:
-            list.free();
+            if (list_ !is null)
+            {
+                list_.free();
+                boxFree(list_);
+            }
             break;
         case ObjType.hash:
-            hash.free();
+            if (hash_ !is null)
+            {
+                hash_.free();
+                boxFree(hash_);
+            }
             break;
         case ObjType.set:
-            set.free();
+            if (set_ !is null)
+            {
+                set_.free();
+                boxFree(set_);
+            }
             break;
         case ObjType.zset:
-            zset.free();
+            if (zset_ !is null)
+            {
+                zset_.free();
+                boxFree(zset_);
+            }
             break;
         case ObjType.stream:
-            stream.free();
+            if (stream_ !is null)
+            {
+                stream_.free();
+                boxFree(stream_);
+            }
             break;
         case ObjType.vectorset:
             vset.free();
@@ -259,11 +323,32 @@ public struct RObj
         return o;
     }
 
-    /// Empty object of any type; the zeroed union is a valid empty container.
+    /// Empty object of any type (a container gets its zero-filled box: a valid
+    /// empty container).
     static RObj empty(ObjType t) @nogc nothrow
     {
         RObj o;
         o.type = t;
+        switch (t)
+        {
+        case ObjType.list:
+            o.list_ = boxNew!DList();
+            break;
+        case ObjType.hash:
+            o.hash_ = boxNew!SmallHash();
+            break;
+        case ObjType.set:
+            o.set_ = boxNew!SmallSet();
+            break;
+        case ObjType.zset:
+            o.zset_ = boxNew!SmallZSet();
+            break;
+        case ObjType.stream:
+            o.stream_ = boxNew!Stream();
+            break;
+        default:
+            break;
+        }
         return o;
     }
 
@@ -322,10 +407,18 @@ public struct RObj
         switch (type)
         {
         case ObjType.list:
-            list.gatherBlocks(add);
+            if (list_ !is null)
+            {
+                list_.gatherBlocks(add);
+                add(list_, DList.sizeof); // the box
+            }
             break;
         case ObjType.zset:
-            zset.gatherBlocks(add); // skiplist nodes (the chase) + scores dict
+            if (zset_ !is null)
+            {
+                zset_.gatherBlocks(add); // skiplist nodes (the chase) + scores dict
+                add(zset_, SmallZSet.sizeof); // the box
+            }
             break;
         case ObjType.vectorset:
             vset.gatherBlocks(add); // node names / attrs / link blocks + rows
@@ -338,8 +431,7 @@ public struct RObj
     /// Deep copy for COPY: fresh allocations for every element; keeps TTL.
     RObj deepDup() const @nogc nothrow
     {
-        RObj c;
-        c.type = type;
+        RObj c = RObj.empty(type);
         c.expireAtMs = expireAtMs;
         final switch (type)
         {
@@ -855,6 +947,13 @@ public struct Keyspace
             }
             return o;
         }
+        return create(k, t);
+    }
+
+    // getOrCreate's miss path, out of line: RObj.empty's boxing switch inlined
+    // into the hit path shifted its code (A/B: HSET/LPUSH +2..+4 instr/op)
+    pragma(inline, false) private RObj* create(scope const(char)[] k, ObjType t) @nogc nothrow
+    {
         if (d.set(k, RObj.empty(t)))
             dbAdd(k);
         return d.get(k);
@@ -1228,8 +1327,9 @@ unittest // UNLINK hands a big list to the free-thread; small ones free inline
     assert(gLazyFree.statSubmitted == 1); // went off-loop
 
     // the packed-Segment list stores every element INLINE in ONE block, so the
-    // whole list is a single reclaimed block regardless of element count.
-    enum size_t NBLK = 1;
+    // whole list is that block plus the list's box (RObj keeps containers out of
+    // line), regardless of element count.
+    enum size_t NBLK = 2;
     // drain what the free-thread gathered, as the server tick would
     foreach (_; 0 .. 3000)
     {
@@ -1239,7 +1339,7 @@ unittest // UNLINK hands a big list to the free-thread; small ones free inline
             break;
         Thread.sleep(1.msecs);
     }
-    assert(gLazyFree.statReclaimedBlocks == NBLK); // the single packed block, freed on the loop
+    assert(gLazyFree.statReclaimedBlocks == NBLK); // packed block + box, freed on the loop
 }
 
 @("obj.unlink_offloads_big_zset_no_leak")

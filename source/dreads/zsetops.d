@@ -348,8 +348,7 @@ public void zrangestore(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, r
         repInt(o, 0);
         return;
     }
-    RObj obj;
-    obj.type = ObjType.zset;
+    RObj obj = RObj.empty(ObjType.zset);
     foreach (ref h; hits)
         obj.zset.add(h.s, h.m);
     ks.d.set(args[0].str, obj);
@@ -768,8 +767,7 @@ public void zsetCombine(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
     }
 
     // accumulate into a temporary zset (result order = score order, as Redis)
-    RObj acc;
-    acc.type = ObjType.zset;
+    RObj acc = RObj.empty(ObjType.zset);
     scope (exit)
     {
         if (mode != 1)

@@ -561,8 +561,7 @@ private void storeHits(ref Keyspace ks, scope const(char)[] dest,
         repInt(o, 0);
         return;
     }
-    RObj obj;
-    obj.type = ObjType.zset;
+    RObj obj = RObj.empty(ObjType.zset);
     foreach (ref h; hits)
         obj.zset.add(storeDist ? h.dist / unit : cast(double) h.bits, h.member);
     ks.d.set(dest, obj);

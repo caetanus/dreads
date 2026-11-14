@@ -468,8 +468,7 @@ public void sortCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
         // dst may alias the source: copy values first
         foreach (ref it; hits)
             it.v = arena.dupString(it.v);
-        RObj lst;
-        lst.type = ObjType.list;
+        RObj lst = RObj.empty(ObjType.list);
         size_t stored = 0;
         foreach (ref it; hits)
         {

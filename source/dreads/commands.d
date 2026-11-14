@@ -5956,7 +5956,7 @@ private void sintercard(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, r
             repInt(o, 0);
             return;
         }
-        sets[i] = &obj.set;
+        sets[i] = &obj.set();
     }
     long n = 0;
     outer: foreach (i; 0 .. sets[0].capacity)
@@ -6018,7 +6018,7 @@ private void setStore(ref Keyspace ks, const(RVal)[] args, char op,
                 repWrongType(o);
                 return;
             }
-            auto setp = obj is null ? null : &obj.set;
+            auto setp = obj is null ? null : &obj.set();
             if (i == 0)
                 base = setp;
             else
@@ -6051,8 +6051,7 @@ private void setStore(ref Keyspace ks, const(RVal)[] args, char op,
     }
     else
     {
-        RObj obj;
-        obj.type = ObjType.set;
+        RObj obj = RObj.empty(ObjType.set);
         obj.set = tmp; // ownership moves into the keyspace
         ks.d.set(args[0].str, obj);
         notifyKeyspaceEvent(NClass.set,
@@ -6195,7 +6194,7 @@ private void setCombine(ref Keyspace ks, const(RVal)[] args, bool inter,
             repWrongType(o);
             return;
         }
-        auto setp = obj is null ? null : &obj.set;
+        auto setp = obj is null ? null : &obj.set();
         if (i == 0)
             base = setp;
         else
