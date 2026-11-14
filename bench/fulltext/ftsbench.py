@@ -61,7 +61,8 @@ def rss(c, pid):
     if pid:
         with open("/proc/%d/status" % pid) as f:
             return int([ln for ln in f if ln.startswith("VmRSS")][0].split()[1]) * 1024
-    return int(c.info("memory")["used_memory_rss"])
+    m = c.info("memory")
+    return int(m.get("used_memory_rss", m["used_memory"]))
 
 
 def load(port, pid=0):

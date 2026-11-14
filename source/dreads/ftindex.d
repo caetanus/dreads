@@ -795,7 +795,7 @@ private void expireTemporary() @nogc nothrow @trusted
         {
             unregisterIndex(ix);
             dropAliasesOf(ix);
-            freeIndex(ix);
+            dropIndexMemory(ix);
             continue; // (the list was compacted into slot i)
         }
         i++;
@@ -934,6 +934,99 @@ private void clearDocs(FtIndex* ix) @nogc nothrow @trusted
         ix.txt.free();
     ix.numDocs = 0;
     ix.numRecords = 0;
+}
+
+// ------------------------------------------------------------------ index reaper
+// A dropped index is freed OFF the event loop: its memory is plain malloc
+// (thread-safe), so a reaper thread runs freeIndex on it. The parts the
+// KeyspaceAllocator owns (vector sets: single-thread allocator, this shard's)
+// are torn down first, on the loop. Small indexes are freed inline. Drops are
+// rare: a mutex-guarded list, one thread for every shard, started on first use.
+
+private enum size_t REAP_MIN_DOCS = 1024;
+
+private __gshared
+{
+    import core.sys.posix.pthread : pthread_mutex_t, pthread_cond_t, pthread_t;
+
+    // zero-filled = the static initializers (glibc)
+    pthread_mutex_t gReapMtx;
+    pthread_cond_t gReapCond;
+    FtIndex*[] gReapQ; // malloc'd; gReapN live
+    size_t gReapN;
+    bool gReapStarted;
+    pthread_t gReapThr;
+    ulong gReaped; // indexes the reaper has freed (tests)
+}
+
+private extern (C) void* reaperMain(void*) @nogc nothrow @trusted
+{
+    import core.sys.posix.pthread : pthread_mutex_lock, pthread_mutex_unlock, pthread_cond_wait;
+
+    for (;;)
+    {
+        pthread_mutex_lock(&gReapMtx);
+        while (gReapN == 0)
+            pthread_cond_wait(&gReapCond, &gReapMtx);
+        auto ix = gReapQ[--gReapN];
+        pthread_mutex_unlock(&gReapMtx);
+        freeIndex(ix);
+        pthread_mutex_lock(&gReapMtx);
+        gReaped++;
+        pthread_mutex_unlock(&gReapMtx);
+    }
+}
+
+/// Free a dropped (unregistered) index: off the loop when it is big.
+private void dropIndexMemory(FtIndex* ix) @nogc nothrow @trusted
+{
+    import core.sys.posix.pthread : pthread_mutex_lock, pthread_mutex_unlock, pthread_cond_signal,
+        pthread_create;
+
+    if (ix.keyOf.n < REAP_MIN_DOCS)
+        return freeIndex(ix);
+    // the KeyspaceAllocator's part, here
+    foreach (ref f; ix.fields)
+        if (f.vec !is null)
+        {
+            f.vec.vs.free();
+            f.vec.vidOf.free();
+            f.vec.docOf.free();
+            f.vec.raw.free();
+            free(f.vec);
+            f.vec = null;
+        }
+    pthread_mutex_lock(&gReapMtx);
+    if (!gReapStarted)
+    {
+        gReapStarted = pthread_create(&gReapThr, null, &reaperMain, null) == 0;
+        if (!gReapStarted)
+        {
+            pthread_mutex_unlock(&gReapMtx);
+            return freeIndex(ix);
+        }
+    }
+    if (gReapN == gReapQ.length)
+    {
+        immutable nc = gReapQ.length ? gReapQ.length * 2 : 8;
+        auto np = cast(FtIndex**) realloc(gReapQ.ptr, nc * (FtIndex*).sizeof);
+        assert(np !is null, "out of memory");
+        gReapQ = np[0 .. nc];
+    }
+    gReapQ[gReapN++] = ix;
+    pthread_cond_signal(&gReapCond);
+    pthread_mutex_unlock(&gReapMtx);
+}
+
+/// Indexes the reaper thread has freed so far.
+ulong ftReapedCount() @nogc nothrow @trusted
+{
+    import core.sys.posix.pthread : pthread_mutex_lock, pthread_mutex_unlock;
+
+    pthread_mutex_lock(&gReapMtx);
+    auto n = gReaped;
+    pthread_mutex_unlock(&gReapMtx);
+    return n;
 }
 
 private void freeIndex(FtIndex* ix) @nogc nothrow @trusted
@@ -4647,7 +4740,7 @@ void ftDropIndex(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc no
 
         ftDropCursors(ix.name); // its cursors die with it
     }
-    freeIndex(ix);
+    dropIndexMemory(ix);
     repSimple(o, "OK");
 }
 
