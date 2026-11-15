@@ -116,6 +116,190 @@ struct MVec(T)
     }
 }
 
+/// key -> document id, with the key bytes held once (in `keyOf`): a slot is
+/// `(tag << 32) | (id + 1)`, the tag being the key's 32-bit hash, which also
+/// places the slot (linear probing), so growing never re-reads a key. A probe
+/// compares the stored key only on a tag match. 8 bytes a slot, against 48 for
+/// a string-keyed map holding a second copy of every key.
+enum uint NOID = uint.max;
+
+struct KeyIdx
+{
+    private ulong* s;
+    private size_t cap, used, fill; // fill = live + removed
+    private enum ulong TOMB = ulong.max;
+
+    private static uint tagOf(scope const(char)[] k) @nogc nothrow @trusted
+    {
+        ulong h = 0x9E3779B97F4A7C15UL ^ k.length;
+        size_t i = 0;
+        for (; i + 8 <= k.length; i += 8)
+        {
+            ulong w = void;
+            memcpy(&w, k.ptr + i, 8);
+            h = (h ^ w) * 0xBF58476D1CE4E5B9UL;
+            h ^= h >> 31;
+        }
+        ulong w = 0;
+        memcpy(&w, k.ptr + i, k.length - i);
+        h = (h ^ w) * 0x94D049BB133111EBUL;
+        h ^= h >> 29;
+        h *= 0xBF58476D1CE4E5B9UL;
+        return cast(uint)(h ^ (h >> 32));
+    }
+
+    // the slot holding `key`, or the first free one on its path (null: none)
+    private ulong* probe(scope const(char)[] key, const(const(char)[])* keys, uint tag, out bool hit) @nogc nothrow @trusted
+    {
+        hit = false;
+        if (cap == 0)
+            return null;
+        immutable size_t m = cap - 1;
+        ulong* free_ = null;
+        for (size_t i = tag & m;; i = (i + 1) & m)
+        {
+            immutable v = s[i];
+            if (v == 0)
+                return free_ !is null ? free_ : &s[i];
+            if (v == TOMB)
+            {
+                if (free_ is null)
+                    free_ = &s[i];
+                continue;
+            }
+            if (cast(uint)(v >> 32) == tag)
+            {
+                auto k = keys[cast(uint) v - 1];
+                if (k.length == key.length && memcmp(k.ptr, key.ptr, key.length) == 0)
+                {
+                    hit = true;
+                    return &s[i];
+                }
+            }
+        }
+    }
+
+    uint find(scope const(char)[] key, const(const(char)[])* keys) @nogc nothrow @trusted
+    {
+        bool hit;
+        auto p = probe(key, keys, tagOf(key), hit);
+        return hit ? cast(uint) *p - 1 : NOID;
+    }
+
+    /// Remove `key`, returning its id (NOID: absent).
+    uint take(scope const(char)[] key, const(const(char)[])* keys) @nogc nothrow @trusted
+    {
+        bool hit;
+        auto p = probe(key, keys, tagOf(key), hit);
+        if (!hit)
+            return NOID;
+        immutable id = cast(uint) *p - 1;
+        *p = TOMB;
+        used--;
+        return id;
+    }
+
+    /// Map `key` (already stored at `keys[id]`) to `id`.
+    void set(scope const(char)[] key, uint id, const(const(char)[])* keys) @nogc nothrow @trusted
+    {
+        assert(id < uint.max - 1);
+        if ((fill + 1) * 4 > cap * 3)
+            rehash(used * 2 + 2 > cap ? (cap ? cap * 2 : 16) : cap);
+        immutable tag = tagOf(key);
+        bool hit;
+        auto p = probe(key, keys, tag, hit);
+        if (!hit)
+        {
+            if (*p == 0)
+                fill++;
+            used++;
+        }
+        *p = (cast(ulong) tag << 32) | (id + 1);
+    }
+
+    private void rehash(size_t nc) @nogc nothrow @trusted
+    {
+        auto ns = cast(ulong*) calloc(nc, ulong.sizeof);
+        assert(ns !is null, "out of memory");
+        immutable size_t m = nc - 1;
+        foreach (i; 0 .. cap)
+        {
+            immutable v = s[i];
+            if (v == 0 || v == TOMB)
+                continue;
+            size_t j = cast(uint)(v >> 32) & m;
+            while (ns[j] != 0)
+                j = (j + 1) & m;
+            ns[j] = v;
+        }
+        .free(s);
+        s = ns;
+        cap = nc;
+        fill = used;
+    }
+
+    void free() @nogc nothrow @trusted
+    {
+        .free(s);
+        s = null;
+        cap = used = fill = 0;
+    }
+}
+
+unittest
+{
+    import core.stdc.stdio : snprintf;
+
+    // keys live in a side table, as keyOf: the map holds only ids
+    enum N = 5000;
+    auto keys = cast(const(char)[]*) calloc(N + 1, (const(char)[]).sizeof);
+    scope (exit)
+    {
+        foreach (i; 0 .. N + 1)
+            if (keys[i].length)
+                free(cast(void*) keys[i].ptr);
+        free(keys);
+    }
+    KeyIdx m;
+    scope (exit)
+        m.free();
+    assert(m.find("x", keys) == NOID);
+    foreach (uint i; 0 .. N)
+    {
+        char[32] b = void;
+        immutable n = snprintf(b.ptr, b.length, "doc:%u", i);
+        keys[i] = sdup(b[0 .. n]);
+        m.set(keys[i], i, keys);
+    }
+    foreach (uint i; 0 .. N)
+        assert(m.find(keys[i], keys) == i);
+    assert(m.find("doc:", keys) == NOID && m.find("doc:50000", keys) == NOID);
+    // remove the even ids, then re-add them under fresh ids (tombstones reused)
+    foreach (uint i; 0 .. N)
+        if (i % 2 == 0)
+            assert(m.take(keys[i], keys) == i);
+    foreach (uint i; 0 .. N)
+        assert(m.find(keys[i], keys) == (i % 2 ? i : NOID));
+    assert(m.take(keys[0], keys) == NOID);
+    foreach (round; 0 .. 20) // churn: tombstones must not exhaust the table
+        foreach (uint i; 0 .. N)
+            if (i % 2 == 0)
+            {
+                m.set(keys[i], i, keys);
+                assert(m.take(keys[i], keys) == i);
+            }
+    // overwrite maps the same key to a new id, without a second entry
+    keys[N] = sdup("doc:1");
+    m.set(keys[N], N, keys);
+    assert(m.find("doc:1", keys) == N);
+    assert(m.take("doc:1", keys) == N && m.find("doc:1", keys) == NOID);
+    // the empty key is a key
+    sfree(keys[0]);
+    keys[0] = "";
+    m.set("", 0, keys);
+    assert(m.find("", keys) == 0);
+}
+
 /// A TAG value's posting list: the doc ids carrying it, ascending.
 struct Posting
 {
@@ -622,7 +806,7 @@ struct FtIndex
     HashMap!LegacyMeta legacy; // key -> FT.ADD's score / payload (the document table's)
     long tempSecs; // TEMPORARY: idle seconds before the index goes (0 = never)
     long lastUse; // (monotonic seconds, TEMPORARY)
-    HashMap!uint byKey;
+    KeyIdx byKey; // key -> doc id (through keyOf)
     ulong numDocs, maxDocId, failures, numRecords, uses;
     ulong[4] dialectUse;
     const(char)[] lastErr, lastErrKey;
@@ -2698,7 +2882,7 @@ private void addDoc(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc nothrow
     ix.keyOf[id] = sdup(key);
     if (ix.keyOf[id].ptr is null)
         ix.keyOf[id] = ""; // the empty key: a live slot needs a non-null ptr
-    ix.byKey.set(key, id);
+    ix.byKey.set(key, id, ix.keyOf.p);
     ix.numDocs++;
     ix.maxDocId++;
 
@@ -2921,7 +3105,7 @@ private void addJsonDoc(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc not
     ix.keyOf[id] = sdup(key);
     if (ix.keyOf[id].ptr is null)
         ix.keyOf[id] = "";
-    ix.byKey.set(key, id);
+    ix.byKey.set(key, id, ix.keyOf.p);
     ix.numDocs++;
     ix.maxDocId++;
 
@@ -3085,10 +3269,10 @@ private void addJsonDoc(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc not
 /// Re-read `key` and bring `ix` in line with it (drop, add, or replace).
 private void reindexKey(FtIndex* ix, scope const(char)[] key, RObj* o) @nogc nothrow
 {
-    if (auto old = ix.byKey.get(key))
     {
-        removeDoc(ix, *old);
-        ix.byKey.remove(key);
+        immutable old = ix.byKey.take(key, ix.keyOf.p);
+        if (old != NOID)
+            removeDoc(ix, old);
     }
     if (o is null)
     {
@@ -4926,7 +5110,7 @@ void ftLegacyAdd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc no
 private void legacyDoc(FtIndex* ix, ref Keyspace ks, scope const(char)[] key, ref ByteBuffer o) @nogc nothrow @trusted
 {
     auto obj = ks.d.get(key);
-    if (obj is null || obj.expired() || obj.type != ObjType.hash || ix.byKey.get(key) is null)
+    if (obj is null || obj.expired() || obj.type != ObjType.hash || ix.byKey.find(key, ix.keyOf.p) == NOID)
         return repNullBulk(o);
     size_t n = 0;
     foreach (k, ref v; obj.hash)
@@ -12853,8 +13037,11 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
         auto ks = ar.allocArray!uint(so.inkeys.length + 1);
         size_t n = 0;
         foreach (ref k; so.inkeys)
-            if (auto id = ix.byKey.get(k.str))
-                ks[n++] = *id;
+        {
+            immutable id = ix.byKey.find(k.str, ix.keyOf.p);
+            if (id != NOID)
+                ks[n++] = id;
+        }
         import std.algorithm.sorting : sort;
 
         sort(ks[0 .. n]);
