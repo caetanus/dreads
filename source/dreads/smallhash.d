@@ -34,6 +34,12 @@ struct SmallHash
     static assert(Rec.sizeof == 32);
 
     private bool big;
+    // A field or value past hash-max-listpack-value makes the hash a
+    // "hashtable" (OBJECT ENCODING, as redis), but a few fields stay in the
+    // block: the long bytes are separate StrVal allocations either way, and
+    // the table costs 4+ 64-byte slots. Past WIDE_MAX fields it spills.
+    private bool wide;
+    enum size_t WIDE_MAX = 16;
     private uint count, cap, blen, bcap;
     private ubyte* blk;
     private HashMap!(StrVal, KeyspaceAllocator) large;
@@ -67,7 +73,7 @@ struct SmallHash
     /// expiry encoding), matching OBJECT ENCODING after HEXPIRE.
     const(char)[] encoding() const @nogc nothrow
     {
-        if (big)
+        if (big || wide)
             return "hashtable";
         return hasFieldTTL ? "listpackex" : "listpack";
     }
@@ -149,20 +155,27 @@ struct SmallHash
         foreach (i; 0 .. count)
             if (fieldAt(i) == k)
             {
-                // an update whose new value exceeds the listpack limit must spill
+                // an update whose new value exceeds the listpack limit: a
+                // "hashtable" from now on (the block keeps it, see `wide`)
                 if (v.len() > maxVal)
-                {
-                    spill();
-                    return large.set(k, v);
-                }
+                    wide = true;
                 recs[i].v.free(); // overwrite frees the old value
                 recs[i].v = v;
                 return false;
             }
-        if (count >= limit || k.length > maxVal || v.len() > maxVal)
+        if (count >= limit || (wide && count >= WIDE_MAX))
         {
             spill();
             return large.set(k, v);
+        }
+        if (k.length > maxVal || v.len() > maxVal)
+        {
+            if (count >= WIDE_MAX)
+            {
+                spill();
+                return large.set(k, v);
+            }
+            wide = true;
         }
         append(k, v);
         return true;
@@ -315,6 +328,7 @@ struct SmallHash
         }
         foreach (i; 0 .. count)
             c.append(fieldAt(i), recs[i].v.dup());
+        c.wide = wide;
         // clone the field-TTL side-map (keyed by name, independent of tier)
         if (fieldTTL !is null)
             (cast(FieldTTLMap*) fieldTTL).opApply((const(char)[] f, ref ulong at) @nogc nothrow {
@@ -335,7 +349,7 @@ struct SmallHash
             fieldTTL.clear(); // drop every field TTL; keep the map alloc for reuse
         minDeadline = 0;
         count = blen = 0;
-        big = false;
+        big = wide = false;
     }
 
     void free() @nogc nothrow @trusted
@@ -366,6 +380,7 @@ struct SmallHash
         bcap = cap = 0;
         count = blen = 0;
         big = true;
+        wide = false;
     }
 
     private void append(scope const(char)[] k, StrVal v) @nogc nothrow @trusted
