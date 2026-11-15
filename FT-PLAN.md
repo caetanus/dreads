@@ -718,7 +718,16 @@ NORM/TANH: 656/0 s1+s4.
 Divergência: range NUMERIC que cruza mais de uma folha da árvore numérica do
 redis:8 (campo com >16 valores distintos) vira união lá — um nó a mais na
 explicação (FT.SEARCH e FT.HYBRID; scores idênticos). O harness compara esses
-casos sem EXPLAINSCORE e conta à parte.
+casos sem EXPLAINSCORE e conta à parte. A mesma união explica o resto do
+`ft_text_diff` (35/44): o TFIDF/BM25/DOCNORM de uma união numérica pontua
+diferente, e SLOP/INORDER só deixam passar um NUMERIC de iterador único (um
+range que toca duas folhas zera a interseção). Sondado (2026-11-14, FT.PROFILE
+mostra as folhas: `Term '0 - 10'`): uma folha divide na mediana ponderada por
+documento quando a cardinalidade passa de ~16 — mas o momento depende dos
+VALORES (ascendente divide no 16º distinto, descendente no 17º), sinal de um
+estimador aproximado (tipo HLL) cujo hash não se infere de fora; e as folhas
+filhas não voltam a dividir com 50+ valores. Sem esse estimador a partição
+não se reproduz exata — não emulado.
 
 Achado colateral (RESP, não mudado — pede decisão): o ZSCORE/ZINCRBY do dreads
 formata double com `%.17g` (`0.1` → `0.10000000000000001`); o redis:8 usa Grisu2
