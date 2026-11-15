@@ -4601,7 +4601,6 @@ void ftProfileWrap(const(RVal)[] args, scope const(ubyte)[] res, double ms, ref 
             root = null;
         ec.ix = ix;
         ec.ar = &ar;
-        ec.universe = allIds(ix, ar);
         total = root is null ? 0 : cast(long) evalNode(ec, root).length;
     }
     void iter(QNode* n)
@@ -8826,7 +8825,20 @@ private struct EvalCtx
 {
     FtIndex* ix;
     Arena* ar;
-    IdSet universe;
+    // every live document, built on first use: only `*`, a NOT, an optional
+    // clause or an estimate needs it, and building it is O(index) per query
+    private IdSet univ_;
+    private bool univDone;
+
+    @property IdSet universe() @nogc nothrow @trusted
+    {
+        if (!univDone)
+        {
+            univ_ = allIds(ix, *ar);
+            univDone = true;
+        }
+        return univ_;
+    }
     int slop = -1; // SLOP (query-wide; -1 = none)
     bool inorder; // INORDER
     MVec!uint pa, pb; // position scratch
@@ -12760,11 +12772,9 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
     ix.uses++;
     ix.dialectUse[so.dialect - 1]++;
 
-    auto universe = allIds(ix, ar);
     EvalCtx ec;
     ec.ix = ix;
     ec.ar = &ar;
-    ec.universe = universe;
     ec.slop = so.slop;
     ec.inorder = so.inorder;
     scope (exit)
@@ -13674,11 +13684,9 @@ package bool ftAggMatch(FtIndex* ix, ref SearchOpts so, const(char)[] q, const(R
     ix.uses++;
     ix.dialectUse[so.dialect - 1]++;
 
-    auto universe = allIds(ix, ar);
     EvalCtx ec;
     ec.ix = ix;
     ec.ar = &ar;
-    ec.universe = universe;
     ec.slop = so.slop;
     ec.inorder = so.inorder;
     scope (exit)
