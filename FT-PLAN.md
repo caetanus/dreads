@@ -486,8 +486,15 @@ Fatos do wire (redis 8.10.2) que o F5 segue:
   (Grisu2; RESP3 double).
 
 Divergências conhecidas do F5 (documentadas):
-- `EXPLAINSCORE` é aceito e ignorado (a árvore de explicação veio no F2b, só no FT.SEARCH);
-  `WITHCURSOR` (o redis:8 devolve um cursor por subconsulta) é recusado.
+- `EXPLAINSCORE` é aceito e ignorado (a árvore de explicação veio no F2b, só no FT.SEARCH).
+- `WITHCURSOR [COUNT n] [MAXIDLE ms]` (2026-11-14): sem fusão — `{SEARCH: id, VSIM:
+  id, warnings: []}`, cada cursor com páginas de FT.AGGREGATE (total na 1ª): o ramo
+  de texto é a sua janela por score (o total conta todos os matches), o vetorial
+  os min(K, WINDOW) por distância (RANGE: inteiro, a janela não corta); linha =
+  YIELD_SCORE_AS do ramo (%.12g; vetor 1/(1+d)) e os campos do LOAD (sem LOAD:
+  `__key`); COMBINE/LIMIT/SORTBY não se aplicam. Entre shards o roteador monta os
+  cursores (o parcial leva o total do texto). `ft_hybcur_diff.py` 360/0 s1+s4
+  (empates de score: o redis:8 não tem ordem fixa — o harness compara multiconjuntos).
 - Erro de expressão no pós-processamento: o `total_results` do redis:8 conta as
   linhas que ele percorreu antes de parar (depende da ordem interna dos ramos);
   o dreads dá o total de linhas fundidas.

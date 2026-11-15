@@ -4288,6 +4288,45 @@ private void cursorPage(ref ByteBuffer o, Cursor* c, long count, size_t at) @nog
         repInt(o, cast(long) c.id);
 }
 
+/// A cursor over `rows` (slices of `enc`), registered; its id (no page yet).
+private ulong registerCursor(scope const(char)[] index, const(OutRow)[] rows, ref const ByteBuffer enc,
+        long endCounter, long count, long maxIdle, bool withScores) @nogc nothrow @trusted
+{
+    auto c = cast(Cursor*) malloc(Cursor.sizeof);
+    *c = Cursor.init;
+    auto ib = cast(char*) malloc(index.length + 1);
+    memcpy(ib, index.ptr, index.length);
+    c.index = ib[0 .. index.length];
+    c.encLen = enc.length;
+    c.enc = cast(ubyte*) malloc(enc.length + 1);
+    if (enc.length)
+        memcpy(c.enc, enc.data.ptr, enc.length);
+    c.nrows = rows.length;
+    c.rows = cast(OutRow*) malloc(OutRow.sizeof * (rows.length + 1));
+    if (rows.length)
+        memcpy(c.rows, rows.ptr, OutRow.sizeof * rows.length);
+    c.endCounter = endCounter;
+    c.count = count;
+    c.maxIdle = maxIdle;
+    c.proto = gRespProto;
+    c.withScores = withScores;
+    lockCursors();
+    scope (exit)
+        unlockCursors();
+    immutable now = nowMs();
+    gcCursors(now, false);
+    c.id = newCursorId();
+    c.lastUse = now;
+    if (gNCursors == gCursors.length)
+    {
+        immutable nc = gCursors.length ? gCursors.length * 2 : 16;
+        auto np = cast(Cursor**) realloc(gCursors.ptr, nc * (Cursor*).sizeof);
+        gCursors = np[0 .. nc];
+    }
+    gCursors[gNCursors++] = c;
+    return c.id;
+}
+
 private void storeCursor(ref ByteBuffer o, ref Plan pl, const(char)[] index, const(OutRow)[] rows,
         ref const ByteBuffer enc, long endCounter, scope const(char)[] warn) @nogc nothrow @trusted
 {
@@ -4898,6 +4937,9 @@ private struct Hyb
     AList!RVal tail;
     int tSlot = -1, vSlot = -1, sSlot = -1, cSlot = -1;
     bool cosine; // the vector field's metric
+    // WITHCURSOR: each branch's rows behind its own cursor (no fusion)
+    bool cursor;
+    long ccount = 1000, cmaxIdle = 300000;
 }
 
 private bool hybErr(ref ByteBuffer o, scope const(char)[] code, scope const(char)[] a,
@@ -5172,6 +5214,32 @@ private bool parseHybrid(const(RVal)[] a, ref Hyb h, ref Arena ar, ref ByteBuffe
         if (eqICKeyword(kw, "DIALECT"))
             return hybErr(o, "SEARCH_PARSE_ARGS", "DIALECT is not supported in FT.HYBRID or any of its subqueries. ",
                     "Please check the documentation on search-default-dialect configuration.");
+        if (eqICKeyword(kw, "WITHCURSOR"))
+        {
+            h.cursor = true;
+            i++;
+            while (i < a.length && (eqICKeyword(a[i].str, "COUNT") || eqICKeyword(a[i].str, "MAXIDLE")))
+            {
+                immutable isCount = eqICKeyword(a[i].str, "COUNT");
+                auto what = isCount ? "COUNT" : "MAXIDLE";
+                long c;
+                if (i + 1 >= a.length)
+                    return hybErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for ", what,
+                            ": Expected an argument, but none provided");
+                if (!parseLong(a[i + 1].str, c))
+                    return hybErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for ", what,
+                            ": Could not convert argument to expected type");
+                if (c < 1)
+                    return hybErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for ", what,
+                            ": Value is outside acceptable bounds");
+                if (isCount)
+                    h.ccount = c;
+                else
+                    h.cmaxIdle = c > 300000 ? 300000 : c;
+                i += 2;
+            }
+            continue;
+        }
         long n;
         foreach (q, once; ["FILTER", "LOAD", "SORTBY"])
             if (eqICKeyword(kw, once))
@@ -5300,6 +5368,13 @@ private bool hybPlan(FtIndex* ix, ref Hyb h, ref Plan pl, ref Arena ar, ref Byte
         h.sSlot = s0.find("__score");
         h.cSlot = h.cYield.length ? s0.find(h.cYield) : -1;
     }
+    // WITHCURSOR's rows carry LOAD @__key: the slot reads the key
+    if (h.cursor && h.loadKey)
+    {
+        immutable ki = pl.segs[0].find("__key");
+        if (ki >= 0)
+            pl.segs.d[0].keys[ki].src = Src.key;
+    }
     pl.so.dialect = 2;
     pl.so.scorer = h.scorer;
     pl.expand = h.expand;
@@ -5388,7 +5463,7 @@ private const(char)[] hybVecQuery(ref const Hyb h, FtIndex* ix, ref Arena ar) @n
 
 /// Run both branches on this shard: every candidate with its row.
 private bool hybBranches(FtIndex* ix, ref Hyb h, ref Plan pl, const(RVal)[] gstats, bool partial,
-        ref Arena ar, ref ByteBuffer o, ref AList!HCand cands) @nogc nothrow @trusted
+        ref Arena ar, ref ByteBuffer o, ref AList!HCand cands, out long tTotal) @nogc nothrow @trusted
 {
     import std.algorithm.sorting : sort;
 
@@ -5399,6 +5474,7 @@ private bool hybBranches(FtIndex* ix, ref Hyb h, ref Plan pl, const(RVal)[] gsta
     so.tagPlain = true;
     if (!ftAggMatch(ix, so, h.query, gstats, true, partial, ar, mt, o))
         return false;
+    tTotal = cast(long) mt.ids.length;
     // the vector branch
     AggMatch mv;
     auto so2 = pl.so;
@@ -5462,7 +5538,8 @@ private bool hybBranches(FtIndex* ix, ref Hyb h, ref Plan pl, const(RVal)[] gsta
         immutable bySeq = h.range && h.vfilter.length;
         sort!((x, y) => bySeq ? mv.seq[x] < mv.seq[y]
                 : dOf(x) < dOf(y) || (dOf(x) == dOf(y) && mv.seq[x] < mv.seq[y]))(ord);
-        if (ord.length > cast(size_t) h.window)
+        // (WITHCURSOR streams a RANGE whole: the window caps KNN only)
+        if (ord.length > cast(size_t) h.window && !(h.cursor && h.range))
             ord = ord[0 .. cast(size_t) h.window];
         foreach (q; ord)
         {
@@ -5786,20 +5863,133 @@ void ftHybrid(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
     if (!hybPlan(ix, h, pl, ar, o))
         return;
     AList!HCand cands;
-    if (!hybBranches(ix, h, pl, gstats, partial, ar, o, cands))
+    long tTotal;
+    if (!hybBranches(ix, h, pl, gstats, partial, ar, o, cands, tTotal))
         return;
     if (partial)
-        return hybEncodePart(o, pl, cands[]);
+        return hybEncodePart(o, pl, cands[], tTotal);
+    if (h.cursor)
+        return hybCursors(o, h, pl, ar, cands[], tTotal, args[0].str);
     hybFinish(o, h, pl, ar, cands[], t0);
+}
+
+/// WITHCURSOR: no fusion — the text branch (its window by score, total its
+/// matches) and the vector branch (by distance) each behind a cursor of
+/// FT.AGGREGATE pages; a row is the branch's YIELD_SCORE_AS, then the LOADed
+/// fields (no LOAD: __key). Replies {SEARCH: id, VSIM: id, warnings: []}.
+private void hybCursors(ref ByteBuffer o, ref Hyb h, ref Plan pl, ref Arena ar, HCand[] cands, long tTotal,
+        scope const(char)[] index) @nogc nothrow @trusted
+{
+    import std.algorithm.sorting : sort;
+
+    auto lk = &pl.segs[0];
+    ulong[2] ids;
+    foreach (br; 0 .. 2)
+    {
+        immutable text = br == 0;
+        auto ord = ar.allocArray!size_t(cands.length + 1)[0 .. cands.length];
+        size_t n = 0;
+        foreach (q, ref c; cands)
+            if (text ? c.inT : c.inV)
+                ord[n++] = q;
+        if (text)
+            sort!((x, y) => hybScoreBefore(cands[x].ts, cands[x].seq, cands[y].ts, cands[y].seq))(ord[0 .. n]);
+        else
+            sort!((x, y) => cands[x].vd < cands[y].vd || (cands[x].vd == cands[y].vd
+                    && cands[x].seq < cands[y].seq))(ord[0 .. n]);
+        if (n > cast(size_t) h.window && (text || !h.range))
+            n = cast(size_t) h.window;
+        // (KNN: its k — each shard sends its own k)
+        if (!text && !h.range && n > cast(size_t) h.k)
+            n = cast(size_t) h.k;
+        immutable long total = text ? tTotal : cast(long) n;
+        ByteBuffer enc;
+        scope (exit)
+            enc.release();
+        auto rows = ar.allocArray!OutRow(n + 1)[0 .. n];
+        auto yName = text ? h.tYield : h.vYield;
+        foreach (r, q; ord[0 .. n])
+        {
+            auto c = &cands[q];
+            rows[r].off = enc.length;
+            // the fields: the yield, then the loads (or __key)
+            size_t nf = yName.length ? 1 : 0;
+            bool show(size_t k)
+            {
+                if (k >= c.row.v.length || c.row.v[k].k == VK.none)
+                    return false;
+                if (cast(int) k == h.tSlot || cast(int) k == h.vSlot || cast(int) k == h.cSlot
+                        || cast(int) k == h.sSlot)
+                    return false;
+                auto nm = lk.keys[k].name;
+                if (nm.length && nm[0] == 0)
+                    return false;
+                return h.loadAny ? (nm != "__key" || h.loadKey) : nm == "__key";
+            }
+
+            foreach (k; 0 .. lk.keys.length)
+                if (show(k))
+                    nf++;
+            immutable ndyn = h.loadAny ? c.row.dyn.length / 2 : 0;
+            nf += ndyn;
+            if (gRespProto >= 3)
+            {
+                repMapHeader(enc, 2);
+                repSimple(enc, "extra_attributes");
+                repMapHeader(enc, nf);
+            }
+            else
+                repArrayHeader(enc, 2 * nf);
+            if (yName.length)
+            {
+                repBulk(enc, yName);
+                auto sv = mkNum(text ? c.ts : hybVecScore(h, c.vd));
+                repVal(enc, sv);
+            }
+            foreach (k; 0 .. lk.keys.length)
+                if (show(k))
+                {
+                    repBulk(enc, lk.keys[k].name);
+                    repVal(enc, c.row.v[k]);
+                }
+            foreach (z; 0 .. ndyn)
+            {
+                repVal(enc, c.row.dyn[2 * z]);
+                repVal(enc, c.row.dyn[2 * z + 1]);
+            }
+            if (gRespProto >= 3)
+            {
+                repSimple(enc, "values");
+                repArrayHeader(enc, 0);
+            }
+            rows[r].len = enc.length - rows[r].off;
+            rows[r].counter = total; // (the first page reports the total)
+        }
+        ids[br] = registerCursor(index, rows, enc, total, h.ccount, h.cmaxIdle, false);
+    }
+    if (gRespProto >= 3)
+        repMapHeader(o, 3);
+    else
+        repArrayHeader(o, 6);
+    repSimple(o, "SEARCH");
+    repInt(o, cast(long) ids[0]);
+    repSimple(o, "VSIM");
+    repInt(o, cast(long) ids[1]);
+    repSimple(o, "warnings");
+    repArrayHeader(o, 0);
 }
 
 /// A shard's candidates: *n of *(4 + 2·nv) :seq $flags $ts8 $vd8 then
 /// (EXPLAINSCORE) "\0ex" and the text explanation, then the row's values by
 /// slot name (as FT.AGGREGATE's parts).
-private void hybEncodePart(ref ByteBuffer o, ref Plan pl, HCand[] cands) @nogc nothrow @trusted
+private void hybEncodePart(ref ByteBuffer o, ref Plan pl, HCand[] cands, long tTotal) @nogc nothrow @trusted
 {
     auto lk = &pl.segs[0];
-    repArrayHeader(o, cands.length);
+    repArrayHeader(o, cands.length + 1);
+    // the text branch's match count (WITHCURSOR's total)
+    repArrayHeader(o, 2);
+    repBulk(o, "\x00tt");
+    repInt(o, tTotal);
     foreach (ref c; cands)
     {
         size_t nv = 0;
@@ -5874,6 +6064,7 @@ void ftHybridMerge(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
     if (!hybPlan(ix, h, pl, ar, o))
         return;
     AList!HCand cands;
+    long tTotal = 0;
     foreach (rep; replies)
     {
         RVal v;
@@ -5882,6 +6073,11 @@ void ftHybridMerge(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
             continue;
         foreach (ref rr; v.arr)
         {
+            if (rr.type == RType.Array && rr.arr.length == 2 && rr.arr[0].str == "\x00tt")
+            {
+                tTotal += rr.arr[1].integer;
+                continue;
+            }
             if (rr.type != RType.Array || rr.arr.length < 4)
                 continue;
             HCand c;
@@ -5942,6 +6138,8 @@ void ftHybridMerge(const(RVal)[] args, scope const(ubyte)[][] replies, ref ByteB
             cands.put(ar, c);
         }
     }
+    if (h.cursor)
+        return hybCursors(o, h, pl, ar, cands[], tTotal, args[0].str);
     hybFinish(o, h, pl, ar, cands[], t0);
 }
 
