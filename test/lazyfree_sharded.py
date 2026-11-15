@@ -12,7 +12,7 @@
 # Big lists — and big vector sets (HNSW link blocks are a pointer chase too) —
 # (>= LAZYFREE_MIN_ELEMS) on keys spread over every shard, UNLINKed from 8
 # concurrent connections. Passes iff the server survives and used_memory returns
-# to its starting level. No dependencies (raw RESP).
+# to its starting level (give or take table capacity). No dependencies (raw RESP).
 import socket, sys, threading, time
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 7396
@@ -44,14 +44,20 @@ def read_line(s, buf):
     return line
 
 
+_info = []
+
+
 def used_memory():
-    s = conn()
+    # one connection for every reading: under --shards INFO's used_memory is
+    # the serving shard's allocator, and each shard has its own baseline
+    if not _info:
+        _info.append(conn())
+    s = _info[0]
     s.sendall(enc("INFO", "memory"))
     buf = [b""]
     n = int(read_line(s, buf)[1:])
     while len(buf[0]) < n + 2:
         buf[0] += s.recv(65536)
-    s.close()
     for line in buf[0][:n].decode().splitlines():
         if line.startswith("used_memory:"):
             return int(line.split(":")[1])
@@ -103,7 +109,10 @@ try:
     m1 = used_memory()
 except Exception as e:  # noqa: BLE001 — a dead server lands here
     errors.append("server: %r" % e)
-ok = not errors and m1 == m0
+# (the keyspace tables keep the capacity of a burst's peak of live keys — a
+# few 104-byte slots more or less from one burst to the next; a lost teardown
+# would be megabytes: 1000 elements x 40 bytes x 200 rounds per thread)
+ok = not errors and m0 is not None and m1 is not None and m1 - m0 <= 65536
 print("lazyfree sharded: %s  (used_memory %s -> %s, errors=%d %s)"
       % ("PASS" if ok else "FAIL", m0, m1, len(errors), errors[:2]))
 sys.exit(0 if ok else 1)
