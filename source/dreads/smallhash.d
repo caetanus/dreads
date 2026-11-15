@@ -1,9 +1,9 @@
 module dreads.smallhash;
 
 // A field->value hash with the same small-size optimization as SmallSet: below
-// the Redis hash-max-listpack thresholds the FIELD bytes live packed in one
-// contiguous blob (with an offset index for O(1) keyAt), and the VALUES live in
-// a parallel StrVal array — so `valAt` still returns a `StrVal*` and the H*
+// the Redis hash-max-listpack thresholds everything lives in ONE block: a
+// record per field (its place in the packed field bytes + its StrVal value),
+// then the field bytes — so `valAt` still returns a `StrVal*` and the H*
 // command sites are unchanged. Past the threshold it spills one-way to a Dict.
 // API mirrors `Dict!StrVal`. See [[small-collections-llvm]]; free()/RAII, no
 // ~this (union field).
@@ -23,17 +23,19 @@ struct SmallHash
     enum size_t MAX_ENTRIES = 128; // hash-max-listpack-entries
     enum size_t MAX_VALUE = 64; // hash-max-listpack-value (applies to field AND value)
 
-    private struct Ent
+    // The small tier is ONE block: `cap` records (the field's place in the
+    // byte area + its value), then `bcap` bytes of packed field names.
+    private static struct Rec
     {
-        uint pos, len;
-    } // field = blob[pos .. pos+len]
+        uint pos, len; // field = blk[pos .. pos+len] (pos counts from the block's start)
+        StrVal v;
+    }
+
+    static assert(Rec.sizeof == 32);
 
     private bool big;
-    private ubyte* blob; // packed field bytes
-    private size_t blen, bcap;
-    private Ent* ents; // one per field, into the blob
-    private StrVal* vals; // parallel value array (vals[i] belongs to ents[i])
-    private size_t count, cap;
+    private uint count, cap, blen, bcap;
+    private ubyte* blk;
     private HashMap!(StrVal, KeyspaceAllocator) large;
 
     // Per-field TTL side-map (HEXPIRE family). NULL until the first field TTL is
@@ -50,6 +52,16 @@ struct SmallHash
     // next scan self-heals it via `minFieldTTL`. 0 = no field TTLs.
     private ulong minDeadline;
 
+    private inout(Rec)* recs() inout @nogc nothrow @trusted
+    {
+        return cast(inout(Rec)*) blk;
+    }
+
+    private size_t blkSize() const @nogc nothrow
+    {
+        return cast(size_t) cap * Rec.sizeof + bcap;
+    }
+
     /// hash has no intset tier: small = listpack, large = hashtable. A small hash
     /// that carries any field TTL reports "listpackex" (Valkey's listpack-with-
     /// expiry encoding), matching OBJECT ENCODING after HEXPIRE.
@@ -62,7 +74,8 @@ struct SmallHash
 
     private const(char)[] fieldAt(size_t i) const @nogc nothrow @trusted
     {
-        return cast(const(char)[]) blob[ents[i].pos .. ents[i].pos + ents[i].len];
+        auto r = &recs[i];
+        return cast(const(char)[]) blk[r.pos .. r.pos + r.len];
     }
 
     // ----- queries -----
@@ -78,7 +91,7 @@ struct SmallHash
             return large.get(k);
         foreach (i; 0 .. count)
             if (fieldAt(i) == k)
-                return &vals[i];
+                return &recs[i].v;
         return null;
     }
 
@@ -111,7 +124,7 @@ struct SmallHash
 
     inout(StrVal)* valAt(size_t i) inout @nogc nothrow @trusted
     {
-        return big ? large.valAt(i) : &vals[i];
+        return big ? large.valAt(i) : &recs[i].v;
     }
 
     // ----- mutations -----
@@ -142,8 +155,8 @@ struct SmallHash
                     spill();
                     return large.set(k, v);
                 }
-                vals[i].free(); // overwrite frees the old value
-                vals[i] = v;
+                recs[i].v.free(); // overwrite frees the old value
+                recs[i].v = v;
                 return false;
             }
         if (count >= limit || k.length > maxVal || v.len() > maxVal)
@@ -172,18 +185,17 @@ struct SmallHash
             foreach (i; 0 .. count)
                 if (fieldAt(i) == k)
                 {
-                    vals[i].free();
-                    immutable pos = ents[i].pos, flen = ents[i].len;
-                    memmove(blob + pos, blob + pos + flen, blen - pos - flen);
+                    auto r = recs;
+                    r[i].v.free();
+                    immutable pos = r[i].pos, flen = r[i].len;
+                    immutable end = cast(size_t) cap * Rec.sizeof + blen;
+                    memmove(blk + pos, blk + pos + flen, end - pos - flen);
                     blen -= flen;
                     foreach (j; 0 .. count)
-                        if (ents[j].pos > pos)
-                            ents[j].pos -= flen;
-                    foreach (j; i .. count - 1) // keep field/value arrays parallel + in order
-                    {
-                        ents[j] = ents[j + 1];
-                        vals[j] = vals[j + 1];
-                    }
+                        if (r[j].pos > pos)
+                            r[j].pos -= flen;
+                    foreach (j; i .. count - 1) // keep the records in order
+                        r[j] = r[j + 1];
                     count--;
                     found = true;
                     break;
@@ -283,7 +295,7 @@ struct SmallHash
         if (big)
             return large.opApply(dg);
         foreach (i; 0 .. count)
-            if (auto r = dg(fieldAt(i), vals[i]))
+            if (auto r = dg(fieldAt(i), recs[i].v))
                 return r;
         return 0;
     }
@@ -302,7 +314,7 @@ struct SmallHash
             return c;
         }
         foreach (i; 0 .. count)
-            c.append(fieldAt(i), vals[i].dup());
+            c.append(fieldAt(i), recs[i].v.dup());
         // clone the field-TTL side-map (keyed by name, independent of tier)
         if (fieldTTL !is null)
             (cast(FieldTTLMap*) fieldTTL).opApply((const(char)[] f, ref ulong at) @nogc nothrow {
@@ -318,7 +330,7 @@ struct SmallHash
             large.free();
         else
             foreach (i; 0 .. count)
-                vals[i].free();
+                recs[i].v.free();
         if (fieldTTL !is null)
             fieldTTL.clear(); // drop every field TTL; keep the map alloc for reuse
         minDeadline = 0;
@@ -335,19 +347,11 @@ struct SmallHash
             KeyspaceAllocator.instance.deallocate((cast(void*) fieldTTL)[0 .. FieldTTLMap.sizeof]);
             fieldTTL = null;
         }
-        if (blob !is null)
+        if (blk !is null)
         {
-            KeyspaceAllocator.instance.deallocate((cast(void*) blob)[0 .. bcap]);
-            blob = null;
-            bcap = 0;
-        }
-        if (ents !is null)
-        {
-            KeyspaceAllocator.instance.deallocate((cast(void*) ents)[0 .. cap * Ent.sizeof]);
-            KeyspaceAllocator.instance.deallocate((cast(void*) vals)[0 .. cap * StrVal.sizeof]);
-            ents = null;
-            vals = null;
-            cap = 0;
+            KeyspaceAllocator.instance.deallocate((cast(void*) blk)[0 .. blkSize]);
+            blk = null;
+            cap = bcap = 0;
         }
     }
 
@@ -355,17 +359,10 @@ struct SmallHash
     pragma(inline, false) private void spill() @nogc nothrow @trusted
     {
         foreach (i; 0 .. count)
-            large.set(fieldAt(i), vals[i]); // value ownership transfers to the Dict
-        if (blob !is null)
-            KeyspaceAllocator.instance.deallocate((cast(void*) blob)[0 .. bcap]);
-        if (ents !is null)
-        {
-            KeyspaceAllocator.instance.deallocate((cast(void*) ents)[0 .. cap * Ent.sizeof]);
-            KeyspaceAllocator.instance.deallocate((cast(void*) vals)[0 .. cap * StrVal.sizeof]);
-        }
-        blob = null;
-        ents = null;
-        vals = null;
+            large.set(fieldAt(i), recs[i].v); // value ownership transfers to the Dict
+        if (blk !is null)
+            KeyspaceAllocator.instance.deallocate((cast(void*) blk)[0 .. blkSize]);
+        blk = null;
         bcap = cap = 0;
         count = blen = 0;
         big = true;
@@ -373,35 +370,48 @@ struct SmallHash
 
     private void append(scope const(char)[] k, StrVal v) @nogc nothrow @trusted
     {
-        if (blen + k.length > bcap)
-        {
-            auto nc = bcap ? bcap * 2 : 16;
-            while (nc < blen + k.length)
-                nc *= 2;
-            void[] blk = blob is null ? null : (cast(void*) blob)[0 .. bcap];
-            immutable ok = reallocate(KeyspaceAllocator.instance, blk, nc);
-            assert(ok, "out of memory");
-            blob = cast(ubyte*) blk.ptr;
-            bcap = nc;
-        }
-        if (count == cap)
-        {
-            immutable nc = cap ? cap * 2 : 4;
-            void[] eblk = ents is null ? null : (cast(void*) ents)[0 .. cap * Ent.sizeof];
-            immutable okE = reallocate(KeyspaceAllocator.instance, eblk, nc * Ent.sizeof);
-            assert(okE, "out of memory");
-            ents = cast(Ent*) eblk.ptr;
-            void[] vblk = vals is null ? null : (cast(void*) vals)[0 .. cap * StrVal.sizeof];
-            immutable okV = reallocate(KeyspaceAllocator.instance, vblk, nc * StrVal.sizeof);
-            assert(okV, "out of memory");
-            vals = cast(StrVal*) vblk.ptr;
-            cap = nc;
-        }
-        blob[blen .. blen + k.length] = cast(const(ubyte)[]) k[]; // slice copy
-        ents[count] = Ent(cast(uint) blen, cast(uint) k.length);
-        vals[count] = v;
+        immutable needB = blen + k.length;
+        if (count == cap || needB > bcap)
+            grow(needB);
+        auto r = &recs[count];
+        immutable at = cast(uint)(cast(size_t) cap * Rec.sizeof + blen);
+        blk[at .. at + k.length] = cast(const(ubyte)[]) k[]; // slice copy
+        r.pos = at;
+        r.len = cast(uint) k.length;
+        r.v = v;
         count++;
-        blen += k.length;
+        blen = cast(uint) needB;
+    }
+
+    // room for one more record and `needB` field bytes: one realloc of the
+    // block, the byte area moved up when the record array grows
+    pragma(inline, false) private void grow(size_t needB) @nogc nothrow @trusted
+    {
+        import core.stdc.string : memmove;
+
+        immutable uint ncap = count == cap ? (cap ? cap * 2 : 2) : cap;
+        uint nbc = bcap;
+        if (needB > bcap)
+        {
+            nbc = bcap ? bcap * 2 : 16;
+            while (nbc < needB)
+                nbc *= 2;
+        }
+        void[] b = blk is null ? null : (cast(void*) blk)[0 .. blkSize];
+        immutable ok = reallocate(KeyspaceAllocator.instance, b, cast(size_t) ncap * Rec.sizeof + nbc);
+        assert(ok, "out of memory");
+        blk = cast(ubyte*) b.ptr;
+        if (ncap != cap)
+        {
+            // the byte area moves up past the larger record array
+            immutable uint shift = (ncap - cap) * cast(uint) Rec.sizeof;
+            if (blen)
+                memmove(blk + cast(size_t) ncap * Rec.sizeof, blk + cast(size_t) cap * Rec.sizeof, blen);
+            foreach (i; 0 .. count)
+                recs[i].pos += shift;
+        }
+        cap = ncap;
+        bcap = nbc;
     }
 }
 
