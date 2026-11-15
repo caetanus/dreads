@@ -352,10 +352,21 @@ struct SmallHash
     }
 
     // one-way small -> large: move every field/value into the Dict
-    private void spill() @nogc nothrow @trusted
+    pragma(inline, false) private void spill() @nogc nothrow @trusted
     {
         foreach (i; 0 .. count)
             large.set(fieldAt(i), vals[i]); // value ownership transfers to the Dict
+        if (blob !is null)
+            KeyspaceAllocator.instance.deallocate((cast(void*) blob)[0 .. bcap]);
+        if (ents !is null)
+        {
+            KeyspaceAllocator.instance.deallocate((cast(void*) ents)[0 .. cap * Ent.sizeof]);
+            KeyspaceAllocator.instance.deallocate((cast(void*) vals)[0 .. cap * StrVal.sizeof]);
+        }
+        blob = null;
+        ents = null;
+        vals = null;
+        bcap = cap = 0;
         count = blen = 0;
         big = true;
     }
