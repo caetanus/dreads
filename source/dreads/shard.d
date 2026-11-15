@@ -550,7 +550,12 @@ public void shardInit(uint count) @trusted nothrow
     } // version(Windows) else
 }
 
-private enum size_t INBOUND_CAP = 1 << 14; // 16384 in-flight cross-shard commands / shard
+// 1024 in-flight cross-shard messages per lane (a lane per peer shard). Every
+// slot keeps the buffer of the largest message it carried, and the ring index
+// sweeps all of them: at 16384, s4 held ~190 MB and s8 ~540 MB of slot buffers;
+// saturated SET/GET throughput is the same at 1024 (backpressure: the producer
+// yields until the owner drains).
+private enum size_t INBOUND_CAP = 1 << 10;
 
 unittest // slot partition math (no threads, pure mapping)
 {
