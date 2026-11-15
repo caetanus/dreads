@@ -1203,8 +1203,9 @@ struct TEnt
     uint mask;
 }
 
-// A term's posting: sealed blocks of PB_SEAL..PB_MAX entries, encoded by
-// column, then a tail of the newest entries kept plain. Always in doc order: a
+// A term's posting: sealed blocks (up to PB_SEAL entries as they fill, PB_MAX
+// after inserts), encoded by column, then a tail of fewer than PB_FLUSH of the
+// newest entries kept plain. Always in doc order: a
 // recycled (lower) doc id is inserted into its block. A block's bytes:
 //   u8 b       bits per doc delta (deltas from the previous doc; entry 0's is 0)
 //   u8 mmode   0: every mask equal (u32 follows), 1: u8 per entry, 2: u32 per entry
@@ -1213,6 +1214,8 @@ struct TEnt
 // (+8 bytes of slack: unpacking reads 64 bits at a time). A dead entry (mask 0)
 // stays until the posting is compacted.
 private enum uint PB_SEAL = 128, PB_MAX = 256;
+// a tail of PB_FLUSH plain entries is folded into the blocks (see flushTail)
+private enum uint PB_FLUSH = PB_SEAL; // (folding small tails in was measured: +0.8k instr/doc indexing for 3 MB)
 
 private void prefetchRead(const(void)* p) @nogc nothrow @trusted
 {
@@ -1756,11 +1759,11 @@ struct TextIx
                 size_t i = lowerDoc(p.tail[], x.doc + 1);
                 p.tail.insertAt(i, x);
             }
-            if (p.tail.n >= PB_SEAL)
-            {
-                p.blk.put(pbEncode(p.tail[]));
-                p.tail.n = 0;
-            }
+            // (a posting with a full block seals its tail by PB_SEAL as before;
+            // a small one folds it in every PB_FLUSH)
+            immutable full = p.blk.n && p.blk[p.blk.n - 1].n >= PB_SEAL;
+            if (p.tail.n >= (full ? PB_SEAL : PB_FLUSH))
+                flushTail(*p);
             return;
         }
         // a recycled id: into its block
@@ -1790,6 +1793,29 @@ struct TextIx
         }
         *b = pbEncode(buf[0 .. m]);
         p.blk.insertAt(bi + 1, pbEncode(buf[m .. k + 1]));
+    }
+
+    /// The tail into blocks: appended to the last block while it stays within
+    /// PB_SEAL entries (re-encoded), else a new block — so a tail never holds
+    /// more than PB_FLUSH - 1 plain entries and blocks stay large.
+    private void flushTail(ref TPost p) @nogc nothrow @trusted
+    {
+        if (p.blk.n)
+        {
+            auto lb = &p.blk[p.blk.n - 1];
+            if (lb.n + p.tail.n <= PB_SEAL)
+            {
+                TEnt[PB_SEAL] buf = void;
+                immutable k = pbDecode(*lb, buf.ptr);
+                buf[k .. k + p.tail.n] = p.tail[];
+                .free(lb.data);
+                *lb = pbEncode(buf[0 .. k + p.tail.n]);
+                p.tail.free();
+                return;
+            }
+        }
+        p.blk.put(pbEncode(p.tail[]));
+        p.tail.free();
     }
 
     /// Kill doc's live entry in posting `tid`; false if none.
@@ -1909,24 +1935,28 @@ struct TextIx
     }
 }
 
-// forward blob: u32 header (term count; bit 31 = wide offsets), the term ids
-// (u32 x n, ascending), then n + 1 offsets (u16, or u32 when wide) into the
-// position bytes that follow: term k's positions are LEB128 deltas from 0 in
-// [off[k], off[k+1]) — their count is the number of bytes without bit 7.
-private enum uint FWD_WIDE = 0x8000_0000;
+// forward blob: u32 header (term count in the low 30 bits; bit 31: u32
+// offsets, bit 30: u8 offsets, else u16), the term ids (u32, ascending), then
+// n + 1 offsets into the position bytes that follow: term k's positions are
+// LEB128 deltas from 0 in [off[k], off[k+1]) — their count is the number of
+// bytes without bit 7. Each blob takes the narrowest offsets its position
+// bytes fit (u16 ids would save more but their lookup compiles branchless:
+// +6% instructions on a phrase).
+private enum uint FWD_OFF32 = 0x8000_0000, FWD_OFF8 = 0x4000_0000;
+private enum uint FWD_NMASK = 0x3FFF_FFFF;
 
 private struct Fwd
 {
     const(ubyte)* b;
     uint n;
-    bool wide;
+    ubyte ow; // offset width
 
     this(const(ubyte)* blob) @nogc nothrow @trusted
     {
         b = blob;
         immutable h = *cast(const(uint)*) blob;
-        n = h & ~FWD_WIDE;
-        wide = (h & FWD_WIDE) != 0;
+        n = h & FWD_NMASK;
+        ow = (h & FWD_OFF32) ? 4 : (h & FWD_OFF8) ? 1 : 2;
     }
 
     uint tid(size_t k) const @nogc nothrow @trusted
@@ -1937,12 +1967,12 @@ private struct Fwd
     size_t off(size_t k) const @nogc nothrow @trusted
     {
         auto t = b + 4 + 4 * cast(size_t) n;
-        return wide ? (cast(const(uint)*) t)[k] : (cast(const(ushort)*) t)[k];
+        return ow == 1 ? t[k] : ow == 2 ? (cast(const(ushort)*) t)[k] : (cast(const(uint)*) t)[k];
     }
 
     const(ubyte)* pos() const @nogc nothrow @trusted
     {
-        return b + 4 + 4 * cast(size_t) n + (wide ? 4 : 2) * (cast(size_t) n + 1);
+        return b + 4 + 4 * cast(size_t) n + ow * (cast(size_t) n + 1);
     }
 
     /// Term k's position count.
@@ -2068,21 +2098,21 @@ private size_t fwdAppend(const(ubyte)* b, uint tid, ref MVec!uint outp) @nogc no
 {
     if (b is null)
         return 0;
-    auto f = Fwd(b);
-    size_t lo = 0, hi = f.n;
-    while (lo < hi)
-    {
-        immutable mid = (lo + hi) / 2;
-        if (f.tid(mid) < tid)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    if (lo >= f.n || f.tid(lo) != tid)
+    immutable h = *cast(const(uint)*) b;
+    immutable n = h & FWD_NMASK;
+    // the term's position bytes [i, end): the lookup on constant widths (one
+    // test per blob, the common width first), then one shared decode loop
+    const(ubyte)* p;
+    size_t i, end;
+    bool hit;
+    if (h & FWD_OFF8)
+        hit = fwdFind!(uint, ubyte)(b, n, tid, p, i, end);
+    else if (h & FWD_OFF32)
+        hit = fwdFind!(uint, uint)(b, n, tid, p, i, end);
+    else
+        hit = fwdFind!(uint, ushort)(b, n, tid, p, i, end);
+    if (!hit)
         return 0;
-    auto p = f.pos();
-    size_t i = f.off(lo);
-    immutable end = f.off(lo + 1);
     uint cur = 0;
     size_t np = 0;
     while (i < end)
@@ -2101,6 +2131,30 @@ private size_t fwdAppend(const(ubyte)* b, uint tid, ref MVec!uint outp) @nogc no
         np++;
     }
     return np;
+}
+
+/// Term `tid`'s position bytes in a blob of `n` terms with id type T and
+/// offset type O: p[i .. end].
+pragma(inline, true) private bool fwdFind(T, O)(const(ubyte)* b, uint n, uint tid, out const(ubyte)* p,
+        out size_t i, out size_t end) @nogc nothrow @trusted
+{
+    auto ids = cast(const(T)*)(b + 4);
+    size_t lo = 0, hi = n;
+    while (lo < hi)
+    {
+        immutable mid = (lo + hi) / 2;
+        if (ids[mid] < tid)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo >= n || ids[lo] != tid)
+        return false;
+    auto offs = cast(const(O)*)(b + 4 + T.sizeof * cast(size_t) n);
+    p = cast(const(ubyte)*)(offs + n + 1);
+    i = offs[lo];
+    end = offs[lo + 1];
+    return true;
 }
 
 /// Per-document accumulation scratch (reused; this shard's thread only).
@@ -2369,31 +2423,30 @@ private void textAddDoc(FtIndex* ix, uint id, RObj* o, const(JFV)[] jv = null) @
         }
     }
     offs[nt] = cast(uint) pb.length;
-    immutable wide = pb.length > ushort.max;
-    ByteBuffer fb;
-    fb.reserve(4 + nt * 4 + (nt + 1) * (wide ? 4 : 2) + pb.length);
-    uint hdr = cast(uint) nt | (wide ? FWD_WIDE : 0);
-    fb.append((cast(ubyte*)&hdr)[0 .. 4]);
-    foreach (k; 0 .. nt)
-    {
-        uint t = tids[order[k]];
-        fb.append((cast(ubyte*)&t)[0 .. 4]);
-    }
-    foreach (k; 0 .. nt + 1)
-    {
-        if (wide)
-            fb.append((cast(ubyte*)&offs[k])[0 .. 4]);
-        else
-        {
-            ushort o16 = cast(ushort) offs[k];
-            fb.append((cast(ubyte*)&o16)[0 .. 2]);
-        }
-    }
-    fb.append(pb.data[0 .. pb.length]);
-    auto m = cast(ubyte*) malloc(fb.length);
+    enum size_t tw = 4;
+    immutable size_t ow = pb.length <= ubyte.max ? 1 : pb.length <= ushort.max ? 2 : 4;
+    assert(nt <= FWD_NMASK);
+    // the blob written in place: header, ids, offsets, position bytes
+    immutable size_t blen = 4 + nt * tw + (nt + 1) * ow + pb.length;
+    auto m = cast(ubyte*) malloc(blen);
     assert(m !is null, "out of memory");
-    memcpy(m, fb.data.ptr, fb.length);
-    fb.release();
+    *cast(uint*) m = cast(uint) nt | (ow == 4 ? FWD_OFF32 : ow == 1 ? FWD_OFF8 : 0);
+    auto q = m + 4;
+    foreach (k; 0 .. nt)
+        (cast(uint*) q)[k] = tids[order[k]];
+    q += nt * tw;
+    if (ow == 1)
+        foreach (k; 0 .. nt + 1)
+            q[k] = cast(ubyte) offs[k];
+    else if (ow == 2)
+        foreach (k; 0 .. nt + 1)
+            (cast(ushort*) q)[k] = cast(ushort) offs[k];
+    else
+        foreach (k; 0 .. nt + 1)
+            (cast(uint*) q)[k] = offs[k];
+    q += (nt + 1) * ow;
+    if (pb.length)
+        memcpy(q, pb.data.ptr, pb.length);
     tx.fwd[id] = m;
     tx.records += nt;
     tx.offsets += acc.occ.n;
