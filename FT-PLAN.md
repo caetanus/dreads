@@ -578,17 +578,28 @@ token casa por si ou pelo `+stem` com que foi indexado (≥ 4 bytes) — em
 todos os campos TEXT pedidos (sem FIELDS: todos), mantendo os bytes e a
 caixa do texto; FIELDS listados vêm primeiro no documento.
 `test/conformance/ft_hl_diff.py`: HIGHLIGHT **0 diferenças** (s1 e s4).
-SUMMARIZE `[FIELDS] [FRAGS n] [LEN n] [SEPARATOR s]`: janela levantada no
-wire — contexto total T = 3·⌊LEN/2⌋ − 1 tokens (⌊T/2⌋ antes, ⌈T/2⌉ depois),
-matches a ≤ 8 tokens se juntam (cada 2 tokens entre eles custam 3 do
-contexto), o 1º token e o último colado ao fim do texto nunca são contexto,
-fragmentos não passam do match vizinho, os FRAGS com mais matches saem em
-ordem de texto, cada um seguido do separador; campo sem match: o texto sem a
-última palavra que o termina (com HIGHLIGHT junto, inteiro).
+SUMMARIZE `[FIELDS] [FRAGS n] [LEN n] [SEPARATOR s]` (2026-11-14, levantado
+no fio por sondas + ajuste contra ~63 mil campos): matches a ≤ 7 tokens
+não-stopword se juntam num fragmento; o contexto é em BYTES — com g = tokens
+não-stopword entre os matches e E = par(LEN − g): 3E − 1 antes e 3E depois
+(nada se E < 2); a janela encaixa em separadores (começa depois do 1º
+separador em ≥ início − antes − 1; termina no último token cujo separador
+seguinte ≤ fim + depois), então o 1º e o último token do campo nunca são
+contexto; termina num token, mas um fragmento que acaba no próprio match
+leva o byte seguinte (se LEN > g); ficam os FRAGS com mais tokens casados
+DISTINTOS (minúsculas; empate: o anterior), em ordem de texto, e só os
+escolhidos limitam os vizinhos (um fragmento só pode passar por cima do
+match seguinte); HIGHLIGHT junto marca só os matches do próprio fragmento.
+Campo sem match: texto até 6·LEN·FRAGS + 5 bytes (último token que termina
+dentro, mais o que segue até o próximo token, no máximo 1 byte além, sem
+brancos finais; o último token do campo só com pontuação depois); com
+HIGHLIGHT no campo, inteiro. Campos: uma cláusula com FIELDS vale para eles;
+sem FIELDS, para os campos que a query nomeia (RETURN e os dois FIELDS) ou,
+se não nomeia nenhum, para todos os devolvidos (NUMERIC, TAG, fora do
+schema também). `ft_hl_diff.py`: **0 diferenças**, SUMMARIZE incluso (5
+seeds, s1 e s4).
 
-Divergências do F2b: SUMMARIZE é aproximado — o redis:8 conta pontuação nas
-janelas e pontua fragmentos de um jeito que não reproduzimos (o harness conta
-essas diferenças à parte); FRAGS 0 devolve restos estranhos no redis:8.
+Divergência do F2b: FRAGS 0 devolve restos estranhos no redis:8.
 
 **F2b — EXPLAINSCORE (2026-11-13).** `ftindex.d` (seção EXPLAINSCORE). A
 árvore de explicação de cada scorer, linha a linha como o redis:8 no fio:

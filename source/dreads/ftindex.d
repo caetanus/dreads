@@ -11932,7 +11932,9 @@ private struct FieldOrder
 }
 
 /// HIGHLIGHT / SUMMARIZE of one field's value (unchanged when neither asks
-/// for this field, or it is no TEXT field).
+/// for this field). A clause with FIELDS applies to those; one without, to the
+/// fields the query names explicitly (RETURN's and both FIELDS lists), or to
+/// every returned field (any type, in the schema or not) when it names none.
 private const(char)[] hlValue(FtIndex* ix, ref const SearchOpts so, scope const(char)[] field,
         const(char)[] v, ref Arena ar, ref const HlTerms q) @nogc nothrow @trusted
 {
@@ -11944,23 +11946,39 @@ private const(char)[] hlValue(FtIndex* ix, ref const SearchOpts so, scope const(
     foreach (i, ref f; ix.fields)
         if (f.ident == field || f.attr == field)
             fi = cast(int) i;
-    if (fi < 0 || ix.fields[fi].type != FtType.text)
-        return v;
     bool listed(const(RVal)[] fs)
     {
-        if (fs.length == 0)
-            return true;
         foreach (ref x; fs)
-            if (x.str == ix.fields[fi].attr || x.str == ix.fields[fi].ident)
+            if (fi >= 0 ? (x.str == ix.fields[fi].attr || x.str == ix.fields[fi].ident) : x.str == field)
                 return true;
         return false;
     }
 
-    immutable doHl = so.hl && listed(so.hlFields);
-    immutable doSum = so.sum && listed(so.sumFields);
+    bool returned()
+    {
+        for (size_t j = 0; j < so.ret.length; j++)
+        {
+            if (fi >= 0 ? (so.ret[j].str == ix.fields[fi].attr || so.ret[j].str == ix.fields[fi].ident)
+                    : so.ret[j].str == field)
+                return true;
+            if (j + 2 < so.ret.length && eqICKeyword(so.ret[j + 1].str, "AS"))
+                j += 2;
+        }
+        return false;
+    }
+
+    immutable named = so.ret.length || so.hlFields.length || so.sumFields.length;
+    bool inNamed()
+    {
+        return !named || returned() || listed(so.hlFields) || listed(so.sumFields);
+    }
+
+    immutable doHl = so.hl && (so.hlFields.length ? listed(so.hlFields) : inNamed());
+    immutable doSum = so.sum && (so.sumFields.length ? listed(so.sumFields) : inNamed());
     if (doSum)
         return summarizeText(v, q, so.sumFrags, so.sumLen, so.sumSep, doHl, so.hlOpen, so.hlClose, ar);
-    if (doHl)
+    // (HIGHLIGHT alone marks TEXT fields only)
+    if (doHl && fi >= 0 && ix.fields[fi].type == FtType.text)
         return highlightText(v, q, so.hlOpen, so.hlClose, ar);
     return v;
 }
@@ -12015,6 +12033,8 @@ private HlTerms docMatchedTerms(FtIndex* ix, QNode* root, uint doc, ref Arena ar
     t[] = got.p[0 .. got.n];
     r.terms = t;
     r.lang = tlsQueryLang;
+    r.stopwords = ix.stopwords;
+    r.customStop = ix.customStop;
     return r;
 }
 
@@ -12246,7 +12266,8 @@ private void renderDoc(FtIndex* ix, ref const SearchOpts so, ref const Hit h, in
             {
                 char[24] sc = void;
                 bool found;
-                pair(ix.fields[sortField].attr, hashField(obj, first, sc, found));
+                pair(ix.fields[sortField].attr, hlValue(ix, so, first, hashField(obj, first, sc, found), hlar,
+                        hlTerms));
             }
             fixed = pairs;
             // HIGHLIGHT / SUMMARIZE FIELDS come first (as redis:8 lists them)
@@ -12691,6 +12712,8 @@ void ftSearch(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool partial) 
         pf[] = hp.p[0 .. hp.n];
         so.hlq.terms = t;
         so.hlq.prefixes = pf;
+        so.hlq.stopwords = ix.stopwords;
+        so.hlq.customStop = ix.customStop;
         so.hlRoot = cast(void*) root;
     }
     foreach (ref g; so.geos[0 .. so.ngeos])

@@ -5,8 +5,8 @@
 # field modifiers) and random HIGHLIGHT [FIELDS] [TAGS] / SUMMARIZE [FIELDS]
 # [FRAGS] [LEN] [SEPARATOR] combinations, RESP2 and RESP3. A document's fields
 # are compared as a mapping: a hash stored as a hashtable lists its fields in
-# each engine's own hash order. SUMMARIZE's fragments are approximate
-# (FT-PLAN.md F2b): their differences are counted apart and do not fail.
+# each engine's own hash order. SUMMARIZE checks are counted apart (they
+# fail like the others).
 #
 #   ft_hl_diff.py <redis_port> <dreads_port> [--seed N] [--queries N] [-v]
 import os
@@ -141,10 +141,7 @@ def main():
                 continue
             if summ:
                 sfails += 1
-                if not VERBOSE:
-                    continue
-            else:
-                fails += 1
+            fails += 1
             print("DIFF", " ".join(str(x) for x in args))
             for x, y in zip(nr if isinstance(nr, list) else [nr], nd if isinstance(nd, list) else [nd]):
                 if x != y:
@@ -156,7 +153,7 @@ def main():
             c.cmd("FT.DROPINDEX", "hh")
             for k in DOCS:
                 c.cmd("DEL", k)
-    print("ft_hl_diff: %d checks, %d diffs (SUMMARIZE, approximate: %d of %d differ)" % (total, fails, sfails, stotal))
+    print("ft_hl_diff: %d checks, %d diffs (of them SUMMARIZE: %d of %d)" % (total + stotal, fails, sfails, stotal))
     sys.exit(1 if fails else 0)
 
 
