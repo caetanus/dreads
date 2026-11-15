@@ -9282,9 +9282,23 @@ private IdSet windowFilter(ref EvalCtx c, IdSet s, QNode*[] kids, int slop, bool
         return s;
     auto out_ = c.ar.allocArray!uint(s.length + 1);
     size_t n = 0;
-    foreach (d; s)
+    auto tx = c.ix.txt;
+    // each candidate reads its forward blob (a separate allocation, ~4 cache
+    // lines): fetch the ones a few documents ahead while this one is checked
+    enum ahead = 16;
+    foreach (i, d; s)
+    {
+        if (i + ahead < s.length)
+        {
+            immutable nd = s[i + ahead];
+            if (nd < tx.fwd.n)
+                if (auto fb = tx.fwd[nd])
+                    foreach (l; 0 .. 4)
+                        prefetchRead(fb + 64 * l);
+        }
         if (windowOk(c, kids, d, slop, inorder))
             out_[n++] = d;
+    }
     return out_[0 .. n];
 }
 
