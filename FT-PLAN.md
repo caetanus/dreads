@@ -170,6 +170,20 @@ SEMPRE cria um campo TEXT (`content`), então ele só roda a partir do F2.
 Depois do F2: nenhuma falha de RedisVL/LangChain vem de TEXT; as restantes são
 GEO (F3), FT.AGGREGATE (F4), ON JSON/JSON.* (F6) e FT.ALTER/aliases (F7).
 
+**Aceite final pós-F7 (2026-11-20, `143d162`, s1).** Mesma suíte nos dois
+servidores, sem test_mcp/test_vectorizers/test_rerankers (APIs externas),
+embeddings na CPU (`CUDA_VISIBLE_DEVICES=`):
+- RedisVL 0.32.0 (796 testes): **0 falhas no dreads**; 723 passam, o resto é
+  skip (chaves de API). No redis:8 falham 32 — quase todas a corrida do
+  indexador assíncrono dele (consulta logo após o HSET); todas passam no dreads.
+- langchain-redis 0.2.6: **0 falhas só no dreads**; 12 falham só no redis:8; 43
+  falham nos dois (fixture da própria suíte: `'dict' object has no attribute
+  'index'`).
+- Ajuste só do lado do teste (plugin pytest, nada muda no fio): o dreads
+  anuncia `redis_version 7.4.0` e responde `MODULE LIST` vazio; o RedisVL exige
+  ≥ 8.4 para FT.HYBRID e o módulo `search` ≥ 2.8.10 para SVS-VAMANA. Anunciar
+  versão/módulos no fio é mudança de comportamento RESP — decisão do usuário.
+
 **F2 — núcleo de TEXT feito (2026-11-12).** Campos `TEXT` (WEIGHT, NOSTEM,
 SORTABLE/UNF, NOINDEX), tokenizer e minúsculas Unicode, stopwords (padrão e
 `STOPWORDS n ...`, `stopwords_list` no FT.INFO), stemmer inglês Porter2 (escrito a
