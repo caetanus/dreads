@@ -47,6 +47,7 @@ import std.experimental.allocator.building_blocks.bitmapped_block : BitmappedBlo
 import std.experimental.allocator.building_blocks.region : Region;
 import std.experimental.allocator.building_blocks.null_allocator : NullAllocator;
 import std.algorithm.comparison : max;
+import std.experimental.allocator.common : platformAlignment;
 
 private alias FList = FreeList!(Mallocator, 0, unbounded);
 
@@ -62,8 +63,11 @@ private alias ComposedBackend = Segregator!(
         1024, Bucketizer!(FList, 513, 1024, 128),
         2048, Bucketizer!(FList, 1025, 2048, 256),
         3584, Bucketizer!(FList, 2049, 3584, 512),
-        4072 * 1024, AllocatorList!((size_t n) => BitmappedBlock!(4096)(
-            cast(ubyte[]) Mallocator.instance.allocate(max(n, 4072 * 1024))), Mallocator),
+        // the chunk's parent is Mallocator, so a chunk AllocatorList drops when
+        // it empties (it keeps one spare) goes back: with a bare buffer
+        // (NullAllocator parent) the drop freed nothing and the 4 MB leaked
+        4072 * 1024, AllocatorList!((size_t n) => BitmappedBlock!(4096, platformAlignment, Mallocator)(
+            max(n, 4072 * 1024)), Mallocator),
         Mallocator);
 
 // --- composition A/B variants (fragmentation study; throughput is allocator-neutral) ---
