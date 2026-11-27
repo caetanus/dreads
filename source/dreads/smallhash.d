@@ -31,7 +31,7 @@ struct SmallHash
         StrVal v;
     }
 
-    static assert(Rec.sizeof == 32);
+    static assert(Rec.sizeof == 24);
 
     private bool big;
     // A field or value past hash-max-listpack-value makes the hash a
@@ -40,9 +40,20 @@ struct SmallHash
     // the table costs 4+ 64-byte slots. Past WIDE_MAX fields it spills.
     private bool wide;
     enum size_t WIDE_MAX = 16;
-    private uint count, cap, blen, bcap;
-    private ubyte* blk;
-    private HashMap!(StrVal, KeyspaceAllocator) large;
+    // The small tier's block and the large tier's table share the space: a hash
+    // is one or the other (`big`), so the box is 48 bytes, not 80. The union
+    // runs no destructor or copy hook for `large` — free()/clear()/spill() own
+    // its lifecycle (a SmallHash is never copied by value: see contains()).
+    private union
+    {
+        struct
+        {
+            uint count, cap, blen, bcap;
+            ubyte* blk;
+        }
+
+        HashMap!(StrVal, KeyspaceAllocator) large;
+    }
 
     // Per-field TTL side-map (HEXPIRE family). NULL until the first field TTL is
     // set — a hash without field expiry pays nothing (one null pointer). Keyed by
@@ -56,7 +67,19 @@ struct SmallHash
     // O(n) scan entirely. Kept exact by `setFieldTTL`; a `clearFieldTTL` that drops
     // the current min leaves it stale-small (still a valid lower bound), and the
     // next scan self-heals it via `minFieldTTL`. 0 = no field TTLs.
-    private ulong minDeadline;
+    // (it lives in the side-map's allocation, after the map: a hash with no
+    // field TTL carries neither)
+    private static struct TTLSide
+    {
+        FieldTTLMap m;
+        ulong minDeadline;
+    }
+
+    private ref ulong minDeadline() @nogc nothrow @trusted
+    {
+        assert(fieldTTL !is null);
+        return (cast(TTLSide*) fieldTTL).minDeadline;
+    }
 
     private inout(Rec)* recs() inout @nogc nothrow @trusted
     {
@@ -237,7 +260,7 @@ struct SmallHash
         {
             import dreads.mem : allocZeroed;
 
-            fieldTTL = cast(FieldTTLMap*) allocZeroed!KeyspaceAllocator(FieldTTLMap.sizeof).ptr;
+            fieldTTL = cast(FieldTTLMap*) allocZeroed!KeyspaceAllocator(TTLSide.sizeof).ptr;
             assert(fieldTTL !is null, "out of memory");
         }
         fieldTTL.set(field, at); // Dict owns a stable copy of the field name
@@ -346,9 +369,18 @@ struct SmallHash
             foreach (i; 0 .. count)
                 recs[i].v.free();
         if (fieldTTL !is null)
+        {
             fieldTTL.clear(); // drop every field TTL; keep the map alloc for reuse
-        minDeadline = 0;
-        count = blen = 0;
+            minDeadline = 0;
+        }
+        if (big)
+        {
+            // the union now reads as the small tier: start it empty
+            count = cap = blen = bcap = 0;
+            blk = null;
+        }
+        else
+            count = blen = 0;
         big = wide = false;
     }
 
@@ -358,7 +390,7 @@ struct SmallHash
         if (fieldTTL !is null)
         {
             fieldTTL.free();
-            KeyspaceAllocator.instance.deallocate((cast(void*) fieldTTL)[0 .. FieldTTLMap.sizeof]);
+            KeyspaceAllocator.instance.deallocate((cast(void*) fieldTTL)[0 .. TTLSide.sizeof]);
             fieldTTL = null;
         }
         if (blk !is null)
@@ -372,15 +404,19 @@ struct SmallHash
     // one-way small -> large: move every field/value into the Dict
     pragma(inline, false) private void spill() @nogc nothrow @trusted
     {
-        foreach (i; 0 .. count)
-            large.set(fieldAt(i), recs[i].v); // value ownership transfers to the Dict
-        if (blk !is null)
-            KeyspaceAllocator.instance.deallocate((cast(void*) blk)[0 .. blkSize]);
-        blk = null;
-        bcap = cap = 0;
-        count = blen = 0;
+        import core.lifetime : emplace;
+
+        // the table takes the block's place in the union: keep the block aside
+        auto ob = blk;
+        immutable n = count, osize = blkSize;
+        auto orecs = cast(Rec*) ob;
+        emplace(&large);
         big = true;
         wide = false;
+        foreach (i; 0 .. n) // value ownership transfers to the Dict
+            large.set(cast(const(char)[]) ob[orecs[i].pos .. orecs[i].pos + orecs[i].len], orecs[i].v);
+        if (ob !is null)
+            KeyspaceAllocator.instance.deallocate((cast(void*) ob)[0 .. osize]);
     }
 
     private void append(scope const(char)[] k, StrVal v) @nogc nothrow @trusted
@@ -429,6 +465,8 @@ struct SmallHash
         bcap = nbc;
     }
 }
+
+static assert(SmallHash.sizeof == 48);
 
 @nogc nothrow unittest // reapExpired regression: it collects due field names as
 {                       // slices INTO the fieldTTL key memory, then remove()s each.

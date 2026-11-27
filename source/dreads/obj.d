@@ -211,21 +211,17 @@ private mixin template Boxed(T, string name)
 public struct RObj
 {
     // Layout: the keyspace table holds an RObj inline in every slot (capacity
-    // a power of two, so up to 2.6 slots per key), hence 64 bytes: strings live
-    // inline in the union (SET/GET/INCR touch no other line); the containers
-    // (24..128 bytes each) live in a box the union points to (`list`, `hash`,
-    // `set`, `zset`, `stream` are ref accessors); make one with RObj.empty.
+    // a power of two, so up to 2.6 slots per key), hence 32 bytes — with the
+    // table's 8-byte slot header and 24-byte inline key, a slot is exactly one
+    // 64-byte line. Strings live inline in the union (SET/GET/INCR touch no other
+    // line); the containers (24..128 bytes each) live in a box the union points
+    // to (`list`, `hash`, `set`, `zset`, `stream` are ref accessors); make one
+    // with RObj.empty. A container's sub-expiry registration (hash field TTLs)
+    // lives in the Keyspace's side map, not here: few keys carry one.
     ObjType type;
-    uint subExpireSlot; // this container's index in its sub-expiry bucket (O(1) removal)
-    ulong expireAtMs; // 0 = no expiry; absolute epoch ms otherwise
+    private ubyte[3] expSlot_; // active expiry: index in the deadline bucket (24 bits, see expireSlot)
     uint lruSecs; // last access, in lruClock units
-    uint expireSlot; // active expiry: this key's index in its deadline bucket (O(1) removal within it)
-    ulong subExpireAt; // secondary index: the container's currently-registered nearest internal deadline (0 = none)
-    // Padding to 64 bytes (table slot 104): a 56-byte RObj makes the slot 96
-    // bytes, and slot addressing becomes lea+shl instead of one imul — +1
-    // instruction per probe (A/B: GET +3, INCR +2 instr/op; at 64 GET/INCR equal
-    // the 168-byte layout and SET is -12).
-    private ulong pad_;
+    ulong expireAtMs; // 0 = no expiry; absolute epoch ms otherwise
     union
     {
         StrVal str;
@@ -237,6 +233,24 @@ public struct RObj
         VectorSet vset; // one pointer: the union does not grow
         JNode* jdoc; // RedisJSON: the document's root
         SugDict* sug; // FT.SUG*: the dictionary
+    }
+
+    /// This key's index in its deadline bucket, for an O(1) removal. 24 bits: a
+    /// bucket holds the keys expiring at one same millisecond, and past 16M of
+    /// them the index saturates at EXP_SLOT_SCAN (the removal then scans).
+    enum uint EXP_SLOT_SCAN = 0xFF_FFFF;
+
+    @property uint expireSlot() const @nogc nothrow
+    {
+        return expSlot_[0] | (expSlot_[1] << 8) | (expSlot_[2] << 16);
+    }
+
+    @property void expireSlot(size_t v) @nogc nothrow
+    {
+        immutable uint x = v < EXP_SLOT_SCAN ? cast(uint) v : EXP_SLOT_SCAN;
+        expSlot_[0] = cast(ubyte) x;
+        expSlot_[1] = cast(ubyte)(x >> 8);
+        expSlot_[2] = cast(ubyte)(x >> 16);
     }
 
     /// Hint the CPU to fetch this container's box (a batch loop issues it
@@ -522,6 +536,8 @@ public struct RObj
     }
 }
 
+static assert(RObj.sizeof == 32);
+
 public struct Keyspace
 {
     // The keyspace's key->value table routes through KeyspaceAllocator (the
@@ -585,6 +601,17 @@ public struct Keyspace
     private alias SubBucket = Vector!(SubEnt, KeyspaceAllocator);
     private Map!(ulong, SubBucket, KeyspaceAllocator) subExpires;
 
+    /// key -> its live sub-expiry registration (the bucket deadline and its slot
+    /// there). Only containers with internal TTLs have one, so it sits beside the
+    /// table, not in every RObj.
+    private static struct SubReg
+    {
+        ulong at;
+        uint slot;
+    }
+
+    private HashMap!(SubReg, KeyspaceAllocator) subReg;
+
     @disable this(this);
 
     ~this() @nogc nothrow
@@ -609,7 +636,7 @@ public struct Keyspace
             return; // not in the keyspace, nothing to expire
         auto sk = dupKeyBytes(k); // bucket-owned copy (see dupKeyBytes)
         auto bucket = expires.emplace(at); // one descent, bucket built in place
-        o.expireSlot = cast(uint) bucket.length; // its position, for O(1) removal
+        o.expireSlot = bucket.length; // its position, for O(1) removal
         bucket.put(sk);
     }
 
@@ -628,7 +655,17 @@ public struct Keyspace
         auto bucket = expires.get(at);
         if (bucket is null)
             return;
-        immutable slot = o.expireSlot;
+        size_t slot = o.expireSlot;
+        if (slot == RObj.EXP_SLOT_SCAN) // saturated index: find the entry
+        {
+            slot = bucket.length;
+            foreach (i; RObj.EXP_SLOT_SCAN .. bucket.length)
+                if ((*bucket)[i] == k)
+                {
+                    slot = i;
+                    break;
+                }
+        }
         if (slot >= bucket.length || (*bucket)[slot] != k)
             return; // not actually indexed here
         auto victim = (*bucket)[slot]; // bucket-owned bytes of the entry leaving
@@ -638,7 +675,7 @@ public struct Keyspace
             auto moved = (*bucket)[last];
             (*bucket)[slot] = moved;
             if (auto mo = d.get(moved)) // the relocated key learns its new slot
-                mo.expireSlot = cast(uint) slot;
+                mo.expireSlot = slot;
         }
         bucket.popBack();
         freeKeyBytes(victim);
@@ -726,8 +763,7 @@ public struct Keyspace
             return;
         auto sk = dupKeyBytes(k); // bucket-owned copy (see dupKeyBytes)
         auto bucket = subExpires.emplace(at); // bucket built in place
-        o.subExpireSlot = cast(uint) bucket.length;
-        o.subExpireAt = at;
+        subReg.set(k, SubReg(at, cast(uint) bucket.length));
         bucket.put(SubEnt(t, sk));
     }
 
@@ -735,40 +771,31 @@ public struct Keyspace
     /// and slot; O(log n) tree lookup + O(1) swap-pop). No-op if not indexed.
     void disarmSubExpire(scope const(char)[] k) @nogc nothrow
     {
-        if (!gActiveExpire)
+        if (!gActiveExpire || subReg.length == 0)
             return;
-        auto o = d.get(k);
-        if (o is null)
+        auto r = subReg.get(k);
+        if (r is null)
             return;
-        immutable at = o.subExpireAt;
-        if (at == 0)
-            return;
+        immutable at = r.at, slot = r.slot;
+        subReg.del(k);
         auto bucket = subExpires.get(at);
         if (bucket is null)
-        {
-            o.subExpireAt = 0;
             return;
-        }
-        immutable slot = o.subExpireSlot;
         if (slot >= bucket.length || (*bucket)[slot].key != k)
-        {
-            o.subExpireAt = 0;
             return;
-        }
         auto victim = (*bucket)[slot].key; // bucket-owned bytes of the entry leaving
         immutable last = bucket.length - 1;
         if (slot != last)
         {
             auto moved = (*bucket)[last];
             (*bucket)[slot] = moved;
-            if (auto mo = d.get(moved.key)) // relocated container learns its new slot
-                mo.subExpireSlot = cast(uint) slot;
+            if (auto mr = subReg.get(moved.key)) // relocated container learns its new slot
+                mr.slot = slot;
         }
         bucket.popBack();
         freeKeyBytes(victim);
         if (bucket.length == 0)
             subExpires.remove(at);
-        o.subExpireAt = 0;
     }
 
     /// Re-register `k` at a new nearest internal deadline `newAt` (0 = none left).
@@ -777,8 +804,10 @@ public struct Keyspace
     {
         if (!gActiveExpire)
             return;
-        auto o = d.get(k);
-        if (o is null || o.subExpireAt == newAt)
+        if (d.get(k) is null)
+            return;
+        auto r = subReg.get(k);
+        if ((r is null ? 0 : r.at) == newAt)
             return;
         disarmSubExpire(k);
         armSubExpire(k, t, newAt);
@@ -800,10 +829,13 @@ public struct Keyspace
             foreach (j; 0 .. e.value.length)
             {
                 auto ent = e.value[j];
-                auto o = d.get(ent.key);
-                if (o is null || o.subExpireAt != e.key)
+                auto r = subReg.get(ent.key);
+                if (r is null || r.at != e.key)
                     continue; // stale/relocated entry self-heals
-                o.subExpireAt = 0; // this registration is now consumed
+                subReg.del(ent.key); // this registration is now consumed
+                auto o = d.get(ent.key);
+                if (o is null)
+                    continue;
                 final switch (ent.type)
                 {
                 case ObjType.hash:
@@ -855,6 +887,7 @@ public struct Keyspace
         });
         expires.clear();
         subExpires.clear();
+        subReg.clear();
     }
 
     /// Live object or null — lazily drops the key when its TTL has passed.
@@ -1073,7 +1106,6 @@ public struct Keyspace
         }
         RObj obj;
         d.steal(from, obj);
-        obj.subExpireAt = 0; // stale slot from the old registration; re-armed below
         d.set(to, obj);
         armExpire(to, ttl);
         if (subAt != 0)

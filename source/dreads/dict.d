@@ -64,12 +64,29 @@ public struct StrVal
     /// embstr-encoded, longer ones raw.
     enum size_t EMBSTR_MAX = 44;
 
-    private ValKind kind = ValKind.embstr;
+    // 16 bytes (not a 24-byte slice + tag): the bytes' pointer or the number in
+    // the union, a 32-bit length, the kind. Every hash field record and every
+    // keyspace slot carries one.
     private union
     {
-        const(char)[] str_; // kind == embstr | raw: owned malloc'd bytes
+        const(char)* p_; // kind == embstr | raw: owned malloc'd bytes
         long i_; // kind == i64
         double d_; // kind == f64 (reserved)
+    }
+
+    private ValKind kind = ValKind.embstr;
+    private uint n_; // byte length of p_ (a string is < 4 GiB: proto-max-bulk-len)
+
+    private @property const(char)[] str_() const @nogc nothrow @trusted
+    {
+        return p_[0 .. n_];
+    }
+
+    private @property void str_(const(char)[] s) @nogc nothrow @trusted
+    {
+        assert(s.length <= uint.max, "string past 4 GiB");
+        p_ = s.ptr;
+        n_ = cast(uint) s.length;
     }
 
     private bool isStrKind() const @nogc nothrow
@@ -271,6 +288,8 @@ public struct StrVal
             add(cast(void*) str_.ptr, str_.length);
     }
 }
+
+static assert(StrVal.sizeof == 16);
 
 /// Redis's canonical-integer test: `v` must be exactly the decimal form of the
 /// returned long (so "007", "+5", "-0", " 5" and overflow all fail). Round-trip:
