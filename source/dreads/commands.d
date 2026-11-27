@@ -3119,7 +3119,12 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             static ByteBuffer ib; // TLS scratch: INFO payload
             ib.clear();
             char[192] b = void;
-            ib.append("# Server\r\nredis_version:7.4.0\r\nserver_name:dreads\r\n");
+            {
+                import dreads.config : redisCompatVersion;
+
+                ib.append("# Server\r\nredis_version:" ~ redisCompatVersion
+                        ~ "\r\nserver_name:dreads\r\n");
+            }
             // CLIENT PAUSE visibility: reason/actions/remaining-ms (Valkey INFO
             // clients). paused_actions reflects the current (stacked) restriction.
             immutable now = nowMs();
@@ -4518,7 +4523,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             if (args.length >= 1 && eqICKeyword(args[0].str, "HELP"))
                 repHelp!"MODULE"(o);
             else
-                repArrayHeader(o, 0); // LIST: no modules
+                repModuleList(o); // LIST: the natively served module families
             break;
         }
         // --- string extras (batch) ---

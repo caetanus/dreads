@@ -324,6 +324,40 @@ public void repMapHeader(ref ByteBuffer o, size_t pairs) @nogc nothrow
     o.append("\r\n");
 }
 
+/// The module families dreads serves natively, as MODULE LIST and HELLO name
+/// them: clients probe these (RedisVL gates on `search`, redis-py JSON on
+/// `ReJSON`). Built in, so path and args are empty; vectorset reports 1 as
+/// the built-in one does.
+private struct ModuleInfo
+{
+    string name;
+    long ver;
+}
+
+private immutable ModuleInfo[3] gModules = [
+    {"search", 0}, {"ReJSON", 0}, {"vectorset", 1},
+];
+
+/// MODULE LIST / HELLO `modules`: an array of {name, ver, path, args} maps.
+public void repModuleList(ref ByteBuffer o) @nogc nothrow
+{
+    import dreads.config : redisCompatVersionNum;
+
+    repArrayHeader(o, gModules.length);
+    foreach (ref m; gModules)
+    {
+        repMapHeader(o, 4);
+        repBulk(o, "name");
+        repBulk(o, m.name);
+        repBulk(o, "ver");
+        repInt(o, m.ver ? m.ver : redisCompatVersionNum);
+        repBulk(o, "path");
+        repBulk(o, "");
+        repBulk(o, "args");
+        repArrayHeader(o, 0);
+    }
+}
+
 /// Set header: N unordered elements. RESP3 `~N`; RESP2 degrades to array `*N`.
 public void repSetHeader(ref ByteBuffer o, size_t n) @nogc nothrow
 {

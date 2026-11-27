@@ -264,3 +264,6 @@ MULTI with SHUTDOWN
 # CLIENT REPLY inside MULTI should be rejected+dirty (like nested MULTI/WATCH) — dreads
 # queues it. Minor edge, TODO (needs a CMD_NO_MULTI-style queue-time reject list).
 MULTI is rejected when CLIENT REPLY is ON/OFF/SKIP
+# Valkey-only config: the test reads HELLO's version as a Valkey version and, on
+# 8.x, drives `extended-redis-compatibility`. dreads announces Redis 8.4.0.
+Extended Redis Compatibility config

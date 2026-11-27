@@ -7811,7 +7811,11 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             repBulk(o, "server");
             repBulk(o, "redis");
             repBulk(o, "version");
-            repBulk(o, "7.4.0");
+            {
+                import dreads.config : redisCompatVersion;
+
+                repBulk(o, redisCompatVersion);
+            }
             repBulk(o, "proto");
             repInt(o, ver);
             repBulk(o, "id");
@@ -7821,7 +7825,11 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             repBulk(o, "role");
             repBulk(o, "master");
             repBulk(o, "modules");
-            repArrayHeader(o, 0);
+            {
+                import dreads.resp : repModuleList;
+
+                repModuleList(o);
+            }
             return true;
         }
     case "SUBSCRIBE":
