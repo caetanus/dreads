@@ -164,8 +164,15 @@ final class ShardInbound
     {
         import core.atomic : atomicLoad, atomicFence;
 
+        import core.atomic : cas;
+
         atomicFence(); // order our lane publish before the parked load
-        if (atomicLoad(parked))
+        // Only the producer that flips parked true->false emits: the others
+        // would each pay an eventfd write that the kernel refuses (EAGAIN) while
+        // the consumer is still waking. Dekker with the consumer's
+        // park-fence-recheck: a producer that sees parked=false published its
+        // lane before the consumer's recheck can miss it.
+        if (atomicLoad(parked) && cas(&parked, true, false))
             hasData.emit();
     }
 }
