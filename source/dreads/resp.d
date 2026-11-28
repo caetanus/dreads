@@ -5,7 +5,6 @@ module dreads.resp;
 // valid until the buffer is consumed. Arrays are allocated from an Arena.
 // Incomplete input is a status, not an error — the caller waits for more bytes.
 
-import core.stdc.stdio : snprintf;
 
 import dreads.mem;
 
@@ -255,11 +254,41 @@ private ParseStatus parseInline(scope const(ubyte)[] buf, ref size_t pos,
 // Encoder: replies are appended to a ByteBuffer.
 // ---------------------------------------------------------------------------
 
+/// Decimal digits of `v` written right-aligned into `tmp`; returns the start.
+/// Hand-rolled because every reply carries at least one integer (a bulk length,
+/// an array header, an INCR result) and libc's vfprintf costs ~3% of a GET.
+private size_t formatLong(ref char[20] tmp, long v) @safe @nogc nothrow pure
+{
+    size_t i = tmp.length;
+    // negate in unsigned space so long.min (no positive twin) is exact
+    ulong u = v < 0 ? 0UL - cast(ulong) v : cast(ulong) v;
+    do
+    {
+        tmp[--i] = cast(char)('0' + u % 10);
+        u /= 10;
+    }
+    while (u);
+    if (v < 0)
+        tmp[--i] = '-';
+    return i;
+}
+
+@safe @nogc nothrow pure unittest
+{
+    char[20] t;
+    assert(t[formatLong(t, 0) .. $] == "0");
+    assert(t[formatLong(t, 7) .. $] == "7");
+    assert(t[formatLong(t, -1) .. $] == "-1");
+    assert(t[formatLong(t, 1_000_000) .. $] == "1000000");
+    assert(t[formatLong(t, long.max) .. $] == "9223372036854775807");
+    assert(t[formatLong(t, long.min) .. $] == "-9223372036854775808");
+}
+
 private void appendInt(ref ByteBuffer o, long v) @nogc nothrow
 {
-    char[24] tmp = void;
-    auto n = snprintf(tmp.ptr, tmp.length, "%lld", v);
-    o.append(tmp[0 .. n]);
+    char[20] tmp = void;
+    immutable i = formatLong(tmp, v);
+    o.append(tmp[i .. $]);
 }
 
 public void repSimple(ref ByteBuffer o, scope const(char)[] s) @nogc nothrow
