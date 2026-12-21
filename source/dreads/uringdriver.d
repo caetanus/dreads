@@ -60,6 +60,10 @@ private enum int SOCK_CLOEXEC_ = 0x80000;
 package __gshared bool gDirectSend;
 /// Receive strategy default (DREADS_URING_RECV=direct): direct RECV.
 package __gshared bool gDirectRecv;
+/// Experiment (DREADS_URING_FLUSH=N): submit queued sends every N sockets.
+package __gshared uint gFlushEvery;
+/// Experiment (DREADS_URING_TRYRECV=1): direct sockets try recv() inline first.
+package __gshared bool gTryRecv;
 /// Experiment switch (DREADS_URING_DEFER=1): DEFER_TASKRUN ring.
 package __gshared bool gDeferTaskrun;
 shared static this()
@@ -69,6 +73,11 @@ shared static this()
     gDirectSend = v !is null && v[0] == '1';
     auto d = getenv("DREADS_URING_DEFER");
     gDeferTaskrun = d !is null && d[0] == '1';
+    import core.stdc.stdlib : atoi;
+    auto fe = getenv("DREADS_URING_FLUSH");
+    gFlushEvery = fe is null ? 0 : cast(uint) atoi(fe);
+    auto tr = getenv("DREADS_URING_TRYRECV");
+    gTryRecv = tr !is null && tr[0] == '1';
     auto rv = getenv("DREADS_URING_RECV");
     gDirectRecv = rv !is null && rv[0] == 'd';
 }
@@ -543,6 +552,23 @@ nothrow:
             }
             return cb(socket, n ? IOStatus.ok : IOStatus.wouldBlock, n);
         }
+        if (gTryRecv && !(s.flags & F_RECV))
+        {
+            immutable r = recv(cast(int) fd, buffer.ptr + n, buffer.length - n, 0x40 /* MSG_DONTWAIT */ );
+            if (r > 0)
+            {
+                n += r;
+                if (mode != IOMode.all || n == buffer.length)
+                    return cb(socket, IOStatus.ok, n);
+            }
+            else if (r == 0)
+            {
+                s.flags |= F_EOF;
+                s.state = s.state == ConnectionState.activeClose
+                    ? ConnectionState.closed : ConnectionState.passiveClose;
+                return cb(socket, IOStatus.disconnected, n);
+            }
+        }
         s.readCb = cb;
         s.readBuf = buffer;
         s.readMode = mode;
@@ -788,6 +814,11 @@ nothrow:
         {
             s.flags |= F_DIRTY;
             m_dirty.push(cast(int) fd);
+            if (gFlushEvery && m_dirty.len >= gFlushEvery)
+            {
+                flushDirty();
+                m_ring.submitAndWait(0, -1);
+            }
         }
     }
 
