@@ -94,6 +94,21 @@ public struct StrVal
         return kind == ValKind.embstr || kind == ValKind.raw;
     }
 
+    /// Prefetch the string's bytes (their own malloc'd line: the GET reply's
+    /// copy otherwise stalls on it). No-op for the numeric kinds.
+    pragma(inline, true) void prefetchBytes() const @nogc nothrow @trusted
+    {
+        if (isStrKind())
+        {
+            version (LDC)
+            {
+                import ldc.intrinsics : llvm_prefetch;
+
+                llvm_prefetch(cast(void*) p_, 0, 3, 1);
+            }
+        }
+    }
+
     /// From client bytes, with Redis canonical-int detection: an exact-round-trip
     /// integer is stored int-encoded, everything else as a string.
     static StrVal of(scope const(char)[] bytes) @nogc nothrow
