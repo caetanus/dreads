@@ -36,7 +36,11 @@ public ByteBuffer propagationOverride;
 /// executor skips the dirty bump, the WATCH/blocked-client wake, and AOF logging —
 /// a no-op SETBIT/BITFIELD SET must not increment `rdb_changes_since_last_save`
 /// nor propagate. Reset before each dispatch; defaults false (writes dirty).
-public __gshared bool gWriteNoOp;
+/// THREAD-LOCAL: set and read around one dispatch on the same thread. As
+/// __gshared every shard wrote it on every command — one cache line bouncing
+/// between all shard cores (and gApplying, read per command, sat on it) — and
+/// a no-op flagged on one shard could be cleared by another before it was read.
+public bool gWriteNoOp;
 
 /// True while a script is running. Script effects replicate by replay, so
 /// commands whose output order is only incidentally stable (SORT BY nosort
