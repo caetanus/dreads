@@ -324,45 +324,62 @@ private @property bool gBatchPrefetch() @trusted nothrow @nogc
     return gBatchPrefetchState == 1;
 }
 
-/// A minimal RESP multibulk walk over `b`: for each complete command, the slot
-/// of argument 1 (the first key of nearly every keyed command) is prefetched.
+/// A minimal RESP multibulk walk over `b` (the chunk AFTER the command being
+/// run): for each complete command, the slot of argument 1 (the first key of
+/// nearly every keyed command) is prefetched and its hash kept for stage 2.
 /// Stops at the first incomplete or non-multibulk command; a non-key argument
-/// only costs a useless prefetch.
-private size_t prefetchChunkKeys(scope const(ubyte)[] b, ref Keyspace ks) @trusted nothrow @nogc
+/// only costs a useless prefetch. Raw pointers: this runs per queued command,
+/// so no bounds checks (every read is guarded by `p < e` / `p + l + 2 <= e`).
+private size_t prefetchChunkKeys(scope const(ubyte)[] b, ref Keyspace ks) @system nothrow @nogc
 {
-    size_t p = 0, n = 0;
+    const(ubyte)* p = b.ptr;
+    const(ubyte)* e = b.ptr + b.length;
+    size_t n = 0;
     while (n < PF_MAX)
     {
-        if (p >= b.length || b[p] != '*')
+        // "*<argc>\r\n" with a one-digit argc (anything else ends the walk:
+        // the prefetch is optional, a missed one only costs its overlap)
+        if (e - p < 4 || p[0] != '*' || p[2] != '\r')
             return n;
-        size_t q = p + 1, argc = 0;
-        while (q < b.length && b[q] >= '0' && b[q] <= '9')
-            argc = argc * 10 + (b[q++] - '0');
-        q += 2; // \r\n
-        const(char)[] key;
+        immutable argc = cast(uint)(p[1] - '0');
+        if (argc > 9)
+            return n;
+        p += 4;
+        const(ubyte)* key = null;
+        size_t klen = 0;
         foreach (a; 0 .. argc)
         {
-            if (q >= b.length || b[q] != '$')
+            // "$<len>\r\n": a one-digit length inline, longer ones in a loop
+            if (e - p < 4 || p[0] != '$')
                 return n;
-            size_t l = 0;
-            ++q;
-            while (q < b.length && b[q] >= '0' && b[q] <= '9')
-                l = l * 10 + (b[q++] - '0');
-            q += 2;
-            if (q + l + 2 > b.length)
+            size_t l = cast(uint)(p[1] - '0');
+            if (l > 9)
+                return n;
+            if (p[2] == '\r')
+                p += 4;
+            else
+            {
+                const(ubyte)* q = p + 2;
+                while (q < e && cast(uint)(*q - '0') <= 9)
+                    l = l * 10 + (*q++ - '0');
+                p = q + 2;
+            }
+            if (p > e || l + 2 > cast(size_t)(e - p))
                 return n;
             if (a == 1)
-                key = cast(const(char)[]) b[q .. q + l];
-            q += l + 2;
+            {
+                key = p;
+                klen = l;
+            }
+            p += l + 2;
         }
-        // the hash is kept for stage 2 (the value prefetch in serveClient).
-        // The chunk's first command runs right away, so its slot is not worth
-        // a prefetch.
-        immutable h = key.length ? ks.d.hashOf(key) : 0;
-        if (key.length && p != 0)
+        ulong h = 0;
+        if (klen)
+        {
+            h = ks.d.hashOf((cast(const(char)*) key)[0 .. klen]);
             ks.d.prefetchHashed(h);
+        }
         tPfHash[n++] = h;
-        p = q;
     }
     return n;
 }
@@ -6488,11 +6505,11 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 c.lastActiveMs = refreshWall();
 
                 size_t pos = 0;
-                // deep pipelines only: below ~28 queued commands the walk costs
-                // more instructions than the overlap wins (A/B at P1/P16)
-                size_t pfN = 0, pfAt = 0; // batch-prefetched commands; next one to run
-                if (inb.data.length >= BATCH_PREFETCH_MIN && gBatchPrefetch && !sharded())
-                    pfN = prefetchChunkKeys(inb.data, *c.dbp);
+                // The pipeline walk starts once the chunk's first command is
+                // parsed (a lone command — P1 — never walks): pfHash[j - 1] is
+                // the hash of the chunk's command j.
+                size_t pfN = 0, cmdNo = 0;
+                bool walked = false;
                 while (keep)
                 {
                     RVal cmd;
@@ -6523,17 +6540,24 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                     c.replyCmdExempt = false;
                     gCmdConn = c; // publish-to-self during this command trails its reply
                     gImportSourceActive = c.importSource; // gate expired-key visits
-                    if (pfAt < pfN)
+                    if (!walked)
                     {
-                        // stage 2: the walk's slot prefetch for the command PF_AHEAD
-                        // behind this one has landed by now, so its value's bytes
-                        // (their own malloc'd line) are prefetched too
-                        if (pfAt + PF_AHEAD < pfN)
-                            if (auto v = c.dbp.d.peekHome(tPfHash[pfAt + PF_AHEAD]))
-                                if (v.type == ObjType.str)
-                                    v.str.prefetchBytes();
-                        pfAt++;
+                        walked = true;
+                        // deep pipelines only: the walk re-scans RESP (~140
+                        // instr per command), which a short pipeline's overlap
+                        // does not repay (A/B at P16: +120 instr/op, rate within
+                        // noise); at P64 it is +40%
+                        if (inb.data.length - pos >= BATCH_PREFETCH_MIN && gBatchPrefetch && !sharded())
+                            pfN = (() @trusted => prefetchChunkKeys(inb.data[pos .. $], *c.dbp))();
                     }
+                    // stage 2: the walk's slot prefetch for the command PF_AHEAD
+                    // behind this one has landed by now, so its value's bytes
+                    // (their own malloc'd line) are prefetched too
+                    if (cmdNo + PF_AHEAD - 1 < pfN)
+                        if (auto v = c.dbp.d.peekHome(tPfHash[cmdNo + PF_AHEAD - 1]))
+                            if (v.type == ObjType.str)
+                                v.str.prefetchBytes();
+                    cmdNo++;
                     keep = handleCommand(*c, cmd, inb.data[cmdStart .. pos], outb, arena);
                     gCmdConn = null;
                     gImportSourceActive = false;
@@ -8503,14 +8527,11 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     }
 
     // IR-1: the opcode was resolved ONCE at the top — the whole tail (write/OOM
-    // classification, commandstats, prefetch, dispatch) keys off it.
+    // classification, commandstats, dispatch) keys off it. (Key slots are
+    // prefetched by serveClient's pipeline walk, a whole pipeline ahead; a
+    // per-command prefetch here, ~60 instructions before the lookup, hid little
+    // and cost a hash per command.)
     immutable cidx = shardOpcode;
-    {
-        import dreads.acl : routeFirstKeyPos;
-        immutable kp = routeFirstKeyPos(cidx);
-        if (kp >= 1 && kp < cmd.arr.length)
-            c.dbp.d.prefetchKey(cmd.arr[kp].str);
-    }
     immutable cmdIsWrite = cmdWriteByIdx(cidx); // one array load; used across the tail
 
     // Raft policy gate — only when replication is configured; standalone
