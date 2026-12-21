@@ -22,16 +22,16 @@ private immutable ushort[256] crc16tab = () {
     return t;
 }();
 
-// Slicing-by-4 companion tables: crc16x[k][x] = the CRC of byte x followed by
+// Slicing-by-8 companion tables: crc16x[k][x] = the CRC of byte x followed by
 // k zero bytes. A 16-bit register is fully absorbed by the first two bytes of a
-// 4-byte block, so the four lookups are INDEPENDENT — the per-byte serial
-// dependency chain (the measured hot loop of commandRouteSlot: ~78% of its
-// samples) becomes 4 parallel loads + 3 XORs per 4 bytes.
-private immutable ushort[256][4] crc16x = () {
-    ushort[256][4] t;
+// block, so the eight lookups of an 8-byte block are INDEPENDENT: parallel
+// loads + XORs instead of the per-byte serial dependency chain. (By-4 cost ~130
+// instructions for a 16-byte key at the router; by-8 halves the block count.)
+private immutable ushort[256][8] crc16x = () {
+    ushort[256][8] t;
     foreach (x; 0 .. 256)
         t[0][x] = crc16tab[x];
-    foreach (k; 1 .. 4)
+    foreach (k; 1 .. 8)
         foreach (x; 0 .. 256)
             t[k][x] = cast(ushort)((t[k - 1][x] << 8) ^ crc16tab[(t[k - 1][x] >> 8) & 0xFF]);
     return t;
@@ -41,13 +41,42 @@ ushort crc16(scope const(ubyte)[] buf) @nogc nothrow pure @safe
 {
     ushort crc = 0;
     size_t i = 0;
-    for (; i + 4 <= buf.length; i += 4)
-        crc = cast(ushort)(crc16x[3][((crc >> 8) ^ buf[i]) & 0xFF]
-                ^ crc16x[2][(crc ^ buf[i + 1]) & 0xFF]
-                ^ crc16x[1][buf[i + 2]] ^ crc16x[0][buf[i + 3]]);
+    for (; i + 8 <= buf.length; i += 8)
+    {
+        // one bounds check per block: constant indices into a static array
+        // need none (indexing buf[i + k] kept eight checks per block in @safe)
+        const ubyte[8] b = buf[i .. i + 8];
+        crc = cast(ushort)(crc16x[7][((crc >> 8) ^ b[0]) & 0xFF]
+                ^ crc16x[6][(crc ^ b[1]) & 0xFF]
+                ^ crc16x[5][b[2]] ^ crc16x[4][b[3]]
+                ^ crc16x[3][b[4]] ^ crc16x[2][b[5]]
+                ^ crc16x[1][b[6]] ^ crc16x[0][b[7]]);
+    }
     for (; i < buf.length; i++)
         crc = cast(ushort)((crc << 8) ^ crc16tab[((crc >> 8) ^ buf[i]) & 0xFF]);
     return crc;
+}
+
+/// Does `key` contain a '{'? Eight bytes per step (SWAR zero-byte test on
+/// key ^ '{'×8): almost no key carries a hash tag, so the common answer is a
+/// fast "no" and hashSlice returns the whole key without its byte loop.
+private bool hasBrace(scope const(char)[] key) @nogc nothrow pure @safe
+{
+    size_t i = 0;
+    for (; i + 8 <= key.length; i += 8)
+    {
+        const char[8] b = key[i .. i + 8];
+        ulong x = 0;
+        foreach (j; 0 .. 8)
+            x |= cast(ulong) cast(ubyte) b[j] << (8 * j);
+        x ^= 0x7B7B_7B7B_7B7B_7B7BUL;
+        if (((x - 0x0101_0101_0101_0101UL) & ~x & 0x8080_8080_8080_8080UL) != 0)
+            return true;
+    }
+    for (; i < key.length; i++)
+        if (key[i] == '{')
+            return true;
+    return false;
 }
 
 /// The bytes actually hashed for `key`: the `{tag}` content if a non-empty tag
@@ -55,6 +84,8 @@ ushort crc16(scope const(ubyte)[] buf) @nogc nothrow pure @safe
 /// whole key — matching Redis's keyHashSlot().
 const(char)[] hashSlice(return scope const(char)[] key) @nogc nothrow pure @safe
 {
+    if (!hasBrace(key))
+        return key;
     size_t open = size_t.max;
     foreach (i, c; key)
         if (c == '{')
@@ -100,6 +131,36 @@ version (unittest)
         keyToSlot("bar").expect.to.equal(cast(ushort) 5061);
         keyToSlot("").expect.to.equal(cast(ushort) 0);
         keyToSlot("123456789").expect.to.equal(cast(ushort)(0x31C3 & 16_383));
+    }
+
+    @("slots.crc16_matches_bytewise")
+    unittest
+    {
+        // the sliced path must equal the plain per-byte CRC at every length,
+        // including tails 0..7 after the 8-byte blocks
+        static ushort ref16(scope const(ubyte)[] b)
+        {
+            ushort c = 0;
+            foreach (x; b)
+                c = cast(ushort)((c << 8) ^ crc16tab[((c >> 8) ^ x) & 0xFF]);
+            return c;
+        }
+        ubyte[64] buf;
+        foreach (i, ref x; buf)
+            x = cast(ubyte)(i * 37 + 11);
+        foreach (n; 0 .. buf.length + 1)
+            crc16(buf[0 .. n]).expect.to.equal(ref16(buf[0 .. n]));
+    }
+
+    @("slots.has_brace")
+    unittest
+    {
+        hasBrace("").expect.to.equal(false);
+        hasBrace("key:000000012345").expect.to.equal(false);
+        hasBrace("abcdefgh{").expect.to.equal(true); // in the tail
+        hasBrace("abc{efghijklmnop").expect.to.equal(true); // in a block
+        hasBrace("zzzzzzz|").expect.to.equal(false); // 0x7C next to 0x7B
+        hasBrace("\xff\xfe\x7a\x7c\x00\x01\x80\xfb").expect.to.equal(false);
     }
 
     @("slots.hash_tags")
