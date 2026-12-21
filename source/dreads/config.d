@@ -161,6 +161,11 @@ public struct Config
     // RabbitMQ management HTTP API (drop-in M4). 0 = off; 15672 is RMQ's port.
     ushort mgmtPort = 0;
     string mgmtBind = "127.0.0.1";
+    // Redis `unixsocket`: also accept RESP clients on this AF_UNIX path (no TCP
+    // stack in the way for local clients). Empty = off. `unixsocketperm` is
+    // the octal mode applied to the socket file (0 = leave the umask's).
+    string unixSocket = null;
+    uint unixSocketPerm = 0;
     // Live-metrics refresh cadence (ms): how often the main loop snapshots metrics
     // and pushes to connected dashboard clients. Lower = finer resolution while
     // debugging a running test; higher = lighter. Only runs while a client is
@@ -272,6 +277,18 @@ unittest
     assert(envToDirective("PATH") is null);
     assert(envToDirective("DREADS_") is null);
     assert(envToDirective("DREADSX") is null);
+}
+
+unittest
+{
+    // unixsocket / unixsocketperm (Redis directives): path kept verbatim, perm
+    // parsed as octal and bounded to 0777.
+    Config c;
+    assert(applyDirective("unixsocket", "/run/dreads.sock", c) && c.unixSocket == "/run/dreads.sock");
+    assert(applyDirective("unixsocketperm", "700", c) && c.unixSocketPerm == 0x1C0);
+    assert(applyDirective("unixsocketperm", "0777", c) && c.unixSocketPerm == 0x1FF);
+    assert(!applyDirective("unixsocketperm", "1000", c)); // beyond 0777
+    assert(!applyDirective("unixsocketperm", "9", c)); // not octal
 }
 
 unittest
@@ -392,6 +409,15 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
         else
             return false;
         return true;
+    case "unixsocket":
+        cfg.unixSocket = value;
+        return true;
+    case "unixsocketperm":
+        try
+            cfg.unixSocketPerm = value.to!uint(8);
+        catch (Exception)
+            return false;
+        return cfg.unixSocketPerm <= 0x1FF; // 0777
     case "management-port":
         try
             cfg.mgmtPort = value.to!ushort;

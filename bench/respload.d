@@ -39,6 +39,7 @@ struct Cfg
 {
     string host = "127.0.0.1";
     ushort port = 6379;
+    string unixPath; // -S PATH: dial an AF_UNIX socket instead of TCP
     int threads = 4;
     int conns = 25;
     int pipeline = 16;
@@ -219,6 +220,21 @@ struct Conn
 
 int dial()
 {
+    if (cfg.unixPath.length)
+    {
+        import core.sys.posix.sys.un : sockaddr_un;
+
+        immutable ufd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (ufd < 0) { fprintf(stderr, "socket failed\n"); exit(1); }
+        sockaddr_un u;
+        u.sun_family = AF_UNIX;
+        foreach (i, ch; cfg.unixPath)
+            u.sun_path[i] = cast(byte) ch;
+        if (connect(ufd, cast(sockaddr*)&u, u.sizeof) != 0)
+        { fprintf(stderr, "connect failed errno=%d\n", errno); exit(1); }
+        fcntl(ufd, F_SETFL, fcntl(ufd, F_GETFL) | O_NONBLOCK);
+        return ufd;
+    }
     immutable fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { fprintf(stderr, "socket failed\n"); exit(1); }
     int one = 1;
@@ -397,6 +413,7 @@ int main(string[] args)
         {
         case "-h": cfg.host = v(); break;
         case "-p": cfg.port = v().to!ushort; break;
+        case "-S": cfg.unixPath = v(); break;
         case "-t": cfg.threads = v().to!int; break;
         case "-c": cfg.conns = v().to!int; break;
         case "-P": cfg.pipeline = v().to!int; break;
