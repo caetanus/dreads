@@ -19,6 +19,7 @@ import core.stdc.string : memset;
 import core.sys.posix.sys.mman : mmap, munmap, PROT_READ, PROT_WRITE, MAP_SHARED,
     MAP_FAILED, MAP_PRIVATE, MAP_ANON;
 import core.sys.linux.sys.mman : MAP_POPULATE;
+import core.sys.linux.sys.mman : madvise;
 import core.sys.posix.unistd : close;
 
 // --- ABI ---------------------------------------------------------------------
@@ -54,9 +55,12 @@ enum : uint
     SETUP_CLAMP = 1 << 4,
     SETUP_SUBMIT_ALL = 1 << 7,
     SETUP_COOP_TASKRUN = 1 << 8,
+    SETUP_TASKRUN_FLAG = 1 << 9,
     SETUP_SINGLE_ISSUER = 1 << 12,
     SETUP_DEFER_TASKRUN = 1 << 13,
 }
+
+enum uint SQ_TASKRUN = 1 << 2; // sq flags: completions wait for a kernel transition
 
 enum : uint
 {
@@ -222,6 +226,7 @@ struct Ring
 
         shared(uint)* sqHead;
         shared(uint)* sqTail;
+        shared(uint)* sqFlags;
         uint sqMask;
         uint sqEntries;
         uint* sqArray;
@@ -235,12 +240,15 @@ struct Ring
 
     @disable this(this);
 
-    /// Create the ring. Returns 0 or -errno.
-    int setup(uint entries, uint cqEntries) @nogc nothrow @system
+    /// Create the ring. Returns 0 or -errno. `mode` picks how completions are
+    /// produced: the default defers them to io_uring_enter (the ring fd is
+    /// then not a useful poll source); SETUP_COOP_TASKRUN posts them on any
+    /// kernel transition, so the ring fd can be watched from epoll.
+    int setup(uint entries, uint cqEntries,
+            uint mode = SETUP_SINGLE_ISSUER | SETUP_DEFER_TASKRUN) @nogc nothrow @system
     {
         Params p;
-        p.flags = SETUP_CQSIZE | SETUP_CLAMP | SETUP_SUBMIT_ALL | SETUP_SINGLE_ISSUER
-            | SETUP_DEFER_TASKRUN;
+        p.flags = SETUP_CQSIZE | SETUP_CLAMP | SETUP_SUBMIT_ALL | mode;
         p.cq_entries = cqEntries;
         int r = sysSetup(entries, &p);
         if (r < 0)
@@ -279,6 +287,7 @@ struct Ring
         auto sb = cast(ubyte*) sqMap;
         sqHead = cast(shared(uint)*)(sb + p.sq_off.head);
         sqTail = cast(shared(uint)*)(sb + p.sq_off.tail);
+        sqFlags = cast(shared(uint)*)(sb + p.sq_off.flags);
         sqMask = *cast(uint*)(sb + p.sq_off.ring_mask);
         sqEntries = *cast(uint*)(sb + p.sq_off.ring_entries);
         sqArray = cast(uint*)(sb + p.sq_off.array);
@@ -321,6 +330,13 @@ struct Ring
     uint pending() const @nogc nothrow @safe
     {
         return sqLocalTail - atomicLoad!(MemoryOrder.raw)(*sqTail);
+    }
+
+    /// True when completions are waiting for a kernel transition to be posted
+    /// (SETUP_TASKRUN_FLAG rings only).
+    bool taskrunPending() const @nogc nothrow @safe
+    {
+        return (atomicLoad!(MemoryOrder.raw)(*sqFlags) & SQ_TASKRUN) != 0;
     }
 
     /// Next free SQE, zeroed, or null when the SQ is full (submit, then retry).
@@ -459,6 +475,10 @@ struct BufPool
             return -e;
         }
         mem = cast(ubyte*) mm;
+        // the kernel fills these and the reader copies out of them right
+        // away: on 4K pages every fresh buffer is a dTLB miss, so ask for
+        // huge pages (a hint; harmless where THP is off)
+        madvise(mm, memLen, 14 /* MADV_HUGEPAGE */);
         immutable rr = r.registerBufRing(ring, nbufs, group);
         if (rr < 0)
         {

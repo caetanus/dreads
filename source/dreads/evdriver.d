@@ -15,9 +15,9 @@ module dreads.evdriver;
 // setup creates its first event), `static this` for every thread started
 // afterwards (shards, worker pools, raft, scripts).
 //
-// Step 0 of the io_uring driver: the installed driver is still eventcore's
-// epoll one, so the seam (and its interface-dispatch cost) is proven before
-// any socket moves to io_uring.
+// The driver is dreads.uringdriver (TCP on io_uring, the rest on epoll).
+// DREADS_URING=0 in the environment installs eventcore's plain epoll driver
+// instead, for A/B runs of the same binary.
 
 import eventcore.core : NativeEventDriver;
 import eventcore.driver : EventDriver;
@@ -28,8 +28,12 @@ enum dreadsDriver = is(NativeEventDriver == EventDriver);
 static if (dreadsDriver)
 {
     import eventcore.core : setupEventDriver, tryGetEventDriver;
+    import core.stdc.stdlib : getenv;
     import eventcore.drivers.posix.epoll : EpollEventDriver;
     import eventcore.internal.utils : mallocT;
+    import dreads.uringdriver : UringEventDriver;
+
+    private __gshared bool gPlainEpoll;
 
     /// Install this thread's driver if none is installed yet. Idempotent.
     void installEventDriver() @trusted nothrow
@@ -37,13 +41,20 @@ static if (dreadsDriver)
         if (tryGetEventDriver() !is null)
             return;
         try
-            setupEventDriver(mallocT!EpollEventDriver);
+        {
+            if (gPlainEpoll)
+                setupEventDriver(mallocT!EpollEventDriver);
+            else
+                setupEventDriver(mallocT!UringEventDriver);
+        }
         catch (Exception e)
             assert(false, "dreads: event driver setup failed");
     }
 
     shared static this()
     {
+        auto v = getenv("DREADS_URING");
+        gPlainEpoll = v !is null && v[0] == '0';
         installEventDriver();
     }
 
