@@ -5895,6 +5895,27 @@ private immutable bool[gCmdCats.length] gPureDispatch = () {
 // (isBlockingHopForm); WAIT/WAITAOF are AclCat.blocking but keyless — never
 // routed here. Indexed by shardOpcode: the hot path pays ONE array load per
 // keyed command instead of a string switch (measured 0.5% in shards=2 profile).
+// opcode -> "has subcommands": aclIsContainer by index, for handleCommand's
+// arg[1] stash (one array load on the hot path instead of a name scan).
+private immutable bool[gCmdCats.length] gCmdIsContainer = () {
+    import dreads.aclsub : gSubCmds;
+
+    bool[gCmdCats.length] t;
+    foreach (i, c; gCmdCats)
+        foreach (ref sc; gSubCmds)
+            if (sc.container == c.name)
+                t[i] = true;
+    return t;
+}();
+
+unittest
+{
+    import dreads.acl : aclIsContainer;
+
+    foreach (i, c; gCmdCats)
+        assert(gCmdIsContainer[i] == aclIsContainer(c.name), c.name);
+}
+
 private immutable bool[gCmdCats.length] gCmdBlockingHop = () {
     bool[gCmdCats.length] t;
     foreach (i, c; gCmdCats)
@@ -7025,38 +7046,48 @@ private bool handleCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] 
     char[32] nbuf = void;
     if (name.length > nbuf.length)
         return dispatch(cmd, *c.dbp, o, arena);
-    foreach (i, ch; name)
-        nbuf[i] = ch >= 'a' && ch <= 'z' ? cast(char)(ch - 32) : ch;
-    auto uname = cast(string) nbuf[0 .. name.length];
-
-    // record the last command name (lowercase) for CLIENT LIST's cmd= field, and
-    // stash the raw arg[1] token so a container command can render as
-    // `container|subcommand` — the container test is deferred to appendConnInfo.
-    if (name.length <= c.lastCmdBuf.length)
+    // The uppercase name, built on first use: only the rare gates below (pause,
+    // ACL denial, MULTI queueing) read it, never a pure data command.
+    string unameCache = null;
+    string uname()
     {
-        foreach (i, ch; name)
-            c.lastCmdBuf[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
-        c.lastCmdLen = cast(ubyte) name.length;
-        if (cmd.arr.length >= 2)
+        if (unameCache is null)
         {
-            auto sub = cmd.arr[1].str;
-            immutable sn = sub.length <= c.lastArgBuf.length ? sub.length : c.lastArgBuf.length;
-            foreach (i; 0 .. sn)
-            {
-                immutable ch = sub[i];
-                c.lastArgBuf[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
-            }
-            c.lastArgLen = cast(ubyte) sn;
+            foreach (i, ch; name)
+                nbuf[i] = ch >= 'a' && ch <= 'z' ? cast(char)(ch - 32) : ch;
+            unameCache = cast(string) nbuf[0 .. name.length];
         }
-        else
-            c.lastArgLen = 0;
+        return unameCache;
     }
+
+    // record the last command name (lowercase) for CLIENT LIST's cmd= field
+    // (name.length <= nbuf.length == lastCmdBuf.length here)
+    foreach (i, ch; name)
+        c.lastCmdBuf[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
+    c.lastCmdLen = cast(ubyte) name.length;
     // IR-1: the bookkeeping above already lowercased the name — resolve the
     // opcode ONCE from it; the pause/ACL gates and the transaction switch below
     // are all rare (or gated) for a pure data command, which runs straight
     // through to executeCommand with the opcode in hand.
     auto lname = cast(const(char)[]) c.lastCmdBuf[0 .. c.lastCmdLen];
     immutable int opcode = aclCmdIndex(lname);
+    // stash the raw arg[1] token so a container command can render as
+    // `container|subcommand` in CLIENT LIST. Only a container's is ever shown
+    // (appendConnInfo tests aclIsContainer), so a data command skips the copy;
+    // an unknown name keeps it, leaving that verdict to appendConnInfo.
+    if (cmd.arr.length >= 2 && (opcode < 0 || gCmdIsContainer[opcode]))
+    {
+        auto sub = cmd.arr[1].str;
+        immutable sn = sub.length <= c.lastArgBuf.length ? sub.length : c.lastArgBuf.length;
+        foreach (i; 0 .. sn)
+        {
+            immutable ch = sub[i];
+            c.lastArgBuf[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
+        }
+        c.lastArgLen = cast(ubyte) sn;
+    }
+    else
+        c.lastArgLen = 0;
 
     // CLIENT PAUSE barrier — before ACL/dispatch/AOF. A matching command (ALL, or a
     // write in WRITE mode) is buffered raw and replayed when the window lifts; CLIENT
