@@ -299,6 +299,65 @@ private void serveAdopted(int fd) @trusted nothrow
     serveClient(conn);
 }
 
+/// Experiment (DREADS_BATCH_PREFETCH=0 disables): before a read chunk's
+/// commands run, prefetch the keyspace slot of each one's first argument, so a
+/// pipeline's DRAM misses overlap instead of stalling one by one. Read lazily
+/// (server.d sits in a module-ctor cycle).
+private enum size_t BATCH_PREFETCH_MIN = 1024;
+private __gshared byte gBatchPrefetchState; // 0 unknown, 1 on, 2 off
+
+private @property bool gBatchPrefetch() @trusted nothrow @nogc
+{
+    if (gBatchPrefetchState == 0)
+    {
+        import core.stdc.stdlib : getenv;
+
+        auto v = getenv("DREADS_BATCH_PREFETCH");
+        gBatchPrefetchState = (v !is null && v[0] == '0') ? 2 : 1;
+    }
+    return gBatchPrefetchState == 1;
+}
+
+/// A minimal RESP multibulk walk over `b`: for each complete command, the slot
+/// of argument 1 (the first key of nearly every keyed command) is prefetched.
+/// Stops at the first incomplete or non-multibulk command; a non-key argument
+/// only costs a useless prefetch.
+private void prefetchChunkKeys(scope const(ubyte)[] b, ref Keyspace ks) @trusted nothrow @nogc
+{
+    enum MAX_CMDS = 64;
+    size_t p = 0;
+    foreach (_; 0 .. MAX_CMDS)
+    {
+        if (p >= b.length || b[p] != '*')
+            return;
+        size_t q = p + 1, argc = 0;
+        while (q < b.length && b[q] >= '0' && b[q] <= '9')
+            argc = argc * 10 + (b[q++] - '0');
+        q += 2; // \r\n
+        const(char)[] key;
+        foreach (a; 0 .. argc)
+        {
+            if (q >= b.length || b[q] != '$')
+                return;
+            size_t l = 0;
+            ++q;
+            while (q < b.length && b[q] >= '0' && b[q] <= '9')
+                l = l * 10 + (b[q++] - '0');
+            q += 2;
+            if (q + l + 2 > b.length)
+                return;
+            if (a == 1)
+                key = cast(const(char)[]) b[q .. q + l];
+            q += l + 2;
+        }
+        // the chunk's first command runs right away (executeCommand's own
+        // prefetch covers it): only the ones queued behind it gain
+        if (key.length && p != 0)
+            ks.d.prefetchKey(key);
+        p = q;
+    }
+}
+
 /// Wait for and read whatever has arrived (at least one byte) straight into
 /// `dst` through the event driver, skipping vibe's per-connection read buffer:
 /// one copy (kernel or io_uring pool → dst) instead of two, and no 4 KiB
@@ -6420,6 +6479,10 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 c.lastActiveMs = refreshWall();
 
                 size_t pos = 0;
+                // deep pipelines only: below ~28 queued commands the walk costs
+                // more instructions than the overlap wins (A/B at P1/P16)
+                if (inb.data.length >= BATCH_PREFETCH_MIN && gBatchPrefetch && !sharded())
+                    prefetchChunkKeys(inb.data, *c.dbp);
                 while (keep)
                 {
                     RVal cmd;
