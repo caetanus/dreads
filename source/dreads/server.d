@@ -86,6 +86,219 @@ private @property bool gDirectRead() @trusted nothrow @nogc
     return gDirectReadState == 1;
 }
 
+/// Redis `unixsocket`: serve RESP on an AF_UNIX path as well. AF_UNIX has no
+/// SO_REUSEPORT fan-out, so one accept thread takes every connection and deals
+/// the fds round-robin to the shards; each shard adopts its fds on its OWN event
+/// driver (no fd ever touches a foreign driver, so no bytes can be read by the
+/// wrong thread). A stale socket file is removed first, as Redis does; `perm`
+/// (octal, 0 = keep the umask's) is applied after bind.
+private final class UnixAdoptQ
+{
+    import vibe.core.sync : ManualEvent, createSharedManualEvent;
+
+    enum CAP = 1024; // a power of two
+    int[CAP] fds;
+    shared uint head; // consumer (the shard) advances
+    shared uint tail; // producer (the accept thread) advances
+    shared(ManualEvent) evt;
+
+    this() nothrow
+    {
+        try
+            evt = createSharedManualEvent();
+        catch (Exception)
+            assert(false, "unix adopt event alloc failed");
+    }
+
+    /// Accept thread: hand `fd` to this shard; false = full (caller closes).
+    bool push(int fd) nothrow @nogc
+    {
+        import core.atomic : atomicLoad, atomicStore, MemoryOrder;
+
+        immutable t = atomicLoad!(MemoryOrder.raw)(tail);
+        if (t - atomicLoad!(MemoryOrder.acq)(head) >= CAP)
+            return false;
+        fds[t & (CAP - 1)] = fd;
+        atomicStore!(MemoryOrder.rel)(tail, t + 1);
+        return true;
+    }
+}
+
+private __gshared UnixAdoptQ[] gUnixAdopt; // [shard]; empty = no unixsocket
+private __gshared int gUnixListenFd = -1;
+
+private void listenUnixSocket(string path, uint perm) @trusted nothrow
+{
+    import core.stdc.errno : errno;
+    import core.stdc.stdio : fprintf, stderr;
+    import core.stdc.string : strerror;
+    import core.sys.posix.sys.socket : AF_UNIX, SOCK_STREAM, bind, listen, sockaddr, socket;
+    import core.sys.posix.sys.stat : chmod;
+    import core.sys.posix.sys.un : sockaddr_un;
+    import core.sys.posix.unistd : close, unlink;
+    import core.thread : Thread;
+    import dreads.shard : gShardCount;
+    import std.string : toStringz;
+
+    sockaddr_un un;
+    if (path.length >= un.sun_path.length)
+    {
+        fprintf(stderr, "dreads: unixsocket path too long: %.*s\n", cast(int) path.length, path.ptr);
+        return;
+    }
+    un.sun_family = AF_UNIX;
+    foreach (i, ch; path)
+        un.sun_path[i] = cast(byte) ch;
+    immutable cpath = path.toStringz;
+    if (gShardCount == 1)
+    {
+        // One shard: nothing to deal. vibe's own listener is measurably faster
+        // here than accept-thread + adopt (A/B: GET P16 s1 2.30M vs 2.08M, same
+        // instr/op), so it gets the address instead.
+        unlink(cpath);
+        listenUnixVibe(path, un, perm);
+        return;
+    }
+    enum SOCK_CLOEXEC_ = 0x80000;
+    immutable fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC_, 0);
+    if (fd < 0)
+        return;
+    unlink(cpath);
+    if (bind(fd, cast(sockaddr*)&un, un.sizeof) != 0 || listen(fd, 511) != 0)
+    {
+        fprintf(stderr, "dreads: cannot listen on unix socket %.*s: %s\n",
+                cast(int) path.length, path.ptr, strerror(errno));
+        close(fd);
+        return;
+    }
+    if (perm)
+        chmod(cpath, perm);
+    gUnixListenFd = fd;
+    gUnixAdopt.length = gShardCount;
+    foreach (ref q; gUnixAdopt)
+        q = new UnixAdoptQ();
+    runTask(() nothrow { unixAdoptLoop(); }); // shard 0 = this (main) thread
+    try
+    {
+        auto t = new Thread(&unixAcceptThread);
+        t.isDaemon = true;
+        t.start();
+    }
+    catch (Exception)
+    {
+        fprintf(stderr, "dreads: unix socket accept thread failed to start\n");
+        return;
+    }
+    printf("dreads listening on unix socket %.*s\n", cast(int) path.length, path.ptr);
+}
+
+import core.sys.posix.sys.un : sockaddr_un;
+
+/// shards == 1: vibe's listenTCP straight on the AF_UNIX address.
+private void listenUnixVibe(string path, ref const sockaddr_un un, uint perm) @trusted nothrow
+{
+    import core.stdc.stdio : fprintf, stderr;
+    import core.sys.posix.sys.stat : chmod;
+    import std.socket : AddressFamily;
+    import std.string : toStringz;
+    import vibe.core.net : NetworkAddress;
+
+    NetworkAddress na;
+    na.family = AddressFamily.UNIX;
+    *na.sockAddrUnix = un;
+    try
+    {
+        cast(void) listenTCP(delegate(TCPConnection conn) @trusted nothrow {
+            serveClient(conn);
+        }, na, TCPListenOptions.defaults);
+        if (perm)
+            chmod(path.toStringz, perm);
+        printf("dreads listening on unix socket %.*s\n", cast(int) path.length, path.ptr);
+    }
+    catch (Exception e)
+        fprintf(stderr, "dreads: cannot listen on unix socket %.*s: %.*s\n",
+                cast(int) path.length, path.ptr, cast(int) e.msg.length, e.msg.ptr);
+}
+
+private extern (C) int accept4(int, void*, void*, int) nothrow @nogc; // glibc, Linux
+
+/// The unix socket's accept loop (its own thread: a blocking accept4 costs
+/// no event loop anything). Deals fds round-robin over the shards.
+private void unixAcceptThread() nothrow
+{
+    import core.stdc.errno : errno, EINTR;
+    import core.sys.posix.unistd : close, usleep;
+
+    enum SOCK_NONBLOCK_ = 0x800, SOCK_CLOEXEC_ = 0x80000;
+    uint rr = 0;
+    for (;;)
+    {
+        immutable cfd = accept4(gUnixListenFd, null, null, SOCK_NONBLOCK_ | SOCK_CLOEXEC_);
+        if (cfd < 0)
+        {
+            if (errno != EINTR)
+                usleep(10_000); // EMFILE/ENOBUFS/...: back off, don't spin
+            continue;
+        }
+        auto q = gUnixAdopt[rr++ % gUnixAdopt.length];
+        if (!q.push(cfd))
+        {
+            close(cfd); // that shard has CAP connections still waiting: shed
+            continue;
+        }
+        q.evt.emit();
+    }
+}
+
+/// Per shard: adopt the fds the accept thread dealt us, one serveClient task each.
+private void unixAdoptLoop() nothrow
+{
+    import core.atomic : atomicLoad, atomicStore, MemoryOrder;
+    import dreads.shard : tShard;
+
+    auto q = gUnixAdopt[tShard];
+    for (;;)
+    {
+        immutable ec = q.evt.emitCount;
+        uint h = atomicLoad!(MemoryOrder.raw)(q.head);
+        while (h != atomicLoad!(MemoryOrder.acq)(q.tail))
+        {
+            immutable fd = q.fds[h & (UnixAdoptQ.CAP - 1)];
+            atomicStore!(MemoryOrder.rel)(q.head, ++h);
+            runTask((int f) nothrow { serveAdopted(f); }, fd);
+        }
+        q.evt.waitUninterruptible(ec);
+    }
+}
+
+/// Wrap an accepted fd as a TCPConnection on THIS thread's driver (what vibe's
+/// listenTCP does internally; its constructor is private) and serve it.
+private void serveAdopted(int fd) @trusted nothrow
+{
+    import core.sys.posix.unistd : close;
+    import eventcore.core : eventDriver;
+    import eventcore.driver : StreamSocketFD;
+
+    auto sock = eventDriver.sockets.adoptStream(fd);
+    if (sock == StreamSocketFD.invalid)
+    {
+        close(fd);
+        return;
+    }
+    {
+        import eventcore.drivers.posix.dreadsadopt : markAdoptedConnected;
+
+        markAdoptedConnected(cast(Object) eventDriver, sock);
+    }
+    TCPConnection conn;
+    auto ctx = &eventDriver.sockets.userData!(TCPConnection.Context)(sock);
+    ctx.readBuffer.capacity = 4096;
+    ctx.driver = cast(shared) eventDriver;
+    __traits(getMember, conn, "m_socket") = sock;
+    __traits(getMember, conn, "m_context") = ctx;
+    serveClient(conn);
+}
+
 /// Wait for and read whatever has arrived (at least one byte) straight into
 /// `dst` through the event driver, skipping vibe's per-connection read buffer:
 /// one copy (kernel or io_uring pool → dst) instead of two, and no 4 KiB
@@ -720,6 +933,8 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         serveClient(conn);
     }, listenOpts);
     printf("dreads listening on port %u\n", cast(uint) port);
+    if (gConfig.unixSocket.length)
+        listenUnixSocket(gConfig.unixSocket, gConfig.unixSocketPerm);
     if (gConfig.tlsPort != 0)
     {
         cast(void) listenTCP(gConfig.tlsPort, delegate(TCPConnection conn) @trusted nothrow {
@@ -5851,6 +6066,8 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
     {
     }
     runTask(() nothrow { shardDrainLoop(); });
+    if (gUnixAdopt.length > tShard)
+        runTask(() nothrow { unixAdoptLoop(); }); // unix-socket fds dealt to this shard
 }
 
 // Bring the shard fabric up. Main thread becomes shard 0 (its listener is runServer's
@@ -5902,10 +6119,23 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
     // one-time connect cost, copied into the conn's owned buffers.
     try
     {
-        auto ra = tcp.remoteAddress.toString();
-        c.addr.put(cast(const(char)[]) ra);
-        auto la = tcp.localAddress.toString();
-        c.laddr.put(cast(const(char)[]) la);
+        import std.socket : AddressFamily;
+
+        if (tcp.localAddress.family == AddressFamily.UNIX)
+        {
+            // unix-socket clients have no peer name: both show "<path>:0"
+            c.addr.put(cast(const(char)[]) gConfig.unixSocket);
+            c.addr.put(":0");
+            c.laddr.put(cast(const(char)[]) gConfig.unixSocket);
+            c.laddr.put(":0");
+        }
+        else
+        {
+            auto ra = tcp.remoteAddress.toString();
+            c.addr.put(cast(const(char)[]) ra);
+            auto la = tcp.localAddress.toString();
+            c.laddr.put(cast(const(char)[]) la);
+        }
     }
     catch (Exception)
     {
@@ -8022,6 +8252,17 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
 
             myAof().flush();
             myAof().fsyncNow();
+            if (gConfig.unixSocket.length)
+            {
+                import core.sys.posix.unistd : unlink;
+                import std.string : toStringz;
+
+                try
+                    unlink(gConfig.unixSocket.toStringz); // as Redis: no stale socket left
+                catch (Exception)
+                {
+                }
+            }
             exit(0);
         }
     case "DEBUG":
