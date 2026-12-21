@@ -304,6 +304,12 @@ private void serveAdopted(int fd) @trusted nothrow
 /// pipeline's DRAM misses overlap instead of stalling one by one. Read lazily
 /// (server.d sits in a module-ctor cycle).
 private enum size_t BATCH_PREFETCH_MIN = 1024;
+private enum size_t PF_MAX = 64; // commands walked per chunk
+private enum size_t PF_AHEAD = 8; // stage-2 distance: value bytes this many commands ahead
+// TLS: the walk's per-command key hash, read by stage 2. Another fiber's walk
+// may overwrite it while a command yields; stage 2 only prefetches, so a stale
+// entry costs a useless prefetch, never a wrong result.
+private ulong[PF_MAX] tPfHash;
 private __gshared byte gBatchPrefetchState; // 0 unknown, 1 on, 2 off
 
 private @property bool gBatchPrefetch() @trusted nothrow @nogc
@@ -322,14 +328,13 @@ private @property bool gBatchPrefetch() @trusted nothrow @nogc
 /// of argument 1 (the first key of nearly every keyed command) is prefetched.
 /// Stops at the first incomplete or non-multibulk command; a non-key argument
 /// only costs a useless prefetch.
-private void prefetchChunkKeys(scope const(ubyte)[] b, ref Keyspace ks) @trusted nothrow @nogc
+private size_t prefetchChunkKeys(scope const(ubyte)[] b, ref Keyspace ks) @trusted nothrow @nogc
 {
-    enum MAX_CMDS = 64;
-    size_t p = 0;
-    foreach (_; 0 .. MAX_CMDS)
+    size_t p = 0, n = 0;
+    while (n < PF_MAX)
     {
         if (p >= b.length || b[p] != '*')
-            return;
+            return n;
         size_t q = p + 1, argc = 0;
         while (q < b.length && b[q] >= '0' && b[q] <= '9')
             argc = argc * 10 + (b[q++] - '0');
@@ -338,24 +343,28 @@ private void prefetchChunkKeys(scope const(ubyte)[] b, ref Keyspace ks) @trusted
         foreach (a; 0 .. argc)
         {
             if (q >= b.length || b[q] != '$')
-                return;
+                return n;
             size_t l = 0;
             ++q;
             while (q < b.length && b[q] >= '0' && b[q] <= '9')
                 l = l * 10 + (b[q++] - '0');
             q += 2;
             if (q + l + 2 > b.length)
-                return;
+                return n;
             if (a == 1)
                 key = cast(const(char)[]) b[q .. q + l];
             q += l + 2;
         }
-        // the chunk's first command runs right away (executeCommand's own
-        // prefetch covers it): only the ones queued behind it gain
+        // the hash is kept for stage 2 (the value prefetch in serveClient).
+        // The chunk's first command runs right away, so its slot is not worth
+        // a prefetch.
+        immutable h = key.length ? ks.d.hashOf(key) : 0;
         if (key.length && p != 0)
-            ks.d.prefetchKey(key);
+            ks.d.prefetchHashed(h);
+        tPfHash[n++] = h;
         p = q;
     }
+    return n;
 }
 
 /// Wait for and read whatever has arrived (at least one byte) straight into
@@ -6481,8 +6490,9 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 size_t pos = 0;
                 // deep pipelines only: below ~28 queued commands the walk costs
                 // more instructions than the overlap wins (A/B at P1/P16)
+                size_t pfN = 0, pfAt = 0; // batch-prefetched commands; next one to run
                 if (inb.data.length >= BATCH_PREFETCH_MIN && gBatchPrefetch && !sharded())
-                    prefetchChunkKeys(inb.data, *c.dbp);
+                    pfN = prefetchChunkKeys(inb.data, *c.dbp);
                 while (keep)
                 {
                     RVal cmd;
@@ -6513,6 +6523,17 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                     c.replyCmdExempt = false;
                     gCmdConn = c; // publish-to-self during this command trails its reply
                     gImportSourceActive = c.importSource; // gate expired-key visits
+                    if (pfAt < pfN)
+                    {
+                        // stage 2: the walk's slot prefetch for the command PF_AHEAD
+                        // behind this one has landed by now, so its value's bytes
+                        // (their own malloc'd line) are prefetched too
+                        if (pfAt + PF_AHEAD < pfN)
+                            if (auto v = c.dbp.d.peekHome(tPfHash[pfAt + PF_AHEAD]))
+                                if (v.type == ObjType.str)
+                                    v.str.prefetchBytes();
+                        pfAt++;
+                    }
                     keep = handleCommand(*c, cmd, inb.data[cmdStart .. pos], outb, arena);
                     gCmdConn = null;
                     gImportSourceActive = false;
