@@ -41,7 +41,7 @@ import core.sys.posix.netinet.in_ : IPPROTO_TCP, IPPROTO_IP;
 import core.sys.posix.netinet.tcp : TCP_NODELAY;
 import core.sys.posix.sys.socket;
 import core.sys.posix.unistd : close, dup;
-import core.time : Duration;
+import core.time : Duration, MonoTime;
 import std.socket : Address;
 import eventcore.drivers.posix.epoll : EpollEventDriver;
 import eventcore.internal.utils : mallocT, freeT, ChoppedVector;
@@ -80,6 +80,7 @@ private enum : ubyte
     U_ACCEPT,
     U_CONNECT,
     U_CANCEL,
+    U_EPOLL,
 }
 
 private ulong ud(ubyte op, size_t fd, uint gen) @nogc nothrow pure @safe
@@ -242,9 +243,9 @@ nothrow:
         size_t m_waiters; // pending callbacks (reads, waiting writes, connects, listeners)
         size_t m_inflight; // SQEs whose final CQE has not been seen
         size_t m_held; // provided buffers sitting in rx queues
-        PipeFD m_wakePipe = PipeFD.invalid;
-        bool m_wakeArmed;
-        bool m_woken;
+        int m_epollFd = -1; // eventcore's epoll instance, polled from the ring
+        bool m_epollArmed;
+        bool m_epollReady;
     }
 
     this(EpollEventDriver ep)
@@ -267,15 +268,12 @@ nothrow:
         immutable pr = m_pool.setup(m_ring, POOL_GROUP, POOL_BUFS, POOL_BUF_SIZE);
         if (pr < 0)
             assert(false, "dreads uring: provided-buffer ring registration failed");
-        // epoll watches a dup of the ring fd: closing the pipe handle must not
-        // close the ring itself
-        immutable wfd = dup(m_ring.fd);
-        if (wfd < 0)
-            assert(false, "dreads uring: dup(ring fd) failed");
-        m_wakePipe = m_ep.pipes.adopt(wfd);
-        if (m_wakePipe == PipeFD.invalid)
-            assert(false, "dreads uring: cannot watch the ring fd");
+        // the ring becomes the thread's only wait: eventcore's epoll instance
+        // (timers aside, everything else lives there) is watched by a
+        // multishot poll, and drained only when it fires
+        m_epollFd = __traits(getMember, m_ep.core.loop, "m_epoll");
         m_up = true;
+        armEpoll();
     }
 
     private Sqe* sqe() @trusted
@@ -302,36 +300,47 @@ nothrow:
 
     /// Flush queued output, re-arm starved receives, submit, and dispatch
     /// every ready completion. Returns how many completions ran.
-    package uint pump() @trusted
+    /// `wait` > 0 blocks until that many completions or `timeoutNs` (< 0:
+    /// none). Enters the kernel only when there is something to submit, a
+    /// deferred completion to run, or a wait.
+    package uint pump(uint wait = 0, long timeoutNs = -1) @trusted
     {
         if (!m_up)
             return 0;
-        m_woken = false;
         flushDirty();
         retryStarved();
-        if (gDeferTaskrun || m_ring.pending() || m_ring.taskrunPending())
-            m_ring.submitAndWait(0, -1);
+        if (!m_epollArmed)
+            armEpoll();
+        if (wait || gDeferTaskrun || m_ring.pending() || m_ring.taskrunPending())
+            m_ring.submitAndWait(wait, timeoutNs);
         return m_ring.reap(&onCqe);
     }
 
-    /// Called before the epoll loop may sleep: get woken by the ring.
-    /// Returns false when completions are already waiting (do not sleep).
-    package bool armWake() @trusted
+    private void armEpoll() @trusted
     {
-        if (!m_up || (m_waiters == 0 && m_inflight == 0))
-            return true;
-        if (!m_wakeArmed)
-        {
-            m_wakeArmed = true;
-            m_ep.pipes.waitForData(m_wakePipe, &onWake);
-        }
-        return !m_woken;
+        auto e = sqe();
+        e.opcode = OP_POLL_ADD;
+        e.fd = m_epollFd;
+        e.opFlags = 1; // POLLIN
+        e.len = POLL_ADD_MULTI;
+        e.userData = ud(U_EPOLL, 0, 0);
+        m_epollArmed = true;
     }
 
-    private void onWake(PipeFD, IOStatus, size_t)
+    package @property bool up() const @nogc
     {
-        m_wakeArmed = false;
-        m_woken = true;
+        return m_up;
+    }
+
+    /// The epoll instance signalled (or may still hold) ready events.
+    package @property bool epollReady() const @nogc
+    {
+        return m_epollReady;
+    }
+
+    package @property void epollReady(bool v) @nogc
+    {
+        m_epollReady = v;
     }
 
     package @property size_t waiters() const @nogc
@@ -673,6 +682,13 @@ nothrow:
         immutable op = cast(ubyte)(c.userData >> 56);
         if (op == U_CANCEL)
             return;
+        if (op == U_EPOLL)
+        {
+            m_epollReady = true;
+            if (!(c.flags & CQE_F_MORE))
+                m_epollArmed = false; // re-armed by the next pump
+            return;
+        }
         immutable size_t fd = cast(uint) c.userData;
         immutable gen = cast(uint)((c.userData >> 32) & 0xFF_FFFF);
         Slot* s = fd < m_slots.length ? &m_slots[fd] : null;
@@ -1453,15 +1469,24 @@ nothrow:
         m_up = false;
         m_dirty.release();
         m_starved.release();
-        if (m_wakePipe != PipeFD.invalid)
-        {
-            m_ep.pipes.releaseRef(m_wakePipe);
-            m_wakePipe = PipeFD.invalid;
-        }
     }
 }
 
 // ---------------------------------------------------------------------------
+
+// eventcore keeps the next-timer query `package`; the ring-as-only-wait needs
+// it to bound io_uring_enter. These bind to the two final methods of
+// LoopTimeoutTimerDriver by symbol (a changed eventcore fails to link, it
+// cannot silently misbehave). Never instantiated: a LoopTimeoutTimerDriver
+// is reinterpreted, and only non-virtual calls are made.
+private final class TimerPeek
+{
+    pragma(mangle, "_D9eventcore7drivers5timer22LoopTimeoutTimerDriver12pendingCountMxFNbNdNfZm")
+    final @property size_t pendingCount() const @safe nothrow;
+
+    pragma(mangle, "_D9eventcore7drivers5timer22LoopTimeoutTimerDriver14getNextTimeoutMFNbNfS4core4time__T12MonoTimeImplVEQBdQBb9ClockTypei0ZQBjZSQCbQBz8Duration")
+    final Duration getNextTimeout(MonoTime time) @safe nothrow;
+}
 
 final class UringCore : EventDriverCore
 {
@@ -1471,12 +1496,14 @@ nothrow:
     private
     {
         EventDriverCore m_ep;
+        typeof(EpollEventDriver.init.timers()) m_timers; // LoopTimeoutTimerDriver
         UringSockets m_sockets;
     }
 
-    this(EventDriverCore ep, UringSockets sockets)
+    this(EpollEventDriver ep, UringSockets sockets)
     {
-        m_ep = ep;
+        m_ep = ep.core;
+        m_timers = ep.timers;
         m_sockets = sockets;
     }
 
@@ -1485,18 +1512,71 @@ nothrow:
         return m_ep.waiterCount + m_sockets.waiters;
     }
 
-    final override ExitReason processEvents(Duration timeout)
+    // One kernel entry per turn under load: io_uring_enter submits the
+    // turn's SQEs and collects completions; eventcore's epoll instance is
+    // polled from the ring and drained (epoll_wait) only when it fired or a
+    // timer is due. A thread that never touched a stream socket has no ring
+    // and runs eventcore's loop unchanged.
+    final override ExitReason processEvents(Duration timeout) @trusted
     {
-        if (m_sockets.pump())
-            return busy(m_ep.processEvents(Duration.zero));
-        if (timeout > Duration.zero && !m_sockets.armWake())
-            timeout = Duration.zero;
-        auto r = m_ep.processEvents(timeout);
-        if (m_sockets.pump())
-            return busy(r);
-        if (r == ExitReason.outOfWaiters && m_sockets.waiters)
-            return ExitReason.timeout;
+        if (!m_sockets.up)
+            return m_ep.processEvents(timeout);
+        bool got = m_sockets.pump() != 0;
+        if (m_sockets.epollReady || timerDue())
+        {
+            immutable r = drainEpoll();
+            if (r == ExitReason.exited)
+                return r;
+            got |= r == ExitReason.idle;
+        }
+        if (got)
+            return ExitReason.idle;
+        if (timeout <= Duration.zero)
+            return waiterCount ? ExitReason.timeout : ExitReason.outOfWaiters;
+        if (!waiterCount)
+            return ExitReason.outOfWaiters;
+
+        long ns = timeout == Duration.max ? -1 : timeout.total!"nsecs";
+        immutable nt = nextTimer();
+        if (nt != Duration.max)
+        {
+            immutable tn = nt <= Duration.zero ? 0 : nt.total!"nsecs" + 1;
+            if (ns < 0 || tn < ns)
+                ns = tn;
+        }
+        got = m_sockets.pump(1, ns) != 0;
+        if (m_sockets.epollReady || timerDue())
+        {
+            immutable r = drainEpoll();
+            if (r == ExitReason.exited)
+                return r;
+            got |= r == ExitReason.idle;
+        }
+        return got ? ExitReason.idle : ExitReason.timeout;
+    }
+
+    private ExitReason drainEpoll() @trusted
+    {
+        m_sockets.epollReady = false;
+        immutable r = m_ep.processEvents(Duration.zero);
+        // eventcore takes at most 100 events per epoll_wait: while it keeps
+        // finding work, look again next turn (no new poll edge would come)
+        if (r == ExitReason.idle)
+            m_sockets.epollReady = true;
         return r;
+    }
+
+    private Duration nextTimer() @trusted
+    {
+        auto t = cast(TimerPeek) cast(void*) m_timers;
+        if (!t.pendingCount)
+            return Duration.max;
+        return t.getNextTimeout(MonoTime.currTime);
+    }
+
+    private bool timerDue() @trusted
+    {
+        return nextTimer() <= Duration.zero;
     }
 
     private static ExitReason busy(ExitReason r) @nogc
@@ -1558,7 +1638,7 @@ nothrow:
     {
         m_ep = mallocT!EpollEventDriver;
         m_sockets = mallocT!UringSockets(m_ep);
-        m_core = mallocT!UringCore(m_ep.core, m_sockets);
+        m_core = mallocT!UringCore(m_ep, m_sockets);
     }
 
     final override @property inout(EventDriverCore) core() inout
