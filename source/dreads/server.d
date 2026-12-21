@@ -7818,9 +7818,19 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         lname = cast(const(char)[]) lnbuf[0 .. name.length];
         opcode = aclCmdIndex(lname);
     }
-    foreach (i, ch; lname)
-        nbuf[i] = ch >= 'a' && ch <= 'z' ? cast(char)(ch - 32) : ch;
-    auto uname = cast(string) nbuf[0 .. name.length];
+    // The uppercase name, built on first use: a pure data command (the hot
+    // path) never asks for it, so it no longer pays the copy per command.
+    string unameCache = null;
+    string uname()
+    {
+        if (unameCache is null)
+        {
+            foreach (i, ch; lname)
+                nbuf[i] = ch >= 'a' && ch <= 'z' ? cast(char)(ch - 32) : ch;
+            unameCache = cast(string) nbuf[0 .. name.length];
+        }
+        return unameCache;
+    }
 
     // Sharding: resolve the owning shard of this command's first key up front.
     // owner >= 0 => a keyed data command we DEFER to that shard (fired async below,
@@ -8501,7 +8511,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         // log; the apply loop then routes each to its owning shard. GETEX mutates
         // a TTL, so it funnels too. (Reads still hop here at full speed.)
         immutable raftWrite = gReplicator !is null
-            && (cmdWriteByIdx(shardOpcode) || uname == "GETEX");
+            && (cmdWriteByIdx(shardOpcode) || shardOpcode == cmdIx!"getex");
         if (!raftWrite)
         {
             if (cast(uint) shardOwner != tShard)
@@ -8542,7 +8552,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         // AOF stays clean via the PEXPIREAT/PERSIST override), but under raft
         // its TTL mutation must still reach followers: propose it and let the
         // injected clock keep the replay deterministic.
-        if (cmdIsWrite || uname == "GETEX")
+        if (cmdIsWrite || shardOpcode == cmdIx!"getex")
         {
             import dreads.stream : nowMs;
             import dreads.shard : sharded, tShard;
