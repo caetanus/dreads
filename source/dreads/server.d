@@ -68,6 +68,50 @@ import dreads.scripting : cachedScript, evalCommand, scriptCommand, scriptSetPen
 
 private enum READ_CHUNK = 16 * 1024;
 
+/// RESP reads bypass vibe's per-connection read buffer (DREADS_DIRECT_READ=0
+/// restores it, for A/B). Read once, lazily: server.d sits in a module-ctor
+/// cycle, so no static constructor here. Benign race: every thread computes
+/// the same value.
+private __gshared byte gDirectReadState; // 0 unknown, 1 on, 2 off
+
+private @property bool gDirectRead() @trusted nothrow @nogc
+{
+    if (gDirectReadState == 0)
+    {
+        import core.stdc.stdlib : getenv;
+
+        auto v = getenv("DREADS_DIRECT_READ");
+        gDirectReadState = (v !is null && v[0] == '0') ? 2 : 1;
+    }
+    return gDirectReadState == 1;
+}
+
+/// Wait for and read whatever has arrived (at least one byte) straight into
+/// `dst` through the event driver, skipping vibe's per-connection read buffer:
+/// one copy (kernel or io_uring pool → dst) instead of two, and no 4 KiB
+/// staging buffer per connection competing for cache. Bytes vibe already
+/// buffered (a previous waitForData(0) probe) are drained first so order
+/// holds. Returns 0 on EOF, error or interruption.
+private size_t readDirect(ref TCPConnection tcp, ubyte[] dst) @trusted nothrow
+{
+    import eventcore.core : eventDriver;
+    import eventcore.driver : IOCallback, IOStatus;
+    import vibe.internal.async : asyncAwait;
+
+    try
+    {
+        if (tcp.peek().length)
+            return tcp.read(dst, IOMode.once);
+        auto sock = __traits(getMember, tcp, "m_socket");
+        auto res = asyncAwait!(IOCallback,
+                cb => eventDriver.sockets.read(sock, dst, IOMode.once, cb),
+                cb => eventDriver.sockets.cancelRead(sock));
+        return res[1] == IOStatus.ok ? res[2] : 0;
+    }
+    catch (Exception)
+        return 0;
+}
+
 // The event loop is single-threaded, so shared state needs no locking.
 // The logical databases live in `gDbs` (dreads.obj); client commands dispatch
 // against the *connection's* selected db (`Conn.dbp`). `gKeys` is just an alias
@@ -6090,7 +6134,11 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 continue;
             }
 
-            immutable ws = tcp.waitForDataEx();
+            // Plain TCP skips the readiness wait: readDirect below waits AND
+            // reads in one step, straight into inb (TLS and the
+            // DREADS_DIRECT_READ=0 fallback keep vibe's buffered path).
+            immutable direct = c.tls is null && gDirectRead;
+            immutable ws = direct ? WaitForDataStatus.dataAvailable : tcp.waitForDataEx();
             if (ws == WaitForDataStatus.noMoreData)
                 break; // peer disconnected
 
@@ -6103,7 +6151,15 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
             if (ws == WaitForDataStatus.dataAvailable)
             {
                 size_t n;
-                if (c.tls is null)
+                if (direct)
+                {
+                    auto space = inb.freeSpace(READ_CHUNK);
+                    n = readDirect(tcp, space);
+                    if (n == 0)
+                        break; // peer disconnected
+                    inb.grow(n);
+                }
+                else if (c.tls is null)
                 {
                     auto space = inb.freeSpace(READ_CHUNK);
                     n = tcp.read(space, IOMode.once);
