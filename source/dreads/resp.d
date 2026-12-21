@@ -7,6 +7,7 @@ module dreads.resp;
 
 
 import dreads.mem;
+import core.stdc.string : memcpy;
 
 public enum RType : ubyte
 {
@@ -94,6 +95,69 @@ private ParseStatus parseLineInt(scope const(ubyte)[] buf, ref size_t pos, out l
     return ParseStatus.incomplete; // no CRLF yet
 }
 
+// The common array element, parsed without the general machinery: a bulk string
+// `$<1-9 digits>\r\n<bytes>\r\n` that is wholly in `buf`. On true, `val` is set
+// and `pos` is past it. ANYTHING else — a null, a sign, a longer length, a
+// missing byte, a bad terminator — returns false with nothing touched, and the
+// caller runs the general parser, so every verdict (incomplete / protocol error)
+// stays the general parser's.
+private bool parseBulkFast(scope const(ubyte)[] buf, ref size_t pos, ref RVal val) @trusted @nogc nothrow pure
+{
+    immutable len = buf.length;
+    const(ubyte)* b = buf.ptr;
+    size_t i = pos;
+    if (len < 4 || i > len - 4 || b[i] != '$')
+        return false;
+    size_t n = cast(uint)(b[i + 1] - '0');
+    if (n > 9)
+        return false;
+    i += 2;
+    immutable lim = len - i > 8 ? i + 8 : len;
+    while (i < lim)
+    {
+        immutable d = cast(uint)(b[i] - '0');
+        if (d > 9)
+            break;
+        n = n * 10 + d;
+        ++i;
+    }
+    // the header's CRLF, the payload and its CRLF must all be here
+    if (n > MAX_BULK || len - i < n + 4)
+        return false;
+    if (b[i] != '\r' || b[i + 1] != '\n')
+        return false;
+    i += 2;
+    if (b[i + n] != '\r' || b[i + n + 1] != '\n')
+        return false;
+    val.type = RType.BulkString;
+    val.str = cast(const(char)[]) b[i .. i + n];
+    pos = i + n + 2;
+    return true;
+}
+
+unittest
+{
+    static bool fast(string s, ref size_t pos, ref RVal v)
+    {
+        return parseBulkFast(cast(const(ubyte)[]) s, pos, v);
+    }
+
+    RVal v;
+    size_t pos = 0;
+    assert(fast("$3\r\nGET\r\n$0\r\n\r\n", pos, v) && v.str == "GET" && pos == 9);
+    assert(fast("$3\r\nGET\r\n$0\r\n\r\n", pos, v) && v.str == "" && pos == 15);
+    pos = 0;
+    assert(fast("$012\r\nabcdefghijkl\r\n", pos, v) && v.str == "abcdefghijkl");
+    // everything the general parser must rule on is declined, pos untouched
+    foreach (bad; ["", "$", "$3", "$3\r", "$3\r\n", "$3\r\nGE", "$3\r\nGET", "$3\r\nGET\r",
+            "$3\r\nGETxx", "$-1\r\n", "$+3\r\nGET\r\n", "$3x\r\nGET\r\n", "$3\n\rGET\r\n",
+            "$1234567890\r\n", ":3\r\n", "*1\r\n$1\r\na\r\n", "$999999999\r\nab\r\n"])
+    {
+        pos = 0;
+        assert(!fast(bad, pos, v) && pos == 0, bad);
+    }
+}
+
 /// Parses one RESP value starting at buf[pos]. On ok, advances pos past it.
 /// On incomplete/protocolError, pos is left untouched.
 // Max nesting for a request. Real commands are a FLAT array of bulk strings
@@ -179,6 +243,9 @@ public ParseStatus parseValue(scope const(ubyte)[] buf, ref size_t pos,
             auto items = arena.allocArray!RVal(cast(size_t) n);
             foreach (i; 0 .. cast(size_t) n)
             {
+                // a command's arguments: complete bulk strings with a plain length
+                if (parseBulkFast(buf, p, items[i]))
+                    continue;
                 st = parseValue(buf, p, arena, items[i], depth + 1);
                 if (st != ParseStatus.ok)
                     return st;
@@ -314,11 +381,59 @@ public void repInt(ref ByteBuffer o, long v) @nogc nothrow
 
 public void repBulk(ref ByteBuffer o, scope const(char)[] s) @nogc nothrow
 {
-    o.appendByte('$');
-    appendInt(o, cast(long) s.length);
-    o.append("\r\n");
-    o.append(s);
-    o.append("\r\n");
+    // One reservation and direct writes — this is every GET's reply, and five
+    // separate appends (each a reserve + a memcpy call) cost 3x the instructions.
+    // 25 = '$' + up to 20 digits + two CRLFs.
+    auto dst = o.freeSpace(s.length + 25);
+    if (dst.length == 0)
+        return; // OOM (tByteBufferOom set): drop the reply rather than overrun
+    immutable n = s.length;
+    immutable wrote = (() @trusted {
+        ubyte* p = dst.ptr;
+        *p++ = '$';
+        if (n < 10)
+            *p++ = cast(ubyte)('0' + n);
+        else if (n < 100)
+        {
+            *p++ = cast(ubyte)('0' + n / 10);
+            *p++ = cast(ubyte)('0' + n % 10);
+        }
+        else
+        {
+            char[20] tmp = void;
+            immutable i = formatLong(tmp, cast(long) n);
+            memcpy(p, tmp.ptr + i, tmp.length - i);
+            p += tmp.length - i;
+        }
+        *p++ = '\r';
+        *p++ = '\n';
+        if (n)
+            memcpy(p, s.ptr, n);
+        p += n;
+        *p++ = '\r';
+        *p++ = '\n';
+        return cast(size_t)(p - dst.ptr);
+    })();
+    o.grow(wrote);
+}
+
+unittest
+{
+    ByteBuffer o;
+    repBulk(o, "");
+    repBulk(o, "a");
+    repBulk(o, "0123456789");
+    char[100] c = 'x';
+    repBulk(o, c[0 .. 99]);
+    repBulk(o, c[]);
+    string want = "$0\r\n\r\n$1\r\na\r\n$10\r\n0123456789\r\n$99\r\n";
+    foreach (i; 0 .. 99)
+        want ~= 'x';
+    want ~= "\r\n$100\r\n";
+    foreach (i; 0 .. 100)
+        want ~= 'x';
+    want ~= "\r\n";
+    assert(cast(const(char)[]) o.data == want);
 }
 
 // Negotiated protocol version of the connection currently being served. The
