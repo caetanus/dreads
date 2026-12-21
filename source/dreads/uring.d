@@ -94,6 +94,7 @@ enum ulong OFF_CQ_RING = 0x8000000;
 enum ulong OFF_SQES = 0x10000000;
 
 enum uint REGISTER_PBUF_RING = 22;
+enum uint REGISTER_SYNC_CANCEL = 24;
 enum uint UNREGISTER_PBUF_RING = 23;
 
 private enum long SYS_io_uring_setup = 425;
@@ -167,6 +168,19 @@ struct GeteventsArg
     uint min_wait_usec;
     ulong ts;
 }
+
+struct SyncCancelReg
+{
+    ulong addr;
+    int fd;
+    uint flags;
+    KernelTimespec timeout;
+    ubyte opcode;
+    ubyte[7] pad;
+    ulong[3] pad2;
+}
+
+static assert(SyncCancelReg.sizeof == 64);
 
 struct BufReg
 {
@@ -415,6 +429,20 @@ struct Ring
             }
         }
         return n;
+    }
+
+    /// Cancel the request tagged `userData` and return only once it can no
+    /// longer touch its buffers. 0 = cancelled, -ENOENT = already completed
+    /// (its CQE is or will be in the ring), other -errno = failure.
+    int syncCancel(ulong userData) @nogc nothrow @system
+    {
+        SyncCancelReg reg;
+        reg.addr = userData;
+        reg.fd = -1;
+        reg.timeout.tv_sec = -1;
+        reg.timeout.tv_nsec = -1;
+        immutable r = sysRegister(fd, REGISTER_SYNC_CANCEL, &reg, 1);
+        return r < 0 ? -errno : 0;
     }
 
     /// Register a provided-buffer ring (group `bgid`) whose memory `ring`

@@ -34,7 +34,7 @@ static if (is(NativeEventDriver == EventDriver)):
 
 import core.stdc.errno;
 import core.stdc.stdlib : malloc, realloc, free;
-import core.stdc.string : memcpy;
+import core.stdc.string : memcpy, memmove;
 import core.sys.linux.netinet.tcp : TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT;
 import core.sys.posix.fcntl : fcntl, F_GETFL, F_SETFL, O_NONBLOCK;
 import core.sys.posix.netinet.in_ : IPPROTO_TCP, IPPROTO_IP;
@@ -58,6 +58,8 @@ private enum size_t BUF_KEEP = 256 * 1024; // output buffers above this are free
 private enum int SOCK_CLOEXEC_ = 0x80000;
 /// Experiment switch (DREADS_URING_DIRECTSEND=1): send() inline when idle.
 package __gshared bool gDirectSend;
+/// Receive strategy default (DREADS_URING_RECV=direct): direct RECV.
+package __gshared bool gDirectRecv;
 /// Experiment switch (DREADS_URING_DEFER=1): DEFER_TASKRUN ring.
 package __gshared bool gDeferTaskrun;
 shared static this()
@@ -67,6 +69,8 @@ shared static this()
     gDirectSend = v !is null && v[0] == '1';
     auto d = getenv("DREADS_URING_DEFER");
     gDeferTaskrun = d !is null && d[0] == '1';
+    auto rv = getenv("DREADS_URING_RECV");
+    gDirectRecv = rv !is null && rv[0] == 'd';
 }
 private enum int MSG_NOSIGNAL_ = 0x4000;
 private enum int TCP_USER_TIMEOUT_ = 18;
@@ -81,6 +85,8 @@ private enum : ubyte
     U_CONNECT,
     U_CANCEL,
     U_EPOLL,
+    U_RECVD, // single-shot recv straight into the reader's buffer
+    U_POLLIN, // readiness for waitForData on a direct socket
 }
 
 private ulong ud(ubyte op, size_t fd, uint gen) @nogc nothrow pure @safe
@@ -107,6 +113,7 @@ private enum : ushort
     F_ACCEPT = 1 << 7, // multishot accept armed
     F_CONNECT = 1 << 8, // OP_CONNECT in flight
     F_STARVED = 1 << 9, // recv ended with ENOBUFS; re-armed when buffers return
+    F_POLL = 1 << 10, // POLL_ADD in flight (direct socket waitForData)
 }
 
 private struct RxEnt
@@ -149,6 +156,13 @@ private struct Slot
     AcceptCallback acceptCb;
     sockaddr_storage peer;
     socklen_t peerLen;
+
+    // receive strategy: false = multishot recv into the shared pool (hot,
+    // pipelined sockets), true = one RECV at a time into the reader's own
+    // buffer (no pool, no extra copy)
+    bool direct;
+    ubyte* dPtr; // where the in-flight / last direct RECV lands
+    size_t orphan; // bytes that landed at dPtr after their read was cancelled
 
     DataInitializer userDataDestructor;
     size_t[16] userData;
@@ -387,6 +401,7 @@ nothrow:
         s.gen = g;
         s.kind = kind;
         s.refs = 1;
+        s.direct = gDirectRecv;
         return s;
     }
 
@@ -413,7 +428,7 @@ nothrow:
     {
         if (!(s.flags & F_CLOSING))
             return;
-        if (s.flags & (F_RECV | F_ACCEPT | F_CONNECT | F_SENDING))
+        if (s.flags & (F_RECV | F_ACCEPT | F_CONNECT | F_SENDING | F_POLL))
             return;
         if (s.outLen && !s.err)
             return; // still to be flushed
@@ -445,13 +460,19 @@ nothrow:
             s.acceptCb = null;
             m_waiters--;
         }
+        // a direct RECV writes into the reader's buffer, which the user-data
+        // destructor may free: make sure the kernel is done with it first
+        if (s.direct && (s.flags & F_RECV))
+            m_ring.syncCancel(ud(U_RECVD, fd, s.gen));
         if (s.userDataDestructor !is null)
         {
             s.userDataDestructor(s.userData.ptr);
             s.userDataDestructor = null;
         }
-        if (s.flags & F_RECV)
+        if ((s.flags & F_RECV) && !s.direct)
             cancel(ud(U_RECV, fd, s.gen));
+        if (s.flags & F_POLL)
+            cancel(ud(U_POLLIN, fd, s.gen));
         if (s.flags & F_ACCEPT)
             cancel(ud(U_ACCEPT, fd, s.gen));
         if (s.flags & F_CONNECT)
@@ -462,8 +483,165 @@ nothrow:
 
     // --- receive ----------------------------------------------------------------
 
+    // --- direct receive strategy ----------------------------------------------
+
+    private size_t takeOrphan(Slot* s, ubyte[] dst) @trusted
+    {
+        if (!s.orphan || !dst.length)
+            return 0;
+        immutable k = s.orphan < dst.length ? s.orphan : dst.length;
+        if (dst.ptr !is s.dPtr)
+            memmove(dst.ptr, s.dPtr, k);
+        s.dPtr += k;
+        s.orphan -= k;
+        return k;
+    }
+
+    private void submitRecvDirect(Slot* s, size_t fd) @trusted
+    {
+        s.dPtr = s.readBuf.ptr + s.readDone;
+        immutable rest = s.readBuf.length - s.readDone;
+        auto e = sqe();
+        e.opcode = OP_RECV;
+        e.fd = cast(int) fd;
+        e.addr = cast(ulong) s.dPtr;
+        e.len = rest > int.max ? int.max : cast(uint) rest;
+        e.userData = ud(U_RECVD, fd, s.gen);
+        s.flags |= F_RECV;
+        m_inflight++;
+    }
+
+    private void readDirect(Slot* s, size_t fd, StreamSocketFD socket, ubyte[] buffer,
+            IOMode mode, IOCallback cb) @trusted
+    {
+        size_t n = takeOrphan(s, buffer);
+        if (n && (mode != IOMode.all || n == buffer.length))
+            return cb(socket, IOStatus.ok, n);
+        if (s.flags & F_EOF)
+            return cb(socket, IOStatus.disconnected, n);
+        if (s.err)
+            return cb(socket, readErrStatus(s.err), n);
+        if (mode == IOMode.immediate)
+        {
+            if (!(s.flags & F_RECV))
+            {
+                immutable r = recv(cast(int) fd, buffer.ptr + n, buffer.length - n, 0x40 /* MSG_DONTWAIT */ );
+                if (r > 0)
+                    n += r;
+                else if (r == 0)
+                {
+                    s.flags |= F_EOF;
+                    s.state = s.state == ConnectionState.activeClose
+                        ? ConnectionState.closed : ConnectionState.passiveClose;
+                    return cb(socket, IOStatus.disconnected, n);
+                }
+                else if (errno != EAGAIN)
+                {
+                    s.err = errno;
+                    return cb(socket, readErrStatus(s.err), n);
+                }
+            }
+            return cb(socket, n ? IOStatus.ok : IOStatus.wouldBlock, n);
+        }
+        s.readCb = cb;
+        s.readBuf = buffer;
+        s.readMode = mode;
+        s.readDone = n;
+        s.readWait = false;
+        m_waiters++;
+        if (!(s.flags & F_RECV))
+            submitRecvDirect(s, fd);
+    }
+
+    private void onRecvDirect(Slot* s, size_t fd, int res) @trusted
+    {
+        s.flags &= ~F_RECV;
+        if (s.flags & F_CLOSING)
+            return maybeFinalize(s, fd);
+        if (res > 0)
+        {
+            if (s.readCb !is null && !s.readWait && s.readBuf.ptr + s.readDone is s.dPtr)
+                s.readDone += res;
+            else
+                s.orphan += res; // its read was cancelled; kept for the next one
+        }
+        else if (res == 0)
+        {
+            s.flags |= F_EOF;
+            if (s.state == ConnectionState.activeClose)
+                s.state = ConnectionState.closed;
+            else if (s.state != ConnectionState.closed)
+                s.state = ConnectionState.passiveClose;
+        }
+        else if (res != -ECANCELED)
+        {
+            s.err = -res;
+            if (readErrStatus(s.err) == IOStatus.disconnected)
+                s.state = ConnectionState.closed;
+        }
+        serviceDirect(s, fd);
+    }
+
+    private void serviceDirect(Slot* s, size_t fd) @trusted
+    {
+        if (s.readCb is null)
+            return;
+        IOStatus st;
+        size_t n;
+        if (s.readWait)
+        {
+            if (s.orphan)
+                st = IOStatus.ok;
+            else if (s.flags & F_EOF)
+                st = IOStatus.disconnected;
+            else if (s.err)
+                st = readErrStatus(s.err);
+            else
+                return;
+        }
+        else
+        {
+            s.readDone += takeOrphan(s, s.readBuf[s.readDone .. $]);
+            n = s.readDone;
+            if (n && (s.readMode != IOMode.all || n == s.readBuf.length))
+                st = IOStatus.ok;
+            else if (s.flags & F_EOF)
+                st = IOStatus.disconnected;
+            else if (s.err)
+                st = readErrStatus(s.err);
+            else
+            {
+                if (!(s.flags & F_RECV))
+                    submitRecvDirect(s, fd);
+                return;
+            }
+        }
+        auto cb = s.readCb;
+        s.readCb = null;
+        s.readBuf = null;
+        m_waiters--;
+        cb(streamHandle(fd, s), st, n);
+    }
+
+    private void onPollIn(Slot* s, size_t fd, int res) @trusted
+    {
+        s.flags &= ~F_POLL;
+        if (s.flags & F_CLOSING)
+            return maybeFinalize(s, fd);
+        if (s.readCb is null || !s.readWait)
+            return;
+        if (res < 0 && res != -ECANCELED)
+            s.err = -res;
+        auto cb = s.readCb;
+        s.readCb = null;
+        m_waiters--;
+        cb(streamHandle(fd, s), s.err ? readErrStatus(s.err) : IOStatus.ok, 0);
+    }
+
     private void maybeArm(Slot* s, size_t fd) @trusted
     {
+        if (s.direct)
+            return;
         if (s.kind != Kind.stream || s.err
                 || (s.flags & (F_RECV | F_EOF | F_CLOSING | F_STARVED | F_RXPAUSE)))
             return;
@@ -707,6 +885,16 @@ nothrow:
             if (!(c.flags & CQE_F_MORE))
                 m_inflight--;
             onAccept(live ? s : null, fd, c);
+            break;
+        case U_RECVD:
+            m_inflight--;
+            if (live)
+                onRecvDirect(s, fd, c.res);
+            break;
+        case U_POLLIN:
+            m_inflight--;
+            if (live)
+                onPollIn(s, fd, c.res);
             break;
         case U_CONNECT:
             m_inflight--;
@@ -1130,6 +1318,8 @@ nothrow:
         }
         assert(s.readCb is null, "Concurrent reads are not allowed.");
         immutable size_t fd = socket;
+        if (s.direct)
+            return readDirect(s, fd, socket, buffer, mode, on_read_finish);
         immutable n = rxCopy(s, fd, buffer);
         if (n && (mode != IOMode.all || n == buffer.length))
         {
@@ -1168,6 +1358,10 @@ nothrow:
         s.readCb = null;
         s.readBuf = null;
         m_waiters--;
+        // the caller may reuse its buffer: a direct RECV must be off it (data
+        // that already landed is kept as orphan bytes for the next read)
+        if (s.direct && (s.flags & F_RECV))
+            m_ring.syncCancel(ud(U_RECVD, cast(size_t) socket, s.gen));
     }
 
     final override void waitForData(StreamSocketFD socket, IOCallback on_data_available) @trusted
@@ -1179,7 +1373,7 @@ nothrow:
             return;
         }
         assert(s.readCb is null, "Concurrent reads are not allowed.");
-        if (s.rxCount)
+        if (s.rxCount || s.orphan)
         {
             on_data_available(socket, IOStatus.ok, 0);
             return;
@@ -1198,7 +1392,21 @@ nothrow:
         s.readBuf = null;
         s.readWait = true;
         m_waiters++;
-        maybeArm(s, cast(size_t) socket);
+        if (s.direct)
+        {
+            if (!(s.flags & (F_POLL | F_RECV)))
+            {
+                auto e = sqe();
+                e.opcode = OP_POLL_ADD;
+                e.fd = cast(int) cast(size_t) socket;
+                e.opFlags = 1; // POLLIN, one shot
+                e.userData = ud(U_POLLIN, cast(size_t) socket, s.gen);
+                s.flags |= F_POLL;
+                m_inflight++;
+            }
+        }
+        else
+            maybeArm(s, cast(size_t) socket);
     }
 
     final override void write(StreamSocketFD socket, const(ubyte)[] buffer, IOMode mode,
