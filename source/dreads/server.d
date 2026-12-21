@@ -5901,6 +5901,16 @@ private immutable bool[gCmdCats.length] gPureDispatch = () {
 // (isBlockingHopForm); WAIT/WAITAOF are AclCat.blocking but keyless — never
 // routed here. Indexed by shardOpcode: the hot path pays ONE array load per
 // keyed command instead of a string switch (measured 0.5% in shards=2 profile).
+private immutable bool[gCmdCats.length] gCmdBlockingHop = () {
+    bool[gCmdCats.length] t;
+    foreach (i, c; gCmdCats)
+        foreach (name; ["blpop", "brpop", "bzpopmin", "bzpopmax", "blmove",
+                "brpoplpush", "blmpop", "bzmpop", "xread", "xreadgroup"])
+            if (c.name == name)
+                t[i] = true;
+    return t;
+}();
+
 // opcode -> "has subcommands": aclIsContainer by index, for handleCommand's
 // arg[1] stash (one array load on the hot path instead of a name scan).
 private immutable bool[gCmdCats.length] gCmdIsContainer = () {
@@ -5921,16 +5931,6 @@ unittest
     foreach (i, c; gCmdCats)
         assert(gCmdIsContainer[i] == aclIsContainer(c.name), c.name);
 }
-
-private immutable bool[gCmdCats.length] gCmdBlockingHop = () {
-    bool[gCmdCats.length] t;
-    foreach (i, c; gCmdCats)
-        foreach (name; ["blpop", "brpop", "bzpopmin", "bzpopmax", "blmove",
-                "brpoplpush", "blmpop", "bzmpop", "xread", "xreadgroup"])
-            if (c.name == name)
-                t[i] = true;
-    return t;
-}();
 
 // The slow half of the gate, reached ONLY for marked opcodes: XREAD/XREADGROUP
 // block only when a BLOCK keyword is present (the pop family always does).
@@ -7034,7 +7034,85 @@ unittest
     assert(rawNameWord("ab") != rawNameWord("ba") && rawNameWord("INCRBY12") != rawNameWord("INCRBY21"));
 }
 
+private __gshared byte gExpressLaneState; // 0 unknown, 1 on, 2 off (DREADS_EXPRESS_LANE=0)
+
+private @property bool gExpressLane() @trusted nothrow @nogc
+{
+    if (gExpressLaneState == 0)
+    {
+        import core.stdc.stdlib : getenv;
+
+        auto v = getenv("DREADS_EXPRESS_LANE");
+        gExpressLaneState = (v !is null && v[0] == '0') ? 2 : 1;
+    }
+    return gExpressLaneState == 1;
+}
+
+// THE EXPRESS LANE. True when `cmd` is a pure data command AND every gate that
+// handleCommandFull / executeCommand would act on is at rest, i.e. the full
+// path would do nothing but reach runDataCommand. It keeps NO state of its
+// own: it re-reads the very conditions the full path reads, so there is no
+// flag to forget to update — but a NEW gate added to handleCommandFull or
+// executeCommand on the way to runDataCommand MUST be required at rest here.
+// The gates, in the full path's order:
+//   handleCommandFull: tracking-redirect notice, pipelined raft writes to
+//     reap, argument types, the name -> opcode resolution (here: only a repeat
+//     of the connection's previous token, whose lastCmdBuf/opcode are already
+//     right), the arg[1] stash (a pure command is never a container), CLIENT
+//     PAUSE, ACL, the connection-command switch (pure => no case), MULTI.
+//   executeCommand: sharding (routing, broadcasts, blocking hops, staged hops),
+//     cluster, MONITOR, RESP2 subscribe mode, the server-command switch (pure
+//     => no case), raft.
+private bool expressEligible(ref Conn c, const ref RVal cmd) nothrow @nogc
+{
+    // sharded first: a sharded server never takes the lane (routing decides per
+    // key), so it must leave after ONE test, not after the whole list
+    if (sharded())
+        return false;
+    if (c.lastRawLen == 0 || c.trackRedirBroken || c.inMulti || c.pendingCount != 0
+            || c.shardPendCount != 0 || c.totalSubs != 0)
+        return false;
+    if (gPauseUntilMs != 0 || (gAclActive && c.user !is null)
+            || gConfig.clusterEnabled || gMonitors.length > 0 || gReplicator !is null)
+        return false;
+    if (cmd.type != RType.Array || cmd.arr.length == 0)
+        return false;
+    foreach (ref a; cmd.arr)
+        if (a.type != RType.BulkString && a.type != RType.SimpleString)
+            return false;
+    auto name = cmd.arr[0].str;
+    // lastRawLen is 1-8 and its word non-zero whenever it is set
+    if (name.length != c.lastRawLen || rawNameWord(name) != c.lastRawW)
+        return false;
+    return c.lastOpcode >= 0 && gPureDispatch[c.lastOpcode] && gExpressLane;
+}
+
+// The express lane's table assumptions: a pure command is never a container
+// (so its arg[1] is never stashed), never a broadcast and never a blocking hop.
+unittest
+{
+    foreach (i, cc; gCmdCats)
+        if (gPureDispatch[i])
+        {
+            assert(!gCmdIsContainer[i], cc.name);
+            assert(!gCmdBlockingHop[i], cc.name);
+            assert(broadcastKindOf(cast(int) i) == BroadcastKind.none, cc.name);
+            assert(cc.name.length <= 16, cc.name);
+        }
+}
+
 private bool handleCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd,
+        ref ByteBuffer o, ref Arena arena) nothrow
+{
+    if (expressEligible(c, cmd))
+    {
+        c.lastArgLen = 0; // what the full path records for a non-container
+        return runDataCommand(c, cmd, rawCmd, o, arena, c.lastOpcode);
+    }
+    return handleCommandFull(c, cmd, rawCmd, o, arena);
+}
+
+private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd,
         ref ByteBuffer o, ref Arena arena) nothrow
 {
     // NOTE: per-command CLIENT bookkeeping (tot-net-in/tot-cmds, CLIENT REPLY
@@ -8672,6 +8750,17 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         // reads are served locally (leader or follower); no AOF in raft mode
     }
 
+    return runDataCommand(c, cmd, rawCmd, o, arena, cidx);
+}
+
+/// The data tail every executed command ends in: the maxmemory gate, the @nogc
+/// dispatch, commandstats, and — for a write that changed something — WATCH
+/// epoch, blocked-reader wakes, AOF and CLIENT TRACKING. ONE implementation,
+/// reached from executeCommand and, for a pure data command with nothing
+/// special going on, straight from handleCommand's express lane.
+private bool runDataCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd,
+        ref ByteBuffer o, ref Arena arena, int cidx) nothrow
+{
     if (gConfig.maxmemory && cmdDenyOomByIdx(cidx) && !freeMemoryIfNeeded())
     {
         // refused before running: a rejected_call (not a call) + a leaf OOM error
@@ -8699,7 +8788,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     // count when the bit/field actually changed).
     if (o.length > outBefore && o.data[outBefore] != '-' && !gWriteNoOp)
     {
-        immutable pureWrite = cmdIsWrite; // resolved once at the tail head
+        immutable pureWrite = cmdWriteByIdx(cidx); // one array load
         immutable isW = pureWrite || !propagationOverride.empty;
         if (isW)
         {
@@ -8712,20 +8801,36 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             if (!propagationOverride.empty)
                 myAof().append(propagationOverride.data);
             else if (pureWrite)
-                myAof().appendIR(cmd, opcode, rawCmd);
+                myAof().appendIR(cmd, cidx, rawCmd);
         }
         // CLIENT TRACKING: a write invalidates the cached copies of its keys; a
         // read by a tracking client records its keys. Gated by gTrackCount so a
         // server with no tracking clients pays only this one comparison.
         if (gTrackCount > 0)
-            trackAfterCommand(c, uname, cmd.arr, isW);
+            trackAfterUpper(c, cmd, isW);
     }
     propagationOverride.clear();
     // The one-shot CLIENT CACHING toggle is consumed by the command it preceded.
     if (c.trackCachingYes && (c.trackOptin || c.trackOptout))
         c.trackCachingYes = false;
-    return keep;
+    return keep;}
+
+// CLIENT TRACKING wants the uppercase command name; built here, out of line,
+// only when a tracking client exists (executeCommand's callers bound the name
+// to 16 bytes).
+pragma(inline, false) private void trackAfterUpper(ref Conn c, const ref RVal cmd, bool isW) nothrow
+{
+    auto name = cmd.arr[0].str;
+    char[16] ub = void;
+    immutable n = name.length <= ub.length ? name.length : ub.length;
+    foreach (i; 0 .. n)
+    {
+        immutable ch = name[i];
+        ub[i] = ch >= 'a' && ch <= 'z' ? cast(char)(ch - 32) : ch;
+    }
+    trackAfterCommand(c, cast(string) ub[0 .. n], cmd.arr, isW);
 }
+
 
 /// RAFT STATUS | LEADER | ADDNODE id@host:port | REMOVENODE id
 /// Dynamic membership over joint consensus (dreads-specific admin command).
