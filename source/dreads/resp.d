@@ -103,6 +103,12 @@ private ParseStatus parseLineInt(scope const(ubyte)[] buf, ref size_t pos, out l
 // stays the general parser's.
 private bool parseBulkFast(scope const(ubyte)[] buf, ref size_t pos, ref RVal val) @trusted @nogc nothrow pure
 {
+    enum ushort CRLF = 0x0A0D; // "\r\n" as one little-endian load
+    static ushort w16(const(ubyte)* q) @trusted pure nothrow @nogc
+    {
+        return *cast(const(ushort)*) q;
+    }
+
     immutable len = buf.length;
     const(ubyte)* b = buf.ptr;
     size_t i = pos;
@@ -112,22 +118,25 @@ private bool parseBulkFast(scope const(ubyte)[] buf, ref size_t pos, ref RVal va
     if (n > 9)
         return false;
     i += 2;
-    immutable lim = len - i > 8 ? i + 8 : len;
-    while (i < lim)
+    if (w16(b + i) != CRLF) // more than one digit (or junk the checks below decline)
     {
-        immutable d = cast(uint)(b[i] - '0');
-        if (d > 9)
-            break;
-        n = n * 10 + d;
-        ++i;
+        immutable lim = len - i > 8 ? i + 8 : len;
+        while (i < lim)
+        {
+            immutable d = cast(uint)(b[i] - '0');
+            if (d > 9)
+                break;
+            n = n * 10 + d;
+            ++i;
+        }
     }
     // the header's CRLF, the payload and its CRLF must all be here
     if (n > MAX_BULK || len - i < n + 4)
         return false;
-    if (b[i] != '\r' || b[i + 1] != '\n')
+    if (w16(b + i) != CRLF)
         return false;
     i += 2;
-    if (b[i + n] != '\r' || b[i + n + 1] != '\n')
+    if (w16(b + i + n) != CRLF)
         return false;
     val.type = RType.BulkString;
     val.str = cast(const(char)[]) b[i .. i + n];
@@ -229,9 +238,20 @@ public ParseStatus parseValue(scope const(ubyte)[] buf, ref size_t pos,
         {
             size_t p = pos + 1;
             long n;
-            auto st = parseLineInt(buf, p, n);
-            if (st != ParseStatus.ok)
-                return st;
+            ParseStatus st;
+            // `*<one digit>\r\n`, nearly every command: no general integer parse
+            if (buf.length - pos >= 4 && cast(uint)(buf[pos + 1] - '0') <= 9
+                    && buf[pos + 2] == '\r' && buf[pos + 3] == '\n')
+            {
+                n = buf[pos + 1] - '0';
+                p = pos + 4;
+            }
+            else
+            {
+                st = parseLineInt(buf, p, n);
+                if (st != ParseStatus.ok)
+                    return st;
+            }
             if (n == -1)
             {
                 val.type = RType.Null;

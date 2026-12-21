@@ -206,6 +206,13 @@ public struct Arena
                 return cast(void*) at;
             }
         }
+        return allocSlow(size, alignment);
+    }
+
+    // A new block, kept out of line: alloc() runs per parsed command and its
+    // bump path must not carry this call's frame.
+    pragma(inline, false) private void* allocSlow(size_t size, size_t alignment) @nogc nothrow @trusted
+    {
         size_t cap = size + alignment > blockSize ? size + alignment : blockSize;
         auto b = cast(Block*) ConnAllocator.instance.allocate(Block.sizeof + cap).ptr;
         assert(b !is null, "out of memory");

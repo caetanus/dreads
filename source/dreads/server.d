@@ -1407,6 +1407,12 @@ bool replyOff, replySkipNext, replyCmdExempt;
     // every command token fits in 32 (longest is GEORADIUSBYMEMBER_RO = 20).
     char[32] lastCmdBuf = void;
     ubyte lastCmdLen;
+    // The previous command's name as the client sent it (packed, names of 1-8
+    // bytes) and its opcode: a repeat of the same token skips the lowercase copy
+    // and the index resolution. lastRawLen 0 = nothing cached.
+    ubyte lastRawLen;
+    int lastOpcode;
+    ulong lastRawW;
     // Raw arg[1] (subcommand token) of the last command, for CLIENT INFO's
     // `cmd=container|sub` form. Stored cheaply here (a bounded copy) and joined
     // LAZILY in appendConnInfo — the container test (aclIsContainer scans ~80
@@ -7010,6 +7016,24 @@ private bool multiQueueable(int opcode, scope const(char)[] uname, scope const(c
     return true;
 }
 
+// The bytes of a 1-8 byte token packed into a word, injective for a given
+// length (two overlapping 4-byte loads from 4 up; first/middle/last below).
+private ulong rawNameWord(scope const(char)[] s) @trusted pure nothrow @nogc
+{
+    auto p = cast(const(ubyte)*) s.ptr;
+    immutable n = s.length;
+    if (n >= 4)
+        return *cast(const(uint)*) p | (cast(ulong)*cast(const(uint)*)(p + n - 4) << 32);
+    return p[0] | (cast(ulong) p[n >> 1] << 8) | (cast(ulong) p[n - 1] << 16);
+}
+
+unittest
+{
+    assert(rawNameWord("GET") != rawNameWord("SET") && rawNameWord("GET") != rawNameWord("get"));
+    assert(rawNameWord("GET") == rawNameWord("GET".idup) && rawNameWord("HGETALL") != rawNameWord("HGETALX"));
+    assert(rawNameWord("ab") != rawNameWord("ba") && rawNameWord("INCRBY12") != rawNameWord("INCRBY21"));
+}
+
 private bool handleCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd,
         ref ByteBuffer o, ref Arena arena) nothrow
 {
@@ -7062,15 +7086,28 @@ private bool handleCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] 
 
     // record the last command name (lowercase) for CLIENT LIST's cmd= field
     // (name.length <= nbuf.length == lastCmdBuf.length here)
-    foreach (i, ch; name)
-        c.lastCmdBuf[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
-    c.lastCmdLen = cast(ubyte) name.length;
-    // IR-1: the bookkeeping above already lowercased the name — resolve the
-    // opcode ONCE from it; the pause/ACL gates and the transaction switch below
-    // are all rare (or gated) for a pure data command, which runs straight
-    // through to executeCommand with the opcode in hand.
+    // IR-1: the bookkeeping lowercases the name — resolve the opcode ONCE from
+    // it; the pause/ACL gates and the transaction switch below are all rare (or
+    // gated) for a pure data command, which runs straight through to
+    // executeCommand with the opcode in hand.
+    // A connection mostly repeats its command: when the raw token is byte-equal
+    // to the previous one, lastCmdBuf and the opcode are already right.
+    immutable rawW = name.length - 1 < 8 ? rawNameWord(name) : 0;
+    int opcodeV;
+    if (rawW != 0 && name.length == c.lastRawLen && rawW == c.lastRawW)
+        opcodeV = c.lastOpcode;
+    else
+    {
+        foreach (i, ch; name)
+            c.lastCmdBuf[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
+        c.lastCmdLen = cast(ubyte) name.length;
+        opcodeV = aclCmdIndex(cast(const(char)[]) c.lastCmdBuf[0 .. c.lastCmdLen]);
+        c.lastRawW = rawW;
+        c.lastRawLen = rawW != 0 ? cast(ubyte) name.length : 0;
+        c.lastOpcode = opcodeV;
+    }
     auto lname = cast(const(char)[]) c.lastCmdBuf[0 .. c.lastCmdLen];
-    immutable int opcode = aclCmdIndex(lname);
+    immutable int opcode = opcodeV;
     // stash the raw arg[1] token so a container command can render as
     // `container|subcommand` in CLIENT LIST. Only a container's is ever shown
     // (appendConnInfo tests aclIsContainer), so a data command skips the copy;
