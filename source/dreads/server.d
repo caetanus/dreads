@@ -1061,6 +1061,18 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         serveClient(conn);
     }, listenOpts);
     printf("dreads listening on port %u\n", cast(uint) port);
+    if (gConfig.shardPortBase != 0)
+    {
+        // shard 0's own port (see Config.shardPortBase); the workers open
+        // theirs in shardThreadEntry
+        import dreads.shard : gShardCount;
+
+        cast(void) listenTCP(gConfig.shardPortBase, delegate(TCPConnection conn) @trusted nothrow {
+            serveClient(conn);
+        }, TCPListenOptions.reuseAddress);
+        printf("dreads shard ports %u..%u (one per shard)\n", cast(uint) gConfig.shardPortBase,
+                cast(uint)(gConfig.shardPortBase + gShardCount - 1));
+    }
     if (gConfig.unixSocket.length)
         listenUnixSocket(gConfig.unixSocket, gConfig.unixSocketPerm);
     if (gConfig.tlsPort != 0)
@@ -1462,6 +1474,13 @@ bool replyOff, replySkipNext, replyCmdExempt;
     // entries) must NOT run on the command hot path.
     char[32] lastArgBuf = void;
     ubyte lastArgLen;
+    // Cross-shard hops fired by the read chunk being served, and whether the
+    // PREVIOUS chunk fired none. A slot-aware client (one that dials the shard
+    // that owns its keys) never hops, and only such a connection is worth the
+    // pipeline prefetch walk on a sharded server: for any other, three keys in
+    // four belong to another shard's table.
+    uint chunkHops;
+    bool lastChunkLocal;
     // CLIENT UNBLOCK: `blocked` is true while parked in a blocking command;
     // `unblockReq` is set by another client (1 = TIMEOUT reply, 2 = -UNBLOCKED).
     bool blocked;
@@ -5747,6 +5766,7 @@ private void shardFire(ref Conn c, int owner, int opcode, uint db, const ref RVa
     import dreads.shard : tShard, shardEnqueue, shardEnqueue2, shardWake,
         acquireShardPending, ShardMsg;
 
+    c.chunkHops++;
     auto p = acquireShardPending();
     if (owner < 64)
     {
@@ -6128,6 +6148,12 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
         cast(void) listenTCP(port, delegate(TCPConnection conn) @trusted nothrow {
             serveClient(conn);
         }, sopts);
+        // THIS shard's own port: a slot-aware client reaches the owner of
+        // its keys directly (see Config.shardPortBase)
+        if (gConfig.shardPortBase != 0)
+            cast(void) listenTCP(cast(ushort)(gConfig.shardPortBase + sid),
+                    delegate(TCPConnection conn) @trusted nothrow { serveClient(conn); },
+                    TCPListenOptions.reuseAddress);
         if (gConfig.tlsPort != 0)
             cast(void) listenTCP(gConfig.tlsPort, delegate(TCPConnection conn) @trusted nothrow {
                 serveClient(conn, true);
@@ -6638,7 +6664,8 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                         // instr per command), which a short pipeline's overlap
                         // does not repay (A/B at P16: +120 instr/op, rate within
                         // noise); at P64 it is +40%
-                        if (inb.data.length - pos >= BATCH_PREFETCH_MIN && gBatchPrefetch && !sharded())
+                        if (inb.data.length - pos >= BATCH_PREFETCH_MIN && gBatchPrefetch
+                                && (!sharded() || c.lastChunkLocal))
                             pfN = (() @trusted => prefetchChunkKeys(inb.data[pos .. $], *c.dbp))();
                     }
                     // stage 2: the walk's slot prefetch for the command PF_AHEAD
@@ -6659,6 +6686,8 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                         flushTrackingInval(c.id); // grouped invalidations for this command
                     arena.reset();
                 }
+                c.lastChunkLocal = c.chunkHops == 0;
+                c.chunkHops = 0;
                 inb.consume(pos);
                 // Reap the chunk's in-flight shard hops + pipelined writes (their
                 // replies come last, in order) before flushing the batch to the client.

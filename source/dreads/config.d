@@ -55,6 +55,12 @@ public struct Config
     /// route: the broker is not supposed to hide its topology.
     /// Off by default: it changes the topology existing clients see.
     bool kafkaShardPorts = false;
+    /// RESP: shard `s` also listens, alone, on `shardPortBase + s` (0 = off).
+    /// The shared `port` keeps spreading connections over every shard for
+    /// clients that cannot route; a slot-aware client dials the owner of its
+    /// keys here and none of its commands ever hops. Same idea as
+    /// kafkaShardPorts; an explicit base because port + 1 already has users.
+    ushort shardPortBase = 0;
     bool kafkaRequireSasl = false; // every data/admin API needs SASL first
     string kafkaSuperUsers; // "User:admin,User:kafka" — bypass ACL enforcement
     // scripts as durable state: SCRIPT LOAD/FLUSH enter the AOF (or the raft
@@ -341,6 +347,12 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
     case "port":
         try
             cfg.port = value.to!ushort;
+        catch (Exception)
+            return false;
+        return true;
+    case "shard-port-base":
+        try
+            cfg.shardPortBase = value.to!ushort;
         catch (Exception)
             return false;
         return true;
