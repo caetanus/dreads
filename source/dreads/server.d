@@ -51,7 +51,7 @@ private bool heldByWritePause(scope const(char)[] uname, const ref RVal cmd) @no
 import dreads.config : applyDirective, gConfig, isRuntimeSettable, isCompatModeParam, parseMemory;
 import dreads.tls : SSL_CTX, TlsClientAuth, TlsConn, tlsServerCtx, gTlsCtx;
 import dreads.mem : Arena, ByteBuffer;
-import dreads.alloc : ConnAllocator;
+import dreads.alloc : ConnAllocator, gThreadsPolicy;
 import emplace.vector : Vector;
 import emplace.smartptr : Shared, Weak;
 import dreads.notify : flushPendingNotify, gNotifyFlags, gNotifyGate, gNotifyDb;
@@ -1031,9 +1031,18 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
                 gReplicator.nudgeProposals();
                 gExpireDelPending = false;
             }
+            if (gThreadsPolicy)
+                ksLock();
             maintExpireTick(); // sweep the databases THIS thread owns
+            if (gThreadsPolicy)
+                ksUnlock();
         }, true);
         cast(void) setTimer(1.seconds, delegate() @trusted nothrow {
+            if (gThreadsPolicy)
+                ksLock();
+            scope (exit)
+                if (gThreadsPolicy)
+                    ksUnlock();
             maintEvictionTick(); // clock pin + LRU clock + eviction + AOF fsync
             releaseIdleMigrateConns(); // close MIGRATE sockets idle > 10s
             pubsubTapExpire(nowMs()); // disarm the dashboard message tap if polling stopped
@@ -1227,6 +1236,13 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     // shards==1. The listenTCP above already opened shard 0's listener on `port`.
     if (sharded())
         startShards(port);
+    else if (gConfig.threads > 1)
+    {
+        gThreadsPolicy = true;
+        startPolicyThreads(port);
+        printf("dreads threads policy: %u threads on one keyspace (experimental)\n",
+                gConfig.threads);
+    }
     auto rc = runEventLoop();
     // GRACEFUL SHUTDOWN (keep the fire-and-forget promise): SIGTERM stopped the
     // main loop. Now deny new work and drain every shard's inbound ring — applying
@@ -6272,6 +6288,109 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
         runTask(() nothrow { unixAdoptLoop(); }); // unix-socket fds dealt to this shard
 }
 
+// --- EXPERIMENT: the THREADS policy (see Config.threads) ---------------------
+// One keyspace, N threads. A thread takes the keyspace lock for the run of
+// commands of one read chunk and releases it before it flushes the replies, so
+// socket I/O and (most of) the cache misses happen outside the lock: the
+// chunk's keys are prefetched BEFORE the lock is taken.
+private align(64) shared int gKsLockWord;
+private bool tKsHeld; // TLS: this thread holds the keyspace lock
+
+private void ksLock() @trusted nothrow @nogc
+{
+    import core.atomic : cas, atomicLoad, MemoryOrder, pause;
+    import core.thread : Thread;
+
+    for (uint spins = 0;; ++spins)
+    {
+        if (atomicLoad!(MemoryOrder.raw)(gKsLockWord) == 0 && cas(&gKsLockWord, 0, 1))
+            break;
+        if ((spins & 0xFFF) == 0xFFF)
+            Thread.yield(); // more threads than cores: let the holder run
+        else
+            pause();
+    }
+    tKsHeld = true;
+}
+
+private void ksUnlock() @trusted nothrow @nogc
+{
+    import core.atomic : atomicStore, MemoryOrder;
+
+    tKsHeld = false;
+    atomicStore!(MemoryOrder.rel)(gKsLockWord, 0);
+}
+
+private __gshared int[] gThreadCpus; // the cores the process may use, captured at boot
+
+private void pinPolicyThread(uint i) @trusted nothrow @nogc
+{
+    version (linux)
+    {
+        import core.sys.linux.sched : cpu_set_t, sched_setaffinity, CPU_SET;
+
+        if (gThreadCpus.length == 0)
+            return;
+        cpu_set_t one;
+        CPU_SET(cast(size_t) gThreadCpus[i % gThreadCpus.length], &one);
+        cast(void) sched_setaffinity(0, one.sizeof, &one);
+    }
+}
+
+private void policyThreadEntry(uint i, ushort port) nothrow
+{
+    import dreads.alloc : gAllocShard;
+
+    // tShard stays 0: every thread serves shard 0's keyspace. Only the
+    // connection-plane allocator slot is this thread's own.
+    gAllocShard = i;
+    pinPolicyThread(i);
+    {
+        import dreads.rand : seedRand;
+        import dreads.stream : nowMs;
+
+        seedRand(nowMs() ^ (ulong(i) * 0x9E37_79B9_7F4A_7C15UL));
+    }
+    try
+    {
+        gKeyActivity = createManualEvent();
+        gPauseEvt = createManualEvent();
+        cast(void) listenTCP(port, delegate(TCPConnection conn) @trusted nothrow {
+            serveClient(conn);
+        }, TCPListenOptions.reuseAddress | TCPListenOptions.reusePort);
+    }
+    catch (Exception)
+    {
+    }
+}
+
+private void startPolicyThreads(ushort port) nothrow
+{
+    import vibe.core.taskpool : TaskPool;
+
+    version (linux)
+    {
+        import core.sys.linux.sched : cpu_set_t, sched_getaffinity, CPU_ISSET;
+
+        cpu_set_t set;
+        if (sched_getaffinity(0, set.sizeof, &set) == 0)
+            foreach (cpu; 0 .. 1024)
+                if (CPU_ISSET(cast(size_t) cpu, &set))
+                    gThreadCpus ~= cpu;
+    }
+    pinPolicyThread(0);
+    try
+        foreach (i; 1 .. gConfig.threads)
+        {
+            auto pool = new shared TaskPool(1, "thread");
+            pool.runTaskH(&policyThreadEntry, cast(uint) i, port);
+            gShardPools ~= pool;
+        }
+    catch (Exception)
+    {
+    }
+}
+
 // Bring the shard fabric up. Main thread becomes shard 0 (its listener is runServer's
 // existing listenTCP); shards 1..N-1 get their own worker thread + listener.
 private void startShards(ushort port) nothrow
@@ -6627,7 +6746,78 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 // the hash of the chunk's command j.
                 size_t pfN = 0, cmdNo = 0;
                 bool walked = false;
-                while (keep)
+                // THREADS policy: the chunk is served in groups — parse a group
+                // with NO lock (and prefetch its keys), then take the keyspace
+                // lock only to execute it. The lock never covers parsing, the
+                // socket, or (mostly) the table's cache misses.
+                while (keep && gThreadsPolicy)
+                {
+                    enum TGROUP = 64;
+                    RVal[TGROUP] gcmd = void;
+                    size_t[TGROUP] gbeg = void, gend = void;
+                    size_t gn = 0;
+                    auto gst = ParseStatus.ok;
+                    immutable groupStart = pos;
+                    while (gn < TGROUP)
+                    {
+                        immutable cs = pos;
+                        RVal pc;
+                        gst = parseValue(inb.data, pos, arena, pc);
+                        if (gst != ParseStatus.ok)
+                            break;
+                        if (pc.type == RType.Array && pc.arr.length == 0)
+                            continue; // blank inline line
+                        gcmd[gn] = pc;
+                        gbeg[gn] = cs;
+                        gend[gn] = pos;
+                        gn++;
+                    }
+                    if (gn >= 4 && inb.data.length - groupStart >= BATCH_PREFETCH_MIN && gBatchPrefetch)
+                        pfN = (() @trusted => prefetchChunkKeys(inb.data[gbeg[1] .. $], *c.dbp))();
+                    else
+                        pfN = 0;
+                    if (gn)
+                    {
+                        ksLock();
+                        foreach (gi; 0 .. gn)
+                        {
+                            gRespProto = c.resp3 ? 3 : 2;
+                            c.totNetIn += gend[gi] - gbeg[gi];
+                            immutable replyPre = outb.length;
+                            c.replyCmdExempt = false;
+                            gCmdConn = c;
+                            gImportSourceActive = c.importSource;
+                            if (gi + PF_AHEAD - 1 < pfN)
+                                if (auto v = c.dbp.d.peekHome(tPfHash[gi + PF_AHEAD - 1]))
+                                    if (v.type == ObjType.str)
+                                        v.str.prefetchBytes();
+                            keep = handleCommand(*c, gcmd[gi], inb.data[gbeg[gi] .. gend[gi]], outb, arena);
+                            gCmdConn = null;
+                            gImportSourceActive = false;
+                            postCommand(*c, outb, replyPre);
+                            if (gNotifyGate)
+                                flushPendingNotify();
+                            if (gTrackCount)
+                                flushTrackingInval(c.id);
+                            if (!keep)
+                            {
+                                pos = gend[gi];
+                                break;
+                            }
+                        }
+                        ksUnlock();
+                    }
+                    arena.reset();
+                    if (gst == ParseStatus.incomplete)
+                        break;
+                    if (gst == ParseStatus.protocolError)
+                    {
+                        repError(outb, "ERR Protocol error");
+                        keep = false;
+                        break;
+                    }
+                }
+                while (keep && !gThreadsPolicy)
                 {
                     RVal cmd;
                     size_t cmdStart = pos;
@@ -6686,6 +6876,8 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                         flushTrackingInval(c.id); // grouped invalidations for this command
                     arena.reset();
                 }
+                if (tKsHeld)
+                    ksUnlock();
                 c.lastChunkLocal = c.chunkHops == 0;
                 c.chunkHops = 0;
                 inb.consume(pos);
@@ -6703,6 +6895,8 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
     catch (Exception)
     {
         // peer vanished mid read/write; just drop the connection
+        if (tKsHeld)
+            ksUnlock();
     }
     // NOTE: the socket is closed in the scope(exit) above, AFTER shutdownOutput
     // drains the output queue — so a final reply (QUIT's +OK on a subscriber) is

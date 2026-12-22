@@ -228,6 +228,12 @@ private __gshared ConnAllocatorT[MAX_SHARDS] gConnAllocs;
 /// its shard id when it starts, so all its allocations route to its own slot.
 public uint gAllocShard = 0;
 
+/// EXPERIMENT (threads policy, `threads N`): N threads serve ONE keyspace under
+/// a lock instead of one keyspace per shard thread. The DATA plane then has a
+/// single owner-less allocator (slot 0, touched only with the keyspace lock
+/// held), while each thread keeps its own connection-plane slot.
+public __gshared bool gThreadsPolicy = false;
+
 /// Dedicated allocator slot for the raft worker thread. It runs OFF every shard
 /// thread but allocates ConnAllocator buffers (log entries, transport, commit
 /// payloads); left on slot 0 it would race the main thread's (shard 0) freelist
@@ -241,7 +247,7 @@ struct KeyspaceAllocator
 {
     static @property ref DataAllocator instance() @nogc nothrow @trusted
     {
-        return gDataAllocs[gAllocShard];
+        return gDataAllocs[gThreadsPolicy ? 0 : gAllocShard];
     }
 }
 

@@ -117,6 +117,13 @@ public struct Config
     // with NO router/shard split and zero added cost. >1 spins N shard-worker threads
     // (each its own keyspace) behind a router; commands route by hash slot.
     uint shards = 1;
+    /// EXPERIMENT — the THREADS policy (T4, as opposed to S4): N threads, each
+    /// with its own listener and event loop, all serving the SAME keyspace under
+    /// one lock. No slots, no routing, no hop. Mutually exclusive with shards > 1.
+    /// Only plain data commands are safe: anything that parks a fiber (blocking
+    /// pops, WAIT, scripts that yield) or relies on per-thread state shared
+    /// between connections (WATCH, pub/sub, INFO totals) is NOT supported here.
+    uint threads = 1;
     // pin shard i's thread to the i-th allowed core (respects taskset). On by default
     // when sharded: the SPSC hop is thread-pair traffic, and scheduler migration
     // (especially across L3/CCX domains) costs more than any balance it buys.
@@ -710,6 +717,22 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
     case "cluster-nodes":
         cfg.clusterNodes = value.unquote;
         return true;
+    case "threads":
+        {
+            if (value.length == 0 || value.length > 3)
+                return false;
+            uint n = 0;
+            foreach (ch; value)
+            {
+                if (ch < '0' || ch > '9')
+                    return false;
+                n = n * 10 + (ch - '0');
+            }
+            if (n < 1 || n > 64)
+                return false;
+            cfg.threads = n;
+            return true;
+        }
     case "shards":
         {
             // manual parse: applyDirective is nothrow, std.conv.to!uint is not
