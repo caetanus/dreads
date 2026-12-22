@@ -1027,6 +1027,19 @@ public struct Keyspace
         if (existed)
         {
             oldTtl = p.expireAtMs;
+            if (p.type == ObjType.str && p.str.overwriteSameLen(v))
+            {
+                // same-length string over string: the bytes were rewritten in
+                // the block the slot already owns; the slot itself is rebuilt
+                // as a fresh object around it (expiry and the rest reset, as
+                // the free + construct below would leave them)
+                RObj kept;
+                kept.type = ObjType.str;
+                kept.str = p.str;
+                moveEmplace(kept, *p);
+                isNew = false;
+                return p;
+            }
             p.free(); // dispose the overwritten value (same as HashMap.set does)
         }
         else
