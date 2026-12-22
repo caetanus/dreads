@@ -360,9 +360,26 @@ import core.atomic : atomicLoad, atomicStore, atomicFence;
 ///
 /// The wake is DEFERRED (`shardWake`) and BATCHED: a pipeline batch fires several
 /// commands at the same owner, so ONE wake per (batch, owner) replaces one per command.
+/// Threads policy: there are no shard threads and no rings — a message for
+/// partition `dst` is executed at once, by the calling thread, under that
+/// partition's lock (set by the server at boot; null otherwise).
+public __gshared void function(uint, scope const(ubyte)[], void*, ulong, ShardMsg) nothrow gInlineEnqueue;
+
+/// Partition `p`'s keyspace for `db` (threads policy: any thread, lock held).
+public Keyspace* partKeyspace(uint p, uint db) @nogc nothrow @trusted
+{
+    return &gShardKs[p * NUM_DBS + db];
+}
+
 public void shardEnqueue(uint dst, scope const(ubyte)[] payload, void* tag, ulong meta, ShardMsg k) nothrow
 {
     import vibe.core.core : yield;
+
+    if (gInlineEnqueue !is null)
+    {
+        gInlineEnqueue(dst, payload, tag, meta, k);
+        return;
+    }
 
     auto lane = &gInbound[dst].lanes[tShard]; // my SPSC lane to dst
     for (;;)
@@ -404,6 +421,8 @@ public void shardEnqueue2(uint dst, scope const(ubyte)[] hdr, scope const(ubyte)
 /// common case under load, so no syscall). Called ONCE per batch per touched shard.
 public void shardWake(uint dst) nothrow
 {
+    if (gInlineEnqueue !is null)
+        return; // threads policy: nothing is ever parked on a ring
     gInbound[dst].wake();
 }
 
@@ -497,7 +516,7 @@ public void pinShardThread(uint sid) @trusted nothrow @nogc
 
 /// Initialize the shard runtime from config. Called once at boot. When count <= 1 this
 /// is a no-op and the single-thread path stays exactly as it was.
-public void shardInit(uint count) @trusted nothrow
+public void shardInit(uint count, bool rings = true) @trusted nothrow
 {
     // Sharding is a POSIX feature BY DEFINITION. The model is the MULTI-ROUTER: N
     // listeners on the same port via SO_REUSEPORT, the kernel spreading accepts so each
@@ -544,6 +563,8 @@ public void shardInit(uint count) @trusted nothrow
     gShardKs.length = count * NUM_DBS;
     foreach (i, ref ks; gShardKs)
         ks.db = cast(int)(i % NUM_DBS);
+    if (!rings)
+        return; // threads policy: partitions without shard threads or rings
     gInbound.length = count;
     try
     {

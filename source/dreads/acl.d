@@ -1254,7 +1254,7 @@ const(char)[] commandRouteKeyIx(int i, scope const(char)[] lname,
 // CTFE: can command `i` touch MORE THAN ONE key? (variadic spec, step>1, a
 // second key-position spec, or a numkeys spec). Single-key commands — the common
 // fast path — skip the cross-slot check entirely.
-private immutable bool[gCmdCats.length] gCmdMultiKey = buildMultiKey();
+package immutable bool[gCmdCats.length] gCmdMultiKey = buildMultiKey();
 
 private bool[gCmdCats.length] buildMultiKey()
 {

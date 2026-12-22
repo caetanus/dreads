@@ -233,6 +233,9 @@ public uint gAllocShard = 0;
 /// single owner-less allocator (slot 0, touched only with the keyspace lock
 /// held), while each thread keeps its own connection-plane slot.
 public __gshared bool gThreadsPolicy = false;
+/// Threads policy: the keyspace partition whose lock this thread holds — its
+/// data allocator slot is the one in use (TLS).
+public uint gDataSlot = 0;
 
 /// Dedicated allocator slot for the raft worker thread. It runs OFF every shard
 /// thread but allocates ConnAllocator buffers (log entries, transport, commit
@@ -247,7 +250,7 @@ struct KeyspaceAllocator
 {
     static @property ref DataAllocator instance() @nogc nothrow @trusted
     {
-        return gDataAllocs[gThreadsPolicy ? 0 : gAllocShard];
+        return gDataAllocs[gThreadsPolicy ? gDataSlot : gAllocShard];
     }
 }
 
