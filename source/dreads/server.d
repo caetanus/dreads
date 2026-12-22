@@ -7112,6 +7112,27 @@ private bool handleCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] 
     return handleCommandFull(c, cmd, rawCmd, o, arena);
 }
 
+// A command owned by THIS shard while cross-shard replies sit ahead of it in
+// the pipeline: execute into an ordered ready slot instead of `o`, so it keeps
+// its pipeline position. It runs the SAME data tail as a local command with
+// nothing ahead (runDataCommand: maxmemory, stats, WATCH epoch, blocker
+// wakes, AOF, tracking) — only the reply's destination differs. A bare
+// dispatch here lost every such write from the AOF.
+private bool shardLocalOrdered(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd,
+        ref ByteBuffer o, ref Arena arena, int opcode) nothrow
+{
+    import dreads.shard : acquireShardPending;
+
+    auto p = acquireShardPending();
+    p.reply.clear();
+    immutable keep = runDataCommand(c, cmd, rawCmd, p.reply, arena, opcode);
+    p.ready = true;
+    if (c.shardPendCount == PIPELINE_CAP)
+        flushShardPending(c, o);
+    c.shardPends[c.shardPendCount++] = cast(void*) p;
+    return keep;
+}
+
 private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd,
         ref ByteBuffer o, ref Arena arena) nothrow
 {
@@ -7987,6 +8008,10 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     immutable int shardOwner = sharded() ? shardOwnerOf(cmd, opcode, lname) : -1;
     if (shardOwner == SHARD_CROSSSLOT)
     {
+        // the error is written HERE, so the hops already in flight for this
+        // pipeline must be reaped first — or it would jump ahead of their replies
+        if (c.shardPendCount > 0)
+            flushShardPending(c, o);
         repError(o, "CROSSSLOT Keys in request don't hash to the same slot");
         return true;
     }
@@ -8669,14 +8694,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             {
                 // self-shard, but cross-shard replies sit ahead of us in the
                 // pipeline: execute into an ordered ready slot instead of `o`.
-                auto p = acquireShardPending();
-                p.reply.clear();
-                cast(void) dispatch(cmd, *c.dbp, p.reply, arena, 0, shardOpcode);
-                p.ready = true;
-                if (c.shardPendCount == PIPELINE_CAP)
-                    flushShardPending(c, o);
-                c.shardPends[c.shardPendCount++] = cast(void*) p;
-                return true;
+                return shardLocalOrdered(c, cmd, rawCmd, o, arena, shardOpcode);
             }
         }
         // self-shard (or a raft write) with nothing pending → fall through.
