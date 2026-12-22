@@ -7,6 +7,14 @@
 //   respload -p PORT [-h 127.0.0.1] [-t threads] [-c conns/thread] [-P pipeline]
 //            [-r keyspace] [-d datasize] [--cmd get|set|incr|lpush|sadd|hset|mix]
 //            [-s seconds] [--warmup seconds] [--cpus 8-15,24-31] [--populate]
+//            [--shard-base PORT]
+//
+// --shard-base PORT makes it a SLOT-AWARE client for a sharded dreads started
+// with `--shard-port-base PORT`: shard s listens alone on PORT+s. The shard
+// count is found by probing PORT, PORT+1, ... until one refuses; every
+// connection is tied to one shard and only ever sends keys that shard owns
+// (slot = CRC16(key) mod 16384, shard = slot / (16384 / shards)), so no
+// command hops between server threads. -p is still used by --populate.
 //
 // Prints the per-second rate and the median / max over the measured window.
 // --populate first SETs every key 0..r-1 once (pipelined), so a GET run hits.
@@ -50,6 +58,8 @@ struct Cfg
     int warmup = 1;
     int[] cpus;
     bool populate;
+    ushort shardBase; // --shard-base: slot-aware mode (0 = off)
+    int shards = 1; // probed in slot-aware mode
 }
 
 __gshared Cfg cfg;
@@ -98,16 +108,62 @@ void oneCmd(ref ubyte[] o, const(char)[] cmd, long k, const(char)[] val)
     }
 }
 
-ubyte[][] buildBatches(ulong seed)
+// --- slot routing (slot-aware mode) -----------------------------------------
+
+// CRC-16/XMODEM (poly 0x1021, init 0), bit by bit: only used while the batches
+// are being built, never on the hot path.
+ushort crc16(const(char)[] s)
+{
+    ushort crc = 0;
+    foreach (ch; s)
+    {
+        crc ^= cast(ushort)(cast(ubyte) ch << 8);
+        foreach (_; 0 .. 8)
+            crc = cast(ushort)((crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1);
+    }
+    return crc;
+}
+
+// The part of the key that is hashed: the text between the first '{' and the
+// next '}' when that text is not empty, else the whole key.
+const(char)[] hashPart(const(char)[] key)
+{
+    foreach (i, ch; key)
+        if (ch == '{')
+        {
+            foreach (j; i + 1 .. key.length)
+                if (key[j] == '}')
+                    return j > i + 1 ? key[i + 1 .. j] : key;
+            break;
+        }
+    return key;
+}
+
+int shardOfKeyNo(long k)
+{
+    char[32] kb;
+    immutable kn = snprintf(kb.ptr, kb.length, "key:%012lld", k);
+    immutable slot = crc16(hashPart(kb[0 .. kn])) & 16_383;
+    immutable per = 16_384 / cfg.shards;
+    immutable s = slot / per;
+    return s >= cfg.shards ? cfg.shards - 1 : s;
+}
+
+// `shard` < 0: any key. Otherwise only keys that shard owns (rejection
+// sampling), and `n` batches instead of NBATCH so that a slot-aware client
+// keeps the same total batch memory and key coverage as a plain one.
+ubyte[][] buildBatches(ulong seed, int shard = -1, int n = NBATCH)
 {
     auto val = new char[cfg.datasize];
     val[] = 'x';
-    ubyte[][] bs = new ubyte[][NBATCH];
+    ubyte[][] bs = new ubyte[][n];
     ulong s = seed | 1;
     foreach (ref b; bs)
         foreach (i; 0 .. cfg.pipeline)
         {
-            immutable k = cast(long)(xorshift(s) % cast(ulong) cfg.keyspace);
+            long k = cast(long)(xorshift(s) % cast(ulong) cfg.keyspace);
+            while (shard >= 0 && shardOfKeyNo(k) != shard)
+                k = cast(long)(xorshift(s) % cast(ulong) cfg.keyspace);
             // mix = 1 SET per 10 GETs
             const c = cfg.cmd == "mix" ? (xorshift(s) % 10 == 0 ? "set" : "get") : cfg.cmd;
             oneCmd(b, c, k, val);
@@ -216,9 +272,12 @@ struct Conn
     int pending;
     uint next;
     Parser p;
+    ubyte[][] bs; // the batches this connection cycles through
 }
 
-int dial()
+// Connect to `port`; with `probe`, a refused connection returns -1 instead of
+// ending the program.
+int dial(ushort port = cfg.port, bool probe = false)
 {
     if (cfg.unixPath.length)
     {
@@ -241,10 +300,13 @@ int dial()
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, one.sizeof);
     sockaddr_in a;
     a.sin_family = AF_INET;
-    a.sin_port = htons(cfg.port);
+    a.sin_port = htons(port);
     inet_pton(AF_INET, cfg.host.toStringz, &a.sin_addr);
     if (connect(fd, cast(sockaddr*)&a, a.sizeof) != 0)
-    { fprintf(stderr, "connect failed errno=%d\n", errno); exit(1); }
+    {
+        if (probe) { close(fd); return -1; }
+        fprintf(stderr, "connect failed errno=%d\n", errno); exit(1);
+    }
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
     return fd;
 }
@@ -277,9 +339,9 @@ bool flush(ref Conn c, int ep)
     return true;
 }
 
-void startBatch(ref Conn c, ubyte[][] bs, int ep)
+void startBatch(ref Conn c, int ep)
 {
-    c.out_ = bs[c.next++ % NBATCH];
+    c.out_ = c.bs[c.next++ % c.bs.length];
     c.sent = 0;
     c.pending = cfg.pipeline;
     flush(c, ep);
@@ -289,12 +351,25 @@ void worker(int tid)
 {
     if (cfg.cpus.length)
         pin(cfg.cpus[tid % cfg.cpus.length]);
-    auto bs = buildBatches(0x9E3779B97F4A7C15UL * (tid + 1));
+    immutable seed = 0x9E3779B97F4A7C15UL * (tid + 1);
+    // plain: one batch set for every connection. Slot-aware: one set per
+    // shard, and connection i talks only to shard (tid * conns + i) % shards.
+    ubyte[][][] perShard;
+    if (cfg.shardBase)
+    {
+        immutable per = NBATCH / cfg.shards > 0 ? NBATCH / cfg.shards : 1;
+        foreach (sh; 0 .. cfg.shards)
+            perShard ~= buildBatches(seed + sh, sh, per);
+    }
+    else
+        perShard ~= buildBatches(seed);
     immutable ep = epoll_create1(0);
     auto conns = new Conn[cfg.conns];
     foreach (i, ref c; conns)
     {
-        c.fd = dial();
+        immutable sh = cfg.shardBase ? cast(int)((tid * cfg.conns + i) % cfg.shards) : 0;
+        c.fd = cfg.shardBase ? dial(cast(ushort)(cfg.shardBase + sh)) : dial();
+        c.bs = perShard[sh];
         c.next = cast(uint)(i * 7);
         epoll_event ev;
         ev.events = EPOLLIN;
@@ -302,7 +377,7 @@ void worker(int tid)
         epoll_ctl(ep, EPOLL_CTL_ADD, c.fd, &ev);
     }
     foreach (ref c; conns)
-        startBatch(c, bs, ep);
+        startBatch(c, ep);
 
     ubyte[] rb = new ubyte[256 * 1024];
     epoll_event[128] evs;
@@ -343,7 +418,7 @@ void worker(int tid)
                     exit(1);
                 }
                 if (c.pending <= 0)
-                    startBatch(*c, bs, ep);
+                    startBatch(*c, ep);
             }
         }
         atomicStore!(MemoryOrder.raw)(gCount[tid].n, local);
@@ -424,6 +499,7 @@ int main(string[] args)
         case "--warmup": cfg.warmup = v().to!int; break;
         case "--cpus": cfg.cpus = parseCpus(v()); break;
         case "--populate": cfg.populate = true; break;
+        case "--shard-base": cfg.shardBase = v().to!ushort; break;
         default: fprintf(stderr, "unknown arg %s\n", args[i].toStringz); return 2;
         }
     }
@@ -436,6 +512,22 @@ int main(string[] args)
 
     if (cfg.seconds <= 0)
         return 0; // -s 0: populate only
+
+    if (cfg.shardBase)
+    {
+        // one port per shard, contiguous from the base: count them
+        int n;
+        for (;; ++n)
+        {
+            immutable fd = dial(cast(ushort)(cfg.shardBase + n), true);
+            if (fd < 0)
+                break;
+            close(fd);
+        }
+        if (n == 0) { fprintf(stderr, "no shard port answers at %d\n", cast(int) cfg.shardBase); return 1; }
+        cfg.shards = n;
+        printf("slot-aware: %d shard port(s) from %d\n", n, cast(int) cfg.shardBase);
+    }
 
     gCount = new Counter[cfg.threads];
     Thread[] ts;
