@@ -384,6 +384,49 @@ private size_t prefetchChunkKeys(scope const(ubyte)[] b, ref Keyspace ks) @syste
     return n;
 }
 
+/// The hop-side twin of prefetchChunkKeys: walk the sections of a coalesced
+/// hop message (see appendHopCmd) and prefetch, on THIS shard's keyspace, the
+/// slot of each command's argument 1. Fills `hs`/`dbs` (hash 0 = no key) and
+/// returns the number of sections walked. Reads are bounds-guarded; a
+/// malformed section just ends the walk (decodeHopSection is the validator).
+private enum size_t HOP_PREFETCH_MIN = 150; // bytes: about three GET sections
+
+private size_t prefetchHopKeys(scope const(ubyte)[] b, ref ulong[PF_MAX] hs,
+        ref ubyte[PF_MAX] dbs) @system nothrow @nogc
+{
+    import dreads.shard : myKeyspace;
+    import dreads.obj : NUM_DBS;
+
+    size_t pos = 0, n = 0;
+    while (n < PF_MAX && b.length - pos >= 20)
+    {
+        immutable uint sect = *cast(const(uint)*)(b.ptr + pos);
+        if (sect < 16 || b.length - pos - 4 < sect)
+            break;
+        const(ubyte)* sec = b.ptr + pos + 4;
+        pos += 4 + sect;
+        immutable uint argc = *cast(const(uint)*)(sec + 8);
+        immutable uint db = *cast(const(uint)*)(sec + 12) >> 16;
+        ulong h = 0;
+        if (argc >= 2 && db < NUM_DBS)
+        {
+            immutable size_t hdr = 16 + cast(size_t) argc * 8;
+            immutable uint off = *cast(const(uint)*)(sec + 24);
+            immutable uint len = *cast(const(uint)*)(sec + 28);
+            if (hdr <= sect && len != 0 && cast(size_t) off + len <= sect - hdr)
+            {
+                auto ks = myKeyspace(db);
+                h = ks.d.hashOf((cast(const(char)*) sec + hdr + off)[0 .. len]);
+                ks.d.prefetchHashed(h);
+            }
+        }
+        hs[n] = h;
+        dbs[n] = cast(ubyte) db;
+        n++;
+    }
+    return n;
+}
+
 /// Wait for and read whatever has arrived (at least one byte) straight into
 /// `dst` through the event driver, skipping vibe's per-connection read buffer:
 /// one copy (kernel or io_uring pool → dst) instead of two, and no 4 KiB
@@ -2562,8 +2605,29 @@ private void shardDrainLoop() nothrow
             // owner: K commands in ONE slot; each section rebuilds by slicing
             // and jumps by opcode (no re-parse, no name re-resolution)
             size_t pos = 0;
+            // The hopped batch's keys are prefetched a window ahead, like the
+            // serve loop's pipeline walk does for local commands: without it
+            // every hopped lookup stalls on its own DRAM miss, one by one.
+            ulong[PF_MAX] pfHash = void;
+            ubyte[PF_MAX] pfDb = void;
+            size_t pfN = 0, secNo = 0;
+            immutable pfOn = p.length >= HOP_PREFETCH_MIN && gBatchPrefetch;
             while (pos < p.length)
             {
+                if (pfOn)
+                {
+                    if (secNo == pfN)
+                    {
+                        pfN = (() @trusted => prefetchHopKeys(p[pos .. $], pfHash, pfDb))();
+                        secNo = 0;
+                    }
+                    if (secNo + PF_AHEAD - 1 < pfN && pfHash[secNo + PF_AHEAD - 1] != 0)
+                        if (auto v = myKeyspace(pfDb[secNo + PF_AHEAD - 1])
+                                .d.peekHome(pfHash[secNo + PF_AHEAD - 1]))
+                            if (v.type == ObjType.str)
+                                v.str.prefetchBytes();
+                    secNo++;
+                }
                 arena.reset();
                 reply.clear();
                 RVal cmd;
@@ -7065,12 +7129,10 @@ private @property bool gExpressLane() @trusted nothrow @nogc
 //     => no case), raft.
 private bool expressEligible(ref Conn c, const ref RVal cmd) nothrow @nogc
 {
-    // sharded first: a sharded server never takes the lane (routing decides per
-    // key), so it must leave after ONE test, not after the whole list
-    if (sharded())
-        return false;
+    // (shardPendCount is NOT a gate: staged hops only matter to a keyless
+    // command, and the sharded lane hands those back to the full path)
     if (c.lastRawLen == 0 || c.trackRedirBroken || c.inMulti || c.pendingCount != 0
-            || c.shardPendCount != 0 || c.totalSubs != 0)
+            || c.totalSubs != 0)
         return false;
     if (gPauseUntilMs != 0 || (gAclActive && c.user !is null)
             || gConfig.clusterEnabled || gMonitors.length > 0 || gReplicator !is null)
@@ -7106,8 +7168,33 @@ private bool handleCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] 
 {
     if (expressEligible(c, cmd))
     {
-        c.lastArgLen = 0; // what the full path records for a non-container
-        return runDataCommand(c, cmd, rawCmd, o, arena, c.lastOpcode);
+        if (!sharded())
+        {
+            c.lastArgLen = 0; // what the full path records for a non-container
+            return runDataCommand(c, cmd, rawCmd, o, arena, c.lastOpcode);
+        }
+        // SHARDED lane: route by the key, exactly as executeCommand's routing
+        // block does. A keyed pure command goes to its owner (hop), into an
+        // ordered ready slot (ours, hops ahead) or straight to the data tail
+        // (ours, nothing ahead). Keyless / cross-slot: the full path decides.
+        import dreads.shard : tShard;
+
+        immutable owner = shardOwnerOf(cmd, c.lastOpcode,
+                cast(const(char)[]) c.lastCmdBuf[0 .. c.lastCmdLen]);
+        if (owner >= 0)
+        {
+            c.lastArgLen = 0;
+            if (cast(uint) owner != tShard)
+            {
+                shardFire(c, owner, c.lastOpcode, cast(uint) c.dbp.db, cmd, rawCmd, o);
+                return true;
+            }
+            if (c.shardPendCount > 0)
+            {
+                return shardLocalOrdered(c, cmd, rawCmd, o, arena, c.lastOpcode);
+            }
+            return runDataCommand(c, cmd, rawCmd, o, arena, c.lastOpcode);
+        }
     }
     return handleCommandFull(c, cmd, rawCmd, o, arena);
 }
