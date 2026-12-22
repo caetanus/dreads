@@ -117,6 +117,25 @@ public struct StrVal
         return canonicalInt(bytes, iv) ? StrVal.ofInt(iv) : StrVal.ofStr(bytes);
     }
 
+    /// SET over a string of the SAME byte length: the new bytes go into the
+    /// block this value already owns — no allocate/free pair, and the value
+    /// reads exactly as a fresh `of(bytes)` would (same kind rule). False, with
+    /// nothing touched, when the old value is not a string, the length differs,
+    /// or the new bytes are int-encodable.
+    bool overwriteSameLen(scope const(char)[] bytes) @nogc nothrow @trusted
+    {
+        import core.stdc.string : memmove;
+
+        if (!isStrKind || n_ != bytes.length || n_ == 0 || p_ is null)
+            return false;
+        long iv;
+        if (canonicalInt(bytes, iv))
+            return false;
+        memmove(cast(void*) p_, bytes.ptr, n_);
+        kind = n_ <= EMBSTR_MAX ? ValKind.embstr : ValKind.raw;
+        return true;
+    }
+
     private static StrVal ofStr(scope const(char)[] bytes) @nogc nothrow
     {
         StrVal r;
