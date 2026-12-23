@@ -1,5 +1,7 @@
 module dreads.dict;
 
+import dreads.hot : hotText;
+
 // The dataspace's hash table lives in the `emplace` package now (it WAS this
 // file — extracted, generalized to own any resource-bearing value, and shared
 // as a reusable library). This module keeps the dreads-specific value types and
@@ -122,6 +124,7 @@ public struct StrVal
     /// reads exactly as a fresh `of(bytes)` would (same kind rule). False, with
     /// nothing touched, when the old value is not a string, the length differs,
     /// or the new bytes are int-encodable.
+    @hotText
     bool overwriteSameLen(scope const(char)[] bytes) @nogc nothrow @trusted
     {
         import core.stdc.string : memmove;

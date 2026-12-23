@@ -1,5 +1,7 @@
 module dreads.shard;
 
+import dreads.hot : hotText;
+
 // Thread-per-shard runtime. The DAY-1 architecture (single-thread was the interim to
 // get a functional Redis first). Each shard is a full main-loop node: its own event
 // loop, Keyspace, listener, and (phase 2b) Raft group — shared-nothing, one core each.
@@ -315,6 +317,7 @@ private ShardPending* tPendFree;
 private ShardPending*[] tPendAll;
 
 /// Take a reply slot for one hop (reset + ready=false). Only called on a router fiber.
+@hotText
 public ShardPending* acquireShardPending() nothrow @trusted
 {
     import vibe.core.sync : createManualEvent;
@@ -370,7 +373,7 @@ public Keyspace* partKeyspace(uint p, uint db) @nogc nothrow @trusted
 {
     return &gShardKs[p * NUM_DBS + db];
 }
-
+@hotText
 public void shardEnqueue(uint dst, scope const(ubyte)[] payload, void* tag, ulong meta, ShardMsg k) nothrow
 {
     import vibe.core.core : yield;
