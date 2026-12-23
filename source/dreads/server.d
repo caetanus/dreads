@@ -518,7 +518,7 @@ private bool setupAof(const(char)[] path) nothrow
 {
     import core.stdc.stdio : fclose, fopen, fprintf, fscanf, remove, snprintf;
 
-    import dreads.alloc : gAllocShard;
+    import dreads.alloc : gAllocShard, setAllocShard;
     import dreads.aof : aofLoadSharded, aofRewrite;
     import dreads.shard : gShardCount, gShardKs, tShard;
 
@@ -556,11 +556,11 @@ private bool setupAof(const(char)[] path) nothrow
         // replayed here must act on shard i. FLUSHALL clears siblingDb(), i.e.
         // the tShard's dbs — with tShard left at 0, replaying shard i's FLUSHALL
         // wiped the keys shard 0 had already loaded (data loss on restart).
-        gAllocShard = i;
+        setAllocShard(i);
         tShard = i;
         scope (exit)
         {
-            gAllocShard = 0;
+            setAllocShard(0);
             tShard = 0;
         }
         if (!relayout)
@@ -596,11 +596,11 @@ private bool setupAof(const(char)[] path) nothrow
     gFtLoading = false;
     foreach (uint i; 0 .. n)
     {
-        gAllocShard = i;
+        setAllocShard(i);
         tShard = i;
         scope (exit)
         {
-            gAllocShard = 0;
+            setAllocShard(0);
             tShard = 0;
         }
         ftAfterLoad();
@@ -620,11 +620,11 @@ private bool setupAof(const(char)[] path) nothrow
         // files of the old layout that no shard owns any more
         foreach (uint i; 0 .. n)
         {
-            gAllocShard = i;
+            setAllocShard(i);
             tShard = i; // the rewrite re-emits THIS shard's Search definitions
             scope (exit)
             {
-                gAllocShard = 0;
+                setAllocShard(0);
                 tShard = 0;
             }
             if (!aofRewrite(gAofs[i], aofFileFor(path, i, nb[]), slice(i), i == 0))
@@ -3321,13 +3321,13 @@ private void shardDrainLoop() nothrow
 private void shutdownDrainShard(uint sid) nothrow @trusted
 {
     import dreads.shard : tShard, shardDrainOnce, ShardMsg;
-    import dreads.alloc : gAllocShard;
+    import dreads.alloc : gAllocShard, setAllocShard;
     import dreads.obj : NUM_DBS;
 
     immutable saveShard = tShard;
     immutable saveAlloc = gAllocShard;
     tShard = sid;
-    gAllocShard = sid;
+    setAllocShard(sid);
     static void applyPush(scope const(ubyte)[] p, void* tag, ulong meta, uint kind) nothrow
     {
         if (cast(ShardMsg) kind != ShardMsg.amqpPush || p.length < 4)
@@ -3344,7 +3344,7 @@ private void shutdownDrainShard(uint sid) nothrow @trusted
     }
     myAof().flush(); // myAof() == gAofs[sid] now (tShard impersonated)
     tShard = saveShard;
-    gAllocShard = saveAlloc;
+    setAllocShard(saveAlloc);
 }
 
 // Serve a broadcast CLIENT UNBLOCK section on THIS shard (phase 2.5b): look the
@@ -6251,10 +6251,10 @@ private __gshared shared(TaskPool)[] gShardPools; // keep the worker pools alive
 private void shardThreadEntry(uint sid, ushort port) nothrow
 {
     import dreads.shard : tShard, pinShardThread;
-    import dreads.alloc : gAllocShard;
+    import dreads.alloc : gAllocShard, setAllocShard;
 
     tShard = sid;
-    gAllocShard = sid; // route this thread's allocations to its own share-nothing slot
+    setAllocShard(sid); // route this thread's allocations to its own share-nothing slot
     if (gConfig.shardPin)
         pinShardThread(sid);
     {
@@ -7048,7 +7048,7 @@ private void pinPolicyThread(uint i) @trusted nothrow @nogc
 
 private void policyThreadEntry(uint i, ushort port) nothrow
 {
-    import dreads.alloc : gAllocShard;
+    import dreads.alloc : gAllocShard, setAllocShard;
 
     import dreads.shard : tShard;
 
@@ -7143,6 +7143,151 @@ private void startShards(ushort port) nothrow
     catch (Exception)
     {
     }
+}
+
+// One read chunk under the threads policy (called by serveClient's loop).
+// Returns false when the connection must close; `pos` = the bytes consumed.
+@hotText
+pragma(inline, false) private bool serveThreadsChunk(C)(C c, ref ByteBuffer inb,
+        ref ByteBuffer outb, ref Arena arena, ref size_t pos) nothrow
+{
+    bool keep = true;
+    // THREADS policy: the chunk is served in groups — parse a group
+    // with NO lock (and prefetch its keys), then take the keyspace
+    // lock only to execute it. The lock never covers parsing, the
+    // socket, or (mostly) the table's cache misses.
+    while (keep)
+    {
+        enum TGROUP = 64;
+        RVal[TGROUP] gcmd = void;
+        size_t[TGROUP] gbeg = void, gend = void;
+        const(char)*[TGROUP] gkey = void;
+        uint[TGROUP] gown = void;
+        ulong[TGROUP] ghash = void;
+        bool walkedGroup = false;
+        size_t gn = 0;
+        auto gst = ParseStatus.ok;
+        immutable groupStart = pos;
+        while (gn < TGROUP)
+        {
+            immutable cs = pos;
+            RVal pc;
+            gst = parseValue(inb.data, pos, arena, pc);
+            if (gst != ParseStatus.ok)
+                break;
+            if (pc.type == RType.Array && pc.arr.length == 0)
+                continue; // blank inline line
+            gcmd[gn] = pc;
+            gbeg[gn] = cs;
+            gend[gn] = pos;
+            gn++;
+        }
+        if (gn >= 4 && gBatchPrefetch)
+        {
+            // each key's table slot, in the partition that owns it,
+            // and that partition's lock line (for writing)
+            import dreads.shard : shardOfKey, partKeyspace;
+            import ldc.intrinsics : llvm_prefetch;
+
+            foreach (gi; 0 .. gn)
+            {
+                gkey[gi] = null;
+                if (gcmd[gi].type != RType.Array || gcmd[gi].arr.length < 2)
+                    continue;
+                auto ka = &gcmd[gi].arr[1];
+                if (ka.type != RType.BulkString || ka.str.length == 0)
+                    continue;
+                immutable pp = shardOfKey(ka.str);
+                auto pks = partKeyspace(pp, cast(uint) c.dbp.db);
+                immutable hh = pks.d.hashOf(ka.str);
+                pks.d.prefetchHashed(hh);
+                llvm_prefetch(cast(void*)&gPartLocks[pp], 1, 3, 1);
+                gkey[gi] = ka.str.ptr;
+                gown[gi] = pp;
+                ghash[gi] = hh;
+            }
+            // second pass: the slots have landed, so the VALUE's own
+            // line can be prefetched too — it needs the slot's
+            // content, hence the partition lock, taken only if free
+            foreach (gi; 0 .. gn)
+            {
+                if (gkey[gi] is null || !partTryLock(gown[gi]))
+                    continue;
+                if (auto v = partKeyspace(gown[gi], cast(uint) c.dbp.db).d.peekHome(ghash[gi]))
+                    if (v.type == ObjType.str)
+                        v.str.prefetchBytes();
+                partUnlock(gown[gi]);
+            }
+            walkedGroup = true;
+        }
+        if (gn)
+        {
+            foreach (gi; 0 .. gn)
+            {
+                gRespProto = c.resp3 ? 3 : 2;
+                c.totNetIn += gend[gi] - gbeg[gi];
+                immutable replyPre = outb.length;
+                c.replyCmdExempt = false;
+                gCmdConn = c;
+                gImportSourceActive = c.importSource;
+                if (walkedGroup)
+                {
+                    tOwnerHintKey = gkey[gi];
+                    tOwnerHint = gown[gi];
+                }
+                keep = handleCommandThreads(*c, gcmd[gi], inb.data[gbeg[gi] .. gend[gi]], outb, arena);
+                tOwnerHintKey = null;
+                gCmdConn = null;
+                gImportSourceActive = false;
+                postCommand(*c, outb, replyPre);
+                if (gNotifyGate)
+                    flushPendingNotify();
+                if (gTrackCount)
+                    flushTrackingInval(c.id);
+                if (!keep)
+                {
+                    pos = gend[gi];
+                    break;
+                }
+            }
+        }
+        arena.reset();
+        if (gst == ParseStatus.incomplete)
+            break;
+        if (gst == ParseStatus.protocolError)
+        {
+            repError(outb, "ERR Protocol error");
+            keep = false;
+            break;
+        }
+    }
+    return keep;
+}
+
+// handleCommand under the threads policy: a pure keyed command runs where its
+// key lives, right now; everything else takes the full path.
+@hotText
+private bool handleCommandThreads(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd,
+        ref ByteBuffer o, ref Arena arena) nothrow
+{
+    if (expressEligible(c, cmd))
+    {
+        int owner = void;
+        if (cmd.arr.length >= 2 && cmd.arr[1].str.ptr is tOwnerHintKey
+                && tOwnerHintKey !is null && gCmdFirstArgKey[c.lastOpcode])
+            owner = cast(int) tOwnerHint; // the walk routed this very key
+        else
+            owner = shardOwnerOf(cmd, c.lastOpcode,
+                    cast(const(char)[]) c.lastCmdBuf[0 .. c.lastCmdLen]);
+        if (owner >= 0)
+        {
+            c.lastArgLen = 0;
+            if (c.shardPendCount > 0)
+                flushShardPending(c, o); // inline deliveries staged ahead
+            return partExec(cast(uint) owner, c, cmd, rawCmd, o, arena, c.lastOpcode);
+        }
+    }
+    return handleCommandFull(c, cmd, rawCmd, o, arena);
 }
 
 @hotText
@@ -7478,116 +7623,12 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 // the hash of the chunk's command j.
                 size_t pfN = 0, cmdNo = 0;
                 bool walked = false;
-                // THREADS policy: the chunk is served in groups — parse a group
-                // with NO lock (and prefetch its keys), then take the keyspace
-                // lock only to execute it. The lock never covers parsing, the
-                // socket, or (mostly) the table's cache misses.
-                while (keep && gThreadsPolicy)
-                {
-                    enum TGROUP = 64;
-                    RVal[TGROUP] gcmd = void;
-                    size_t[TGROUP] gbeg = void, gend = void;
-                    const(char)*[TGROUP] gkey = void;
-                    uint[TGROUP] gown = void;
-                    ulong[TGROUP] ghash = void;
-                    bool walkedGroup = false;
-                    size_t gn = 0;
-                    auto gst = ParseStatus.ok;
-                    immutable groupStart = pos;
-                    while (gn < TGROUP)
-                    {
-                        immutable cs = pos;
-                        RVal pc;
-                        gst = parseValue(inb.data, pos, arena, pc);
-                        if (gst != ParseStatus.ok)
-                            break;
-                        if (pc.type == RType.Array && pc.arr.length == 0)
-                            continue; // blank inline line
-                        gcmd[gn] = pc;
-                        gbeg[gn] = cs;
-                        gend[gn] = pos;
-                        gn++;
-                    }
-                    if (gn >= 4 && gBatchPrefetch)
-                    {
-                        // each key's table slot, in the partition that owns it,
-                        // and that partition's lock line (for writing)
-                        import dreads.shard : shardOfKey, partKeyspace;
-                        import ldc.intrinsics : llvm_prefetch;
-
-                        foreach (gi; 0 .. gn)
-                        {
-                            gkey[gi] = null;
-                            if (gcmd[gi].type != RType.Array || gcmd[gi].arr.length < 2)
-                                continue;
-                            auto ka = &gcmd[gi].arr[1];
-                            if (ka.type != RType.BulkString || ka.str.length == 0)
-                                continue;
-                            immutable pp = shardOfKey(ka.str);
-                            auto pks = partKeyspace(pp, cast(uint) c.dbp.db);
-                            immutable hh = pks.d.hashOf(ka.str);
-                            pks.d.prefetchHashed(hh);
-                            llvm_prefetch(cast(void*)&gPartLocks[pp], 1, 3, 1);
-                            gkey[gi] = ka.str.ptr;
-                            gown[gi] = pp;
-                            ghash[gi] = hh;
-                        }
-                        // second pass: the slots have landed, so the VALUE's own
-                        // line can be prefetched too — it needs the slot's
-                        // content, hence the partition lock, taken only if free
-                        foreach (gi; 0 .. gn)
-                        {
-                            if (gkey[gi] is null || !partTryLock(gown[gi]))
-                                continue;
-                            if (auto v = partKeyspace(gown[gi], cast(uint) c.dbp.db).d.peekHome(ghash[gi]))
-                                if (v.type == ObjType.str)
-                                    v.str.prefetchBytes();
-                            partUnlock(gown[gi]);
-                        }
-                        walkedGroup = true;
-                    }
-                    if (gn)
-                    {
-                        foreach (gi; 0 .. gn)
-                        {
-                            gRespProto = c.resp3 ? 3 : 2;
-                            c.totNetIn += gend[gi] - gbeg[gi];
-                            immutable replyPre = outb.length;
-                            c.replyCmdExempt = false;
-                            gCmdConn = c;
-                            gImportSourceActive = c.importSource;
-                            if (walkedGroup)
-                            {
-                                tOwnerHintKey = gkey[gi];
-                                tOwnerHint = gown[gi];
-                            }
-                            keep = handleCommand(*c, gcmd[gi], inb.data[gbeg[gi] .. gend[gi]], outb, arena);
-                            tOwnerHintKey = null;
-                            gCmdConn = null;
-                            gImportSourceActive = false;
-                            postCommand(*c, outb, replyPre);
-                            if (gNotifyGate)
-                                flushPendingNotify();
-                            if (gTrackCount)
-                                flushTrackingInval(c.id);
-                            if (!keep)
-                            {
-                                pos = gend[gi];
-                                break;
-                            }
-                        }
-                    }
-                    arena.reset();
-                    if (gst == ParseStatus.incomplete)
-                        break;
-                    if (gst == ParseStatus.protocolError)
-                    {
-                        repError(outb, "ERR Protocol error");
-                        keep = false;
-                        break;
-                    }
-                }
-                while (keep && !gThreadsPolicy)
+                // THREADS policy: its own loop, out of line — none of its state
+                // may weigh on this frame, nor its checks on this path
+                if (gThreadsPolicy)
+                    keep = serveThreadsChunk(c, inb, outb, arena, pos);
+                else
+                while (keep)
                 {
                     RVal cmd;
                     size_t cmdStart = pos;
@@ -8202,24 +8243,11 @@ private bool handleCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] 
         // (ours, nothing ahead). Keyless / cross-slot: the full path decides.
         import dreads.shard : tShard;
 
-        int ownerV = void;
-        if (gThreadsPolicy && cmd.arr.length >= 2 && cmd.arr[1].str.ptr is tOwnerHintKey
-                && tOwnerHintKey !is null && gCmdFirstArgKey[c.lastOpcode])
-            ownerV = cast(int) tOwnerHint; // the walk routed this very key
-        else
-            ownerV = shardOwnerOf(cmd, c.lastOpcode,
-                    cast(const(char)[]) c.lastCmdBuf[0 .. c.lastCmdLen]);
-        immutable owner = ownerV;
+        immutable owner = shardOwnerOf(cmd, c.lastOpcode,
+                cast(const(char)[]) c.lastCmdBuf[0 .. c.lastCmdLen]);
         if (owner >= 0)
         {
             c.lastArgLen = 0;
-            if (gThreadsPolicy)
-            {
-                // threads policy: run it where the key lives, right now
-                if (c.shardPendCount > 0)
-                    flushShardPending(c, o); // inline deliveries staged ahead
-                return partExec(cast(uint) owner, c, cmd, rawCmd, o, arena, c.lastOpcode);
-            }
             if (cast(uint) owner != tShard)
             {
                 shardFire(c, owner, c.lastOpcode, cast(uint) c.dbp.db, cmd, rawCmd, o);

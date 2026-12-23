@@ -694,9 +694,9 @@ final class Replicator
         // worker allocates ConnAllocator buffers off every shard thread, and slot
         // 0 (the main thread / shard 0) has no lock — sharing it corrupts the
         // freelist under commit load. shardInit keeps this slot clear of shards.
-        import dreads.alloc : gAllocShard, RAFT_ALLOC_SLOT;
+        import dreads.alloc : gAllocShard, setAllocShard, RAFT_ALLOC_SLOT;
 
-        gAllocShard = RAFT_ALLOC_SLOT;
+        setAllocShard(RAFT_ALLOC_SLOT);
         try
         {
             auto w = new RaftWorker(gReplicator);

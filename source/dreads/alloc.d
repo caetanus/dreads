@@ -233,9 +233,16 @@ public uint gAllocShard = 0;
 /// single owner-less allocator (slot 0, touched only with the keyspace lock
 /// held), while each thread keeps its own connection-plane slot.
 public __gshared bool gThreadsPolicy = false;
-/// Threads policy: the keyspace partition whose lock this thread holds — its
-/// data allocator slot is the one in use (TLS).
+/// The DATA allocator slot (TLS). The same as gAllocShard except under the
+/// threads policy, where it follows the partition whose lock this thread holds.
 public uint gDataSlot = 0;
+
+/// Point both planes at shard `s` (every mode but the threads policy).
+public void setAllocShard(uint s) @nogc nothrow @safe
+{
+    gAllocShard = s;
+    gDataSlot = s;
+}
 /// Threads policy: how many threads share the partitions (set once at boot).
 public __gshared uint gPolicyThreads = 1;
 
@@ -252,7 +259,7 @@ struct KeyspaceAllocator
 {
     static @property ref DataAllocator instance() @nogc nothrow @trusted
     {
-        return gDataAllocs[gThreadsPolicy ? gDataSlot : gAllocShard];
+        return gDataAllocs[gDataSlot];
     }
 }
 
