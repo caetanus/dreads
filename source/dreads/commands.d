@@ -3250,6 +3250,13 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             // each shard renders its own INFO; the router merges the sections).
             import dreads.shard : sharded, gShardKs, tShard;
 
+            if (gInfoKeyspaceHook !is null)
+            {
+                // threads policy: this thread reports several partitions
+                gInfoKeyspaceHook(ib);
+                repVerbatim(o, "txt", cast(const(char)[]) ib.data);
+                break;
+            }
             auto dbSlice = sharded()
                 ? gShardKs[tShard * NUM_DBS .. (tShard + 1) * NUM_DBS] : gDbs[];
             bool ksIsGlobal = false;
@@ -8059,3 +8066,7 @@ unittest // globMatch corners
     assert(globMatchFull("[\\]]", "]") && globMatchFull("a\\", "a\\"));
     assert(globMatchFull("*[0-9]", "key7") && !globMatchFull("*[0-9]", "keyx"));
 }
+
+/// Threads policy: renders INFO's keyspace lines for the partitions the calling
+/// thread reports on (null in every other mode).
+package __gshared void function(ref ByteBuffer) @nogc nothrow gInfoKeyspaceHook;

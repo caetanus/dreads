@@ -118,11 +118,10 @@ public struct Config
     // (each its own keyspace) behind a router; commands route by hash slot.
     uint shards = 1;
     /// EXPERIMENT — the THREADS policy (T4, as opposed to S4): N threads, each
-    /// with its own listener and event loop, all serving the SAME keyspace under
-    /// one lock. No slots, no routing, no hop. Mutually exclusive with shards > 1.
-    /// Only plain data commands are safe: anything that parks a fiber (blocking
-    /// pops, WAIT, scripts that yield) or relies on per-thread state shared
-    /// between connections (WATCH, pub/sub, INFO totals) is NOT supported here.
+    /// with its own listener and event loop, all serving ONE keyspace split in
+    /// partitions, each under its own lock. Mutually exclusive with shards > 1.
+    /// Refused at boot with AOF, raft, maxmemory or a skin port; scripts,
+    /// FT.* and MIGRATE answer an error.
     uint threads = 1;
     // pin shard i's thread to the i-th allowed core (respects taskset). On by default
     // when sharded: the SPSC hop is thread-pair traffic, and scheduler migration

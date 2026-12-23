@@ -891,6 +891,14 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         if (gConfig.threads > 1 && gConfig.shards <= 1)
         {
             // threads policy: slot partitions without shard threads or rings
+            if (gConfig.appendonly || gConfig.raftNodeId != 0 || gConfig.maxmemory != 0
+                    || gConfig.mqttPort != 0 || gConfig.amqpPort != 0
+                    || gConfig.kafkaPort != 0 || gConfig.sqsPort != 0)
+            {
+                printf("dreads: threads > 1 (experimental) does not support appendonly,"
+                        ~ " raft, maxmemory or a skin port\n");
+                return 1;
+            }
             gThreadsPolicy = true;
             shardInit(T_PARTS, false);
         }
@@ -1286,6 +1294,24 @@ private void gracefulDrain() nothrow @trusted
         myAof().flush(); // single-thread: no rings, just the last in-line writes
         return;
     }
+    if (gThreadsPolicy)
+    {
+        // no shard rings to drain (and no AOF): only the worker threads to stop
+        // and no final collection: it would finalize, on this thread, reply
+        // buffers that belong to the workers' freelists (see ByteBuffer.release)
+        {
+            import core.gc.config : config;
+
+            config.cleanup = "none";
+        }
+        foreach (pool; gShardPools)
+            try
+                (cast(TaskPool) pool).terminate();
+            catch (Exception)
+            {
+            }
+        return;
+    }
     // SIGTERM froze EVERY event loop (main + workers), so no shard drains itself.
     // Drain each ring here on the main thread by impersonating the shard — safe,
     // its consumer fiber is frozen — applying in-ring fire-and-forget publishes and
@@ -1427,6 +1453,8 @@ bool replyOff, replySkipNext, replyCmdExempt;
     // WATCH state: conservative — any write since WATCH aborts EXEC
     bool watching;
     ulong watchEpoch;
+    ulong watchParts; // threads policy: the partitions WATCHed (bitmap)...
+    ulong watchSum; // ...and the sum of their write epochs at WATCH time
     // Write pipelining (raft): consecutive writes are fired without blocking and
     // reaped in order at the next flush point (before any non-write, or at the
     // end of the read chunk). inExec forces the synchronous path so EXEC keeps
@@ -3358,6 +3386,10 @@ private ShardPending* drainClientUnblock(const ref RVal cmd, ref ByteBuffer repl
 
                 atomicStore(p.remotePend.cancel, cast(ubyte)(mode == 2 ? 3 : 2));
                 static immutable ubyte[1] kb = [0];
+                if (gThreadsPolicy)
+                    foreach (uint t; 0 .. gConfig.threads)
+                        threadSend(t, kb[], null, 0, TMsg.kick);
+                else
                 foreach (uint s2; 0 .. gShardCount)
                     if (s2 != tShard)
                     {
@@ -3397,6 +3429,11 @@ private void watchUnblockDone(ShardPending* wp, uint gen, uint reqShard, void* p
     }
     ByteBuffer rb;
     repInt(rb, 1);
+    if (gThreadsPolicy)
+    {
+        threadSend(reqShard, rb.data, pend, 0, TMsg.reply);
+        return;
+    }
     shardEnqueue(reqShard, rb.data, pend, 0, ShardMsg.reply);
     shardWake(reqShard);
 }
@@ -3410,6 +3447,11 @@ private void shardPubFanout(scope const(char)[] chan, scope const(char)[] msg) n
 {
     import dreads.shard : gShardCount, tShard, shardEnqueue, shardWake, ShardMsg;
 
+    if (gThreadsPolicy)
+    {
+        threadPubFanout(chan, msg);
+        return;
+    }
     static ByteBuffer pb; // TLS: one staging per shard thread, no yield inside
     pb.clear();
     immutable size_t len = 4 + chan.length + msg.length;
@@ -4089,7 +4131,7 @@ private void shardMqttFanout(scope const(char)[] topic, scope const(char)[] msg,
 // 2.5b, see remoteBlockServe). Rare path: the GC alloc for the copy + task is
 // fine here (same class as acquireShardPending's pool growth).
 private void spawnRemoteBlock(const ref RVal cmd, uint reqShard, ShardPending* pend,
-        uint db, bool resp3, bool noBlock) nothrow
+        uint db, bool resp3, bool noBlock, int part = -1) nothrow
 {
     import dreads.shard : shardEnqueue, shardWake, ShardMsg;
 
@@ -4103,15 +4145,20 @@ private void spawnRemoteBlock(const ref RVal cmd, uint reqShard, ShardPending* p
     auto bytes = enc.data.dup;
     try
         cast(void) runTask((ubyte[] by, uint rq, ShardPending* pd, uint dbx, bool r3,
-                bool nb) nothrow {
-            remoteBlockServe(by, rq, pd, dbx, r3, nb);
-        }, bytes, reqShard, pend, db, resp3, noBlock);
+                bool nb, int pt) nothrow {
+            remoteBlockServe(by, rq, pd, dbx, r3, nb, pt);
+        }, bytes, reqShard, pend, db, resp3, noBlock, part);
     catch (Exception)
     {
         // spawn failed: reply an error so the requester never hangs
         static ByteBuffer eb; // TLS, drain fiber only
         eb.clear();
         repError(eb, "ERR shard: blocking task spawn failed");
+        if (gThreadsPolicy)
+        {
+            threadSend(reqShard, eb.data, cast(void*) pend, 0, TMsg.reply);
+            return;
+        }
         shardEnqueue(reqShard, eb.data, cast(void*) pend, 0, ShardMsg.reply);
         shardWake(reqShard);
     }
@@ -4126,12 +4173,21 @@ private void spawnRemoteBlock(const ref RVal cmd, uint reqShard, ShardPending* p
 // pend.cancel; we ALWAYS reply — possibly empty on a disconnect — so the
 // pending handshake completes and the requester's fiber never leaks.
 private void remoteBlockServe(ubyte[] cmdBytes, uint reqShard, ShardPending* pend,
-        uint db, bool resp3, bool noBlock) nothrow
+        uint db, bool resp3, bool noBlock, int part = -1) nothrow
 {
     import dreads.shard : myKeyspace, shardEnqueue, shardWake, ShardMsg;
 
     ByteBuffer reply;
     Arena arena;
+    if (part >= 0)
+    {
+        // threads policy: this is the partition's home thread. The serve runs
+        // under the partition's lock; its waits let go of it (partPark). The
+        // count goes up before the first look at the key, so a writer that
+        // comes after that look always sees a waiter to report.
+        partBegin(cast(uint) part);
+        gPartLocks[part].waiters++;
+    }
     Conn c; // fiber-local stand-in; NEVER in the conn registry, has no socket
     c.remoteBlock = true;
     c.remotePend = pend;
@@ -4170,6 +4226,13 @@ private void remoteBlockServe(ubyte[] cmdBytes, uint reqShard, ShardPending* pen
         repError(reply, "ERR shard: malformed blocking hop");
     if (gNotifyGate) // events queued by the blocking serve (nobody else flushes here)
         flushPendingNotify();
+    if (part >= 0)
+    {
+        gPartLocks[part].waiters--;
+        partEnd(cast(uint) part);
+        threadSend(reqShard, reply.data, cast(void*) pend, 0, TMsg.reply);
+        return;
+    }
     shardEnqueue(reqShard, reply.data, cast(void*) pend, 0, ShardMsg.reply);
     shardWake(reqShard);
 }
@@ -4949,7 +5012,9 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
     if (c.shardPendCount > 0)
         flushShardPending(c, o);
 
-    immutable n = gShardCount;
+    // threads policy: per-thread state is asked of the threads, not the partitions
+    immutable byThread = gThreadsPolicy && threadScoped(opcode);
+    immutable n = byThread ? gConfig.threads : gShardCount;
     ShardPending*[64] pend = void; // gShardCount <= MAX_SHARDS; 64 covers the wake bitmap
     if (n > pend.length)
     {
@@ -4967,10 +5032,14 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
             c.shardBc.clear();
             appendHopCmd(c.shardBc, hc, hraw,
                     cast(int)(cast(uint) op | (c.resp3 ? HOP_RESP3 : 0)), db, cast(void*) p);
-            shardEnqueue(sIdx, c.shardBc.data, null, tShard, ShardMsg.cmd);
+            if (byThread)
+                threadSend(sIdx, c.shardBc.data, null, tThread, TMsg.cmd);
+            else
+                shardEnqueue(sIdx, c.shardBc.data, null, tShard, ShardMsg.cmd);
         }
-        foreach (uint sIdx; 0 .. n)
-            shardWake(sIdx);
+        if (!byThread)
+            foreach (uint sIdx; 0 .. n)
+                shardWake(sIdx);
         foreach (uint sIdx; 0 .. n)
         {
             auto p = pend[sIdx];
@@ -5926,7 +5995,7 @@ private bool shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) noth
                 return false;
         }
     }
-    if (owner < 0 || cast(uint) owner == tShard)
+    if (owner < 0 || (cast(uint) owner == tShard && !gThreadsPolicy))
         return false;
     // pass 2: encode the whole transaction as one coalesced batch
     auto p = acquireShardPending();
@@ -5952,8 +6021,24 @@ private bool shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) noth
                     cast(int)(cast(uint) opc | flags), cast(uint) c.dbp.db, cast(void*) p);
         }
     }
+    immutable watched = gThreadsPolicy && c.watching;
+    if (watched)
+    {
+        // the WATCH verdict and the transaction are ONE step: hold every
+        // watched partition across both
+        partOuterLock(c.watchParts | (1UL << owner));
+        if (partWatchChanged(c))
+        {
+            partOuterUnlock();
+            releaseShardPending(p);
+            repNullArray(o);
+            return true;
+        }
+    }
     shardEnqueue(cast(uint) owner, c.shardBc.data, null, tShard, ShardMsg.execBatch);
     shardWake(cast(uint) owner);
+    if (watched)
+        partOuterUnlock();
     // synchronous wait: every section is one-shot (HOP_NOBLOCK), so the batch
     // completes in bounded time (DEBUG SLEEP included — it bounds itself)
     while (!p.ready)
@@ -6086,11 +6171,19 @@ private void shardFireBlocking(ref Conn c, int owner, int opcode, uint db,
             cast(int)(cast(uint) opcode | HOP_BLOCKING | (c.resp3 ? HOP_RESP3 : 0)
                 | (noBlock ? HOP_NOBLOCK : 0)),
             db, cast(void*) p);
-    shardEnqueue(cast(uint) owner, c.shardBc.data, null, tShard, ShardMsg.cmd);
-    shardWake(cast(uint) owner);
     import core.atomic : atomicOp;
 
+    // counted BEFORE the command leaves: signalReadyKeys skips its work while
+    // the count is zero, so a push racing this block would be lost otherwise
     atomicOp!"+="(gBlockedClients, 1); // INFO clients: this router's client is parked (remotely)
+    if (gThreadsPolicy)
+        threadSend(partHome(cast(uint) owner), c.shardBc.data,
+                cast(void*) cast(size_t) owner, tThread, TMsg.block);
+    else
+    {
+        shardEnqueue(cast(uint) owner, c.shardBc.data, null, tShard, ShardMsg.cmd);
+        shardWake(cast(uint) owner);
+    }
     c.blocked = true; // eligible for CLIENT UNBLOCK while parked here
     c.remotePend = p; // lets drainClientUnblock cancel the remote park DIRECTLY
     scope (exit)
@@ -6125,8 +6218,13 @@ private void shardFireBlocking(ref Conn c, int owner, int opcode, uint db,
                 // kick the owner so a parked XREAD fiber re-checks NOW (the pop
                 // family polls at its own block tick and needs no kick)
                 static immutable ubyte[1] kickByte = [0];
-                shardEnqueue(cast(uint) owner, kickByte[], null, tShard, ShardMsg.blockKick);
-                shardWake(cast(uint) owner);
+                if (gThreadsPolicy)
+                    threadSend(partHome(cast(uint) owner), kickByte[], null, 0, TMsg.kick);
+                else
+                {
+                    shardEnqueue(cast(uint) owner, kickByte[], null, tShard, ShardMsg.blockKick);
+                    shardWake(cast(uint) owner);
+                }
             }
         }
     }
@@ -6312,9 +6410,25 @@ import dreads.shard : ShardMsgT = ShardMsg;
 private struct PartLock
 {
     align(64) shared int w;
+    int waiters; // blocked clients parked on this partition (under the lock)
+    shared ulong epoch; // effective writes (WATCH); written under the lock
 }
 
 private __gshared PartLock[T_PARTS] gPartLocks;
+
+private uint tThread; // TLS: this thread's id (tShard names a PARTITION while one is held)
+private bool tInPart; // TLS: a partition is being executed on right now
+private ulong tOuter; // TLS: partitions locked around several executions (multi-key, EXEC)
+private ulong tPartEpoch0; // TLS: gWriteEpoch when the current partition was entered
+private ulong tKickMask; // TLS: partitions whose home thread must re-check its waiters
+private ByteBuffer tPubStage; // TLS: publishes made while a partition was held
+
+// A partition's HOME thread: every client blocked on its keys parks there, so
+// the per-thread waiter queues keep their FIFO order.
+private uint partHome(uint p) @nogc nothrow @trusted
+{
+    return p % gConfig.threads;
+}
 
 private void partLock(uint p) @trusted nothrow @nogc
 {
@@ -6348,23 +6462,517 @@ private void partUnlock(uint p) @trusted nothrow @nogc
     atomicStore!(MemoryOrder.rel)(gPartLocks[p].w, 0);
 }
 
-// Run one pure data command on partition `p`, from whatever thread this is.
-private bool partExec(uint p, ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd,
-        ref ByteBuffer o, ref Arena arena, int opcode) nothrow
+// Become partition `p`: take its lock (unless an outer section holds it) and
+// point the thread's keyspace and data allocator at it. RULE: a fiber must not
+// yield between partBegin and partEnd — another fiber of this thread could spin
+// on the same lock forever. The blocking waits step out with partPark.
+private void partBegin(uint p) @trusted nothrow @nogc
 {
-    import dreads.shard : tShard, partKeyspace;
+    import dreads.shard : tShard;
     import dreads.alloc : gDataSlot;
 
-    partLock(p);
-    immutable home = tShard;
-    auto homeDb = c.dbp;
+    if (!(tOuter & (1UL << p)))
+        partLock(p);
     tShard = p;
     gDataSlot = p;
+    tInPart = true;
+    tPartEpoch0 = gWriteEpoch;
+}
+
+// Set by the first WATCH and never cleared. Dirtying the epoch costs every
+// write ~2.4% (measured, T8 SET: the lock's line is contended), so a server
+// where nobody ever WATCHed does not pay it. No write can slip through: WATCH
+// raises the flag and THEN samples each epoch under the partition's lock, so a
+// writer that missed the flag had finished before the sample.
+private align(64) shared bool gWatchUsed;
+
+// (under p's lock: a plain read-modify-write, atomic only for the readers)
+pragma(inline, true) private void partBumpEpoch(uint p) @trusted nothrow @nogc
+{
+    import core.atomic : atomicLoad, atomicStore, MemoryOrder;
+
+    if (!atomicLoad!(MemoryOrder.raw)(gWatchUsed))
+        return;
+    auto e = &gPartLocks[p].epoch;
+    atomicStore!(MemoryOrder.raw)(*e, atomicLoad!(MemoryOrder.raw)(*e) + 1);
+}
+
+private void partEnd(uint p) @trusted nothrow
+{
+    import dreads.shard : tShard;
+
+    if (gWriteEpoch != tPartEpoch0) // this section wrote
+    {
+        partBumpEpoch(p);
+        // the command's own tail woke THIS thread's waiters; the partition's
+        // waiters live on its home thread
+        if (gPartLocks[p].waiters != 0 && partHome(p) != tThread)
+            tKickMask |= 1UL << p;
+    }
+    tShard = tThread;
+    tInPart = false;
+    if (!(tOuter & (1UL << p)))
+        partUnlock(p);
+    if ((tKickMask != 0 || tPubStage.length != 0) && tOuter == 0)
+        partDeferred();
+}
+
+// Lock several partitions, lowest first (the one order everybody uses).
+private void partOuterLock(ulong mask) @trusted nothrow @nogc
+{
+    import core.bitop : bsf;
+
+    for (auto m = mask; m != 0; m &= m - 1)
+        partLock(cast(uint) bsf(m));
+    tOuter = mask;
+}
+
+private void partOuterUnlock() @trusted nothrow
+{
+    import core.bitop : bsf;
+
+    auto m = tOuter;
+    tOuter = 0;
+    for (; m != 0; m &= m - 1)
+        partUnlock(cast(uint) bsf(m));
+    if (tKickMask != 0 || tPubStage.length != 0)
+        partDeferred();
+}
+
+// A blocking serve is about to park its fiber: step out of the partition.
+// Returns what partUnpark needs to step back in (-1: nothing was held).
+private int partPark() @trusted nothrow
+{
+    import dreads.shard : tShard;
+
+    if (!gThreadsPolicy || !tInPart)
+        return -1;
+    immutable p = tShard;
+    partEnd(p);
+    return cast(int) p;
+}
+
+private void partUnpark(int p) @trusted nothrow
+{
+    if (p >= 0)
+        partBegin(cast(uint) p);
+}
+
+// --- thread-to-thread messages: one SPSC ring per pair of threads -----------
+// Only what MUST run on another thread travels here: a blocking serve (to the
+// partition's home), its reply, a wake, a publish, a per-thread command.
+private enum TMsg : uint
+{
+    reply, // tag = the pending; payload = the reply
+    cmd, // a command every thread answers for itself (PUBLISH, INFO...); meta = requester
+    block, // a blocking command for this home thread; meta = requester, tag = partition
+    kick, // a parked client was cancelled: every waiter re-checks
+    ready, // payload[0] = a partition written to while clients wait on it
+    pub // [u32 chanLen][chan][msg] for this thread's subscribers
+}
+
+private __gshared ShardInboundT[] gThreadIn;
+import dreads.shard : ShardInboundT = ShardInbound;
+
+private void threadSend(uint dst, scope const(ubyte)[] payload, void* tag, ulong meta, TMsg k) nothrow
+{
+    assert(!tInPart && tOuter == 0, "threadSend may yield: no partition may be held");
+    auto inb = gThreadIn[dst];
+    while (!inb.lanes[tThread].push(payload, tag, meta, k))
+    {
+        inb.wake(); // full: let the consumer drain
+        try
+            yield();
+        catch (Exception)
+        {
+        }
+    }
+    inb.wake();
+}
+
+// Ship what was held back while partitions were locked (see partEnd).
+pragma(inline, false) private void partDeferred() nothrow
+{
+    import core.bitop : bsf;
+
+    auto m = tKickMask;
+    tKickMask = 0;
+    for (; m != 0; m &= m - 1)
+    {
+        immutable ubyte[1] pb = [cast(ubyte) bsf(m)];
+        threadSend(partHome(pb[0]), pb[], null, 0, TMsg.ready);
+    }
+    if (tPubStage.length == 0)
+        return;
+    // own the staged publishes first: a send may yield to a fiber that stages more
+    ByteBuffer mine;
+    scope (exit)
+        mine.release();
+    mine.append(tPubStage.data);
+    tPubStage.clear();
+    auto d = mine.data;
+    while (d.length >= 4)
+    {
+        immutable n = *cast(const(uint)*) d.ptr;
+        foreach (uint t; 0 .. gConfig.threads)
+            if (t != tThread)
+                threadSend(t, d[4 .. 4 + n], null, 0, TMsg.pub);
+        d = d[4 + n .. $];
+    }
+}
+
+// shardPubFanout's transport: to every OTHER thread's subscribers, after the
+// partition (if one is held) is let go.
+private void threadPubFanout(scope const(char)[] chan, scope const(char)[] msg) nothrow @trusted
+{
+    immutable uint n = cast(uint)(4 + chan.length + msg.length);
+    immutable uint cl = cast(uint) chan.length;
+    tPubStage.append((cast(const(ubyte)*)&n)[0 .. 4]);
+    tPubStage.append((cast(const(ubyte)*)&cl)[0 .. 4]);
+    tPubStage.append(chan);
+    tPubStage.append(msg);
+    if (!tInPart && tOuter == 0)
+        partDeferred();
+}
+
+private void threadMsgLoop() nothrow
+{
+    import dreads.det : refreshWall;
+
+    for (;;)
+    {
+        gThreadIn[tThread].waitData();
+        refreshWall();
+        foreach (ref lane; gThreadIn[tThread].lanes)
+        {
+            const(ubyte)[] p;
+            void* tag;
+            ulong meta;
+            uint kind;
+            while (lane.front(p, tag, meta, kind))
+            {
+                threadMsg(p, tag, meta, cast(TMsg) kind);
+                lane.pop();
+            }
+        }
+    }
+}
+
+private void threadMsg(scope const(ubyte)[] p, void* tag, ulong meta, TMsg k) nothrow @trusted
+{
+    import dreads.shard : ShardPending, partKeyspace;
+
+    static ByteBuffer reply; // TLS: only this thread's message fiber runs here
+    static Arena arena;
+
+    final switch (k)
+    {
+    case TMsg.reply:
+        {
+            auto pend = cast(ShardPending*) tag;
+            pend.reply.clear();
+            pend.reply.append(p);
+            pend.ready = true;
+            pend.done.emit();
+            return;
+        }
+    case TMsg.kick:
+        cast(void) gKeyActivity.emit();
+        wakeAllBlockWaiters();
+        try
+            yield(); // the woken fibers finish before any later message
+        catch (Exception)
+        {
+        }
+        return;
+    case TMsg.ready:
+        {
+            immutable uint part = p[0];
+            partBegin(part);
+            wakeKeyActivity();
+            foreach (uint db; 0 .. NUM_DBS)
+                signalReadyKeys(cast(int) db, *partKeyspace(part, db));
+            partEnd(part);
+            return;
+        }
+    case TMsg.pub:
+        {
+            immutable uint cl = *cast(const(uint)*) p.ptr;
+            cast(void) gPubSub.publish(cast(const(char)[]) p[4 .. 4 + cl],
+                    cast(const(char)[]) p[4 + cl .. $]);
+            return;
+        }
+    case TMsg.block:
+    case TMsg.cmd:
+        break;
+    }
+    arena.reset();
+    reply.clear();
+    RVal cmd;
+    int opcode;
+    uint db;
+    bool blocking, resp3, noblock;
+    void* pend;
+    const(ubyte)[] rawSect;
+    size_t pos = 0;
+    if (!decodeHopSection(p, pos, arena, cmd, opcode, db, blocking, resp3, noblock, pend, rawSect))
+        return; // cannot happen: the section was built by this process
+    if (k == TMsg.block)
+    {
+        spawnRemoteBlock(cmd, cast(uint) meta, cast(ShardPending*) pend, db, resp3,
+                noblock, cast(int) cast(size_t) tag);
+        return;
+    }
+    gRespProto = resp3 ? 3 : 2;
+    if (threadServe(cmd, opcode, db, cast(uint) meta, pend, reply, arena))
+        threadSend(cast(uint) meta, reply.data, pend, 0, TMsg.reply);
+}
+
+// Commands answered by every THREAD (their state is per connection or per
+// thread), as opposed to every partition.
+private bool threadScoped(int op) @nogc nothrow
+{
+    import dreads.aclcat : cmdIx;
+
+    return op == cmdIx!"publish" || op == cmdIx!"spublish" || op == cmdIx!"pubsub"
+        || op == cmdIx!"client" || op == cmdIx!"config" || op == cmdIx!"info";
+}
+
+// This thread's share of a thread-scoped command. False: the reply will be sent
+// later (a CLIENT UNBLOCK waiting for the block it cancelled).
+private bool threadServe(const ref RVal cmd, int op, uint db, uint requester, void* pend,
+        ref ByteBuffer reply, ref Arena arena) nothrow
+{
+    import dreads.aclcat : cmdIx;
+    import dreads.shard : ShardPending, partKeyspace;
+
+    if (op == cmdIx!"publish")
+        repInt(reply, gPubSub.publish(cmd.arr[1].str, cmd.arr[2].str));
+    else if (op == cmdIx!"spublish")
+        repInt(reply, gShardPubSub.publish(cmd.arr[1].str, cmd.arr[2].str, "smessage"));
+    else if (op == cmdIx!"config")
+        configCmd(cmd.arr[1 .. $], reply); // only RESETSTAT is broadcast
+    else if (op == cmdIx!"info")
+        cast(void) dispatch(cmd, *partKeyspace(tThread, db), reply, arena, 0, op);
+    else if (op == cmdIx!"client")
+    {
+        auto wp = drainClientUnblock(cmd, reply);
+        if (wp !is null)
+        {
+            immutable wgen = wp.genq;
+            try
+            {
+                cast(void) runTask((ShardPending* w, uint g, uint rq, void* pd) nothrow {
+                    watchUnblockDone(w, g, rq, pd);
+                }, wp, wgen, requester, pend);
+                return false;
+            }
+            catch (Exception)
+                repInt(reply, 1);
+        }
+        try
+            yield(); // a fiber this woke must run before any later message
+        catch (Exception)
+        {
+        }
+    }
+    else if (cmd.arr.length >= 2 && eqICDebug(cmd.arr[1].str, "NUMPAT"))
+    {
+        size_t np = 0;
+        gPubSub.eachPattern((pat) { np++; return 0; });
+        repArrayHeader(reply, np);
+        gPubSub.eachPattern((pat) { repBulk(reply, pat); return 0; });
+    }
+    else
+        pubsubIntrospect(cmd.arr[1 .. $], reply);
+    return true;
+}
+
+// INFO's keyspace section: the partitions this thread reports on (p mod
+// threads), each counted under its lock.
+private void threadInfoKeyspace(ref ByteBuffer ib) @trusted @nogc nothrow
+{
+    import core.stdc.stdio : snprintf;
+    import dreads.shard : partKeyspace;
+
+    foreach (uint db; 0 .. NUM_DBS)
+    {
+        size_t live, vol, volItems;
+        for (uint p = tThread; p < T_PARTS; p += gConfig.threads)
+        {
+            partLock(p);
+            foreach (k, ref v; *partKeyspace(p, db))
+            {
+                live++;
+                if (v.expireAtMs != 0)
+                    vol++;
+                if (v.type == ObjType.hash && v.hash.hasFieldTTL)
+                    volItems++;
+            }
+            partUnlock(p);
+        }
+        if (live == 0)
+            continue;
+        char[192] b = void;
+        immutable n = snprintf(b.ptr, b.length,
+                "db%u:keys=%zu,expires=%zu,avg_ttl=0,keys_with_volatile_items=%zu\r\n",
+                db, live, vol, volItems);
+        ib.append(b[0 .. n]);
+    }
+}
+
+// Has any partition this connection WATCHes been written since?
+private bool partWatchChanged(ref Conn c) @trusted nothrow @nogc
+{
+    return partEpochSum(c.watchParts) != c.watchSum;
+}
+
+private ulong partEpochSum(ulong mask) @trusted nothrow @nogc
+{
+    import core.atomic : atomicLoad;
+    import core.bitop : bsf;
+
+    ulong sum = 0; // epochs only grow: an equal sum means none of them moved
+    for (; mask != 0; mask &= mask - 1)
+        sum += atomicLoad(gPartLocks[cast(uint) bsf(mask)].epoch);
+    return sum;
+}
+
+// A multi-key command whose keys live in several partitions. Under the threads
+// policy that is no error: every partition involved is locked (lowest first),
+// the command runs one key at a time, and the replies are merged — atomic, as
+// on one keyspace. Only commands that ARE a per-key loop qualify; the others
+// (SINTERSTORE, RENAME, LMOVE...) still answer CROSSSLOT.
+private bool partMultiKey(ref Conn c, const ref RVal cmd, int op, ref ByteBuffer o,
+        ref Arena arena) nothrow @trusted
+{
+    import dreads.aclcat : cmdIx;
+    import dreads.commands : cmdWriteByIdx;
+    import dreads.shard : shardOfKey, partKeyspace;
+
+    immutable isMget = op == cmdIx!"mget", isMset = op == cmdIx!"mset";
+    if (!isMget && !isMset && op != cmdIx!"del" && op != cmdIx!"unlink"
+            && op != cmdIx!"exists" && op != cmdIx!"touch")
+        return false;
+    auto args = cmd.arr[1 .. $];
+    immutable step = isMset ? 2 : 1;
+    if (args.length % step != 0)
+        return false;
+    if (c.shardPendCount > 0)
+        flushShardPending(c, o);
+    ulong mask = 0;
+    for (size_t i = 0; i < args.length; i += step)
+        mask |= 1UL << shardOfKey(args[i].str);
+
+    static ByteBuffer one; // TLS: no yield while the partitions are held
+    long total = 0;
+    immutable db = cast(uint) c.dbp.db;
+    immutable isW = cmdWriteByIdx(op);
+    if (isMget)
+        repArrayHeader(o, args.length);
+    RVal sub;
+    RVal[3] sa;
+    sub.type = RType.Array;
+    sa[0] = cast(RVal) cmd.arr[0];
+    partOuterLock(mask);
+    for (size_t i = 0; i < args.length; i += step)
+    {
+        foreach (j; 0 .. step)
+            sa[1 + j] = cast(RVal) args[i + j];
+        sub.arr = sa[0 .. 1 + step];
+        immutable part = shardOfKey(args[i].str);
+        partBegin(part);
+        one.clear();
+        gWriteNoOp = false;
+        cast(void) dispatch(sub, *partKeyspace(part, db), one, arena, 0, op);
+        auto r = cast(const(char)[]) one.data;
+        long n = 0;
+        if (isMget)
+            o.append(r[4 .. $]); // "*1\r\n" + the element
+        else if (!isMset)
+        {
+            foreach (ch; r[1 .. $]) // ":N\r\n", N is 0 or 1
+                if (ch >= '0' && ch <= '9')
+                    n = n * 10 + (ch - '0');
+            total += n;
+        }
+        if (isW && !gWriteNoOp && (isMset || n != 0))
+        {
+            gWriteEpoch++;
+            wakeKeyActivity();
+            signalReadyKeys(cast(int) db, *partKeyspace(part, db));
+        }
+        partEnd(part);
+    }
+    propagationOverride.clear();
+    partOuterUnlock();
+    if (isMset)
+        repSimple(o, "OK");
+    else if (!isMget)
+        repInt(o, total);
+    statCall(op, false);
+    if (gTrackCount > 0)
+        trackAfterUpper(c, cmd, isW);
+    return true;
+}
+
+// What cannot be served under the threads policy, answered instead of run:
+// scripts wait on the Lua thread (a wait with the partition lock held), the
+// search indexes are per shard thread, MIGRATE reads the keyspace directly.
+private bool threadsRefused(int op, scope const(char)[] lname) @nogc nothrow
+{
+    switch (lname)
+    {
+    case "eval", "evalsha", "eval_ro", "evalsha_ro", "fcall", "fcall_ro",
+         "function", "migrate":
+        return true;
+    default:
+        return lname.length > 3 && lname[0 .. 3] == "ft.";
+    }
+}
+
+// Run one pure data command on partition `p`, from whatever thread this is.
+// partBegin/partEnd written out, because every cycle under the lock is paid by
+// the threads waiting for it: whatever is only this thread's business (the TLS
+// context, the kick) happens before the lock is taken or after it is let go.
+// A data command neither parks nor publishes (its keyspace events are queued
+// for the serve loop), so tInPart is not raised here.
+// Never entered with an outer section open.
+pragma(inline, true) private bool partExec(uint p, ref Conn c, const ref RVal cmd,
+        scope const(ubyte)[] rawCmd, ref ByteBuffer o, ref Arena arena, int opcode) nothrow
+{
+    import dreads.shard : partKeyspace, tShard;
+    import dreads.alloc : gDataSlot;
+
+    import dreads.obj : gBlockedClients;
+    import core.atomic : atomicLoad, MemoryOrder;
+
+    auto homeDb = c.dbp;
     c.dbp = partKeyspace(p, cast(uint) homeDb.db);
+    tShard = p;
+    gDataSlot = p;
+    immutable epoch0 = gWriteEpoch;
+    bool kick = false;
+
+    partLock(p);
     immutable keep = runDataCommand(c, cmd, rawCmd, o, arena, opcode);
-    c.dbp = homeDb;
-    tShard = home;
+    if (gWriteEpoch != epoch0)
+    {
+        partBumpEpoch(p);
+        // (a client is counted in gBlockedClients before its block reaches the
+        // partition: zero means nobody waits here)
+        if (atomicLoad!(MemoryOrder.raw)(gBlockedClients) != 0)
+            kick = gPartLocks[p].waiters != 0;
+    }
     partUnlock(p);
+
+    c.dbp = homeDb;
+    tShard = tThread;
+    if (kick && partHome(p) != tThread)
+    {
+        tKickMask |= 1UL << p;
+        partDeferred();
+    }
     return keep;
 }
 
@@ -6382,21 +6990,16 @@ private ByteBuffer* tDrainReplies;
 private void inlineEnqueue(uint dst, scope const(ubyte)[] payload, void* tag, ulong meta,
         ShardMsgT k) nothrow
 {
-    import dreads.shard : tShard, ShardMsg;
-    import dreads.alloc : gDataSlot;
+    import dreads.shard : ShardMsg;
 
     if (k == ShardMsg.reply)
     {
         tDrainHandle(payload, tag, 0, cast(uint) k); // fills the pending, same thread
         return;
     }
-    partLock(dst);
-    immutable home = tShard;
-    tShard = dst;
-    gDataSlot = dst;
+    partBegin(dst);
     tDrainHandle(payload, tag, 0, cast(uint) k); // replies staged for requester 0 = me
-    tShard = home;
-    partUnlock(dst);
+    partEnd(dst);
     if (tDrainReplies.length)
     {
         tDrainHandle(tDrainReplies.data, null, 0, cast(uint) ShardMsg.reply);
@@ -6407,18 +7010,11 @@ private void inlineEnqueue(uint dst, scope const(ubyte)[] payload, void* tag, ul
 // Run `fn` once per partition, as that partition, under its lock (maintenance).
 private void forEachPartition(scope void delegate() nothrow fn) nothrow
 {
-    import dreads.shard : tShard, gShardCount;
-    import dreads.alloc : gDataSlot;
-
-    immutable home = tShard;
-    foreach (uint p; 0 .. gShardCount)
+    foreach (uint p; 0 .. T_PARTS)
     {
-        partLock(p);
-        tShard = p;
-        gDataSlot = p;
+        partBegin(p);
         fn();
-        tShard = home;
-        partUnlock(p);
+        partEnd(p);
     }
 }
 
@@ -6448,6 +7044,7 @@ private void policyThreadEntry(uint i, ushort port) nothrow
     // of its connections' default db pointer) and its connection-plane
     // allocator slot
     tShard = i;
+    tThread = i;
     gAllocShard = i;
     shardDrainLoop(); // installs this thread's inline handler and returns
     pinPolicyThread(i);
@@ -6461,6 +7058,7 @@ private void policyThreadEntry(uint i, ushort port) nothrow
     {
         gKeyActivity = createManualEvent();
         gPauseEvt = createManualEvent();
+        runTask(() nothrow { threadMsgLoop(); });
         cast(void) listenTCP(port, delegate(TCPConnection conn) @trusted nothrow {
             serveClient(conn);
         }, TCPListenOptions.reuseAddress | TCPListenOptions.reusePort);
@@ -6490,8 +7088,16 @@ private void startPolicyThreads(ushort port) nothrow
 
         shardDrainLoop(); // main thread's inline handler
         cast(void) gCmdFirstArgKey; // build the table before any worker reads it
+        import dreads.alloc : gPolicyThreads;
+        import dreads.commands : gInfoKeyspaceHook;
+
         gInlineEnqueue = &inlineEnqueue;
+        gInfoKeyspaceHook = &threadInfoKeyspace;
+        gPolicyThreads = gConfig.threads;
+        foreach (_; 0 .. gConfig.threads)
+            gThreadIn ~= new ShardInboundT(gConfig.threads);
     }
+    runTask(() nothrow { threadMsgLoop(); }); // the main thread is thread 0
     try
         foreach (i; 1 .. gConfig.threads)
         {
@@ -7840,7 +8446,30 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             {
                 c.watching = true;
                 c.watchEpoch = gWriteEpoch;
+                c.watchParts = 0;
+                c.watchSum = 0;
             }
+            if (gThreadsPolicy)
+            {
+                import core.atomic : atomicStore;
+
+                atomicStore(gWatchUsed, true);
+            }
+            if (gThreadsPolicy)
+                foreach (ref k; cmd.arr[1 .. $])
+                {
+                    import dreads.shard : shardOfKey;
+
+                    immutable bit = 1UL << shardOfKey(k.str);
+                    if (c.watchParts & bit)
+                        continue;
+                    c.watchParts |= bit;
+                    // sampled under the lock, after the flag: see gWatchUsed
+                    immutable wp = shardOfKey(k.str);
+                    partLock(wp);
+                    c.watchSum += partEpochSum(bit);
+                    partUnlock(wp);
+                }
             repSimple(o, "OK");
         }
         return true;
@@ -7873,7 +8502,8 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
                 c.multiQueue.clear();
                 c.watching = false;
             }
-            if (c.watching && c.watchEpoch != gWriteEpoch)
+            if (c.watching && (gThreadsPolicy ? partWatchChanged(c)
+                    : c.watchEpoch != gWriteEpoch))
             {
                 repNullArray(o); // aborted EXEC: RESP3 null
                 return true;
@@ -8506,6 +9136,18 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     // keep pipeline order. Free when shards==1.
     int shardOpcode = opcode; // the resolved command index, reused as the hop opcode
     immutable int shardOwner = sharded() ? shardOwnerOf(cmd, opcode, lname) : -1;
+    if (gThreadsPolicy)
+    {
+        if (threadsRefused(opcode, lname))
+        {
+            if (c.shardPendCount > 0)
+                flushShardPending(c, o);
+            repError(o, "ERR this command is not supported with threads > 1");
+            return true;
+        }
+        if (shardOwner == SHARD_CROSSSLOT && partMultiKey(c, cmd, opcode, o, arena))
+            return true;
+    }
     if (shardOwner == SHARD_CROSSSLOT)
     {
         // the error is written HERE, so the hops already in flight for this
@@ -8723,7 +9365,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     {
         import dreads.shard : tShard;
 
-        if (cast(uint) shardOwner != tShard)
+        if (gThreadsPolicy || cast(uint) shardOwner != tShard)
         {
             shardFireBlocking(c, shardOwner, shardOpcode, cast(uint) c.dbp.db, cmd,
                     rawCmd, o, c.inMulti || c.inExec);
@@ -9268,6 +9910,14 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         // reads are served locally (leader or follower); no AOF in raft mode
     }
 
+    if (gThreadsPolicy)
+    {
+        // keyless: runs on the partition this thread's default db points at,
+        // which any other thread may be using
+        import dreads.shard : tShard;
+
+        return partExec(tShard, c, cmd, rawCmd, o, arena, cidx);
+    }
     return runDataCommand(c, cmd, rawCmd, o, arena, cidx);
 }
 
@@ -10601,7 +11251,9 @@ private bool waitForActivity(Conn* c, ref int ec, ref long remainingMs, ulong ti
     scope (exit)
         tKeyWaiters--;
     auto before = MonoTime.currTime;
+    immutable parked = partPark(); // threads policy: never wait with the partition held
     ec = gKeyActivity.waitUninterruptible(msecs(slice), ec);
+    partUnpark(parked);
     if (timeoutMs != 0)
         remainingMs -= (MonoTime.currTime - before).total!"msecs";
     return true;
@@ -10706,7 +11358,9 @@ private BlockWake blockWait(Conn* c, int ec, ref long remainingMs, ulong timeout
         if (timeoutMs != 0 && remainingMs < slice)
             slice = remainingMs;
         immutable before = MonoTime.currTime;
+        immutable parked = partPark(); // threads policy: never wait with the partition held
         immutable n = c.blockEvt.waitUninterruptible(msecs(slice), ec);
+        partUnpark(parked);
         if (timeoutMs != 0)
             remainingMs -= (MonoTime.currTime - before).total!"msecs";
         if (n != ec) // genuine signal (emit count advanced) or CLIENT UNBLOCK

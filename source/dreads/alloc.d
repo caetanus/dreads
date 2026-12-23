@@ -236,6 +236,8 @@ public __gshared bool gThreadsPolicy = false;
 /// Threads policy: the keyspace partition whose lock this thread holds — its
 /// data allocator slot is the one in use (TLS).
 public uint gDataSlot = 0;
+/// Threads policy: how many threads share the partitions (set once at boot).
+public __gshared uint gPolicyThreads = 1;
 
 /// Dedicated allocator slot for the raft worker thread. It runs OFF every shard
 /// thread but allocates ConnAllocator buffers (log entries, transport, commit
@@ -269,6 +271,15 @@ struct ConnAllocator
 /// aggregation across shards is a follow-up (peripheral path).
 ulong keyspaceBytesUsed() @nogc nothrow @trusted
 {
+    if (gThreadsPolicy)
+    {
+        // the partitions this thread reports on (p mod threads); the counters
+        // are read without their locks: a statistic, not a decision
+        ulong sum = 0;
+        for (size_t p = gAllocShard; p < gDataAllocs.length; p += gPolicyThreads)
+            sum += gDataAllocs[p].bytesUsed;
+        return sum;
+    }
     return cast(ulong) gDataAllocs[gAllocShard].bytesUsed;
 }
 
