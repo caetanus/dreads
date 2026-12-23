@@ -123,6 +123,7 @@ private struct Pending
     // a sharded write never parks a spawned fiber on a raft slot (the crash).
     uint reqShard;
     void* clientPend;
+    bool write; // a client write not applied (or failed) yet, see unapplied
 }
 
 // ---------------------------------------------------------------------------
@@ -185,6 +186,10 @@ final class Replicator
     // as the pool grows, then reused forever — never per write (malloc-backed
     // Vec keeps the free list zero-GC).
     private Vec!(Pending*) freeSlots;
+
+    /// Client writes proposed here and neither applied nor failed yet (main loop
+    /// only). A script waits for zero before its first call.
+    uint unapplied;
 
     // Applier bookkeeping (main loop only).
     private ulong appliedIndex;
@@ -331,6 +336,8 @@ final class Replicator
         hdr[9] = cast(ubyte)(db >> 8);
         slot.reqBuf.append(hdr[]);
         slot.reqBuf.append(rawCmd);
+        slot.write = true;
+        unapplied++;
         propQ.put(slot.reqBuf.data, cast(void*) slot, 0, CommitKind.apply);
         return cast(void*) slot;
     }
@@ -391,6 +398,8 @@ final class Replicator
         hdr[9] = cast(ubyte)(db >> 8);
         slot.reqBuf.append(hdr[]);
         slot.reqBuf.append(rawCmd);
+        slot.write = true;
+        unapplied++;
         propQ.put(slot.reqBuf.data, cast(void*) slot, 0, CommitKind.apply);
         return true;
     }
@@ -477,6 +486,8 @@ final class Replicator
     // requires). Reused thread-locals keep it allocation-free per entry.
     private void applyLoop() nothrow
     {
+        import dreads.hold : scriptHoldWait, tHoldApply;
+
         static Arena arena;
         static ByteBuffer reply;
         static ByteBuffer payload;
@@ -490,6 +501,9 @@ final class Replicator
                 uint kind;
                 while (commitQ.take(payload, tag, meta, kind))
                 {
+                    // a script reading on a follower: the log waits for its end
+                    while (tHoldApply)
+                        scriptHoldWait();
                     final switch (cast(CommitKind) kind)
                     {
                     case CommitKind.apply:
@@ -519,8 +533,18 @@ final class Replicator
         }
     }
 
+    private void settled(Pending* slot) nothrow @nogc
+    {
+        if (slot.write)
+        {
+            slot.write = false;
+            unapplied--;
+        }
+    }
+
     private void wakeSlot(Pending* slot, bool failed, bool ackResult) nothrow
     {
+        settled(slot);
         slot.failed = failed;
         slot.ackResult = ackResult;
         slot.ready = true;
@@ -587,6 +611,7 @@ final class Replicator
         {
             // sharded client write: the reply was routed to the client's
             // ShardPending by the hook; the raft slot has no awaiter — free it.
+            settled(slot);
             releaseSlot(slot);
             return;
         }

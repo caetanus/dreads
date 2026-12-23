@@ -131,9 +131,13 @@ private __gshared size_t gScriptSourceLen;
 private bool scriptOverMaxmemory() nothrow @nogc
 {
     import dreads.config : gConfig;
+    import dreads.alloc : keyspaceBytesUsedBy;
     import dreads.mem : usedMemory;
 
-    return gConfig.maxmemory != 0 && usedMemory() > gConfig.maxmemory;
+    if (gConfig.maxmemory == 0)
+        return false;
+    // on the Lua thread: the caller's shard, not this thread's own slot
+    return (gPoolMode ? keyspaceBytesUsedBy(gPoolShard) : usedMemory()) > gConfig.maxmemory;
 }
 
 /// Number of scripts in the EVAL cache (INFO Memory: number_of_cached_scripts).
@@ -319,6 +323,15 @@ public __gshared bool function() nothrow gScriptShardWrote;
 /// Runs on the shards that asked for it, once, when the script ends: wake the
 /// blocked clients, flush the AOF. `dbs` = bit per written database.
 public __gshared void function(ulong dbs) nothrow gScriptShardDone;
+
+/// Raft: called on a shard as a script's hold begins there; returns once every
+/// write proposed before it has been applied here. false = that did not happen
+/// in time.
+public __gshared bool function() nothrow gScriptHoldBarrier;
+
+/// Sharded raft: stop (true) / resume (false) this node's other proposals, on
+/// shard 0 where they all pass. Stopping returns like gScriptHoldBarrier.
+public __gshared bool function(bool on) nothrow gScriptFence;
 
 // The script's current RESP level (redis.setresp). Thread-local: only the VM
 // thread touches it. Controls how redis.call replies convert to Lua AND the
@@ -1002,10 +1015,10 @@ private int redisCallImpl(lua_State* L, bool raise) nothrow @nogc
             if (uc == "SELECT" && argc >= 2)
             {
                 import dreads.commands : parseLong;
-                import dreads.obj : gDbs, NUM_DBS;
+                import dreads.obj : gDbs, RESP_DBS;
 
                 long dbn;
-                if (parseLong(arr[1].str, dbn) && dbn >= 0 && dbn < NUM_DBS)
+                if (parseLong(arr[1].str, dbn) && dbn >= 0 && dbn < RESP_DBS)
                 {
                     gCtx.db = cast(ushort) dbn;
                     if (!gCtx.viaPool)
@@ -1513,18 +1526,24 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
 // ---------------------------------------------------------------------------
 // Lua worker thread — scripts run OFF the event loop on one dedicated thread
 // (SPSC queues both ways), so a busy script can't stall the main loop and a
-// SCRIPT KILL delivered on the main loop reaches the worker's hook. The
+// SCRIPT KILL delivered on the main loop reaches the worker's hook. Scripts are
+// atomic: see dreads.hold and the mailbox below. The
 // keyspace stays single-writer: every redis.call round-trips to the main
 // thread, which executes it and replies. Falls back to INLINE execution when
 // the pool isn't started (unit tests, standalone-without-pool).
 // ---------------------------------------------------------------------------
 
-import core.time : msecs;
+import core.atomic : atomicFence, atomicLoad, atomicStore, cas, MemoryOrder, pause;
+import core.sync.event : Event;
+import core.time : MonoTime, msecs;
 import vibe.core.core : runTask, sleep;
-import vibe.core.sync : createSharedManualEvent, ManualEvent;
+import vibe.core.sync : createManualEvent, createSharedManualEvent, LocalManualEvent, ManualEvent;
 import vibe.core.taskpool : TaskPool;
 
 import dreads.alloc : MAX_SHARDS;
+import dreads.config : gConfig;
+import dreads.hold : scriptHoldBegin, scriptHoldEnd, scriptHoldEndOf, scriptHoldTurn,
+    tExecRunning, tScriptHold;
 import dreads.raftq : CrossQueue;
 import dreads.shard : gShardCount, sharded, tShard;
 
@@ -1546,6 +1565,8 @@ private struct ReqSlot
     int clientResp; // the client's RESP level (final reply framing on worker)
     uint shard; // the requester's shard: keyless commands run there
     ulong* callerCmds; // the caller's tot-cmds counter (may be null)
+    uint releaseGen; // outcome: the requester ends this script's hold on its shard
+    bool attended; // the requester's thread is serving the mailbox (see gMail)
     bool wrote; // outcome: the script wrote something
     ByteBuffer args; // RESP-encoded arg array (stable across the hand-off)
     ByteBuffer reply; // filled by the Lua thread
@@ -1554,8 +1575,20 @@ private struct ReqSlot
     ReqSlot* nextFree;
 }
 
+private enum CmdOp : ubyte
+{
+    call, // one redis.call
+    release, // the script ended: finish its writes here, let the clients back in
+    fence, // sharded raft: hold the node's other proposals...
+    unfence // ...and let them go
+}
+
 private struct CmdSlot
 {
+    CmdOp op;
+    uint gen; // the script's number
+    bool begin; // the script's first call on this shard: take the hold
+    bool attending; // outcome: this shard keeps serving through the mailbox
     ByteBuffer bytes; // RESP command from the bridge
     ushort db;
     ulong clock;
@@ -1565,7 +1598,7 @@ private struct CmdSlot
     ByteBuffer reply;
     int status; // 0 ok / 1 readonly-replica / 2 repl error
     bool needDone; // outcome: call gScriptShardDone on this shard at the end
-    ulong doneDbs; // != 0: no command, the script ended (see gScriptShardDone)
+    ulong doneDbs; // release: databases written here (see gScriptShardDone)
     ulong* callerCmds;
     shared(ManualEvent) done;
     bool ready;
@@ -1587,7 +1620,11 @@ private ushort gPoolDb;
 private ulong gPoolClock;
 private uint gPoolShard; // the requester's shard
 private ulong* gPoolCallerCmds;
+private bool gPoolCallerHolds; // unsharded: the requester took the hold itself
 private ulong[MAX_SHARDS] gPoolWrote; // per shard, the written databases it must finish
+private bool[MAX_SHARDS] gPoolHeld; // the shards this script holds
+private uint gPoolGen; // numbers the scripts
+private bool gPoolFenced; // sharded raft: the node's other proposals are stopped
 
 /// Binds gCtx for the run: inline uses the passed keyspace and the wall clock;
 /// pool mode carries the request's db/clock and round-trips instead.
@@ -1641,8 +1678,19 @@ private int poolRoundTrip(scope const(RVal)[] arr, bool isWrite, ref ByteBuffer 
     gCmdSlot.isWrite = isWrite;
     gCmdSlot.resp = gScriptResp;
     gCmdSlot.callerCmds = gPoolCallerCmds;
-    gCmdSlot.doneDbs = 0;
     reply.clear();
+    if (gScriptFence !is null && !gPoolFenced)
+    {
+        gPoolFenced = true;
+        gCmdSlot.op = CmdOp.fence;
+        if (!cmdSlotRun(0) || gCmdSlot.status != 0)
+            return 2;
+    }
+    gCmdSlot.op = CmdOp.call;
+    gCmdSlot.gen = gPoolGen;
+    gCmdSlot.begin = !gPoolHeld[shard] && !gPoolCallerHolds;
+    if (gCmdSlot.begin)
+        gPoolHeld[shard] = true;
     if (!cmdSlotRun(shard))
     {
         repError(reply, "ERR script command dispatch failed");
@@ -1654,38 +1702,190 @@ private int poolRoundTrip(scope const(RVal)[] arr, bool isWrite, ref ByteBuffer 
     return gCmdSlot.status; // gScriptWrote is set by the shard that ran it
 }
 
+// THE MAILBOXES. While a script is short, the thread of the shard it is working on
+// does not go back to its event loop between two redis.calls: it stays here and
+// serves gCmdSlot directly. Nothing else can run on that shard, and a round trip
+// is two cache-line handoffs instead of two event-loop wakes. One shard at most
+// attends at any time (gAttended, the Lua thread's view).
+private enum Mail : uint
+{
+    idle, // the shard is waiting for a call
+    posted, // gCmdSlot holds one
+    detach, // Lua: go back to your loop
+    release, // Lua: the script ended, drop the hold and go back to your loop
+    left // the shard is not attending
+}
+
+// One box per shard. The shard writes idle (only after it left the previous
+// attendance) and left; the Lua thread moves idle to the other three and never
+// waits for the shard to notice, except for the outcome of a call.
+private struct MailBox
+{
+    align(64) shared uint word = Mail.left;
+    shared bool parked;
+    Event ev;
+}
+
+private __gshared MailBox[] gMail;
+private __gshared Event gLuaEvt; // each side parks after a short spin
+private shared bool gLuaParked;
+private __gshared int gMailSpin; // 0 when there is no CPU to spare for spinning
+private int gAttended = -1; // Lua thread: the shard serving its box
+private enum ATTEND_BUDGET = 5.msecs; // then the loop runs again, behind the gate
+private bool tServedCall; // this thread ran a redis.call since the flag was cleared
+private uint tReqOut; // this thread's requests now with the Lua thread
+
+private bool slotReady() nothrow @nogc
+{
+    return atomicLoad!(MemoryOrder.acq)(*cast(shared(bool)*)&gCmdSlot.ready);
+}
+
+private void unpark(ref shared bool parked, ref Event ev) nothrow @nogc
+{
+    atomicFence(); // our publish before the load (Dekker with the parking side)
+    if (atomicLoad(parked))
+        ev.setIfInitialized();
+}
+
+/// Shard side: serve this shard's box until told to leave or `until` passes.
+private void attendMail(uint shard, MonoTime until) nothrow
+{
+    auto box = &gMail[shard];
+    int spins = 0;
+    for (;;)
+    {
+        immutable m = atomicLoad!(MemoryOrder.acq)(box.word);
+        if (m == Mail.posted)
+        {
+            immutable last = gCmdSlot.op == CmdOp.release;
+            serveCmdSlot();
+            atomicStore!(MemoryOrder.rel)(box.word, last ? Mail.left : Mail.idle);
+            atomicStore!(MemoryOrder.rel)(*cast(shared(bool)*)&gCmdSlot.ready, true);
+            unpark(gLuaParked, gLuaEvt);
+            if (last)
+                return;
+            spins = 0;
+            continue;
+        }
+        if (m == Mail.detach || m == Mail.release)
+        {
+            atomicStore!(MemoryOrder.rel)(box.word, Mail.left);
+            if (m == Mail.release)
+                scriptHoldEnd();
+            return;
+        }
+        if (spins++ < gMailSpin)
+        {
+            pause();
+            continue;
+        }
+        immutable now = MonoTime.currTime;
+        if (now >= until)
+        {
+            if (cas(&box.word, cast(uint) Mail.idle, cast(uint) Mail.left))
+                return;
+            continue; // something was just posted
+        }
+        atomicStore(box.parked, true);
+        atomicFence();
+        if (atomicLoad(box.word) == Mail.idle)
+            cast(void) box.ev.wait(until - now);
+        atomicStore(box.parked, false);
+    }
+}
+
+/// Lua side: tell the attending shard something. false = it is not attending.
+private bool mail(Mail what) nothrow
+{
+    if (gAttended < 0)
+        return false;
+    auto box = &gMail[gAttended];
+    immutable there = cas(&box.word, cast(uint) Mail.idle, cast(uint) what);
+    if (there)
+        unpark(box.parked, box.ev);
+    if (!there || what != Mail.posted)
+        gAttended = -1;
+    return there;
+}
+
 /// Hand gCmdSlot to `shard` and wait until it is served.
 private bool cmdSlotRun(uint shard) nothrow
 {
     gCmdSlot.ready = false;
     gCmdSlot.status = 0;
+    if (gAttended == cast(int) shard)
+    {
+        if (mail(Mail.posted))
+        {
+            int spins = 0;
+            while (!slotReady())
+            {
+                if (spins++ < gMailSpin)
+                {
+                    pause();
+                    continue;
+                }
+                atomicStore(gLuaParked, true);
+                atomicFence();
+                if (!slotReady())
+                    cast(void) gLuaEvt.wait();
+                atomicStore(gLuaParked, false);
+            }
+            if (gCmdSlot.op == CmdOp.release)
+                gAttended = -1;
+            return true;
+        }
+    }
+    else // a shard that waits in its box must not stall this one
+        cast(void) mail(Mail.detach);
+    gCmdSlot.attending = false;
     try
     {
         gCmdQs[shard].put(null, cast(void*)&gCmdSlot, 0);
-        while (!gCmdSlot.ready)
+        while (!slotReady())
         {
             auto ec = gCmdSlot.done.emitCount;
-            if (gCmdSlot.ready)
+            if (slotReady())
                 break;
             cast(void) gCmdSlot.done.waitUninterruptible(ec);
         }
     }
     catch (Exception)
         return false;
+    if (gCmdSlot.attending)
+        gAttended = cast(int) shard;
     return true;
 }
 
-/// The script ended: every shard it wrote to finishes the job (wakes, AOF)
-/// before the caller gets its reply.
-private void poolScriptDone() nothrow
+/// The script ended: every shard it held lets its clients back in. Where there is
+/// something to finish (wakes, AOF), it is done before the caller gets its reply.
+private void poolScriptDone(ReqSlot* req) nothrow
 {
-    foreach (i, ref dbs; gPoolWrote[0 .. gCmdQs.length])
-        if (dbs != 0)
+    foreach (i, ref held; gPoolHeld[0 .. gCmdQs.length])
+        if (held)
         {
-            gCmdSlot.doneDbs = dbs;
-            dbs = 0;
+            held = false;
+            if (gPoolWrote[i] == 0) // nothing to finish there: no need to wait
+            {
+                if (gAttended == cast(int) i && mail(Mail.release))
+                    continue;
+                if (i == gPoolShard) // its fiber is about to be woken anyway
+                    req.releaseGen = gPoolGen;
+                else
+                    gCmdQs[i].put(null, null, gPoolGen);
+                continue;
+            }
+            gCmdSlot.op = CmdOp.release;
+            gCmdSlot.doneDbs = gPoolWrote[i];
+            gPoolWrote[i] = 0;
             cast(void) cmdSlotRun(cast(uint) i);
         }
+    if (gPoolFenced)
+    {
+        gPoolFenced = false;
+        gCmdSlot.op = CmdOp.unfence;
+        cast(void) cmdSlotRun(0);
+    }
 }
 
 /// Start the Lua worker thread and the main-side command drain. Called once at
@@ -1700,6 +1900,11 @@ public void startLuaScriptPool() nothrow
         foreach (ref q; gCmdQs)
             q = new CrossQueue(8); // one call in flight, ever
         gCmdSlot.done = createSharedManualEvent();
+        gLuaEvt.initialize(false, false);
+        gMail = new MailBox[](gCmdQs.length);
+        foreach (ref box; gMail)
+            box.ev.initialize(false, false);
+        gMailSpin = usableCpus() > gCmdQs.length ? 2000 : 0;
         gLuaPool = new shared TaskPool(1, "lua");
         gLuaPool.runTaskH(&luaThreadEntry);
         runTask(() nothrow { scriptCmdDrain(0); }); // the other shards start their own
@@ -1726,6 +1931,47 @@ public void shutdownLuaScriptPool() nothrow
     }
 }
 
+/// CPUs this process may run on.
+private int usableCpus() nothrow @trusted
+{
+    version (linux)
+    {
+        import core.sys.linux.sched : CPU_COUNT, cpu_set_t, sched_getaffinity;
+
+        cpu_set_t mask;
+        if (sched_getaffinity(0, mask.sizeof, &mask) == 0)
+            return CPU_COUNT(&mask);
+    }
+    return 2;
+}
+
+private LocalManualEvent tReqOutEvt; // a request of this thread came back
+private bool tReqOutEvtInit;
+private uint tExecWaiting; // EXECs parked in scriptExecAlone
+
+private void waitReqOut() nothrow
+{
+    if (!tReqOutEvtInit)
+    {
+        tReqOutEvt = createManualEvent();
+        tReqOutEvtInit = true;
+    }
+    immutable ec = tReqOutEvt.emitCount;
+    cast(void) tReqOutEvt.waitUninterruptible(50.msecs, ec);
+}
+
+/// Unsharded: an EXEC with a script inside waits here until no other script is
+/// queued or running. If the caller then does not yield, its scripts run alone.
+public void scriptExecAlone() nothrow
+{
+    if (tReqOut == 0 && !tScriptHold)
+        return;
+    tExecWaiting++;
+    while (tReqOut != 0 || tScriptHold)
+        waitReqOut();
+    tExecWaiting--;
+}
+
 /// Main-side: hand a script request to the Lua thread and await its reply.
 public void luaExecOnPool(LuaReqKind kind, scope const(RVal)[] args, bool bySha,
         bool readOnly, ushort db, ulong clock, ulong userId, ref ByteBuffer o) nothrow
@@ -1742,6 +1988,36 @@ public void luaExecOnPool(LuaReqKind kind, scope const(RVal)[] args, bool bySha,
     slot.callerCmds = gScriptCallerCmds;
     encodeCmd(slot.args, args);
     slot.ready = false;
+    slot.releaseGen = 0;
+    // Unsharded and alone: this fiber takes the hold and serves the script's
+    // calls itself, from here. No other fiber of the thread runs meanwhile, so
+    // an EVAL inside MULTI/EXEC keeps the whole transaction atomic too (EXEC
+    // made sure we are alone: scriptExecAlone). With one CPU for both threads,
+    // letting requests queue up shares the switches better: only EXEC does it.
+    // (Raft needs the loop: a write waits for its commit.)
+    import dreads.replicator : gReplicator;
+
+    while (tExecWaiting != 0 && !tExecRunning)
+        waitReqOut(); // an EXEC is waiting for its turn: get in line behind it
+    slot.attended = !sharded() && gReplicator is null && tReqOut == 0 && !tScriptHold
+        && (gMailSpin != 0 || tExecRunning);
+    if (slot.attended)
+    {
+        scriptHoldBegin(0);
+        atomicStore(gMail[0].word, Mail.idle);
+    }
+    tReqOut++;
+    scope (exit)
+    {
+        tReqOut--;
+        if (slot.attended)
+            scriptHoldEnd();
+        else if (slot.releaseGen != 0)
+            scriptHoldEndOf(slot.releaseGen);
+        if (tReqOutEvtInit)
+            cast(void) tReqOutEvt.emit();
+        releaseReqSlot(slot);
+    }
     try
     {
         auto ec = slot.done.emitCount;
@@ -1750,13 +2026,23 @@ public void luaExecOnPool(LuaReqKind kind, scope const(RVal)[] args, bool bySha,
         for (;;)
         {
             gReqLock.lock_nothrow();
-            immutable pushed = gReqQ.tryPut(slot.args.data, cast(void*) slot, 0);
+            immutable pushed = gReqQ.tryPut(null, cast(void*) slot, 0);
             gReqLock.unlock_nothrow();
             if (pushed)
                 break;
             sleep(1.msecs);
         }
         gReqQ.nudge();
+        if (slot.attended)
+        {
+            immutable inExec = tExecRunning;
+            tServedCall = false;
+            attendMail(0, MonoTime.currTime + ATTEND_BUDGET);
+            // still computing and no call yet: it holds nothing (its first call
+            // takes the hold again)
+            if (!tServedCall && !inExec)
+                scriptHoldEnd();
+        }
         while (!slot.ready)
         {
             ec = slot.done.emitCount;
@@ -1767,13 +2053,11 @@ public void luaExecOnPool(LuaReqKind kind, scope const(RVal)[] args, bool bySha,
     }
     catch (Exception)
     {
-        releaseReqSlot(slot);
         repError(o, "ERR script execution failed");
         return;
     }
     o.append(slot.reply.data);
     tPoolWrote = slot.wrote;
-    releaseReqSlot(slot);
 }
 
 private ReqSlot* acquireReqSlot() nothrow
@@ -1822,12 +2106,18 @@ private bool routeToPool(LuaReqKind kind, scope const(RVal)[] args, ref Keyspace
 /// at a time — the VM and its lua_State are affine to this thread.
 private static void luaThreadEntry() nothrow
 {
+    import dreads.alloc : gAllocShard, LUA_ALLOC_SLOT;
+
+    gAllocShard = LUA_ALLOC_SLOT; // never shard 0's freelists (see dreads.alloc)
     static ByteBuffer payload;
     static Arena arena;
     while (true)
     {
         try
         {
+            // the next request often comes at once: skip a park and a wake
+            for (int i = 0; i < gMailSpin && gReqQ.length == 0; i++)
+                pause();
             gReqQ.waitData();
             void* tag;
             ulong meta;
@@ -1838,6 +2128,7 @@ private static void luaThreadEntry() nothrow
                 arena.reset();
                 import core.atomic : atomicStore;
 
+                atomicStore(gScriptKillRequested, false); // one that came too late
                 atomicStore(gScriptRunning, true);
                 scope (exit)
                 {
@@ -1861,6 +2152,10 @@ private static void luaThreadEntry() nothrow
                     gPoolScriptUser = slot.userId;
                     gPoolShard = slot.shard;
                     gPoolCallerCmds = slot.callerCmds;
+                    gPoolCallerHolds = slot.attended;
+                    if (++gPoolGen == 0)
+                        gPoolGen = 1;
+                    gAttended = slot.attended ? cast(int) slot.shard : -1;
                     gScriptWrote = false;
                     gRespProto = slot.clientResp; // frame the final reply here
                     scope (exit)
@@ -1884,11 +2179,17 @@ private static void luaThreadEntry() nothrow
                         scriptCommand(a, slot.reply);
                         break;
                     }
-                    poolScriptDone();
+                    poolScriptDone(slot);
                 }
                 slot.wrote = gScriptWrote;
-                slot.ready = true;
-                slot.done.emit();
+                atomicStore(gScriptRunning, false); // before the client can ask
+                immutable attended = slot.attended; // the slot is reused once ready
+                atomicStore(*cast(shared(bool)*)&slot.ready, true);
+                if (attended && mail(Mail.detach))
+                {
+                } // it reads slot.ready on its way out
+                else
+                    slot.done.emit();
             }
         }
         catch (Exception)
@@ -1902,14 +2203,12 @@ private static void luaThreadEntry() nothrow
 /// thread's keyspace, capture the effect, reply to the Lua thread.
 public void scriptCmdDrain(uint shard) nothrow
 {
-    static ByteBuffer payload;
-    static Arena arena;
-    static ByteBuffer eff;
-    import dreads.obj : NUM_DBS;
-    import dreads.shard : siblingDb;
+    import dreads.replicator : gReplicator;
 
     if (shard >= gCmdQs.length)
         return; // the pool failed to start
+    static ByteBuffer payload;
+    static MonoTime until;
     auto q = gCmdQs[shard];
     while (true)
     {
@@ -1921,40 +2220,92 @@ public void scriptCmdDrain(uint shard) nothrow
             uint kind;
             while (q.take(payload, tag, meta, kind))
             {
-                auto slot = cast(CmdSlot*) tag;
-                if (slot.doneDbs != 0)
+                if (tag is null) // the script ended with nothing left to do here
                 {
-                    if (gScriptShardDone !is null)
-                        gScriptShardDone(slot.doneDbs);
-                    slot.ready = true;
-                    slot.done.emit();
+                    scriptHoldEndOf(cast(uint) meta);
                     continue;
                 }
-                if (slot.callerCmds !is null)
-                    (*slot.callerCmds)++;
-                arena.reset();
-                RVal cmd;
-                size_t pos = 0;
-                slot.reply.clear();
-                slot.status = 0;
-                if (parseValue(slot.bytes.data, pos, arena, cmd) == ParseStatus.ok
-                        && cmd.type == RType.Array && cmd.arr.length > 0)
+                if (gCmdSlot.op == CmdOp.call && gCmdSlot.begin)
+                    scriptHoldTurn();
+                serveCmdSlot();
+                if (gCmdSlot.op == CmdOp.call && gCmdSlot.begin)
+                    until = MonoTime.currTime + ATTEND_BUDGET;
+                // stay for the next call while the script is young (without a
+                // spare CPU: only once it proved to make more than one)
+                immutable stay = gCmdSlot.op == CmdOp.call && gReplicator is null
+                    && (gMailSpin != 0 || !gCmdSlot.begin) && MonoTime.currTime < until;
+                if (stay)
                 {
-                    auto dbi = slot.db < NUM_DBS ? slot.db : 0;
-                    slot.status = executeScriptCommand(*siblingDb(dbi), cmd, cmd.arr,
-                            slot.isWrite, slot.clock, slot.userId, slot.resp, arena, slot.reply, eff);
+                    atomicStore(gMail[shard].word, Mail.idle);
+                    gCmdSlot.attending = true;
                 }
-                else
-                    repError(slot.reply, "ERR internal script command error");
-                slot.needDone = slot.isWrite && gScriptShardWrote !is null && gScriptShardWrote();
-                slot.ready = true;
-                slot.done.emit();
+                atomicStore(*cast(shared(bool)*)&gCmdSlot.ready, true);
+                gCmdSlot.done.emit();
+                if (stay)
+                    attendMail(shard, until);
             }
         }
         catch (Exception)
         {
         }
     }
+}
+
+/// Run what gCmdSlot asks for on this shard. The caller publishes `ready`.
+private void serveCmdSlot() nothrow
+{
+    static Arena arena;
+    static ByteBuffer eff;
+    import dreads.obj : NUM_DBS;
+    import dreads.replicator : gReplicator;
+    import dreads.shard : siblingDb;
+
+    auto slot = &gCmdSlot;
+    final switch (slot.op)
+    {
+    case CmdOp.release:
+        if (slot.doneDbs != 0 && gScriptShardDone !is null)
+            gScriptShardDone(slot.doneDbs);
+        scriptHoldEnd();
+        return;
+    case CmdOp.fence:
+        slot.status = gScriptFence(true) ? 0 : 2;
+        return;
+    case CmdOp.unfence:
+        cast(void) gScriptFence(false);
+        return;
+    case CmdOp.call:
+        break;
+    }
+    slot.reply.clear();
+    slot.status = 0;
+    slot.needDone = false;
+    tServedCall = true;
+    if (slot.begin || (gReplicator is null && !tScriptHold))
+    {
+        immutable lim = gConfig.luaTimeLimitMs > 0 ? gConfig.luaTimeLimitMs : 5000;
+        scriptHoldBegin(gReplicator is null ? 0 : lim + 1000, slot.gen);
+        if (gScriptHoldBarrier !is null && !gScriptHoldBarrier())
+        {
+            slot.status = 2;
+            return;
+        }
+    }
+    if (slot.callerCmds !is null)
+        (*slot.callerCmds)++;
+    arena.reset();
+    RVal cmd;
+    size_t pos = 0;
+    if (parseValue(slot.bytes.data, pos, arena, cmd) == ParseStatus.ok
+            && cmd.type == RType.Array && cmd.arr.length > 0)
+    {
+        auto dbi = slot.db < NUM_DBS ? slot.db : 0;
+        slot.status = executeScriptCommand(*siblingDb(dbi), cmd, cmd.arr,
+                slot.isWrite, slot.clock, slot.userId, slot.resp, arena, slot.reply, eff);
+    }
+    else
+        repError(slot.reply, "ERR internal script command error");
+    slot.needDone = slot.isWrite && gScriptShardWrote !is null && gScriptShardWrote();
 }
 
 /// Redis reply -> Lua value conversion rules.

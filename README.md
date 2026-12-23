@@ -130,8 +130,9 @@ The architectural exceptions — the things that will *stay* different:
   durability comes from the committed log instead.
 - **Scripts replicate their *effects*** (like Redis 7+): the `EVAL` never
   enters the log — each write it performs is logged as itself. Scripts also run
-  on a **dedicated Lua thread** off the event loop, so a long/looping script
-  keeps the loop responsive (a client gets `PONG`, never `-BUSY`).
+  on a **dedicated Lua thread** off the event loop and are **atomic**: other
+  clients' commands on the shards a script uses wait for it. A long script still
+  leaves the server responsive (`PING` and `SCRIPT KILL` answer, never `-BUSY`).
 - **The append log is dreads' own format.** Redis parity means the
   client-visible surface; the log only owes deterministic replay + compaction.
 - **Persistence is the AOF/Raft log, not RDB** — so `DUMP`/`RESTORE`/`MIGRATE`

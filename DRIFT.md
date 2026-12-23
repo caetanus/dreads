@@ -88,9 +88,15 @@ These exist but do not match Redis exactly:
   are implemented. Still missing: `struct`. **Threading model diverges on
   purpose**: scripts run on a dedicated Lua thread (one, off the event loop),
   every `redis.call` round-trips to the main thread (the single keyspace
-  writer). So a long/looping script does NOT stall the loop — other clients
-  keep getting real replies (PONG), where single-threaded Redis returns
-  `-BUSY`. **SCRIPT KILL works** (a shared flag the worker's instruction hook
+  writer). Scripts are **atomic** as in Redis: from its first `redis.call` on a
+  shard until it ends, a script holds that shard and other clients' commands
+  there wait. What diverges is a LONG script: commands on held keys wait for it
+  (never `-BUSY`), while `PING`, `INFO`, `SCRIPT KILL` and a few others keep
+  answering, as do the shards it did not touch and a script that only computes.
+  With `--shards` a script takes each shard at its first call there, so scripts
+  are serializable; whole-keyspace commands inside one (`DBSIZE`, `KEYS`...)
+  are not a snapshot across shards. The hold covers databases 0-15: a skin
+  configured onto one of those is not held. **SCRIPT KILL works** (a shared flag the worker's instruction hook
   polls, like the time limit), but the BUSY-state tests are N/A since there
   is no BUSY state.
   **Replication model: EFFECTS** (like Redis 7+, where it is also the only
