@@ -549,6 +549,13 @@ private bool setupAof(const(char)[] path) nothrow
     immutable uint span = storedN > n ? storedN : n; // superset (crash-mid-migration safe)
     char[520] nb = void;
     long total = 0;
+    if (relayout)
+        foreach (uint j; 0 .. span)
+            if (!aofCanonical(aofFileFor(path, j, nb[]), slice(0), j == 0))
+            {
+                printf("dreads: AOF re-shard: cannot rewrite the old file %u\n", j);
+                return false;
+            }
     foreach (uint i; 0 .. n)
     {
         // IMPERSONATE shard i for this pass (the gracefulDrain pattern): its
@@ -576,14 +583,13 @@ private bool setupAof(const(char)[] path) nothrow
         }
         else
         {
-            // shard count changed: every old file may hold keys now owned by
-            // ANY shard — route every command through the live router. Globals
-            // (ACL) apply once, on the shard-0 pass.
+            // shard count changed: every old file (canonical by now) may hold
+            // keys now owned by ANY shard — route every command through the
+            // live router. Globals (ACL) apply once, on the shard-0 pass.
             foreach (uint fsrc; 0 .. span)
             {
-                // fsrc's flushes cover only old shard fsrc's keys (relayoutFlush)
                 immutable r = aofLoadSharded(aofFileFor(path, fsrc, nb[]), slice(i),
-                        i, n, i == 0, fsrc, storedN);
+                        i, n, i == 0);
                 if (r < 0)
                 {
                     printf("dreads: cannot read AOF (%u)\n", fsrc);
@@ -647,6 +653,37 @@ private bool setupAof(const(char)[] path) nothrow
         fclose(f);
     }
     return true;
+}
+
+// A log's history only makes sense to the instance that wrote it: an MSET or a
+// SINTERSTORE names keys that belong to different shards under the new count, a
+// FLUSHALL covers the keys of its own file. Before a re-shard each old file is
+// therefore replayed whole, alone, on an empty keyspace, and replaced by the
+// commands that rebuild it — one key each, so they can be routed.
+private bool aofCanonical(scope const(char)[] file, Keyspace[] dbs, bool globals) nothrow
+{
+    import core.stdc.stdio : fclose, fopen;
+
+    import dreads.aof : aofLoadSharded, aofRewrite;
+
+    char[520] zb = void;
+    if (file.length >= zb.length)
+        return false;
+    zb[0 .. file.length] = file;
+    zb[file.length] = 0;
+    auto f = fopen(zb.ptr, "rb");
+    if (f is null)
+        return true; // nothing there
+    fclose(f);
+    scope (exit)
+        foreach (ref ks; dbs)
+            ks.clear();
+    if (aofLoadSharded(file, dbs, 0, 1) < 0)
+        return false;
+    Aof tmp;
+    scope (exit)
+        tmp.close();
+    return aofRewrite(tmp, file, dbs, globals);
 }
 
 // THIS thread's AOF (its shard's own file; slot 0 when unsharded). The slot

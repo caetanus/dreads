@@ -644,8 +644,8 @@ public bool aofRewrite(ref Aof live, scope const(char)[] path,
         if (gScriptPersist)
             scriptDumpAll(buf); // upload persistence: EVALSHA survives restart
     }
-    // the rewrite is the format-upgrade point: always v2 — header + ONE RAW
-    // record wrapping the SELECT-framed dump (it already sits fully in buf)
+    // the rewrite is the format-upgrade point: always v2 — header + the
+    // SELECT-framed dump as RAW records
     bool ioOk;
     {
         ubyte[16] hdr = void;
@@ -653,20 +653,7 @@ public bool aofRewrite(ref Aof live, scope const(char)[] path,
         foreach (k; 0 .. 8)
             hdr[8 + k] = cast(ubyte)(aofCmdTableHash >> ((7 - k) * 8));
         ioOk = fwrite(hdr.ptr, 1, 16, f) == 16;
-        if (ioOk && !buf.empty)
-        {
-            if (buf.length > uint.max - 3)
-                ioOk = false; // cannot frame a >4GB dump in one record
-            else
-            {
-                immutable uint plen = cast(uint)(3 + buf.length);
-                ubyte[7] rh = [cast(ubyte)(plen >> 24), cast(ubyte)(plen >> 16),
-                    cast(ubyte)(plen >> 8), cast(ubyte)(plen & 0xFF),
-                    0 /* kind RAW */ , 0, 0 /* db 0; inner SELECTs route */ ];
-                ioOk = fwrite(rh.ptr, 1, 7, f) == 7
-                    && fwrite(buf.data.ptr, 1, buf.length, f) == buf.length;
-            }
-        }
+        ioOk = ioOk && writeRawRecords(f, buf.data, 1UL << 30);
     }
     fflush(f);
     version (Posix)
@@ -678,6 +665,47 @@ public bool aofRewrite(ref Aof live, scope const(char)[] path,
     if (rename(ztmp.ptr, zpath.ptr) != 0)
         return false;
     return live.open(path);
+}
+
+/// Writes a SELECT-framed command stream as RAW records of about `limit` bytes
+/// (a record's length is 32 bits). A record ends on a command boundary and is
+/// stamped with the db the stream is on there.
+private bool writeRawRecords(FILE* f, scope const(ubyte)[] d, size_t limit) nothrow
+{
+    bool put(scope const(ubyte)[] part, int db) nothrow
+    {
+        if (part.length > uint.max - 3)
+            return false; // one single command over 4 GB
+        immutable uint plen = cast(uint)(3 + part.length);
+        ubyte[7] rh = [cast(ubyte)(plen >> 24), cast(ubyte)(plen >> 16),
+            cast(ubyte)(plen >> 8), cast(ubyte)(plen & 0xFF), 0 /* kind RAW */ ,
+            cast(ubyte)(db >> 8), cast(ubyte)(db & 0xFF)];
+        return fwrite(rh.ptr, 1, 7, f) == 7 && fwrite(part.ptr, 1, part.length, f) == part.length;
+    }
+
+    if (d.length <= limit)
+        return d.length == 0 || put(d, 0);
+    Arena arena;
+    size_t from = 0, pos = 0;
+    int fromDb = 0, db = 0;
+    while (pos < d.length)
+    {
+        RVal cmd;
+        if (parseValue(d, pos, arena, cmd) != ParseStatus.ok)
+            return false; // not a stream this process wrote
+        int sel;
+        if (aofIsSelect(cmd, sel)) // (clears its `out` argument on a miss)
+            db = sel;
+        arena.reset();
+        if (pos - from >= limit)
+        {
+            if (!put(d[from .. pos], fromDb))
+                return false;
+            from = pos;
+            fromDb = db;
+        }
+    }
+    return from == d.length || put(d[from .. $], fromDb);
 }
 
 /// One SADD/HSET per chunk of a dict-backed container.
@@ -1090,7 +1118,7 @@ public long aofLoad(scope const(char)[] path, ref Keyspace ks) nothrow
 /// written under a different shard count re-shards correctly on boot).
 /// Keyless commands (ACL SETUSER, EVAL with no keys) apply only on shard 0;
 /// keyless WRITES that act on a whole database (FLUSHDB/FLUSHALL) apply on
-/// every shard's pass (each clears its own slice). SELECT frames re-point
+/// every shard's pass (each clears its own slice), and so do Search definitions. SELECT frames re-point
 /// inside `dbs`. Returns commands APPLIED on this pass (skipped ones don't
 /// count), or -1 when the file exists but is unreadable.
 ///
@@ -1113,59 +1141,15 @@ private bool aofRouteApplies(const ref RVal cmd, int ci, scope const(char)[] lna
         return shardOfSlot(keyToSlot(k)) == ownerShard;
     if (ci == cmdIx!"flushdb" || ci == cmdIx!"flushall")
         return true; // db-wide: every shard clears its own slice
+    if (lname.length > 3 && lname[0 .. 3] == "ft.")
+        return true; // a Search definition: every shard indexes its own keys
     return applyGlobals;
 }
 
-/// Relayout FLUSHALL / FLUSHDB: a flush recorded in old shard `srcShard`'s file
-/// (of `srcCount`) only ever covered THAT shard's keys. Replaying it as a plain
-/// flush into a new shard — which also holds keys from the OTHER old files,
-/// replayed before it — erased them (data loss on a shard-count change). Delete
-/// only the keys whose OLD owner was `srcShard`.
-private void relayoutFlush(Keyspace[] dbs, size_t onlyDb, bool all, uint srcShard,
-        uint srcCount) nothrow @trusted
-{
-    import dreads.slots : keyToSlot, SLOTS;
-    import dreads.obj : RESP_DBS;
-
-    immutable per = SLOTS / srcCount;
-    foreach (dbi, ref ks; dbs)
-    {
-        if (all ? dbi >= RESP_DBS : dbi != onlyDb)
-            continue;
-        // collect first, delete after: deleting reshapes the table mid-scan
-        ByteBuffer names;
-        size_t[] ends;
-        foreach (i; 0 .. ks.d.capacity)
-        {
-            if (!ks.d.slotLive(i))
-                continue;
-            auto k = ks.d.keyAt(i);
-            immutable s = keyToSlot(k) / (per == 0 ? 1 : per);
-            if ((s >= srcCount ? srcCount - 1 : s) != srcShard)
-                continue;
-            names.append(k);
-            try
-                ends ~= names.length;
-            catch (Exception)
-                return;
-        }
-        size_t from = 0;
-        foreach (e; ends)
-        {
-            ks.del(cast(const(char)[]) names.data[from .. e]);
-            from = e;
-        }
-    }
-}
-
 public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
-        uint ownerShard, uint shardCount, bool applyGlobals = true,
-        uint srcShard = 0, uint srcCount = 0) nothrow
+        uint ownerShard, uint shardCount, bool applyGlobals = true) nothrow
 {
-    import dreads.acl : aclCmdIndex, commandRouteKeyIx;
-    import dreads.slots : keyToSlot;
-    import dreads.shard : shardOfSlot;
-    import dreads.aclcat : cmdIx;
+    import dreads.acl : aclCmdIndex;
 
     char[512] zpath = void;
     if (path.length == 0 || path.length >= zpath.length)
@@ -1222,13 +1206,7 @@ public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
                         apply = applyGlobals;
                 }
             }
-            if (apply && db < dbs.length && srcCount > 1
-                    && (ki == cmdIx!"flushall" || ki == cmdIx!"flushdb"))
-            {
-                relayoutFlush(dbs, db, ki == cmdIx!"flushall", srcShard, srcCount);
-                count++;
-            }
-            else if (apply && db < dbs.length)
+            if (apply && db < dbs.length)
             {
                 replayCommand(cmd, dbs[db], sink, arena, ki);
                 sink.clear();
@@ -1327,7 +1305,6 @@ public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
             }
             // route: does this command belong to ownerShard?
             bool apply = true;
-            int lci = -1; // resolved opcode (relayout flush needs it)
             if (shardCount > 1 && cmd.type == RType.Array && cmd.arr.length > 0)
             {
                 auto name = cmd.arr[0].str;
@@ -1338,25 +1315,12 @@ public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
                         lb[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
                     auto lname = cast(const(char)[]) lb[0 .. name.length];
                     immutable ci = aclCmdIndex(lname);
-                    lci = ci;
-                    auto k = commandRouteKeyIx(ci, cast(string) lname, cmd.arr);
-                    if (k !is null)
-                        apply = shardOfSlot(keyToSlot(k)) == ownerShard;
-                    else if (ci == cmdIx!"flushdb" || ci == cmdIx!"flushall")
-                        apply = true; // db-wide: every shard clears its own slice
-                    else
-                        apply = applyGlobals; // globals (ACL, keyless EVAL): see caller
+                    apply = aofRouteApplies(cmd, ci, lname, ownerShard, applyGlobals);
                 }
                 else
                     apply = applyGlobals;
             }
-            if (apply && curDb < dbs.length && srcCount > 1
-                    && (lci == cmdIx!"flushall" || lci == cmdIx!"flushdb"))
-            {
-                relayoutFlush(dbs, curDb, lci == cmdIx!"flushall", srcShard, srcCount);
-                count++;
-            }
-            else if (apply && curDb < dbs.length)
+            if (apply && curDb < dbs.length)
             {
                 replayCommand(cmd, dbs[curDb], sink, arena);
                 sink.clear();
@@ -1443,6 +1407,44 @@ unittest // roundtrip: log writes, replay into a fresh keyspace
     assert(runOne(ks, "LRANGE", "l", "0", "-1") == "*2\r\n$1\r\na\r\n$1\r\nb\r\n");
     assert(runOne(ks, "ZSCORE", "z", "m") == "$3\r\n1.5\r\n");
     assert(runOne(ks, "EXISTS", "gone") == ":0\r\n");
+}
+
+unittest // a dump split over many records keeps every command on its db
+{
+    enum path = "/tmp/dreads_aof_test_split.aof";
+    rmPath(path);
+    scope (exit)
+        rmPath(path);
+    string dump;
+    foreach (db; 0 .. 3)
+    {
+        dump ~= respCmd("SELECT", [cast(char)('0' + db)].idup);
+        foreach (i; 0 .. 5)
+            dump ~= respCmd("RPUSH", "l", [cast(char)('a' + i)].idup);
+    }
+    auto f = fopen((path ~ "\0").ptr, "wb");
+    ubyte[16] hdr;
+    hdr[0 .. 8] = AOF_IR_MAGIC[];
+    foreach (k; 0 .. 8)
+        hdr[8 + k] = cast(ubyte)(aofCmdTableHash >> ((7 - k) * 8));
+    fwrite(hdr.ptr, 1, 16, f);
+    assert(writeRawRecords(f, cast(const(ubyte)[]) dump, 60));
+    fclose(f);
+    import dreads.notify : gNotifyDb;
+
+    Keyspace[3] dbs;
+    foreach (i, ref k; dbs)
+        k.db = cast(typeof(k.db)) i;
+    immutable db0 = gNotifyDb;
+    scope (exit)
+        gNotifyDb = db0; // the replay moved it
+    scope (exit)
+        foreach (ref k; dbs)
+            k.d.free();
+    assert(aofLoadSharded(path, dbs[], 0, 1) == 15);
+    foreach (ref k; dbs)
+        assert(runOne(k, "LRANGE", "l", "0", "-1")
+                == "*5\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\nd\r\n$1\r\ne\r\n");
 }
 
 unittest // missing file is fine; truncated tail is tolerated
