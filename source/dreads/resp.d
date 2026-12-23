@@ -1,5 +1,7 @@
 module dreads.resp;
 
+import dreads.hot : hotText;
+
 // RESP2 parser + encoder, fully @nogc.
 // The parser is zero-copy: RVal strings are slices into the input buffer,
 // valid until the buffer is consumed. Arrays are allocated from an Arena.
@@ -176,6 +178,7 @@ unittest
 // ample margin over any legitimate use.
 private enum MAX_DEPTH = 16;
 
+@hotText
 public ParseStatus parseValue(scope const(ubyte)[] buf, ref size_t pos,
         ref Arena arena, out RVal val, int depth = 0) @nogc nothrow
 {
@@ -378,6 +381,7 @@ private void appendInt(ref ByteBuffer o, long v) @nogc nothrow
     o.append(tmp[i .. $]);
 }
 
+@hotText
 public void repSimple(ref ByteBuffer o, scope const(char)[] s) @nogc nothrow
 {
     o.appendByte('+');
@@ -399,6 +403,7 @@ public void repInt(ref ByteBuffer o, long v) @nogc nothrow
     o.append("\r\n");
 }
 
+@hotText
 public void repBulk(ref ByteBuffer o, scope const(char)[] s) @nogc nothrow
 {
     // One reservation and direct writes — this is every GET's reply, and five

@@ -1,5 +1,7 @@
 module dreads.obj;
 
+import dreads.hot : hotText;
+
 // Typed value objects and the keyspace. RObj is a tagged union over the five
 // Redis data structures; all payloads are plain @nogc data freed via free().
 
@@ -893,6 +895,7 @@ public struct Keyspace
     /// Live object or null — lazily drops the key when its TTL has passed.
     // touch=false skips the LRU/LFU bump — OBJECT ENCODING/FREQ/IDLETIME must not
     // count as an access (Redis's LOOKUP_NOTOUCH).
+    @hotText
     RObj* lookup(scope const(char)[] k, bool touch = true) @nogc nothrow
     {
         auto o = d.get(k);
@@ -1017,6 +1020,7 @@ public struct Keyspace
     /// (a third full hash of the same key just to write expireAtMs). `oldTtl`
     /// reports the overwritten value's expire (0 when new/none) so the caller
     /// can retime the expiry index without having looked the key up itself.
+    @hotText
     RObj* setStrGet(scope const(char)[] k, scope const(char)[] v,
             out ulong oldTtl, out bool isNew) @nogc nothrow @trusted
     {

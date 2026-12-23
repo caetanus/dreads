@@ -1,5 +1,7 @@
 module dreads.slots;
 
+import dreads.hot : hotText;
+
 // Redis Cluster key hashing. A key maps to one of 16384 hash slots:
 //   slot = CRC16(hashkey) & 16383
 // where hashkey is the substring inside the first `{...}` (the "hash tag") when
@@ -37,6 +39,7 @@ private immutable ushort[256][8] crc16x = () {
     return t;
 }();
 
+@hotText
 ushort crc16(scope const(ubyte)[] buf) @nogc nothrow pure @safe
 {
     ushort crc = 0;
@@ -102,6 +105,7 @@ const(char)[] hashSlice(return scope const(char)[] key) @nogc nothrow pure @safe
 }
 
 /// The hash slot for `key`.
+@hotText
 ushort keyToSlot(scope const(char)[] key) @nogc nothrow pure @safe
 {
     return crc16(cast(const(ubyte)[]) hashSlice(key)) & (SLOTS - 1);

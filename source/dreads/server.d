@@ -1,5 +1,7 @@
 module dreads.server;
 
+import dreads.hot : hotText;
+
 // TCP front-end on vibe-core (fiber per connection, single-threaded event
 // loop) feeding the @nogc data plane: ByteBuffer I/O staging, zero-copy RESP
 // parsing with a per-connection Arena, and command dispatch against the typed
@@ -330,6 +332,7 @@ private @property bool gBatchPrefetch() @trusted nothrow @nogc
 /// Stops at the first incomplete or non-multibulk command; a non-key argument
 /// only costs a useless prefetch. Raw pointers: this runs per queued command,
 /// so no bounds checks (every read is guarded by `p < e` / `p + l + 2 <= e`).
+@hotText
 private size_t prefetchChunkKeys(scope const(ubyte)[] b, ref Keyspace ks) @system nothrow @nogc
 {
     const(ubyte)* p = b.ptr;
@@ -2268,6 +2271,7 @@ private bool keyHeldByOther(int db, scope const(char)[] key, Conn* c) nothrow @t
 
 // After a write, wake the front of every waited key that now holds data. Guarded
 // by the blocked-client count so the no-blocker common path is free.
+@hotText
 private void signalReadyKeys(int db, ref Keyspace ks) nothrow @trusted
 {
     import dreads.obj : gBlockedClients, ObjType;
@@ -4546,6 +4550,7 @@ private void shardedSnapshotLoad(scope const(ubyte)[] data) nothrow
     }
 }
 
+@hotText
 private int shardOwnerOf(const ref RVal cmd, int opcode, scope const(char)[] lname) nothrow
 {
     import dreads.shard : shardOfSlot;
@@ -4578,6 +4583,7 @@ private int shardOwnerOf(const ref RVal cmd, int opcode, scope const(char)[] lna
 //   [u32 sectionBytes][u64 pending][u32 argc][i32 opcode][(u32 off,u32 len)×argc][raw]
 // `off` is relative to the section's own raw bytes. The pending pointer rides in
 // the section (the slot carries K commands, so the slot-level tag can't).
+@hotText
 private void appendHopCmd(ref ByteBuffer bc, const ref RVal cmd, scope const(ubyte)[] rawCmd,
         int opcode, uint db, void* pend) @trusted nothrow
 {
@@ -4615,6 +4621,7 @@ private void appendHopCmd(ref ByteBuffer bc, const ref RVal cmd, scope const(uby
 // Decode the section at `pos` of a coalesced hop message (see appendHopCmd),
 // advancing `pos` past it. The rebuilt slices point into the ring slice — valid
 // until the drain pops, exactly like the single-command descriptor was.
+@hotText
 private bool decodeHopSection(scope const(ubyte)[] payload, ref size_t pos, ref Arena arena,
         out RVal cmd, out int opcode, out uint db, out bool blocking, out bool resp3,
         out bool noblock, out void* pend, out const(ubyte)[] rawOut) @trusted nothrow
@@ -5760,6 +5767,7 @@ private size_t respArrayBody(scope const(ubyte)[] d) @nogc nothrow
     return 0;
 }
 
+@hotText
 private void shardFire(ref Conn c, int owner, int opcode, uint db, const ref RVal cmd,
         scope const(ubyte)[] rawCmd, ref ByteBuffer o) nothrow
 {
@@ -5796,6 +5804,7 @@ private void shardFire(ref Conn c, int owner, int opcode, uint db, const ref RVa
 // the connection fiber blocks on a hop — at the batch boundary, not per command; while
 // it waits the event loop runs this thread's drain fiber (which delivers the replies)
 // and the other connections.
+@hotText
 private void flushShardPending(ref Conn c, ref ByteBuffer o) nothrow
 {
     import dreads.shard : ShardMsg, ShardPending, releaseShardPending, shardEnqueue,
@@ -6295,6 +6304,7 @@ private void startShards(ushort port) nothrow
     }
 }
 
+@hotText
 private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
 {
     ByteBuffer inb;
@@ -7129,6 +7139,7 @@ unittest
 
 private __gshared byte gExpressLaneState; // 0 unknown, 1 on, 2 off (DREADS_EXPRESS_LANE=0)
 
+@hotText
 private @property bool gExpressLane() @trusted nothrow @nogc
 {
     if (gExpressLaneState == 0)
@@ -7156,6 +7167,7 @@ private @property bool gExpressLane() @trusted nothrow @nogc
 //   executeCommand: sharding (routing, broadcasts, blocking hops, staged hops),
 //     cluster, MONITOR, RESP2 subscribe mode, the server-command switch (pure
 //     => no case), raft.
+@hotText
 private bool expressEligible(ref Conn c, const ref RVal cmd) nothrow @nogc
 {
     // (shardPendCount is NOT a gate: staged hops only matter to a keyless
@@ -7192,6 +7204,7 @@ unittest
         }
 }
 
+@hotText
 private bool handleCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd,
         ref ByteBuffer o, ref Arena arena) nothrow
 {
@@ -8892,6 +8905,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
 /// epoch, blocked-reader wakes, AOF and CLIENT TRACKING. ONE implementation,
 /// reached from executeCommand and, for a pure data command with nothing
 /// special going on, straight from handleCommand's express lane.
+@hotText
 private bool runDataCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd,
         ref ByteBuffer o, ref Arena arena, int cidx) nothrow
 {

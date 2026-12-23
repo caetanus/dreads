@@ -1,5 +1,7 @@
 module dreads.commands;
 
+import dreads.hot : hotText;
+
 // Command dispatch against the typed keyspace. Everything is @nogc: replies
 // are written straight into the connection's output ByteBuffer, scratch space
 // comes from the per-connection Arena that also holds the parsed command.
@@ -7311,6 +7313,7 @@ private void repWrongType(ref ByteBuffer o) @nogc nothrow
 }
 
 /// Reply with a string value as a bulk, materializing an int-encoded one lazily.
+@hotText
 private void repStrVal(ref ByteBuffer o, ref StrVal v) @nogc nothrow @trusted
 {
     char[24] sb = void;

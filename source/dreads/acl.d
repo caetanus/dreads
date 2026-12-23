@@ -11,6 +11,8 @@
  */
 module dreads.acl;
 
+import dreads.hot : hotText;
+
 import dreads.aclcat : AclCat, gCmdCats, aclCatBit;
 import dreads.mem : mallocDup, freeSlice;
 import dreads.resp : RVal;
@@ -1297,6 +1299,7 @@ private bool[gCmdCats.length] buildMultiKey()
 /// the all-keys scan (they are the minority).
 enum int ROUTE_CROSSSLOT = -2;
 
+@hotText
 int commandRouteSlot(int i, scope const(char)[] lname, scope const(RVal)[] arr) @trusted nothrow @nogc
 {
     import dreads.slots : keyToSlot;
