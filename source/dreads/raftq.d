@@ -90,6 +90,18 @@ struct RingCore
         return atomicLoad!(MemoryOrder.acq)(head_) == atomicLoad!(MemoryOrder.acq)(tail_);
     }
 
+    /// Running totals (they wrap): items ever pushed / popped.
+    size_t pushed() const @nogc nothrow
+    {
+        return atomicLoad!(MemoryOrder.acq)(tail_);
+    }
+
+    /// ditto
+    size_t popped() const @nogc nothrow
+    {
+        return atomicLoad!(MemoryOrder.acq)(head_);
+    }
+
     bool full() const @nogc nothrow
     {
         return atomicLoad!(MemoryOrder.acq)(tail_) - atomicLoad!(MemoryOrder.acq)(head_) > mask;

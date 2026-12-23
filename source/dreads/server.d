@@ -721,6 +721,8 @@ private LocalManualEvent gKeyActivity;
 // gPauseUntilMs / gPauseAll / gPauseIssuer live in dreads.obj (so INFO can read
 // them without a module cycle); imported publicly here for the rest of server.d.
 public import dreads.obj : gPauseUntilMs, gPauseAll, gPauseIssuer;
+import dreads.hold : scriptHoldWait, setPauseUntil, tExecRunning,
+    tHoldApply, tScriptHold, tSlowGate;
 // THREAD-LOCAL (with the whole pause-state group below): LocalManualEvent is
 // same-thread-only, and CLIENT PAUSE is v1 SHARD-LOCAL — it barriers only the
 // conns of the shard the issuer landed on (SHARDING.md gap; whole-server pause
@@ -951,10 +953,11 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
                 if (myAof().enabled)
                     myAof().append(fx);
             };
-            // scripts run on a dedicated thread (off the event loop), so a
-            // busy script can't stall the loop and SCRIPT KILL can reach it
+            // scripts run on a dedicated thread (off the event loop): SCRIPT
+            // KILL can reach a busy one, which holds its shards, not the loop
             if (sharded())
                 installScriptShardHooks();
+            installScriptHoldHooks();
             startLuaScriptPool();
         }
         // built-in web dashboard — opt-in (`dashboard yes`), its own isolated
@@ -1429,6 +1432,8 @@ bool replyOff, replySkipNext, replyCmdExempt;
     void*[PIPELINE_CAP] pendingWrites;
     size_t pendingCount;
     bool inExec;
+    bool multiHasScript; // the queued transaction calls scripts
+    bool scriptCaller; // synthetic conn of a broadcast redis.call (HOP_SCRIPT)
     // Sharding pipeline (independent of raft): a keyed command whose owner is any
     // shard is fired to that shard WITHOUT blocking, its ShardPending recorded here
     // in command order, and its reply reaped in order at the next flush point (a
@@ -2613,6 +2618,7 @@ private void connSink(void* ctx, RcMsg* msg) nothrow
 // still round-trips here; local fast-path is the marked next optimization.
 private void shardDrainLoop() nothrow
 {
+    // (tDeferHops: see deferForScript)
     import dreads.shard : myKeyspace, ShardMsg, ShardPending, shardWaitInbound,
         shardDrainOnce, shardEnqueue, shardWake, tShard;
     import dreads.det : refreshWall;
@@ -2632,8 +2638,15 @@ private void shardDrainLoop() nothrow
     //           stage its reply for the requester shard (meta).
     //   reply → walk the coalesced reply batch, fill each pending, same-thread.
     ulong replyTouch = void;
+    tDrainFiberUp = true;
     void handle(scope const(ubyte)[] p, void* tag, ulong meta, uint kind) nothrow
     {
+        if (expect(tDeferHops, false))
+        {
+            p = deferForScript(p, tag, meta, cast(ShardMsg) kind);
+            if (p is null)
+                return;
+        }
         if (cast(ShardMsg) kind == ShardMsg.cmd)
         {
             // owner: K commands in ONE slot; each section rebuilds by slicing
@@ -2714,6 +2727,11 @@ private void shardDrainLoop() nothrow
                             yield();
                         catch (Exception)
                         {
+                        }
+                        if (tDeferHops && pos < p.length) // a script came in
+                        {
+                            cast(void) deferForScript(p[pos .. $], tag, meta, ShardMsg.cmd);
+                            pos = p.length;
                         }
                     }
                     else if (opcode == cmdIx!"config")
@@ -3057,7 +3075,7 @@ private void shardDrainLoop() nothrow
             bool ok = false;
             if (p.length >= 2)
             {
-                immutable ushort adb = cast(ushort)((p[0] << 8) | p[1]);
+                immutable ushort adb = cast(ushort)(((p[0] & 0x7F) << 8) | p[1]);
                 if (gReplicator !is null)
                     ok = gReplicator.proposeForClient(p[2 .. $], nowMs(), adb, rq,
                             cast(void*) pend);
@@ -3153,6 +3171,9 @@ private void shardDrainLoop() nothrow
                             cast(const(char)[]) p[4 + cl .. $]);
             }
         }
+        else if (cast(ShardMsg) kind == ShardMsg.nop)
+        {
+        }
         else // ShardMsg.reply — walk the coalesced batch, fill each pending
         {
             if (tag !is null) // unbatched single (wide shard id): tag is the pending
@@ -3228,9 +3249,12 @@ private void shardDrainLoop() nothrow
                 while (inb !is null && !inb.anyReady() && spins++ < budget)
                     yield();
             }
-            shardWaitInbound(); // park on the per-shard event ONLY when all lanes idle
+            if (!(tDeferHops && !tScriptHold && !tPropHold)) // a backlog to replay
+                shardWaitInbound(); // park on the per-shard event ONLY when all lanes idle
             refreshWall(); // one clock read per drain pass (owner dispatches hopped cmds)
             replyTouch = 0; // requester shards we owe a batch + single wake this pass
+            if (tDeferHops && !tScriptHold && !tPropHold)
+                replayDeferred(&handle);
             lastDrained = shardDrainOnce!handle();
             {
                 // MQTT fan-in deliveries accumulated this pass flush here
@@ -4126,6 +4150,8 @@ private void remoteBlockServe(ubyte[] cmdBytes, uint reqShard, ShardPending* pen
     c.dbp = myKeyspace(db);
     c.resp3 = resp3;
     c.inExec = noBlock; // MULTI/EXEC: the block loops bail after the first pass
+    if (tScriptHold)
+        scriptHoldWait();
     gRespProto = resp3 ? 3 : 2; // entry-time forms (nil hoists) in the requester's proto
     c.authed = true; // ACL ran on the requester before the hop (v1 hop contract)
     // gWaiters entries hold Conn* into THIS stack frame — purge before it dies
@@ -4192,6 +4218,11 @@ enum uint HOP_RESP3 = 0x4000;
 // (the local path read the ROUTER's keyspace and saw the wrong data).
 enum uint HOP_NOBLOCK = 0x2000;
 
+// Bit 12: sent by the running script (a broadcast redis.call): it must pass where
+// a script hold puts every other hop aside.
+enum uint HOP_SCRIPT = 0x1000;
+static assert(gCmdCats.length < HOP_SCRIPT);
+
 // IR-1: the caller resolved the opcode (one lowercase+hash per command, at the
 // top of executeCommand) — this only maps it to a slot and a shard.
 // A client (any shard) funnels its raft write to shard 0 — where the one raft
@@ -4202,14 +4233,15 @@ enum uint HOP_NOBLOCK = 0x2000;
 // client's own shard (never emitted cross-thread). tShard==0 is a self-hop — the
 // same uniform path, keeping the client-ack the proven cross-shard hop everywhere.
 // Payload [u16 db][raw]; tag = this ShardPending, carried back verbatim.
-private void raftWriteViaHop(scope const(ubyte)[] rawCmd, ushort db, ref ByteBuffer o) nothrow
+private void raftWriteViaHop(scope const(ubyte)[] rawCmd, ushort db, ref ByteBuffer o,
+        bool fromScript = false) nothrow
 {
     import dreads.shard : tShard, acquireShardPending, releaseShardPending,
         shardEnqueue, shardWake, ShardMsg;
 
     auto p = acquireShardPending();
     ByteBuffer hb; // STACK-local (shardEnqueue may yield under backpressure)
-    hb.appendByte(cast(char)(db >> 8));
+    hb.appendByte(cast(char)(db >> 8 | (fromScript ? 0x80 : 0)));
     hb.appendByte(cast(char)(db & 0xFF));
     hb.append(rawCmd);
     shardEnqueue(0, hb.data, cast(void*) p, tShard, ShardMsg.raftPropose);
@@ -4647,7 +4679,7 @@ private bool decodeHopSection(scope const(ubyte)[] payload, ref size_t pos, ref 
     pend = cast(void*)*cast(const(ulong)*) sec.ptr;
     immutable uint argc = *cast(const(uint)*)(sec.ptr + 8);
     immutable uint packed = *cast(const(uint)*)(sec.ptr + 12);
-    opcode = cast(int)(packed & 0x1FFF);
+    opcode = cast(int)(packed & 0x0FFF);
     blocking = (packed & HOP_BLOCKING) != 0;
     resp3 = (packed & HOP_RESP3) != 0;
     noblock = (packed & HOP_NOBLOCK) != 0;
@@ -4802,7 +4834,8 @@ private void scanSharded(ref Conn c, int opcode, uint db, const ref RVal cmd,
     auto pend = acquireShardPending();
     c.shardBc.clear();
     appendHopCmd(c.shardBc, mcmd, mbuf.data,
-            cast(int)(cast(uint) opcode | (c.resp3 ? HOP_RESP3 : 0)), db, cast(void*) pend);
+            cast(int)(cast(uint) opcode | (c.resp3 ? HOP_RESP3 : 0)
+                | (c.scriptCaller ? HOP_SCRIPT : 0)), db, cast(void*) pend);
     shardEnqueue(shard, c.shardBc.data, null, tShard, ShardMsg.cmd);
     shardWake(shard);
     while (!pend.ready)
@@ -4957,7 +4990,8 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
             pend[sIdx] = p;
             c.shardBc.clear();
             appendHopCmd(c.shardBc, hc, hraw,
-                    cast(int)(cast(uint) op | (c.resp3 ? HOP_RESP3 : 0)), db, cast(void*) p);
+                    cast(int)(cast(uint) op | (c.resp3 ? HOP_RESP3 : 0)
+                        | (c.scriptCaller ? HOP_SCRIPT : 0)), db, cast(void*) p);
             shardEnqueue(sIdx, c.shardBc.data, null, tShard, ShardMsg.cmd);
         }
         foreach (uint sIdx; 0 .. n)
@@ -6297,6 +6331,166 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
         runTask(() nothrow { unixAdoptLoop(); }); // unix-socket fds dealt to this shard
 }
 
+// While a script holds this shard its drain keeps running (replies, the skins, the
+// script's own hops) but other clients' commands are put aside, in arrival order,
+// and replayed when the hold ends. tDeferHops stays set until that replay: what
+// arrives in between queues up behind.
+import dreads.shard : ShardMsg;
+
+private bool tDeferHops;
+private bool tPropHold; // shard 0, sharded raft: only the script may propose
+private bool tDrainFiberUp;
+private bool tApplyBacklog; // tDeferred holds committed raft entries
+private ByteBuffer tDeferred; // [u64 tag][u64 meta][u32 kind][u32 len][payload]...
+
+// Put `p` aside, or return the part of it that runs now (null = none).
+private const(ubyte)[] deferForScript(return scope const(ubyte)[] p, void* tag, ulong meta,
+        ShardMsg kind) nothrow @trusted
+{
+    void put(scope const(ubyte)[] b) nothrow
+    {
+        ulong[3] h = [cast(ulong) tag, meta, cast(ulong) kind | (cast(ulong) b.length << 32)];
+        tDeferred.append((cast(const(ubyte)*) h.ptr)[0 .. 24]);
+        tDeferred.append(b);
+    }
+
+    // behind an unplayed backlog everything waits, held or not
+    immutable backlog = !tDeferred.empty;
+    switch (kind)
+    {
+    case ShardMsg.execBatch:
+        if (!tScriptHold && !backlog)
+            return p;
+        break;
+    case ShardMsg.raftPropose:
+        if ((p.length && p[0] & 0x80) || (!tPropHold && !backlog))
+            return p;
+        break;
+    case ShardMsg.raftApply:
+    case ShardMsg.snapLoad:
+        if (!tHoldApply && !tApplyBacklog)
+            return p;
+        tApplyBacklog = true; // log order: the next ones queue behind this one
+        break;
+    case ShardMsg.cmd:
+        if (!tScriptHold && !backlog)
+            return p;
+        // a batch may mix clients' sections with the script's
+        static ByteBuffer own; // drain fiber only, consumed before the next message
+        own.clear();
+        for (size_t pos = 0; p.length - pos >= 16;)
+        {
+            immutable size_t n = 4 + *cast(const(uint)*)(p.ptr + pos);
+            if (n < 20 || n > p.length - pos)
+                break; // malformed: decodeHopSection rejects these too
+            if (*cast(const(uint)*)(p.ptr + pos + 16) & HOP_SCRIPT)
+                own.append(p[pos .. pos + n]);
+            else
+                put(p[pos .. pos + n]);
+            pos += n;
+        }
+        return own.empty ? null : own.data;
+    default:
+        return p;
+    }
+    put(p);
+    return null;
+}
+
+private void replayDeferred(scope void delegate(scope const(ubyte)[], void*, ulong, uint) nothrow handle) nothrow @trusted
+{
+    import std.algorithm.mutation : swap;
+
+    ByteBuffer b;
+    swap(b, tDeferred);
+    tApplyBacklog = false;
+    tDeferHops = false; // set again if a script comes in: the rest re-queues in order
+    auto d = b.data;
+    for (size_t pos = 0; pos + 24 <= d.length;)
+    {
+        ulong[3] h = void;
+        (cast(ubyte*) h.ptr)[0 .. 24] = d[pos .. pos + 24];
+        immutable size_t n = cast(size_t)(h[2] >> 32);
+        handle(d[pos + 24 .. pos + 24 + n], cast(void*) h[0], h[1], cast(uint) h[2]);
+        pos += 24 + n;
+    }
+}
+
+private void wakeForDeferred() nothrow
+{
+    import dreads.shard : shardEnqueue, shardWake, tShard;
+
+    if (!tDrainFiberUp || tDeferred.empty)
+    {
+        if (!tScriptHold && !tPropHold)
+            tDeferHops = false;
+        return;
+    }
+    shardEnqueue(tShard, null, null, 0, ShardMsg.nop);
+    shardWake(tShard);
+}
+
+// Raft: wait until every write proposed on this node so far has been applied.
+private bool raftSettle() nothrow
+{
+    import core.time : MonoTime, usecs;
+    import vibe.core.core : sleep;
+
+    immutable lim = gConfig.luaTimeLimitMs > 0 ? gConfig.luaTimeLimitMs : 5000;
+    immutable t0 = MonoTime.currTime;
+    while (gReplicator.unapplied != 0)
+    {
+        if ((MonoTime.currTime - t0).total!"msecs" > lim)
+            return false;
+        try
+            sleep(100.usecs);
+        catch (Exception)
+            return false;
+    }
+    return true;
+}
+
+// What a script hold needs from the server (see dreads.hold), any shard count.
+private void installScriptHoldHooks() nothrow
+{
+    import dreads.hold : gHoldBacklog, gHoldReleased;
+    import dreads.scripting : gScriptFence, gScriptHoldBarrier;
+
+    gHoldReleased = () nothrow { wakeForDeferred(); };
+    gHoldBacklog = () nothrow => !tDeferred.empty;
+    gScriptHoldBarrier = () nothrow {
+        import dreads.shard : shardLaneBarrier, tShard;
+
+        tDeferHops = sharded();
+        if (gReplicator is null)
+            return true;
+        if (!gReplicator.isLeader)
+        {
+            tHoldApply = true; // the script only reads here: the log can wait
+            return true;
+        }
+        if (!sharded())
+            return raftSettle();
+        if (tShard != 0)
+            shardLaneBarrier(0); // the applies shard 0 fired at us before the fence
+        return true;
+    };
+    if (sharded() && gConfig.raftNodeId != 0)
+        gScriptFence = (bool on) nothrow {
+            if (!on)
+            {
+                tPropHold = false;
+                wakeForDeferred();
+                return true;
+            }
+            if (!gReplicator.isLeader)
+                return true;
+            tPropHold = true;
+            tDeferHops = true;
+            return raftSettle();
+        };
+}
+
 // Scripts under sharding (see dreads.scripting): route each redis.call like the
 // same command from a client.
 private void installScriptShardHooks() nothrow
@@ -6334,6 +6528,7 @@ private void installScriptShardHooks() nothrow
             return false;
         Conn cx; // synthetic: carries the database and the RESP level
         cx.authed = true;
+        cx.scriptCaller = true;
         cx.dbp = myKeyspace(db);
         cx.resp3 = respLevel >= 3;
         // the hop ships argument offsets into `raw`: the arguments must live there
@@ -6346,7 +6541,7 @@ private void installScriptShardHooks() nothrow
         return true;
     };
     gScriptShardPropose = (scope const(ubyte)[] raw, ushort db, ref ByteBuffer reply) nothrow {
-        raftWriteViaHop(raw, db, reply);
+        raftWriteViaHop(raw, db, reply, true);
     };
     gScriptShardWrote = () nothrow {
         import core.atomic : atomicLoad, MemoryOrder;
@@ -6567,7 +6762,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
             // set gReplaying so any CLIENT PAUSE that lands during the drain's IO
             // yields is DEFERRED (gPausePending) rather than re-barriering the very
             // commands it must follow. The deferred pause is applied after the drain.
-            gPauseUntilMs = 0;
+            setPauseUntil(0);
             immutable outerReplay = !gReplaying; // nested replays shouldn't own the guard
             if (outerReplay)
                 gReplaying = true;
@@ -6616,7 +6811,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 if (gPausePending)
                 {
                     gPausePending = false;
-                    gPauseUntilMs = gPausePendingEnd;
+                    setPauseUntil(gPausePendingEnd);
                     gPauseAll = gPausePendingAll;
                     gPauseIssuer = gPausePendingIssuer;
                     cast(void) gPauseEvt.emit();
@@ -7250,7 +7445,7 @@ private @property bool gExpressLane() @trusted nothrow @nogc
 //     reap, argument types, the name -> opcode resolution (here: only a repeat
 //     of the connection's previous token, whose lastCmdBuf/opcode are already
 //     right), the arg[1] stash (a pure command is never a container), CLIENT
-//     PAUSE, ACL, the connection-command switch (pure => no case), MULTI.
+//     PAUSE and the script hold (tSlowGate), ACL, the connection-command switch (pure => no case), MULTI.
 //   executeCommand: sharding (routing, broadcasts, blocking hops, staged hops),
 //     cluster, MONITOR, RESP2 subscribe mode, the server-command switch (pure
 //     => no case), raft.
@@ -7262,7 +7457,7 @@ private bool expressEligible(ref Conn c, const ref RVal cmd) nothrow @nogc
     if (c.lastRawLen == 0 || c.trackRedirBroken || c.inMulti || c.pendingCount != 0
             || c.totalSubs != 0)
         return false;
-    if (gPauseUntilMs != 0 || (gAclActive && c.user !is null)
+    if (tSlowGate != 0 || (gAclActive && c.user !is null)
             || gConfig.clusterEnabled || gMonitors.length > 0 || gReplicator !is null)
         return false;
     if (cmd.type != RType.Array || cmd.arr.length == 0)
@@ -7347,6 +7542,49 @@ private bool shardLocalOrdered(ref Conn c, const ref RVal cmd, scope const(ubyte
         flushShardPending(c, o);
     c.shardPends[c.shardPendCount++] = cast(void*) p;
     return keep;
+}
+
+private bool isScriptOp(int opcode) nothrow @nogc pure @safe
+{
+    import dreads.aclcat : cmdIx;
+
+    return opcode == cmdIx!"eval" || opcode == cmdIx!"evalsha" || opcode == cmdIx!"eval_ro"
+        || opcode == cmdIx!"evalsha_ro" || opcode == cmdIx!"fcall" || opcode == cmdIx!"fcall_ro";
+}
+
+// Wait while a script holds this shard, unless the command cannot see or touch
+// the script's keys: it belongs to another shard, only queues (MULTI), or is one
+// of the few that must keep answering (SCRIPT KILL above all). Another script
+// queues at the Lua thread, which runs one at a time.
+private void scriptGate(ref Conn c, const ref RVal cmd, int opcode,
+        scope const(char)[] lname) nothrow
+{
+    import dreads.aclcat : cmdIx;
+    import dreads.shard : tShard;
+
+    if (c.inMulti && opcode != cmdIx!"exec")
+        return;
+    switch (opcode)
+    {
+    case cmdIx!"script", cmdIx!"function", cmdIx!"client", cmdIx!"ping", cmdIx!"echo",
+            cmdIx!"time", cmdIx!"info", cmdIx!"hello", cmdIx!"auth", cmdIx!"quit",
+            cmdIx!"command", cmdIx!"shutdown":
+        return;
+    default:
+        if (isScriptOp(opcode))
+            return;
+    }
+    if (sharded() && opcode >= 0 && opcode != cmdIx!"exec")
+    {
+        immutable owner = shardOwnerOf(cmd, opcode, lname);
+        if (owner >= 0 && cast(uint) owner != tShard)
+            return;
+    }
+    scriptHoldWait();
+    // other fibers ran: put this command's thread-local context back
+    gRespProto = c.resp3 ? 3 : 2;
+    gCmdConn = &c;
+    gImportSourceActive = c.importSource;
 }
 
 private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd,
@@ -7441,16 +7679,19 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
     else
         c.lastArgLen = 0;
 
+    if (expect(tSlowGate != 0, false) && tScriptHold)
+        scriptGate(c, cmd, opcode, lname);
+
     // CLIENT PAUSE barrier — before ACL/dispatch/AOF. A matching command (ALL, or a
     // write in WRITE mode) is buffered raw and replayed when the window lifts; CLIENT
     // is exempt so UNPAUSE always lands. Never executed nor logged while barriered.
     // MULTI queuing is NOT barriered (commands still return QUEUED under a pause);
     // the transaction is instead held as a unit at EXEC iff it queued a write.
     // A pause is rare — keep it off the branch predictor's hot path (expect false).
-    if (expect(gPauseUntilMs != 0, false) && opcode != cmdIx!"client" && c.id != gPauseIssuer)
+    if (expect(tSlowGate != 0, false) && gPauseUntilMs != 0 && opcode != cmdIx!"client" && c.id != gPauseIssuer)
     {
         if (nowMs() >= gPauseUntilMs)
-            gPauseUntilMs = 0; // window elapsed — run normally
+            setPauseUntil(0); // window elapsed — run normally
         else
         {
             bool barrier;
@@ -7524,6 +7765,7 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             c.inMulti = true;
             c.multiCount = 0;
             c.multiHasWrite = false;
+            c.multiHasScript = false;
             c.multiDirty = false;
             c.multiQueue.clear();
             repSimple(o, "OK");
@@ -7589,6 +7831,14 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
                 c.multiQueue.clear();
                 c.watching = false;
             }
+            if (c.multiHasScript && !sharded())
+            {
+                import dreads.scripting : scriptExecAlone;
+
+                scriptExecAlone();
+                gRespProto = c.resp3 ? 3 : 2; // it may have waited
+                gCmdConn = &c;
+            }
             if (c.watching && c.watchEpoch != gWriteEpoch)
             {
                 repNullArray(o); // aborted EXEC: RESP3 null
@@ -7604,14 +7854,21 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             size_t qpos = 0;
             bool keep = true;
             c.inExec = true; // queued writes stay synchronous inside EXEC
+            tExecRunning = true;
             scope (exit)
+            {
                 c.inExec = false;
+                tExecRunning = false;
+            }
             foreach (_; 0 .. c.multiCount)
             {
                 RVal qcmd;
                 size_t qstart = qpos;
                 if (parseValue(c.multiQueue.data, qpos, arena, qcmd) != ParseStatus.ok)
                     break; // impossible: queued bytes were already parsed once
+                // an earlier hop / commit of this EXEC may have let a script in
+                if (tScriptHold)
+                    scriptGate(c, qcmd, cmdIx!"exec", null);
                 // re-check ACL at execution time: the user's permissions may have
                 // been revoked after this command was queued (c.inExec makes the
                 // LOG client-info report cmd=exec). A denial becomes this slot's
@@ -8163,6 +8420,8 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
         c.multiCount++;
         if (heldByWritePause(uname, cmd)) // remember so EXEC can be held by a WRITE pause
             c.multiHasWrite = true;
+        if (isScriptOp(opcode))
+            c.multiHasScript = true;
         repSimple(o, "QUEUED");
         return true;
     }
@@ -9888,7 +10147,7 @@ private void maintExpireTick() @trusted nothrow
     // A CLIENT PAUSE freezes replicated mutation: active expiry (an expiry
     // is a propagated DEL) is held until the window lifts, like eviction.
     immutable paused = gPauseUntilMs != 0 && nowMs() < gPauseUntilMs;
-    if (paused)
+    if (paused || tScriptHold) // a script must not see keys vanish either
         return;
     foreach (ref d; myDbSlice()) // drop-soon sweep across every database WE own
     {
@@ -9965,6 +10224,8 @@ private void runEvictionCycle() nothrow
         return;
     if (gPauseUntilMs != 0 && nowMs() < gPauseUntilMs)
         return; // eviction is skipped during a client pause
+    if (tScriptHold)
+        return;
     bool volatileOnly, randomPick;
     evictionMode(volatileOnly, randomPick);
     foreach (ref d; myDbSlice())
@@ -10324,6 +10585,8 @@ private bool waitForActivity(Conn* c, ref int ec, ref long remainingMs, ulong ti
     {
         if (count)
             atomicOp!"-="(gBlockedClients, 1);
+        if (tScriptHold)
+            scriptHoldWait(); // woken mid-script: look at the keys after it
         if (c !is null) // restore this conn's reply protocol (see blockWait)
             gRespProto = c.resp3 ? 3 : 2;
     }
@@ -10425,6 +10688,8 @@ private BlockWake blockWait(Conn* c, int ec, ref long remainingMs, ulong timeout
         if (count)
             atomicOp!"-="(gBlockedClients, 1);
         c.blocked = false;
+        if (tScriptHold)
+            scriptHoldWait(); // woken mid-script: look at the keys after it
         // restore THIS conn's reply protocol: other fibers ran while we were
         // parked and reset the thread-global (RESP3 nil/double forms would
         // otherwise come out in the LAST client's protocol — also a latent
@@ -11565,7 +11830,7 @@ private bool clientCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
                     immutable active = gPauseUntilMs > now;
                     gPauseAll = all || (active && gPauseAll); // ALL wins while it lasts
                     if (!active || newEnd > gPauseUntilMs)
-                        gPauseUntilMs = newEnd; // never shorten a running window
+                        setPauseUntil(newEnd); // never shorten a running window
                     gPauseIssuer = c.id; // the pauser's own connection is exempt
                     cast(void) gPauseEvt.emit(); // re-arm any fiber parked on a prior window
                 }
@@ -11575,7 +11840,7 @@ private bool clientCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
     }
     else if (eqICDebug(sub, "UNPAUSE") && args.length == 1)
     {
-        gPauseUntilMs = 0; // lift the barrier
+        setPauseUntil(0); // lift the barrier
         cast(void) gPauseEvt.emit(); // wake parked fibers to replay their held commands
         repSimple(o, "OK");
     }

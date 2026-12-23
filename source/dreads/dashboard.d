@@ -534,6 +534,9 @@ public ushort dashboardPort() @nogc nothrow
 // same worker loop, fully isolated from the data-plane loop.
 private void dashThreadEntry() nothrow
 {
+    import dreads.alloc : DASH_ALLOC_SLOT, gAllocShard;
+
+    gAllocShard = DASH_ALLOC_SLOT; // never shard 0's freelists (see dreads.alloc)
     try
     {
         listenTCP(gDashPort,
