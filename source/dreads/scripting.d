@@ -1463,7 +1463,8 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
 // the pool isn't started (unit tests, standalone-without-pool).
 // ---------------------------------------------------------------------------
 
-import vibe.core.core : runTask;
+import core.time : msecs;
+import vibe.core.core : runTask, sleep;
 import vibe.core.sync : createSharedManualEvent, ManualEvent;
 import vibe.core.taskpool : TaskPool;
 
@@ -1511,7 +1512,8 @@ package __gshared bool gLuaPoolUp; // pool started? (server sets it)
 private __gshared CrossQueue gReqQ; // main -> lua: execution requests
 private __gshared CrossQueue gCmdQ; // lua -> main: redis.call round-trips
 private __gshared CmdSlot gCmdSlot; // reused: the Lua thread runs one call at a time
-private __gshared ReqSlot* gReqFree; // main-side freelist
+private __gshared Mutex gReqLock; // gReqQ has ONE producer side; every shard feeds it
+private ReqSlot* gReqFree; // per thread (TLS): a slot returns to the shard that took it
 
 // pool-mode signal: THREAD-LOCAL — true only on the Lua worker thread while a
 // script runs. Must NOT be __gshared: the main thread has to see false so its
@@ -1585,6 +1587,7 @@ public void startLuaScriptPool() nothrow
 {
     try
     {
+        gReqLock = new Mutex;
         gReqQ = new CrossQueue(1024);
         gCmdQ = new CrossQueue(1024);
         gCmdSlot.done = createSharedManualEvent();
@@ -1631,7 +1634,18 @@ public void luaExecOnPool(LuaReqKind kind, scope const(RVal)[] args, bool bySha,
     try
     {
         auto ec = slot.done.emitCount;
-        gReqQ.put(slot.args.data, cast(void*) slot, 0);
+        // The ring is single-producer and any shard may be here: push under the
+        // lock, never yield with it held (full = retry after a tick).
+        for (;;)
+        {
+            gReqLock.lock_nothrow();
+            immutable pushed = gReqQ.tryPut(slot.args.data, cast(void*) slot, 0);
+            gReqLock.unlock_nothrow();
+            if (pushed)
+                break;
+            sleep(1.msecs);
+        }
+        gReqQ.nudge();
         while (!slot.ready)
         {
             ec = slot.done.emitCount;

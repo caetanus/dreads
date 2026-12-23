@@ -1277,6 +1277,14 @@ private void gracefulDrain() nothrow @trusted
     // joining their (now-idle) threads when main() returns.
     foreach (i; 0 .. gShardCount)
         shutdownDrainShard(cast(uint) i);
+    // Every AOF is on its way to disk; no final collection after this. It would
+    // finalize, on this thread, reply buffers that belong to the (gone) shard
+    // threads' allocators: a crash on exit, seen after load.
+    {
+        import core.gc.config : config;
+
+        config.cleanup = "none";
+    }
     foreach (pool; gShardPools)
         try
             (cast(TaskPool) pool).terminate();
