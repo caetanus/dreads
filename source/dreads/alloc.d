@@ -251,8 +251,13 @@ public __gshared uint gPolicyThreads = 1;
 /// payloads); left on slot 0 it would race the main thread's (shard 0) freelist
 /// with no lock — a latent corruption that a sharded raft's high commit volume
 /// turns into a reliable crash. shardInit reserves this slot by clamping the data
-/// shard count to MAX_SHARDS-1, so no shard thread ever indexes it.
+/// shard count to MAX_DATA_SHARDS, so no shard thread ever indexes it.
 public enum uint RAFT_ALLOC_SLOT = MAX_SHARDS - 1;
+/// Same for the Lua thread (script cache, calls, replies) and the dashboard's.
+/// EVERY thread that touches a ByteBuffer or a Dict needs a slot of its own.
+public enum uint LUA_ALLOC_SLOT = MAX_SHARDS - 2;
+public enum uint DASH_ALLOC_SLOT = MAX_SHARDS - 3; /// ditto
+public enum uint MAX_DATA_SHARDS = MAX_SHARDS - 3; /// slots left for shards
 
 /// Keyspace (data) plane — every RObj value routes here; drives maxmemory.
 struct KeyspaceAllocator
@@ -288,6 +293,12 @@ ulong keyspaceBytesUsed() @nogc nothrow @trusted
         return sum;
     }
     return cast(ulong) gDataAllocs[gAllocShard].bytesUsed;
+}
+
+/// The same figure for another thread's slot (a racy read: fine for a limit check).
+ulong keyspaceBytesUsedBy(uint slot) @nogc nothrow @trusted
+{
+    return cast(ulong) gDataAllocs[slot].bytesUsed;
 }
 
 /// Live bytes currently held by the connection-plane allocator (network/reply

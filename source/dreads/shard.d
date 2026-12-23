@@ -273,6 +273,10 @@ public enum ShardMsg : uint
     /// its dbs (a snapshot is authoritative), replays the share, frees it.
     /// FIFO-ordered before any later raftApply from the same lane.
     snapLoad = 14,
+
+    /// Self-sent, empty: wakes this shard's drain to replay the hops it put
+    /// aside while a script held the shard.
+    nop = 15,
 }
 
 // A reply slot owned by the REQUESTER thread. Passed by pointer to the owner (which
@@ -467,6 +471,22 @@ public size_t shardDrainOnce(alias fn)() nothrow
     return n;
 }
 
+/// Yield until this shard's drain has processed everything shard `from` had sent
+/// it when this was called.
+public void shardLaneBarrier(uint from) nothrow
+{
+    import vibe.core.core : yield;
+
+    auto lane = &gInbound[tShard].lanes[from];
+    immutable upTo = lane.pushed;
+    while (cast(ptrdiff_t)(upTo - lane.popped) > 0)
+        try
+            yield();
+        catch (Exception)
+        {
+        }
+}
+
 /// Consumer side: block until at least one inbound lane has data (delegates to the
 /// ShardInbound method so the vibe `waitUninterruptible` is instantiated on `this`).
 public void shardWaitInbound() nothrow
@@ -543,16 +563,16 @@ public void shardInit(uint count, bool rings = true) @trusted nothrow
         return;
     }
     // the per-shard allocator slots are a fixed array (never resized so live freelist
-    // state is never moved) — clamp to its capacity. The TOP slot (MAX_SHARDS-1) is
-    // reserved for the raft worker thread (RAFT_ALLOC_SLOT), so data shards stop one
-    // short: no shard thread ever shares the raft thread's allocator freelist.
-    import dreads.alloc : MAX_SHARDS;
+    // state is never moved) — clamp to its capacity. The TOP slots are
+    // reserved for the raft, Lua and dashboard threads (see dreads.alloc), so data
+    // shards stop short of them: no two threads ever share an allocator freelist.
+    import dreads.alloc : MAX_DATA_SHARDS;
     import core.stdc.stdio : printf;
 
-    if (count > MAX_SHARDS - 1)
+    if (count > MAX_DATA_SHARDS)
     {
-        printf("dreads: shards clamped to %u (max)\n", cast(uint)(MAX_SHARDS - 1));
-        count = MAX_SHARDS - 1;
+        printf("dreads: shards clamped to %u (max)\n", MAX_DATA_SHARDS);
+        count = MAX_DATA_SHARDS;
     }
     gShardCount = count;
     shardCaptureCpus(); // main thread, before any worker exists
