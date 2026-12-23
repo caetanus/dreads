@@ -254,10 +254,9 @@ public void scriptSetPendingUser(ulong userId) nothrow @nogc
 
 // Pointer to the EVAL/FCALL caller's tot-cmds counter. Each redis.call a script
 // makes is a processed command on the caller (Redis counts it in the client's
-// command stats), so executeScriptCommand — which runs on the main thread, where
-// this Conn field lives — bumps it. Set right before the script runs, cleared
-// right after; single-script-at-a-time makes the __gshared pointer safe (same
-// reasoning as gPendingScriptUser).
+// command stats). Set right before the script runs, cleared right after; the pool
+// request captures it, like gPendingScriptUser. The Conn outlives the script: its
+// fiber is waiting for the reply.
 package ulong* gScriptCallerCmds;
 
 /// Server hook: the caller's tot-cmds counter for the script about to run (null off).
@@ -283,8 +282,43 @@ private __gshared BridgeCtx gCtx;
 /// Set by the server at boot: receives one RESP-encoded effect to log.
 public __gshared void function(scope const(ubyte)[]) @nogc nothrow gScriptEffectSink;
 
-/// True when the last EVAL performed at least one effective write.
-public __gshared bool gScriptWrote;
+/// True when the RUNNING script performed at least one effective write. The
+/// caller asks scriptLastWrote() instead: another script may be running by then.
+private __gshared bool gScriptWrote;
+private bool tPoolWrote; // TLS: the outcome of this thread's last pool request
+
+/// Did the script this thread just ran write anything? Ask before yielding.
+public bool scriptLastWrote() nothrow @nogc
+{
+    return gLuaPoolUp ? tPoolWrote : gScriptWrote;
+}
+
+// --- sharding (hooks the server installs under --shards, null otherwise) ---
+// A redis.call runs on the thread of the shard that owns its key, like the same
+// command from a client: nobody else may touch that keyspace.
+
+/// Owner shard of a command; SCRIPT_KEYLESS or SCRIPT_CROSSSLOT when it has none.
+/// Called on the Lua thread: pure routing, no shard state.
+public __gshared int function(const ref RVal cmd) nothrow gScriptRoute;
+public enum int SCRIPT_KEYLESS = -1;
+public enum int SCRIPT_CROSSSLOT = -2;
+
+/// Serves a keyless command that concerns EVERY shard (DBSIZE, SCAN, FLUSHALL,
+/// FT.SEARCH, PUBLISH...). False = not one of those: dispatch it locally.
+public __gshared bool function(const ref RVal cmd, scope const(ubyte)[] raw, ushort db,
+        int respLevel, ref ByteBuffer reply, ref Arena arena) nothrow gScriptEveryShard;
+
+/// Raft + sharding: propose a write and wait for the owner's reply.
+public __gshared void function(scope const(ubyte)[] raw, ushort db, ref ByteBuffer reply) nothrow gScriptShardPropose;
+
+/// Runs on the owner right after a script's write: bump WATCH, and tell whether
+/// anybody there needs gScriptShardDone. Asking then is enough: a client that
+/// blocks on this shard later has already seen the write.
+public __gshared bool function() nothrow gScriptShardWrote;
+
+/// Runs on the shards that asked for it, once, when the script ends: wake the
+/// blocked clients, flush the AOF. `dbs` = bit per written database.
+public __gshared void function(ulong dbs) nothrow gScriptShardDone;
 
 // The script's current RESP level (redis.setresp). Thread-local: only the VM
 // thread touches it. Controls how redis.call replies convert to Lua AND the
@@ -997,6 +1031,8 @@ private int redisCallImpl(lua_State* L, bool raise) nothrow @nogc
         // INLINE mode: run it right here against the bound keyspace.
         alias ExFn = int function(ref Keyspace, const ref RVal, scope const(RVal)[],
                 bool, ulong, ulong, int, ref Arena, ref ByteBuffer, ref ByteBuffer) @nogc nothrow;
+        if (gScriptCallerCmds !is null)
+            (*gScriptCallerCmds)++;
         st = (cast(ExFn)&executeScriptCommand)(*gCtx.ks, cmd, arr, isWrite,
                 gCtx.clock, gCtx.userId, gScriptResp, *gCtx.arena, gCtx.replyBuf, gCtx.effectBuf);
     }
@@ -1265,11 +1301,6 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
 {
     import dreads.resp : gRespProto;
 
-    // Each redis.call is a processed command on the caller's connection (Redis
-    // reflects this in the client's tot-cmds / command stats).
-    if (gScriptCallerCmds !is null)
-        (*gScriptCallerCmds)++;
-
     // ACL: a redis.call must obey the CALLER's permissions, not the fact that
     // the caller was allowed to run EVAL. `userId` rides in from the connection
     // (invisible to Lua) — resolve it here on the writer thread and enforce
@@ -1408,6 +1439,12 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
 
     if (!isWrite)
     {
+        if (gScriptEveryShard !is null)
+        {
+            encodeCmd(effScratch, arr);
+            if (gScriptEveryShard(cmd, effScratch.data, cast(ushort) ks.db, respLevel, reply, arena))
+                return 0;
+        }
         dispatch(cmd, ks, reply, arena, clock);
         return 0;
     }
@@ -1422,6 +1459,14 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
         auto dbIdx = cast(size_t) ks.db;
         if (dbIdx >= NUM_DBS)
             dbIdx = 0;
+        if (gScriptShardPropose !is null)
+        {
+            if (!gReplicator.isLeader)
+                return 1;
+            gScriptShardPropose(effScratch.data, cast(ushort) dbIdx, reply);
+            gScriptWrote = true;
+            return 0;
+        }
         try
         {
             if (!gReplicator.isLeader)
@@ -1432,6 +1477,17 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
             return 2;
         gScriptWrote = true;
         return 0;
+    }
+    // a write on every shard (FLUSHALL...): each one runs it and logs it itself
+    if (gScriptEveryShard !is null)
+    {
+        encodeCmd(effScratch, arr);
+        if (gScriptEveryShard(cmd, effScratch.data, cast(ushort) ks.db, respLevel, reply, arena))
+        {
+            if (reply.length > 0 && reply.data[0] != '-')
+                gScriptWrote = true;
+            return 0;
+        }
     }
     // standalone: dispatch with the frozen clock, then log the effect
     dispatch(cmd, ks, reply, arena, clock);
@@ -1468,7 +1524,9 @@ import vibe.core.core : runTask, sleep;
 import vibe.core.sync : createSharedManualEvent, ManualEvent;
 import vibe.core.taskpool : TaskPool;
 
+import dreads.alloc : MAX_SHARDS;
 import dreads.raftq : CrossQueue;
+import dreads.shard : gShardCount, sharded, tShard;
 
 public enum LuaReqKind : ubyte
 {
@@ -1486,6 +1544,9 @@ private struct ReqSlot
     ulong clock;
     ulong userId; // the calling ACL user (0 = no enforcement)
     int clientResp; // the client's RESP level (final reply framing on worker)
+    uint shard; // the requester's shard: keyless commands run there
+    ulong* callerCmds; // the caller's tot-cmds counter (may be null)
+    bool wrote; // outcome: the script wrote something
     ByteBuffer args; // RESP-encoded arg array (stable across the hand-off)
     ByteBuffer reply; // filled by the Lua thread
     shared(ManualEvent) done;
@@ -1503,6 +1564,9 @@ private struct CmdSlot
     int resp; // gRespProto to run the command at (script's setresp)
     ByteBuffer reply;
     int status; // 0 ok / 1 readonly-replica / 2 repl error
+    bool needDone; // outcome: call gScriptShardDone on this shard at the end
+    ulong doneDbs; // != 0: no command, the script ended (see gScriptShardDone)
+    ulong* callerCmds;
     shared(ManualEvent) done;
     bool ready;
 }
@@ -1510,7 +1574,7 @@ private struct CmdSlot
 private shared TaskPool gLuaPool;
 package __gshared bool gLuaPoolUp; // pool started? (server sets it)
 private __gshared CrossQueue gReqQ; // main -> lua: execution requests
-private __gshared CrossQueue gCmdQ; // lua -> main: redis.call round-trips
+private __gshared CrossQueue[] gCmdQs; // lua -> each shard: redis.call round-trips
 private __gshared CmdSlot gCmdSlot; // reused: the Lua thread runs one call at a time
 private __gshared Mutex gReqLock; // gReqQ has ONE producer side; every shard feeds it
 private ReqSlot* gReqFree; // per thread (TLS): a slot returns to the shard that took it
@@ -1521,6 +1585,9 @@ private ReqSlot* gReqFree; // per thread (TLS): a slot returns to the shard that
 private bool gPoolMode;
 private ushort gPoolDb;
 private ulong gPoolClock;
+private uint gPoolShard; // the requester's shard
+private ulong* gPoolCallerCmds;
+private ulong[MAX_SHARDS] gPoolWrote; // per shard, the written databases it must finish
 
 /// Binds gCtx for the run: inline uses the passed keyspace and the wall clock;
 /// pool mode carries the request's db/clock and round-trips instead.
@@ -1546,39 +1613,79 @@ private void bindBridgeContext(Keyspace* ks) nothrow @nogc
     }
 }
 
-/// Bridge (Lua thread): post one command to the main thread and await its
-/// reply. Returns the execute status; the RESP reply lands in `reply`.
+/// Bridge (Lua thread): post one command to the thread that owns its key (the
+/// main thread when not sharded) and await its reply. Returns the execute
+/// status; the RESP reply lands in `reply`.
 private int poolRoundTrip(scope const(RVal)[] arr, bool isWrite, ref ByteBuffer reply) nothrow
 {
+    uint shard = gPoolShard;
+    if (gScriptRoute !is null)
+    {
+        RVal cmd;
+        cmd.type = RType.Array;
+        cmd.arr = cast(RVal[]) arr;
+        immutable owner = gScriptRoute(cmd);
+        if (owner == SCRIPT_CROSSSLOT)
+        {
+            reply.clear();
+            repError(reply, "CROSSSLOT Keys in request don't hash to the same slot");
+            return 0;
+        }
+        if (owner >= 0)
+            shard = owner;
+    }
     encodeCmd(gCmdSlot.bytes, arr);
     gCmdSlot.db = gCtx.db;
     gCmdSlot.clock = gCtx.clock;
     gCmdSlot.userId = gCtx.userId;
     gCmdSlot.isWrite = isWrite;
     gCmdSlot.resp = gScriptResp;
+    gCmdSlot.callerCmds = gPoolCallerCmds;
+    gCmdSlot.doneDbs = 0;
+    reply.clear();
+    if (!cmdSlotRun(shard))
+    {
+        repError(reply, "ERR script command dispatch failed");
+        return 0;
+    }
+    if (gCmdSlot.needDone)
+        gPoolWrote[shard] |= 1UL << gCtx.db;
+    reply.append(gCmdSlot.reply.data);
+    return gCmdSlot.status; // gScriptWrote is set by the shard that ran it
+}
+
+/// Hand gCmdSlot to `shard` and wait until it is served.
+private bool cmdSlotRun(uint shard) nothrow
+{
     gCmdSlot.ready = false;
     gCmdSlot.status = 0;
     try
     {
-        auto ec = gCmdSlot.done.emitCount;
-        gCmdQ.put(gCmdSlot.bytes.data, cast(void*)&gCmdSlot, 0);
+        gCmdQs[shard].put(null, cast(void*)&gCmdSlot, 0);
         while (!gCmdSlot.ready)
         {
-            ec = gCmdSlot.done.emitCount;
+            auto ec = gCmdSlot.done.emitCount;
             if (gCmdSlot.ready)
                 break;
             cast(void) gCmdSlot.done.waitUninterruptible(ec);
         }
     }
     catch (Exception)
-    {
-        reply.clear();
-        repError(reply, "ERR script command dispatch failed");
-        return 0;
-    }
-    reply.clear();
-    reply.append(gCmdSlot.reply.data);
-    return gCmdSlot.status; // gScriptWrote is set on the main thread by the drain
+        return false;
+    return true;
+}
+
+/// The script ended: every shard it wrote to finishes the job (wakes, AOF)
+/// before the caller gets its reply.
+private void poolScriptDone() nothrow
+{
+    foreach (i, ref dbs; gPoolWrote[0 .. gCmdQs.length])
+        if (dbs != 0)
+        {
+            gCmdSlot.doneDbs = dbs;
+            dbs = 0;
+            cast(void) cmdSlotRun(cast(uint) i);
+        }
 }
 
 /// Start the Lua worker thread and the main-side command drain. Called once at
@@ -1589,11 +1696,13 @@ public void startLuaScriptPool() nothrow
     {
         gReqLock = new Mutex;
         gReqQ = new CrossQueue(1024);
-        gCmdQ = new CrossQueue(1024);
+        gCmdQs = new CrossQueue[](sharded() ? gShardCount : 1);
+        foreach (ref q; gCmdQs)
+            q = new CrossQueue(8); // one call in flight, ever
         gCmdSlot.done = createSharedManualEvent();
         gLuaPool = new shared TaskPool(1, "lua");
         gLuaPool.runTaskH(&luaThreadEntry);
-        runTask(() nothrow { cmdDrainLoop(); });
+        runTask(() nothrow { scriptCmdDrain(0); }); // the other shards start their own
         gLuaPoolUp = true;
     }
     catch (Exception)
@@ -1628,7 +1737,9 @@ public void luaExecOnPool(LuaReqKind kind, scope const(RVal)[] args, bool bySha,
     slot.db = db;
     slot.clock = clock;
     slot.userId = userId; // captured here (main thread) before the hand-off
-    slot.clientResp = gRespProto; // main-thread TLS: this connection's level
+    slot.clientResp = gRespProto; // this thread's TLS: this connection's level
+    slot.shard = tShard;
+    slot.callerCmds = gScriptCallerCmds;
     encodeCmd(slot.args, args);
     slot.ready = false;
     try
@@ -1661,6 +1772,7 @@ public void luaExecOnPool(LuaReqKind kind, scope const(RVal)[] args, bool bySha,
         return;
     }
     o.append(slot.reply.data);
+    tPoolWrote = slot.wrote;
     releaseReqSlot(slot);
 }
 
@@ -1747,6 +1859,9 @@ private static void luaThreadEntry() nothrow
                     gPoolDb = slot.db;
                     gPoolClock = slot.clock;
                     gPoolScriptUser = slot.userId;
+                    gPoolShard = slot.shard;
+                    gPoolCallerCmds = slot.callerCmds;
+                    gScriptWrote = false;
                     gRespProto = slot.clientResp; // frame the final reply here
                     scope (exit)
                         gPoolMode = false;
@@ -1769,7 +1884,9 @@ private static void luaThreadEntry() nothrow
                         scriptCommand(a, slot.reply);
                         break;
                     }
+                    poolScriptDone();
                 }
+                slot.wrote = gScriptWrote;
                 slot.ready = true;
                 slot.done.emit();
             }
@@ -1780,27 +1897,41 @@ private static void luaThreadEntry() nothrow
     }
 }
 
-/// Main-side command drain: execute each round-tripped redis.call against the
-/// keyspace (single writer here), capture the effect, reply to the Lua thread.
-private void cmdDrainLoop() nothrow
+/// A shard's side of the bridge (one fiber per shard; shard 0 = the main thread,
+/// the only one when not sharded): execute each round-tripped redis.call on this
+/// thread's keyspace, capture the effect, reply to the Lua thread.
+public void scriptCmdDrain(uint shard) nothrow
 {
     static ByteBuffer payload;
     static Arena arena;
     static ByteBuffer eff;
-    import dreads.commands : isWriteCommand;
-    import dreads.obj : gDbs, NUM_DBS;
+    import dreads.obj : NUM_DBS;
+    import dreads.shard : siblingDb;
 
+    if (shard >= gCmdQs.length)
+        return; // the pool failed to start
+    auto q = gCmdQs[shard];
     while (true)
     {
         try
         {
-            gCmdQ.waitData();
+            q.waitData();
             void* tag;
             ulong meta;
             uint kind;
-            while (gCmdQ.take(payload, tag, meta, kind))
+            while (q.take(payload, tag, meta, kind))
             {
                 auto slot = cast(CmdSlot*) tag;
+                if (slot.doneDbs != 0)
+                {
+                    if (gScriptShardDone !is null)
+                        gScriptShardDone(slot.doneDbs);
+                    slot.ready = true;
+                    slot.done.emit();
+                    continue;
+                }
+                if (slot.callerCmds !is null)
+                    (*slot.callerCmds)++;
                 arena.reset();
                 RVal cmd;
                 size_t pos = 0;
@@ -1810,11 +1941,12 @@ private void cmdDrainLoop() nothrow
                         && cmd.type == RType.Array && cmd.arr.length > 0)
                 {
                     auto dbi = slot.db < NUM_DBS ? slot.db : 0;
-                    slot.status = executeScriptCommand(gDbs[dbi], cmd, cmd.arr,
+                    slot.status = executeScriptCommand(*siblingDb(dbi), cmd, cmd.arr,
                             slot.isWrite, slot.clock, slot.userId, slot.resp, arena, slot.reply, eff);
                 }
                 else
                     repError(slot.reply, "ERR internal script command error");
+                slot.needDone = slot.isWrite && gScriptShardWrote !is null && gScriptShardWrote();
                 slot.ready = true;
                 slot.done.emit();
             }

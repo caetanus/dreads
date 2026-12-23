@@ -855,8 +855,9 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             }
         };
         // lets a script's redis.call('publish'/'spublish') reach the pub/sub layer.
-        // Under sharding the RETURN stays the local receiver count (scripts across
-        // shards are a documented v1 gap) but delivery still fans out.
+        // Under sharding a script's PUBLISH is broadcast before it gets here (see
+        // installScriptShardHooks); other callers get the local receiver count,
+        // and delivery still fans out.
         gPublishHook = (scope const(char)[] chan, scope const(char)[] msg, bool shard) nothrow{
             if (!shard && sharded())
             {
@@ -952,6 +953,8 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             };
             // scripts run on a dedicated thread (off the event loop), so a
             // busy script can't stall the loop and SCRIPT KILL can reach it
+            if (sharded())
+                installScriptShardHooks();
             startLuaScriptPool();
         }
         // built-in web dashboard — opt-in (`dashboard yes`), its own isolated
@@ -6285,8 +6288,84 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
     {
     }
     runTask(() nothrow { shardDrainLoop(); });
+    runTask(() nothrow {
+        import dreads.scripting : scriptCmdDrain;
+
+        scriptCmdDrain(tShard); // redis.call on this shard's keys
+    });
     if (gUnixAdopt.length > tShard)
         runTask(() nothrow { unixAdoptLoop(); }); // unix-socket fds dealt to this shard
+}
+
+// Scripts under sharding (see dreads.scripting): route each redis.call like the
+// same command from a client.
+private void installScriptShardHooks() nothrow
+{
+    import dreads.scripting : gScriptRoute, gScriptEveryShard, gScriptShardPropose,
+        gScriptShardWrote, gScriptShardDone, SCRIPT_CROSSSLOT, SCRIPT_KEYLESS;
+
+    static assert(SHARD_CROSSSLOT == SCRIPT_CROSSSLOT);
+
+    static const(char)[] lower(scope const(char)[] name, return ref char[32] b)
+    {
+        if (name.length > b.length)
+            return null;
+        foreach (i, ch; name)
+            b[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
+        return b[0 .. name.length];
+    }
+
+    gScriptRoute = (const ref RVal cmd) nothrow {
+        char[32] b = void;
+        auto lname = lower(cmd.arr[0].str, b);
+        immutable op = lname.length ? aclCmdIndex(lname) : -1;
+        return op < 0 ? SCRIPT_KEYLESS : shardOwnerOf(cmd, op, lname);
+    };
+    gScriptEveryShard = (const ref RVal cmd, scope const(ubyte)[] raw, ushort db,
+            int respLevel, ref ByteBuffer reply, ref Arena arena) nothrow {
+        import dreads.aclcat : cmdIx;
+        import dreads.shard : myKeyspace;
+
+        char[32] b = void;
+        auto lname = lower(cmd.arr[0].str, b);
+        immutable op = lname.length ? aclCmdIndex(lname) : -1;
+        if (op < 0 || (broadcastKindOf(op) == BroadcastKind.none && op != cmdIx!"scan"
+                && op != cmdIx!"info" && op != cmdIx!"publish" && op != cmdIx!"spublish"))
+            return false;
+        Conn cx; // synthetic: carries the database and the RESP level
+        cx.authed = true;
+        cx.dbp = myKeyspace(db);
+        cx.resp3 = respLevel >= 3;
+        // the hop ships argument offsets into `raw`: the arguments must live there
+        RVal rc;
+        size_t pos = 0;
+        if (parseValue(raw, pos, arena, rc) != ParseStatus.ok)
+            return false;
+        cast(void) executeCommand(cx, rc, raw, reply, arena, op, lname);
+        gRespProto = respLevel; // the wait let other fibers run
+        return true;
+    };
+    gScriptShardPropose = (scope const(ubyte)[] raw, ushort db, ref ByteBuffer reply) nothrow {
+        raftWriteViaHop(raw, db, reply);
+    };
+    gScriptShardWrote = () nothrow {
+        import core.atomic : atomicLoad, MemoryOrder;
+
+        gWriteEpoch++;
+        return tKeyWaiters != 0 || gNotifyGate || myAof().enabled
+            || atomicLoad!(MemoryOrder.raw)(gBlockedClients) != 0;
+    };
+    gScriptShardDone = (ulong dbs) nothrow {
+        import dreads.shard : myKeyspace;
+
+        wakeKeyActivity();
+        foreach (db; 0 .. NUM_DBS)
+            if (dbs >> db & 1)
+                signalReadyKeys(cast(int) db, *myKeyspace(db));
+        if (gNotifyGate)
+            flushPendingNotify();
+        myAof().flush(); // on its way to disk before the script's reply is
+    };
 }
 
 // Bring the shard fabric up. Main thread becomes shard 0 (its listener is runServer's
@@ -8696,6 +8775,25 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             debugCmd(c, args, o);
             return true;
         }
+    case "FCALL":
+    case "FCALL_RO":
+        // Sharded: a function runs from HERE, like EVAL. It must not hop: the
+        // owner's drain fiber would wait for a script that may need that drain.
+        if (!sharded())
+            break;
+        {
+            if (c.shardPendCount > 0)
+                flushShardPending(c, o);
+            immutable fcPrev = gTotalErrorReplies;
+            immutable fcOut = o.length;
+            immutable fcKeep = dispatch(cmd, *c.dbp, o, arena, 0, opcode);
+            immutable fcErr = o.length > fcOut && o.data[fcOut] == '-';
+            if (fcErr && gTotalErrorReplies == fcPrev)
+                statErrorReply(cast(const(char)[]) o.data[fcOut .. $]);
+            statCall(opcode, fcErr);
+            propagationOverride.clear();
+            return fcKeep;
+        }
     case "EVAL":
     case "EVALSHA":
     case "EVAL_RO":
@@ -8709,13 +8807,13 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             // at boot) or through raft consensus, one entry per write. A
             // script that fails halfway keeps its earlier writes in the log,
             // exactly like it keeps them in the dataset.
-            import dreads.scripting : gScriptWrote, scriptSetCallerCmds;
+            import dreads.scripting : scriptLastWrote, scriptSetCallerCmds;
 
-            gScriptWrote = false;
             immutable evalPrev = gTotalErrorReplies;
             immutable evalOut = o.length;
             scriptSetCallerCmds(&c.totCmds); // each redis.call counts on the caller
             evalCommand(args, *c.dbp, o, arena, bySha, readOnly);
+            immutable wrote = scriptLastWrote();
             scriptSetCallerCmds(null);
             propagationOverride.clear();
             // commandstats/errorstats for the EVAL itself: a Lua-level error is a
@@ -8730,7 +8828,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
                     lc[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
                 statCall(aclCmdIndex(cast(const(char)[]) lc[0 .. name.length]), evalErrored);
             }
-            if (gScriptWrote)
+            if (wrote && !sharded()) // sharded: done where the keys live
             {
                 gWriteEpoch++;
                 wakeKeyActivity();
