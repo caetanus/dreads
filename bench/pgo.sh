@@ -70,8 +70,7 @@ train "$PORT" 1 $WL_ALL
 WL_PIPE=1 train "$PORT" 1 get set
 stop "$SRV"
 boot s4-a 4 "$PORT" "$SERVER_CPUS"
-# no lua: under --shards a script only sees shard 0's keyspace (known gap)
-train "$PORT" 1 get set incr hset types json ft ftvec vset pubsub mqtt mqttsub amqp kafka sqs
+train "$PORT" 1 get set incr hset types lua json ft ftvec vset pubsub mqtt mqttsub amqp kafka sqs
 stop "$SRV"
 
 step "3/4 training: AOF (write, replay), raft"
