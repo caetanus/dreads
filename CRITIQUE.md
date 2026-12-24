@@ -236,8 +236,9 @@ or clearly mark as accepted drift.
 > by key hash); WATCH and EXEC ask the owner. A write to another key aborts EXEC only
 > when both fall in the same bucket.
 > Under raft a transaction is one log entry, and every node decides by the log whether
-> its watched keys had changed. Still run one by one: transactions with keys of several
-> shards, or with commands the server layer serves (PUBLISH, EVAL...).
+> its watched keys had changed, with keys of several shards too: each shard applies its
+> part at once (two reads sent apart may still see one shard's part before the other's).
+> Still run one by one: transactions with commands the server layer serves (PUBLISH, EVAL...).
 
 ### 8. SCAN behavior is filtered but cursor semantics differ
 
