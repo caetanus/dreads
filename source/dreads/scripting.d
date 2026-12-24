@@ -131,13 +131,14 @@ private __gshared size_t gScriptSourceLen;
 private bool scriptOverMaxmemory() nothrow @nogc
 {
     import dreads.config : gConfig;
-    import dreads.alloc : keyspaceBytesUsedBy;
-    import dreads.mem : usedMemory;
+    import dreads.alloc : gAllocShard, keyspaceBytesUsedBy, LUA_ALLOC_SLOT;
+    import dreads.shard : memLimit;
 
     if (gConfig.maxmemory == 0)
         return false;
-    // on the Lua thread: the caller's shard, not this thread's own slot
-    return (gPoolMode ? keyspaceBytesUsedBy(gPoolShard) : usedMemory()) > gConfig.maxmemory;
+    // Asked by the shard that runs a redis.call: its own memory. By the Lua thread,
+    // before the script starts: the caller's shard (its own slot holds no keys).
+    return keyspaceBytesUsedBy(gAllocShard == LUA_ALLOC_SLOT ? gPoolShard : gAllocShard) > memLimit();
 }
 
 /// Number of scripts in the EVAL cache (INFO Memory: number_of_cached_scripts).

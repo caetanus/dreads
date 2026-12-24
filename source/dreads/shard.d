@@ -27,6 +27,17 @@ import dreads.mem : ByteBuffer;
 /// at boot from `gConfig.shards`; read on the hot path as `gShardCount > 1`.
 public __gshared uint gShardCount = 1;
 
+/// What ONE shard may hold: an even share of `maxmemory` (0 = no limit). Each shard
+/// compares its own memory with its own share and evicts its own keys, so nobody
+/// has to read another shard's counters and the sum never passes the limit.
+public ulong memLimit() nothrow @nogc @trusted
+{
+    import dreads.config : gConfig;
+
+    immutable share = gConfig.maxmemory / gShardCount;
+    return share == 0 && gConfig.maxmemory != 0 ? 1 : share;
+}
+
 /// True iff sharding is active. The ONE hot-path check — a load of a constant global,
 /// so a shards=1 build predicts it not-taken and pays ~nothing.
 public bool sharded() @nogc nothrow @trusted
