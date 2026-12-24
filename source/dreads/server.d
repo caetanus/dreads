@@ -36,7 +36,7 @@ import dreads.aclcat : cmdIx, gCmdCats;
 import dreads.authpw : initAuthPw;
 import dreads.aof : Aof, aofLoad, aofRewrite, aofShardFile;
 import dreads.commands : dispatch, globMatch, globMatchAny, isWriteCommand, isPausedByWrite,
-    cmdWriteByIdx, cmdDenyOomByIdx, gScriptWritesHook, propagationOverride, parseLong, gWriteNoOp;
+    cmdWriteByIdx, cmdDenyOomByIdx, raftLogsByIdx, gScriptWritesHook, propagationOverride, parseLong, gWriteNoOp;
 import dreads.shard : sharded, myKeyspace, ShardPending;
 import vibe.core.taskpool : TaskPool;
 import dreads.stats : gTotalErrorReplies, statErrorReply, resetErrorStats,
@@ -990,6 +990,11 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
 
             if (gShardCount > 1)
                 gShardedApply = &raftShardedApply; // raft apply routes to shards
+            {
+                import dreads.replicator : gAppliedHook;
+
+                gAppliedHook = &appliedWrite;
+            }
                 {
                     import dreads.replicator : gShardedSnapshotDump, gShardedSnapshotLoad;
 
@@ -2151,6 +2156,19 @@ private struct WaiterQ
         return front() is null;
     }
 
+    // Visit the first `n` live waiters in order, until `dg` says stop.
+    void first(size_t n, scope bool delegate(Conn*) nothrow dg) nothrow @trusted
+    {
+        foreach (i; 0 .. q.length)
+        {
+            auto e = q[i];
+            if (e.c is null || e.c.bwGen != e.gen || !connAlive(e.c))
+                continue;
+            if (n-- == 0 || !dg(e.c))
+                return;
+        }
+    }
+
     // Drop every entry for `c` (order-preserving rotate). O(len), on conn death.
     void removeConn(Conn* c) nothrow @trusted
     {
@@ -2374,6 +2392,20 @@ private bool keyHeldByOther(int db, scope const(char)[] key, Conn* c) nothrow @t
     return f !is null && f !is c;
 }
 
+// Under raft a pop takes a trip through the log, so one at a time would make a
+// queue as slow as the trip. As many waiters as there are items go at once; the
+// log keeps their order, and one that finds nothing waits again. This tells
+// whether `c` is among the first `items` waiters of `key`.
+private bool amongFirst(int db, scope const(char)[] key, Conn* c, size_t items) nothrow @trusted
+{
+    auto p = gWaiters[db].get(key);
+    if (p is null)
+        return true;
+    bool mine = false;
+    p.first(items, (Conn* w) nothrow { mine = w is c; return !mine; });
+    return mine;
+}
+
 // After a write, wake the front of every waited key that now holds data. Guarded
 // by the blocked-client count so the no-blocker common path is free.
 @hotText
@@ -2399,7 +2431,17 @@ private void signalReadyKeys(int db, ref Keyspace ks) nothrow @trusted
         auto key = buf[i];
         auto o = ks.lookup(key);
         if (o !is null && o.type != ObjType.str && o.containerLen > 0)
-            signalKey(db, key);
+        {
+            if (gReplicator is null)
+                signalKey(db, key);
+            else if (auto p = gWaiters[db].get(key))
+                p.first(o.containerLen, (Conn* w) nothrow {
+                    w.blockFiredKey = key;
+                    if (w.blockEvtInit)
+                        w.blockEvt.emit();
+                    return true;
+                });
+        }
         else
         {
             // no servable data and no live waiter ⇒ drop the empty deque entry
@@ -3142,7 +3184,7 @@ private void shardDrainLoop() nothrow
                 ulong clk = 0;
                 foreach (k; 0 .. 8)
                     clk = (clk << 8) | p[k];
-                size_t adb = (p[8] << 8) | p[9];
+                size_t adb = ((p[8] & 0x3F) << 8) | p[9];
                 if (adb >= NUM_DBS)
                     adb = 0;
                 RVal acmd;
@@ -3150,10 +3192,12 @@ private void shardDrainLoop() nothrow
                 ByteBuffer arReply; // STACK-local: shardEnqueue below yields
                 if (parseValue(p[10 .. $], apos, arena, acmd) == ParseStatus.ok)
                 {
+                    gRespProto = p[8] & HOP_DB_RESP3 ? 3 : 2;
                     gApplying = true;
                     cast(void) dispatch(acmd, *myKeyspace(cast(uint) adb), arReply,
                             arena, clk);
                     gApplying = false;
+                    appliedWrite(cast(uint) adb);
                 }
                 if (tag !is null)
                 {
@@ -3177,10 +3221,10 @@ private void shardDrainLoop() nothrow
             bool ok = false;
             if (p.length >= 2)
             {
-                immutable ushort adb = cast(ushort)(((p[0] & 0x7F) << 8) | p[1]);
+                immutable ushort adb = cast(ushort)(((p[0] & 0x3F) << 8) | p[1]);
                 if (gReplicator !is null)
                     ok = gReplicator.proposeForClient(p[2 .. $], nowMs(), adb, rq,
-                            cast(void*) pend);
+                            cast(void*) pend, (p[0] & HOP_DB_RESP3) != 0);
             }
             if (!ok && pend !is null)
             {
@@ -4387,7 +4431,7 @@ private void raftWriteViaHop(scope const(ubyte)[] rawCmd, ushort db, ref ByteBuf
 
     auto p = acquireShardPending();
     ByteBuffer hb; // STACK-local (shardEnqueue may yield under backpressure)
-    hb.appendByte(cast(char)(db >> 8 | (fromScript ? 0x80 : 0)));
+    hb.appendByte(cast(char)(db >> 8 | (fromScript ? 0x80 : 0) | (gRespProto >= 3 ? HOP_DB_RESP3 : 0)));
     hb.appendByte(cast(char)(db & 0xFF));
     hb.append(rawCmd);
     shardEnqueue(0, hb.data, cast(void*) p, tShard, ShardMsg.raftPropose);
@@ -4427,6 +4471,19 @@ private bool raftFansOut(int opcode) @nogc nothrow pure @safe
         || opcode == cmdIx!"ft.drop";
 }
 
+/// The db field of a raft hop: the client speaks RESP3 (bit 15 is taken, see
+/// raftWriteViaHop; a db index needs far fewer).
+private enum ubyte HOP_DB_RESP3 = 0x40;
+
+/// After a write from the raft log reached THIS thread's keyspace: what the
+/// normal write path does for those who wait for data here.
+private void appliedWrite(uint db) nothrow
+{
+    gWriteEpoch++;
+    wakeKeyActivity();
+    signalReadyKeys(cast(int) db, *(sharded() ? myKeyspace2(db) : &gDbs[db]));
+}
+
 private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
         uint reqShard, void* clientPend, ref ByteBuffer reply) nothrow @trusted
 {
@@ -4436,6 +4493,7 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
 
     if (!sharded())
         return 0; // shards==1: caller uses gDbs[db]
+    immutable proto = gRespProto; // the client's (see applyOne); an enqueue below may yield
     static Arena aarena;
     aarena.reset();
     RVal cmd;
@@ -4487,7 +4545,9 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
         // local shard (shard 0): apply here with the injected clock, then deliver
         // the reply to the client's ShardPending (a self-hop when reqShard==0).
         reply.clear();
+        gRespProto = proto;
         cast(void) dispatch(cmd, *myKeyspace(db), reply, aarena, clock, opcode);
+        appliedWrite(db);
         if (clientPend !is null)
         {
             shardEnqueue(reqShard, reply.data, clientPend, 0, ShardMsg.reply);
@@ -4510,7 +4570,7 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
     hb.appendByte(cast(char)(clock >> 16));
     hb.appendByte(cast(char)(clock >> 8));
     hb.appendByte(cast(char)(clock & 0xFF));
-    hb.appendByte(cast(char)(db >> 8));
+    hb.appendByte(cast(char)(db >> 8 | (proto >= 3 ? HOP_DB_RESP3 : 0)));
     hb.appendByte(cast(char)(db & 0xFF));
     hb.append(raw);
     // pack the reply target into meta: high bit marks "client reply" so the owner
@@ -6060,8 +6120,6 @@ private void flushShardPending(ref Conn c, ref ByteBuffer o,
 private bool shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) nothrow
 {
     import dreads.acl : aclCmdIndex;
-    import dreads.aclcat : cmdIx;
-    import dreads.commands : cmdWriteByIdx;
     import dreads.shard : tShard, acquireShardPending, releaseShardPending,
         shardEnqueue, shardWake, ShardMsg;
 
@@ -6102,7 +6160,7 @@ private bool shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) noth
             immutable int opc = aclCmdIndex(qlname);
             // Under raft a write goes through the log. Run by the owner's drain it
             // would be acknowledged and never reach the other nodes.
-            if (gReplicator !is null && opc >= 0 && (cmdWriteByIdx(opc) || opc == cmdIx!"getex"))
+            if (gReplicator !is null && raftLogsByIdx(opc))
                 return false;
             immutable so = shardOwnerOf(qcmd, opc, qlname);
             if (so == SHARD_CROSSSLOT || so < 0)
@@ -9431,7 +9489,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         // log; the apply loop then routes each to its owning shard. GETEX mutates
         // a TTL, so it funnels too. (Reads still hop here at full speed.)
         immutable raftWrite = gReplicator !is null
-            && (cmdWriteByIdx(shardOpcode) || shardOpcode == cmdIx!"getex");
+            && raftLogsByIdx(shardOpcode);
         if (!raftWrite)
         {
             if (cast(uint) shardOwner != tShard)
@@ -9455,7 +9513,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     // per-command prefetch here, ~60 instructions before the lookup, hid little
     // and cost a hash per command.)
     immutable cidx = shardOpcode;
-    immutable cmdIsWrite = cmdWriteByIdx(cidx); // one array load; used across the tail
+    
 
     // Raft policy gate — only when replication is configured; standalone
     // (gReplicator is null) falls straight through with zero added cost.
@@ -9464,8 +9522,8 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         // GETEX is not a logged write (a plain GETEX changes nothing and the
         // AOF stays clean via the PEXPIREAT/PERSIST override), but under raft
         // its TTL mutation must still reach followers: propose it and let the
-        // injected clock keep the replay deterministic.
-        if (cmdIsWrite || shardOpcode == cmdIx!"getex")
+        // injected clock keep the replay deterministic. (HGETEX too.)
+        if (raftLogsByIdx(shardOpcode))
         {
             import dreads.stream : nowMs;
             import dreads.shard : sharded, tShard;
@@ -11015,6 +11073,8 @@ private BlockWake blockWait(Conn* c, int ec, ref long remainingMs, ulong timeout
 private bool serveBlockingSwitch(ref Conn c, scope const(char)[] uname,
         const ref RVal cmd, ref ByteBuffer o, ref Arena arena) nothrow
 {
+    if (gReplicator !is null && uname != "XREAD")
+        return serveBlockingRaft(c, uname, cmd, o, arena);
     auto args = cmd.arr[1 .. $];
     switch (uname)
     {
@@ -11153,6 +11213,279 @@ private bool serveBlockingSwitch(ref Conn c, scope const(char)[] uname,
         }
     default:
         return false;
+    }
+}
+
+/// Send `cmd` through the raft log, wait for it to be applied, and return its
+/// reply in `rep`. For a fiber on the shard that owns the keys.
+private void raftServe(ref Conn c, scope const(ubyte)[] cmd, ref ByteBuffer rep) nothrow
+{
+    import dreads.stream : nowMs;
+
+    immutable db = cast(ushort) c.dbp.db;
+    rep.clear();
+    gRespProto = c.resp3 ? 3 : 2;
+    if (sharded())
+        raftWriteViaHop(cmd, db, rep);
+    else
+    {
+        bool ok = false;
+        try
+            ok = gReplicator.proposeWrite(cmd, nowMs(), db, rep);
+        catch (Exception)
+        {
+        }
+        if (!ok)
+        {
+            rep.clear();
+            repError(rep, "READONLY You can't write against a read only replica.");
+        }
+    }
+    gRespProto = c.resp3 ? 3 : 2; // others ran meanwhile
+    if (tScriptHold)
+        scriptHoldWait();
+}
+
+/// Is this XREADGROUP one that waits: BLOCK, only new messages, not in a
+/// transaction? Then also for how long, and on which streams.
+private bool xreadgroupWaits(ref Conn c, const(RVal)[] args, ulong* timeoutMs = null,
+        const(RVal)[]* streams = null) nothrow
+{
+    if (c.inMulti || c.inExec)
+        return false;
+    ptrdiff_t blockAt = -1, streamsAt = -1;
+    foreach (i, ref a; args)
+        if (blockAt < 0 && eqICDebug(a.str, "BLOCK"))
+            blockAt = cast(ptrdiff_t) i;
+        else if (streamsAt < 0 && eqICDebug(a.str, "STREAMS"))
+            streamsAt = cast(ptrdiff_t) i;
+    if (blockAt < 0 || streamsAt < 0 || blockAt > streamsAt)
+        return false;
+    auto after = args[streamsAt + 1 .. $];
+    long ms;
+    if (after.length == 0 || after.length % 2 != 0 || !parseLong(args[blockAt + 1].str, ms) || ms < 0)
+        return false;
+    foreach (ref id; after[$ / 2 .. $])
+        if (id.str != ">")
+            return false;
+    if (timeoutMs !is null)
+        *timeoutMs = cast(ulong) ms;
+    if (streams !is null)
+        *streams = after[0 .. $ / 2];
+    return true;
+}
+
+/// The blocking family under raft (all but XREAD, which changes nothing). What a
+/// blocked client takes must be taken on every node: the wait happens here, on the
+/// leader, and when there is something to take, the command goes through the log in
+/// its one-shot form (the apply never waits). Another client may get there first:
+/// then the reply is nil and the wait goes on.
+private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
+        const ref RVal cmd, ref ByteBuffer o, ref Arena arena) nothrow
+{
+    import dreads.obj : ObjType;
+
+    auto args = cmd.arr[1 .. $];
+    if (!c.remoteBlock)
+    {
+        // a read that does not wait has a faster way: the normal write path
+        if (uname == "XREADGROUP" && !xreadgroupWaits(c, args))
+            return false;
+        // replies to earlier commands of the pipeline come first
+        if (c.pendingCount > 0)
+            flushPending(c, o);
+        if (c.shardPendCount > 0)
+            flushShardPending(c, o);
+    }
+    immutable eb = gTotalErrorReplies, ob = o.length;
+    scope (exit)
+        statBlockingReply(uname, o, ob, eb);
+    if (!gReplicator.isLeader)
+    {
+        repError(o, "READONLY You can't write against a read only replica.");
+        return true;
+    }
+    immutable isStream = uname == "XREADGROUP";
+    immutable leading = uname == "BLMPOP" || uname == "BZMPOP";
+    immutable anyKey = uname == "BLPOP" || uname == "BRPOP" || uname == "BZPOPMIN" || uname == "BZPOPMAX";
+    bool oneShot = c.inMulti || c.inExec;
+    ulong timeoutMs;
+    const(RVal)[] keys; // the ones to wait for
+    const(char)[] group;
+    if (isStream)
+    {
+        if (!xreadgroupWaits(c, args, &timeoutMs, &keys))
+            oneShot = true; // history, or malformed: the apply says how
+        group = args.length > 1 ? args[1].str : null;
+    }
+    else
+    {
+        immutable size_t least = leading ? 4 : uname == "BLMOVE" ? 5 : uname == "BRPOPLPUSH" ? 3 : 2;
+        if (args.length < least || (!leading && !anyKey && args.length != least))
+        {
+            repError(o, uname == "BLMPOP" ? "ERR wrong number of arguments for 'blmpop' command"
+                    : uname == "BZMPOP" ? "ERR wrong number of arguments for 'bzmpop' command"
+                    : "ERR wrong number of arguments");
+            return true;
+        }
+        if (auto terr = parseTimeout(args[leading ? 0 : args.length - 1].str, timeoutMs))
+        {
+            repError(o, terr);
+            return true;
+        }
+        long nk;
+        if (anyKey)
+            keys = args[0 .. $ - 1];
+        else if (!leading)
+            keys = args[0 .. 1];
+        else if (parseLong(args[1].str, nk) && nk > 0 && 2 + nk <= args.length)
+            keys = args[2 .. 2 + cast(size_t) nk];
+    }
+    immutable type = isStream ? ObjType.stream : uname[0 .. 2] == "BZ" ? ObjType.zset : ObjType.list;
+    immutable nil = gRespProto >= 3 ? "_\r\n" : !isStream && !anyKey && !leading ? "$-1\r\n" : "*-1\r\n";
+    immutable db = c.dbp.db;
+    long remaining = cast(long) timeoutMs;
+    bool firstPass = true, registered = false;
+    ulong seen = 0; // XREADGROUP: what was there when the log last said "nothing new"
+    ByteBuffer send, rep; // per call: other fibers run while this one waits
+    int ec = isStream ? gKeyActivity.emitCount : 0;
+    scope (exit)
+        if (registered)
+        {
+            waitFinish(&c);
+            signalReadyKeys(db, *c.dbp);
+        }
+    for (;;)
+    {
+        servePass(c);
+        if (isStream && c.remoteBlock && remoteBlockCancelled(c, o, nil))
+            return true;
+        if (gAclActive && c.user !is null && aclDenies(c, cmd, null, uname, o))
+            return true;
+        if (!isStream && !oneShot)
+        {
+            // before looking: an apply may land while this fiber waits for the log
+            if (!registered)
+            {
+                ensureBlockEvt(&c);
+                waitRegister(db, keys, &c);
+                registered = true;
+            }
+            ec = c.blockEvt.emitCount;
+        }
+        // is there anything to take?
+        bool take = false, queued = false;
+        const(char)[] from;
+        ulong now = 0;
+        if (isStream)
+        {
+            take = oneShot;
+            foreach (ref k; keys)
+            {
+                bool wrong;
+                auto obj = c.dbp.lookupTyped(k.str, type, wrong);
+                auto g = obj is null ? null : obj.stream.groups.get(group);
+                if (g is null)
+                {
+                    take = true; // an error, and the apply words it
+                    break;
+                }
+                if (obj.stream.lastId > g.lastDelivered)
+                    now = (now ^ obj.stream.lastId.ms ^ (obj.stream.lastId.seq << 32)
+                            ^ (g.lastDelivered.ms << 7) ^ (g.lastDelivered.seq << 39)) * 0x9E3779B97F4A7C15UL | 1;
+            }
+            // (the entries past the cursor may have been deleted: ask once)
+            if (now != 0 && now != seen)
+                take = true;
+        }
+        else
+        {
+            foreach (ref k; keys)
+            {
+                bool wrong;
+                auto obj = c.dbp.lookupTyped(k.str, type, wrong);
+                if (wrong && firstPass)
+                {
+                    repError(o, "WRONGTYPE Operation against a key holding the wrong kind of value");
+                    return true;
+                }
+                if (obj is null || obj.containerLen == 0)
+                    continue;
+                if ((anyKey || keys.length == 1) && !amongFirst(db, k.str, &c, obj.containerLen))
+                {
+                    queued = true; // FIFO: earlier-blocked clients are served first
+                    continue;
+                }
+                take = true;
+                from = k.str;
+                break;
+            }
+            if (!take && !queued && firstPass)
+            {
+                // nothing there: run it for its argument errors, it changes nothing
+                rep.clear();
+                cast(void) dispatch(cmd, *c.dbp, rep, arena);
+                propagationOverride.clear();
+                auto r = cast(const(char)[]) rep.data;
+                if (r.length && r[0] == '-' && !(r.length >= 10 && r[1 .. 10] == "WRONGTYPE"))
+                {
+                    o.append(rep.data);
+                    return true;
+                }
+            }
+        }
+        if (take)
+        {
+            send.clear();
+            if (anyKey)
+            {
+                repArrayHeader(send, 3);
+                repBulk(send, uname);
+                repBulk(send, from);
+                repBulk(send, "0");
+            }
+            else
+            {
+                repArrayHeader(send, cmd.arr.length);
+                foreach (ref a; cmd.arr)
+                    repBulk(send, a.str);
+            }
+            raftServe(c, send.data, rep);
+            if (cast(const(char)[]) rep.data != nil)
+            {
+                o.append(rep.data);
+                return true;
+            }
+            seen = now;
+        }
+        firstPass = false;
+        if (oneShot)
+        {
+            o.append(nil);
+            return true;
+        }
+        flushBeforeBlock(c, o);
+        if (isStream)
+        {
+            if (!waitForActivity(&c, ec, remaining, timeoutMs))
+            {
+                o.append(nil);
+                return true;
+            }
+            continue;
+        }
+        final switch (blockWait(&c, ec, remaining, timeoutMs))
+        {
+        case BlockWake.timedOut:
+            o.append(nil);
+            return true;
+        case BlockWake.disconnected:
+            return true;
+        case BlockWake.ready:
+            break;
+        }
+        if (handleUnblock(c, o, nil))
+            return true;
     }
 }
 

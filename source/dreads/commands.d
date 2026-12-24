@@ -7462,6 +7462,29 @@ public bool cmdWriteByIdx(int idx) @nogc nothrow
     return idx >= 0 && gCmdWriteByIdx[idx];
 }
 
+/// Under raft: must this command go through the log? The writes, and those the write
+/// table leaves out because the AOF logs their effect instead: they change a TTL
+/// or take an element, and the other nodes have to do it too.
+public bool raftLogsByIdx(int idx) @nogc nothrow
+{
+    return idx >= 0 && gRaftLogsByIdx[idx];
+}
+
+private immutable bool[gCmdCats.length] gRaftLogsByIdx = () {
+    auto t = buildCmdFlags!isWriteCommand();
+    size_t n;
+    foreach (i, c; gCmdCats)
+        foreach (name; ["getex", "hgetex", "blpop", "brpop", "bzpopmin", "bzpopmax",
+                "blmove", "brpoplpush", "blmpop", "bzmpop"])
+            if (c.name == name)
+            {
+                t[i] = true;
+                n++;
+            }
+    assert(n == 10, "a name above is not a command");
+    return t;
+}();
+
 /// isDenyOomCommand keyed by a pre-resolved aclCmdIndex.
 public bool cmdDenyOomByIdx(int idx) @nogc nothrow
 {
