@@ -1451,7 +1451,10 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
             statCall(cidx, errored);
         }
 
-    if (!isWrite)
+    import dreads.commands : raftLogsByIdx;
+    import dreads.replicator : gReplicator;
+
+    if (!isWrite && !(gReplicator !is null && raftLogsByIdx(cidx)))
     {
         if (gScriptEveryShard !is null)
         {
