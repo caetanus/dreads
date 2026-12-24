@@ -1811,6 +1811,12 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     }
     if (gReplicator !is null)
         gReplicator.stop();
+    // Leave from here. Returning would have the runtime free the heap while threads
+    // nobody joins (the AOF's and the raft log's fsync, lazyfree) still use it: under
+    // load the last thing the server did was to crash. All it owed is written.
+    import core.stdc.stdlib : exit;
+
+    exit(rc);
     return rc;
 }
 
