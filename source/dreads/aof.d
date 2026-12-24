@@ -714,9 +714,8 @@ public bool aofRewrite(ref Aof live, scope const(char)[] path,
     if (!ioOk)
         return false;
     live.close(false);
-    if (rename(ztmp.ptr, zpath.ptr) != 0)
-        return false;
-    return live.open(path);
+    immutable renamed = rename(ztmp.ptr, zpath.ptr) == 0;
+    return live.open(path) && renamed; // on a failure the old log goes on
 }
 
 /// Writes a SELECT-framed command stream as RAW records of about `limit` bytes

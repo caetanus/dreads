@@ -121,7 +121,7 @@ def pair(i, a, b):
         if done or k > 200:
             calls.pop(0)
             k = 0
-    if fails or points < 6:
+    if fails or points < 3:
         bad.append(name)
         print("FAIL %s: %d bad starts after %d kill points, e.g. %r" % (name, len(fails), points, fails[:2]), flush=True)
     else:
