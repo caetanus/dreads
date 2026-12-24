@@ -5109,7 +5109,8 @@ private void raftDispatch(const ref RVal cmd, uint db, ref ByteBuffer reply, ref
     import dreads.obj : gApplying;
 
     auto ks = sharded() ? myKeyspace2(db) : &gDbs[db];
-    if (!isRaftUnit(cmd))
+    immutable part = isUnitPart(cmd);
+    if (!part && !isRaftUnit(cmd))
     {
         gApplying = true;
         cast(void) dispatch(cmd, *ks, reply, arena, clock);
@@ -5117,17 +5118,23 @@ private void raftDispatch(const ref RVal cmd, uint db, ref ByteBuffer reply, ref
         appliedWrite(db, cmd);
         return;
     }
-    if (cmd.arr.length <= 2) // a watched key had changed (see logOrder)
+    if (!part && cmd.arr.length <= 2) // a watched key had changed (see logOrder)
         return repNullArray(reply);
-    repArrayHeader(reply, cmd.arr.length - 2);
+    if (!part)
+        repArrayHeader(reply, cmd.arr.length - 2);
     gApplying = true;
-    foreach (ref raw; cmd.arr[2 .. $])
+    foreach (ref raw; cmd.arr[part ? 1 : 2 .. $])
     {
         RVal q;
         size_t pos = 0;
         if (parseValue(cast(const(ubyte)[]) raw.str, pos, arena, q) != ParseStatus.ok)
             break; // impossible: parsed by the leader, and by logOrder
+        immutable at = reply.length;
+        if (part)
+            reply.append("\0\0\0\0"); // the length of the reply, for raftGather
         cast(void) dispatch(q, *ks, reply, arena, clock);
+        if (part)
+            (() @trusted => *cast(uint*)(reply.data.ptr + at) = cast(uint)(reply.length - at - 4))();
         propagationOverride.clear();
         if (raftLogsByIdx(opcodeOf(q)))
             noteWriteInside(q);
@@ -5159,6 +5166,126 @@ private int opcodeOf(const ref RVal cmd) nothrow
 private bool isRaftUnit(const ref RVal cmd) @nogc nothrow
 {
     return cmd.type == RType.Array && cmd.arr.length && cmd.arr[0].str == "MULTI";
+}
+
+// A transaction with keys of several shards: PART <command>... has one shard's
+// commands, in their order. Made when the entry is applied, for that shard alone: no
+// two shards' commands depend on each other. The reply is [u32 length][reply] for
+// each command (see raftGather). Never in the log.
+private bool isUnitPart(const ref RVal cmd) @nogc nothrow
+{
+    return cmd.type == RType.Array && cmd.arr.length && cmd.arr[0].str == "PART";
+}
+
+/// (main thread, applying) Pass a transaction on to the shards of its keys.
+private void raftApplyParts(const ref RVal unit, ushort db, ulong clock, uint reqShard,
+        void* clientPend, int proto) nothrow
+{
+    import dreads.shard : tShard, acquireShardPending, shardEnqueue, shardWake, ShardMsg;
+
+    auto cmds = unit.arr[2 .. $];
+    ByteBuffer owners; // of each command
+    ulong mask = 0;
+    {
+        Arena a;
+        uint last = tShard; // a command without keys goes with the one before
+        foreach (ref raw; cmds)
+        {
+            RVal q;
+            size_t pos = 0;
+            int so = -1;
+            if (parseValue(cast(const(ubyte)[]) raw.str, pos, a, q) == ParseStatus.ok)
+            {
+                immutable op = opcodeOf(q);
+                if (op >= 0)
+                    so = shardOwnerOf(q, op, gCmdCats[op].name);
+            }
+            if (so >= 0)
+                last = cast(uint) so;
+            owners.appendByte(cast(char) last);
+            mask |= 1UL << last;
+        }
+    }
+    size_t[64] pends;
+    ByteBuffer mine;
+    foreach (uint s; 0 .. 64)
+    {
+        if (!(mask >> s & 1))
+            continue;
+        ByteBuffer b; // on the stack: an enqueue may yield
+        if (s != tShard)
+        {
+            foreach_reverse (k; 0 .. 8)
+                b.appendByte(cast(char)(clock >> (8 * k)));
+            b.appendByte(cast(char)(db >> 8 | (proto >= 3 ? HOP_DB_RESP3 : 0)));
+            b.appendByte(cast(char)(db & 0xFF));
+        }
+        size_t n = 0;
+        foreach (o; owners.data)
+            n += o == s;
+        repArrayHeader(b, 1 + n);
+        repBulk(b, "PART");
+        foreach (i, o; owners.data)
+            if (o == s)
+                repBulk(b, cmds[i].str);
+        if (s != tShard)
+        {
+            if (clientPend !is null)
+                pends[s] = cast(size_t) acquireShardPending();
+            shardEnqueue(s, b.data, cast(void*) pends[s], tShard, ShardMsg.raftApply);
+            shardWake(s);
+            continue;
+        }
+        Arena a;
+        RVal part;
+        size_t pos = 0;
+        cast(void) parseValue(b.data, pos, a, part);
+        gRespProto = proto;
+        raftDispatch(part, db, mine, a, clock);
+    }
+    if (clientPend is null)
+        return;
+    try
+        runTask(&raftGather, pends[].idup, owners.data.idup, mine.data.idup, reqShard,
+                cast(size_t) clientPend);
+    catch (Exception)
+        assert(false, "raft: no fiber for a transaction's reply");
+}
+
+/// (main thread) The parts' replies, in the order of the transaction, to its client.
+private void raftGather(immutable(size_t)[] pends, immutable(ubyte)[] owners,
+        immutable(ubyte)[] mine, uint to, size_t clientPend) nothrow @trusted
+{
+    import dreads.shard : ShardPending, releaseShardPending, shardEnqueue, shardWake, ShardMsg;
+
+    const(ubyte)[][64] left;
+    foreach (s, p; pends)
+        if (p != 0)
+        {
+            awaitShardPending(cast(ShardPending*) p);
+            left[s] = (cast(ShardPending*) p).data;
+        }
+        else
+            left[s] = mine;
+    ByteBuffer o;
+    repArrayHeader(o, owners.length);
+    foreach (s; owners)
+    {
+        auto d = left[s];
+        if (d.length < 4) // impossible: one for each command
+        {
+            repError(o, "ERR no reply");
+            continue;
+        }
+        immutable size_t end = 4 + *cast(const(uint)*) d.ptr;
+        o.append(d[4 .. end]);
+        left[s] = d[end .. $];
+    }
+    foreach (p; pends)
+        if (p != 0)
+            releaseShardPending(cast(ShardPending*) p);
+    shardEnqueue(to, o.data, cast(void*) clientPend, 0, ShardMsg.reply);
+    shardWake(to);
 }
 
 // The shard with all of its keys (commands without keys go along), or -1.
@@ -5307,8 +5434,8 @@ private void logOrderLoad(const(RVal)[] args) nothrow @trusted
     (cast(ubyte*) tLogPlace)[0 .. WATCH_BUCKETS * 8] = cast(const(ubyte)[]) args[1].str;
 }
 
-/// EXEC of a raft leader. False: not one that can be an entry (nothing to log, keys
-/// of several shards, a command dispatch does not serve alone): run it one by one.
+/// EXEC of a raft leader. False: not one that can be an entry (nothing to log, a
+/// command dispatch does not serve alone): run it one by one.
 private bool raftExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) nothrow
 {
     import dreads.stream : nowMs;
@@ -5332,7 +5459,6 @@ private bool raftExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) nothr
         repBulk(b, cast(const(char)[]) w.data);
     }
     bool logs = false;
-    int owner = -1;
     size_t qpos = 0;
     foreach (_; 0 .. c.multiCount)
     {
@@ -5347,11 +5473,8 @@ private bool raftExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) nothr
             return false;
         if (sharded())
         {
-            immutable so = shardOwnerOf(q, op, gCmdCats[op].name);
-            if (so == SHARD_CROSSSLOT || (so >= 0 && owner >= 0 && so != owner))
+            if (shardOwnerOf(q, op, gCmdCats[op].name) == SHARD_CROSSSLOT)
                 return false;
-            if (so >= 0)
-                owner = so;
         }
         logs |= raftLogsByIdx(op);
         repBulk(b, cast(const(char)[]) c.multiQueue.data[at .. qpos]);
@@ -5428,15 +5551,7 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
         owner = raftUnitOwner(cmd);
         if (owner < 0)
         {
-            // from a leader with another shard count: its keys are in several here
-            ByteBuffer mine; // `raw` and the arena are used again below
-            mine.append(raw);
-            Arena a;
-            RVal u;
-            pos = 0;
-            cast(void) parseValue(mine.data, pos, a, u);
-            foreach (ref q; u.arr[2 .. $])
-                cast(void) raftShardedApply(cast(const(ubyte)[]) q.str, db, clock, reqShard, null, reply);
+            raftApplyParts(cmd, db, clock, reqShard, clientPend, proto);
             return 1;
         }
     }
