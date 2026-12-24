@@ -238,7 +238,9 @@ or clearly mark as accepted drift.
 > Under raft a transaction is one log entry, and every node decides by the log whether
 > its watched keys had changed, with keys of several shards too: each shard applies its
 > part at once (two reads sent apart may still see one shard's part before the other's).
-> Still run one by one: transactions with commands the server layer serves (PUBLISH, EVAL...).
+> PUBLISH in it is sent once the entry is applied, and not at all if it did not run.
+> Still run one by one: transactions with scripts, vector sets, search commands, blocking
+> commands or commands for all shards (DBSIZE, FLUSHALL...).
 
 ### 8. SCAN behavior is filtered but cursor semantics differ
 
