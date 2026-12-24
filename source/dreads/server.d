@@ -551,7 +551,7 @@ private bool setupAof(const(char)[] path) nothrow
     long total = 0;
     if (relayout)
         foreach (uint j; 0 .. span)
-            if (!aofCanonical(aofFileFor(path, j, nb[]), slice(0), j == 0))
+            if (!aofCanonical(aofFileFor(path, j, nb[]), j == 0))
             {
                 printf("dreads: AOF re-shard: cannot rewrite the old file %u\n", j);
                 return false;
@@ -655,16 +655,92 @@ private bool setupAof(const(char)[] path) nothrow
     return true;
 }
 
+// Boot under the threads policy: ONE file for the whole keyspace, in the exact
+// form a single-shard server writes (its sidecar says 1), so the same data opens
+// with any policy. "1 threads" marks a file whose every command names keys of one
+// slot: it is replayed in one pass, each command on its partition. Any other
+// layout is brought to that form first.
+private bool setupAofThreads(const(char)[] path) nothrow
+{
+    import core.stdc.stdio : fclose, fopen, fprintf, fscanf, remove, snprintf;
+
+    import dreads.aof : aofLoadSharded, aofRewrite, AOF_ALL_OWNERS;
+    import dreads.shard : gShardKs;
+
+    uint storedN = 1;
+    bool pure1 = false;
+    char[520] sb = void, nb = void;
+    cast(void) snprintf(sb.ptr, sb.length, "%.*s.shards", cast(int) path.length, path.ptr);
+    if (auto f = fopen(sb.ptr, "rb"))
+    {
+        uint v;
+        char[16] tag = 0;
+        immutable got = fscanf(f, "%u %15s", &v, tag.ptr);
+        if (got >= 1 && v >= 1 && v <= 1024)
+            storedN = v;
+        pure1 = got == 2 && v == 1 && tag[0 .. 8] == "threads\0";
+        fclose(f);
+    }
+    long total = 0;
+    foreach (uint i; 0 .. storedN)
+    {
+        if (!pure1 && !aofCanonical(aofFileFor(path, i, nb[]), i == 0))
+        {
+            printf("dreads: cannot rewrite the old AOF (file %u)\n", i);
+            return false;
+        }
+        immutable r = aofLoadSharded(aofFileFor(path, i, nb[]), gShardKs, AOF_ALL_OWNERS, T_PARTS);
+        if (r < 0)
+        {
+            printf("dreads: cannot read AOF (file %u)\n", i);
+            return false;
+        }
+        total += r;
+    }
+    printf("dreads: AOF replayed %lld commands across %u partitions%s\n", total, T_PARTS,
+            pure1 ? "".ptr : " (converted)".ptr);
+    gAofPath = path;
+    if (!gAofLog.open(path))
+    {
+        printf("dreads: cannot open AOF for append\n");
+        return false;
+    }
+    if (storedN > 1)
+    {
+        if (!aofRewrite(gAofLog, path, gShardKs))
+        {
+            printf("dreads: AOF rewrite failed\n");
+            return false;
+        }
+        foreach (uint j; 1 .. storedN)
+        {
+            cast(void) snprintf(nb.ptr, nb.length, "%.*s.%u", cast(int) path.length, path.ptr, j);
+            cast(void) remove(nb.ptr);
+        }
+    }
+    if (auto f = fopen(sb.ptr, "wb"))
+    {
+        fprintf(f, "1 threads\n");
+        fclose(f);
+    }
+    foreach (ref st; gAofStages)
+        st.a.openStage();
+    gAofGroup = true;
+    return true;
+}
+
 // A log's history only makes sense to the instance that wrote it: an MSET or a
 // SINTERSTORE names keys that belong to different shards under the new count, a
 // FLUSHALL covers the keys of its own file. Before a re-shard each old file is
-// therefore replayed whole, alone, on an empty keyspace, and replaced by the
-// commands that rebuild it — one key each, so they can be routed.
-private bool aofCanonical(scope const(char)[] file, Keyspace[] dbs, bool globals) nothrow
+// therefore replayed whole, by a server that is a single instance for the time it
+// takes, and replaced by the commands that rebuild it — one key each, so they can
+// be routed.
+private bool aofCanonical(scope const(char)[] file, bool globals) nothrow @trusted
 {
     import core.stdc.stdio : fclose, fopen;
 
     import dreads.aof : aofLoadSharded, aofRewrite;
+    import dreads.shard : gShardCount;
 
     char[520] zb = void;
     if (file.length >= zb.length)
@@ -675,15 +751,20 @@ private bool aofCanonical(scope const(char)[] file, Keyspace[] dbs, bool globals
     if (f is null)
         return true; // nothing there
     fclose(f);
+    immutable count = gShardCount;
+    gShardCount = 1;
     scope (exit)
-        foreach (ref ks; dbs)
+    {
+        foreach (ref ks; gDbs)
             ks.clear();
-    if (aofLoadSharded(file, dbs, 0, 1) < 0)
+        gShardCount = count;
+    }
+    if (aofLoadSharded(file, gDbs[], 0, 1) < 0)
         return false;
     Aof tmp;
     scope (exit)
         tmp.close();
-    return aofRewrite(tmp, file, dbs, globals);
+    return aofRewrite(tmp, file, gDbs[], globals);
 }
 
 // THIS thread's AOF (its shard's own file; slot 0 when unsharded). The slot
@@ -934,11 +1015,11 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         if (gConfig.threads > 1 && gConfig.shards <= 1)
         {
             // threads policy: slot partitions without shard threads or rings
-            if (gConfig.appendonly || gConfig.raftNodeId != 0 || gConfig.maxmemory != 0
+            if (gConfig.raftNodeId != 0 || gConfig.maxmemory != 0
                     || gConfig.mqttPort != 0 || gConfig.amqpPort != 0
                     || gConfig.kafkaPort != 0 || gConfig.sqsPort != 0)
             {
-                printf("dreads: threads > 1 (experimental) does not support appendonly,"
+                printf("dreads: threads > 1 (experimental) does not support"
                         ~ " raft, maxmemory or a skin port\n");
                 return 1;
             }
@@ -970,7 +1051,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         if (gShardCount > 1)
             printf("dreads: %u shards\n", gShardCount);
         gAofs = new Aof[](gShardCount > 1 ? gShardCount : 1);
-        if (aofPath !is null && !setupAof(aofPath))
+        if (aofPath !is null && !(gThreadsPolicy ? setupAofThreads(aofPath) : setupAof(aofPath)))
             return 1;
 
         if (gConfig.clusterEnabled)
@@ -1099,7 +1180,10 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         }, true);
         cast(void) setTimer(1.seconds, delegate() @trusted nothrow {
             if (gThreadsPolicy)
+            {
                 forEachPartition(() nothrow { maintEvictionTick(); });
+                aofSyncAll();
+            }
             else
                 maintEvictionTick(); // clock pin + LRU clock + eviction + AOF fsync
             releaseIdleMigrateConns(); // close MIGRATE sockets idle > 10s
@@ -1342,7 +1426,7 @@ private void gracefulDrain() nothrow @trusted
     }
     if (gThreadsPolicy)
     {
-        // no shard rings to drain (and no AOF): only the worker threads to stop
+        // no shard rings to drain: only the worker threads to stop, then the log
         // and no final collection: it would finalize, on this thread, reply
         // buffers that belong to the workers' freelists (see ByteBuffer.release)
         {
@@ -1356,6 +1440,7 @@ private void gracefulDrain() nothrow @trusted
             catch (Exception)
             {
             }
+        aofSyncAll();
         return;
     }
     // SIGTERM froze EVERY event loop (main + workers), so no shard drains itself.
@@ -4308,6 +4393,7 @@ private void remoteBlockServe(ubyte[] cmdBytes, uint reqShard, ShardPending* pen
     {
         gPartLocks[part].waiters--;
         partEnd(cast(uint) part);
+        aofBeforeReply();
         threadSend(reqShard, reply.data, cast(void*) pend, 0, TMsg.reply);
         return;
     }
@@ -6508,9 +6594,260 @@ private struct PartLock
     align(64) shared int w;
     int waiters; // blocked clients parked on this partition (under the lock)
     shared ulong epoch; // effective writes (WATCH); written under the lock
+    ulong aofSeq; // the AOF collection that took this partition's last records
 }
 
 private __gshared PartLock[T_PARTS] gPartLocks;
+
+// --- AOF under the threads policy: one file, group commit --------------------
+// A command appends its record to its partition's stage, under the partition's
+// lock: per key, the log has the order of execution. Before a chunk's replies
+// leave, its records must be with the kernel, as in every other mode: the first
+// thread to get there (the leader) collects the stages of ALL threads and issues
+// one write; the others find their records written, or lead the next round.
+private struct AofStage
+{
+    align(64) Aof a;
+}
+
+private __gshared AofStage[T_PARTS] gAofStages;
+private __gshared Aof gAofLog; // the file; under gAofBusy
+private __gshared bool gAofGroup; // threads policy with appendonly (set at boot)
+private align(64) shared ulong gAofDirty; // partitions with records to collect
+private align(64) shared int gAofBusy; // the leader's lock
+private shared ulong gAofStarted; // collections begun / written out
+private shared ulong gAofDone;
+private align(64) shared int gAofGate; // sections over several partitions, vs. the collection
+private enum int AOF_GATE_SHUT = 1 << 30;
+private shared int gAofSyncing; // fsync vs. a rewrite that swaps the file
+
+private ulong tAofMask; // TLS: partitions this thread saw with records not collected
+private ulong tAofSeen; // TLS: newest collection whose records this thread saw
+
+// Spin, then let go of the core, then of the CPU: the holder may be in a write()
+// that waits for the disk.
+private void aofBackoff(ref uint spins) nothrow @nogc @trusted
+{
+    import core.atomic : pause;
+    import core.thread : Thread;
+    import core.time : usecs;
+
+    if (++spins < 4096)
+        pause();
+    else if (spins < 4096 + 256)
+        Thread.yield();
+    else
+        Thread.sleep(50.usecs);
+}
+
+private void aofLockInt(ref shared int w) nothrow @nogc @trusted
+{
+    import core.atomic : cas;
+
+    uint spins;
+    while (atomicLoad!(MemoryOrder.raw)(w) != 0 || !cas(&w, 0, 1))
+        aofBackoff(spins);
+}
+
+// (under p's lock) What this thread did or READ here must be written before it
+// replies: a value nobody could recover after a crash is not shown to anybody.
+pragma(inline, true) private void aofNote(uint p) nothrow @nogc @trusted
+{
+    if (gAofStages[p].a.hasPending)
+        tAofMask |= 1UL << p;
+    else if (gPartLocks[p].aofSeq > tAofSeen)
+        tAofSeen = gPartLocks[p].aofSeq;
+}
+
+// (under gAofBusy) Everything staged in `mask`, or announced, moves to the log.
+// The gate keeps out sections over several partitions, so an MSET is in one
+// write or in the next, never split.
+private void aofCollect(ulong mask) nothrow @nogc @trusted
+{
+    import core.atomic : atomicExchange, atomicOp, pause;
+    import core.bitop : bsf;
+
+    immutable n = atomicLoad!(MemoryOrder.raw)(gAofStarted) + 1;
+    atomicStore(gAofStarted, n); // before the exchange, see aofCommit
+    aofShutGate();
+    for (auto m = atomicExchange(&gAofDirty, 0UL) | mask; m != 0; m &= m - 1)
+    {
+        immutable p = cast(uint) bsf(m);
+        partLock(p);
+        if (gAofStages[p].a.hasPending)
+        {
+            gAofLog.take(gAofStages[p].a);
+            gPartLocks[p].aofSeq = n;
+        }
+        partUnlock(p);
+    }
+    cast(void) atomicOp!"-="(gAofGate, AOF_GATE_SHUT);
+}
+
+private void aofShutGate() nothrow @nogc @trusted
+{
+    import core.atomic : atomicOp, pause;
+
+    cast(void) atomicOp!"+="(gAofGate, AOF_GATE_SHUT);
+    while (atomicLoad!(MemoryOrder.acq)(gAofGate) != AOF_GATE_SHUT)
+        pause();
+}
+
+private void aofGateEnter() nothrow @nogc @trusted
+{
+    import core.atomic : atomicOp, pause;
+
+    while (atomicOp!"+="(gAofGate, 1) >= AOF_GATE_SHUT)
+    {
+        cast(void) atomicOp!"-="(gAofGate, 1);
+        while (atomicLoad!(MemoryOrder.raw)(gAofGate) >= AOF_GATE_SHUT)
+            pause();
+    }
+}
+
+private void aofGateLeave() nothrow @nogc @trusted
+{
+    import core.atomic : atomicOp;
+
+    if (tAofMask) // announced inside: the next collection takes all the parts
+        cast(void) atomicOp!"|="(gAofDirty, tAofMask);
+    cast(void) atomicOp!"-="(gAofGate, 1);
+}
+
+// Returns once everything this thread noted is with the kernel. No partition may
+// be held. Never yields the fiber.
+pragma(inline, false) private void aofCommit() nothrow @nogc @trusted
+{
+    import core.atomic : atomicOp, cas;
+
+    assert(!tInPart && tOuter == 0, "an AOF commit waits: no partition may be held");
+    ulong need = tAofSeen;
+    if (tAofMask)
+    {
+        // announce first, look second: a collection numbered higher than what is
+        // seen here has not taken the announcements yet
+        cast(void) atomicOp!"|="(gAofDirty, tAofMask);
+        tAofMask = 0;
+        need = atomicLoad(gAofStarted) + 1;
+    }
+    uint spins;
+    while (atomicLoad!(MemoryOrder.acq)(gAofDone) < need)
+    {
+        if (atomicLoad!(MemoryOrder.raw)(gAofBusy) == 0 && cas(&gAofBusy, 0, 1))
+        {
+            if (atomicLoad!(MemoryOrder.acq)(gAofDone) < need)
+            {
+                aofCollect(0);
+                gAofLog.flush();
+                atomicStore!(MemoryOrder.rel)(gAofDone, atomicLoad!(MemoryOrder.raw)(gAofStarted));
+            }
+            atomicStore!(MemoryOrder.rel)(gAofBusy, 0);
+        }
+        else
+            aofBackoff(spins);
+    }
+}
+
+pragma(inline, true) private void aofBeforeReply() nothrow @nogc @trusted
+{
+    if (gAofGroup && (tAofMask != 0 || tAofSeen > atomicLoad!(MemoryOrder.acq)(gAofDone)))
+        aofCommit();
+}
+
+// Everything staged by anybody, written and on disk (the 1s tick, SAVE, exit).
+private void aofSyncAll() nothrow @nogc @trusted
+{
+    if (!gAofGroup)
+        return;
+    tAofMask = ulong.max;
+    aofCommit();
+    aofLockInt(gAofSyncing);
+    gAofLog.fsyncNow();
+    atomicStore!(MemoryOrder.rel)(gAofSyncing, 0);
+}
+
+// Run `fn` with every partition held and every staged record in the log ahead of
+// what `fn` logs there.
+private void aofExclusive(scope void delegate() nothrow fn) nothrow @trusted
+{
+    import core.atomic : atomicOp;
+
+    assert(!tInPart && tOuter == 0);
+    aofLockInt(gAofBusy);
+    aofShutGate();
+    foreach (uint p; 0 .. T_PARTS)
+        partLock(p);
+    immutable n = atomicLoad!(MemoryOrder.raw)(gAofStarted) + 1;
+    atomicStore(gAofStarted, n);
+    foreach (uint p; 0 .. T_PARTS)
+        if (gAofStages[p].a.hasPending)
+        {
+            gAofLog.take(gAofStages[p].a);
+            gPartLocks[p].aofSeq = n;
+        }
+    tOuter = ulong.max; // (partBegin finds its partition held)
+    fn();
+    tOuter = 0;
+    foreach (uint p; 0 .. T_PARTS)
+        partUnlock(p);
+    cast(void) atomicOp!"-="(gAofGate, AOF_GATE_SHUT);
+    gAofLog.flush();
+    atomicStore!(MemoryOrder.rel)(gAofDone, n);
+    atomicStore!(MemoryOrder.rel)(gAofBusy, 0);
+    if (tKickMask != 0 || tPubStage.length != 0)
+        partDeferred();
+}
+
+private bool aofRewriteThreads() nothrow
+{
+    import dreads.aof : aofRewrite;
+    import dreads.shard : gShardKs;
+
+    bool ok;
+    aofExclusive(() nothrow {
+        aofLockInt(gAofSyncing);
+        ok = aofRewrite(gAofLog, gAofPath, gShardKs);
+        atomicStore!(MemoryOrder.rel)(gAofSyncing, 0);
+    });
+    return ok;
+}
+
+// FLUSHALL / FLUSHDB with a log: ONE record, in a place where everything staged
+// before it is ahead and everything after it behind, whatever the partition.
+private void partFlush(ref Conn c, const ref RVal cmd, int op, scope const(ubyte)[] raw,
+        ref ByteBuffer o, ref Arena arena) nothrow @trusted
+{
+    import dreads.notify : gNotifyDb;
+    import dreads.shard : partKeyspace;
+
+    static ByteBuffer one; // TLS: nothing yields in here
+    immutable db = cast(uint) c.dbp.db;
+    aofExclusive(() nothrow {
+        foreach (uint p; 0 .. T_PARTS)
+        {
+            partBegin(p);
+            one.clear();
+            cast(void) dispatch(cmd, *partKeyspace(p, db), one, arena, 0, op);
+            immutable bad = one.length == 0 || one.data[0] == '-';
+            if (!bad)
+            {
+                gWriteEpoch++;
+                wakeKeyActivity();
+                if (p == 0)
+                {
+                    gNotifyDb = cast(int) db;
+                    gAofLog.append(raw);
+                }
+            }
+            partEnd(p);
+            if (bad)
+                break; // refused by the first partition: a wrong argument
+        }
+    });
+    propagationOverride.clear();
+    o.append(one.data);
+    statCall(op, one.length && one.data[0] == '-');
+}
 
 private uint tThread; // TLS: this thread's id (tShard names a PARTITION while one is held)
 private bool tInPart; // TLS: a partition is being executed on right now
@@ -6576,6 +6913,8 @@ private void partBegin(uint p) @trusted nothrow @nogc
     gDataSlot = p;
     tInPart = true;
     tPartEpoch0 = gWriteEpoch;
+    if (gAofGroup)
+        tAof = &gAofStages[p].a;
 }
 
 // Set by the first WATCH and never cleared. Dirtying the epoch costs every
@@ -6608,6 +6947,11 @@ private void partEnd(uint p) @trusted nothrow
         if (gPartLocks[p].waiters != 0 && partHome(p) != tThread)
             tKickMask |= 1UL << p;
     }
+    if (gAofGroup)
+    {
+        aofNote(p);
+        tAof = &gAofFallback;
+    }
     tShard = tThread;
     tInPart = false;
     if (!(tOuter & (1UL << p)))
@@ -6621,6 +6965,8 @@ private void partOuterLock(ulong mask) @trusted nothrow @nogc
 {
     import core.bitop : bsf;
 
+    if (gAofGroup)
+        aofGateEnter();
     for (auto m = mask; m != 0; m &= m - 1)
         partLock(cast(uint) bsf(m));
     tOuter = mask;
@@ -6634,6 +6980,8 @@ private void partOuterUnlock() @trusted nothrow
     tOuter = 0;
     for (; m != 0; m &= m - 1)
         partUnlock(cast(uint) bsf(m));
+    if (gAofGroup)
+        aofGateLeave();
     if (tKickMask != 0 || tPubStage.length != 0)
         partDeferred();
 }
@@ -6648,6 +6996,7 @@ private int partPark() @trusted nothrow
         return -1;
     immutable p = tShard;
     partEnd(p);
+    aofBeforeReply(); // the replies ahead of the blocking command go out now
     return cast(int) p;
 }
 
@@ -6949,6 +7298,8 @@ private bool partMultiKey(ref Conn c, const ref RVal cmd, int op, ref ByteBuffer
     import dreads.commands : cmdWriteByIdx;
     import dreads.shard : shardOfKey, partKeyspace;
 
+    import dreads.notify : gNotifyDb;
+
     immutable isMget = op == cmdIx!"mget", isMset = op == cmdIx!"mset";
     if (!isMget && !isMset && op != cmdIx!"del" && op != cmdIx!"unlink"
             && op != cmdIx!"exists" && op != cmdIx!"touch")
@@ -7000,6 +7351,16 @@ private bool partMultiKey(ref Conn c, const ref RVal cmd, int op, ref ByteBuffer
             gWriteEpoch++;
             wakeKeyActivity();
             signalReadyKeys(cast(int) db, *partKeyspace(part, db));
+            if (gAofGroup) // one record per key: each on its own partition
+            {
+                static ByteBuffer rec; // TLS
+                rec.clear();
+                repArrayHeader(rec, sub.arr.length);
+                foreach (ref a; sub.arr)
+                    repBulk(rec, a.str);
+                gNotifyDb = cast(int) db;
+                myAof().append(rec.data);
+            }
         }
         partEnd(part);
     }
@@ -7053,8 +7414,15 @@ pragma(inline, true) private bool partExec(uint p, ref Conn c, const ref RVal cm
     immutable epoch0 = gWriteEpoch;
     bool kick = false;
 
+    if (gAofGroup)
+        tAof = &gAofStages[p].a;
     partLock(p);
     immutable keep = runDataCommand(c, cmd, rawCmd, o, arena, opcode);
+    if (gAofGroup)
+    {
+        aofNote(p);
+        tAof = &gAofFallback;
+    }
     if (gWriteEpoch != epoch0)
     {
         partBumpEpoch(p);
@@ -7580,6 +7948,12 @@ pragma(inline, false) private bool serveThreadsChunk(C)(C c, ref ByteBuffer inb,
             break;
         }
     }
+    if (gAofGroup)
+    {
+        if (c.shardPendCount > 0)
+            flushShardPending(*c, outb);
+        aofBeforeReply();
+    }
     return keep;
 }
 
@@ -7825,6 +8199,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
             if (c.pendingCount > 0)
                 flushPending(*c, outb);
             myAof().flush();
+            aofBeforeReply();
             flushOut();
             if (outerReplay)
             {
@@ -8143,6 +8518,12 @@ private bool propagateAclLog(scope const(ubyte)[] logForm, ref ByteBuffer o) not
             repError(o, "ERR replication error");
             return false;
         }
+    }
+    else if (gAofGroup)
+    {
+        partBegin(0); // (a log append needs a partition's stage)
+        myAof().append(logForm);
+        partEnd(0);
     }
     else if (myAof().enabled)
         myAof().append(logForm);
@@ -9602,6 +9983,13 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             return true;
         }
         immutable bk = broadcastKindOf(shardOpcode);
+        if (gAofGroup && (shardOpcode == cmdIx!"flushall" || shardOpcode == cmdIx!"flushdb"))
+        {
+            if (c.shardPendCount > 0)
+                flushShardPending(c, o);
+            partFlush(c, cmd, shardOpcode, rawCmd, o, arena);
+            return true;
+        }
         // (under raft a keyspace-wide write — FLUSHALL/FLUSHDB, a Search
         // definition change — is replicated: it takes the raft path and the
         // apply fans it out to every shard, instead of a local broadcast that
@@ -9680,7 +10068,8 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         }
         // BGREWRITEAOF (phase 2.6): each shard rewrites its OWN file, on its own
         // thread (the rewrite reads that shard's keyspaces). gateOk merges +OK.
-        if (shardOpcode == cmdIx!"bgrewriteaof")
+        // (the threads policy has one file for all: the switch below rewrites it)
+        if (shardOpcode == cmdIx!"bgrewriteaof" && !gThreadsPolicy)
         {
             broadcastCommand(c, shardOpcode, cast(uint) c.dbp.db, cmd, rawCmd,
                     BroadcastKind.gateOk, o);
@@ -10058,8 +10447,9 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         {
             myAof().flush();
             myAof().fsyncNow();
+            aofSyncAll();
             repArrayHeader(o, 2);
-            repInt(o, myAof().enabled ? 1 : 0);
+            repInt(o, myAof().enabled || gAofGroup ? 1 : 0);
             repInt(o, 0);
             return true;
         }
@@ -10070,7 +10460,8 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             // AOF is enabled, and is a success NO-OP otherwise — never an error
             // (Redis itself allows BGREWRITEAOF regardless of `appendonly`, and the
             // durable state here is the Raft log, not a client-triggered AOF dump).
-            if (myAof().enabled && !aofRewrite(myAof(), gAofPath))
+            if (gAofGroup ? !aofRewriteThreads()
+                    : myAof().enabled && !aofRewrite(myAof(), gAofPath))
                 repError(o, "ERR AOF rewrite failed");
             else
                 repSimple(o, "Background append only file rewriting started");
@@ -10094,6 +10485,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             // no RDB: durability is the AOF, so force it out
             myAof().flush();
             myAof().fsyncNow();
+            aofSyncAll();
             if (uname.length == 4)
                 repSimple(o, "OK");
             else
@@ -10102,7 +10494,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         }
     case "LASTSAVE":
         {
-            repInt(o, myAof().lastFsyncUnix);
+            repInt(o, gAofGroup ? gAofLog.lastFsyncUnix : myAof().lastFsyncUnix);
             return true;
         }
     case "SHUTDOWN":
@@ -10111,6 +10503,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
 
             myAof().flush();
             myAof().fsyncNow();
+            aofSyncAll();
             if (gConfig.unixSocket.length)
             {
                 import core.sys.posix.unistd : unlink;
@@ -10233,6 +10626,12 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
                                     {
                                     }
                                 }
+                            }
+                            else if (gAofGroup)
+                            {
+                                partBegin(0); // (as propagateAclLog)
+                                myAof().append(rawCmd);
+                                partEnd(0);
                             }
                             else if (myAof().enabled)
                                 myAof().append(rawCmd);
@@ -11990,6 +12389,15 @@ private bool serveBlockingSwitch(ref Conn c, scope const(char)[] uname,
     }
 }
 
+// Each pass of a blocking serve starts here. Other commands ran while the client
+// was parked: the clock moved, and the ambient db is the last one's. The effects
+// below (the pop's log record, an expired key's DEL, their events) go by it.
+private void servePass(ref Conn c) nothrow
+{
+    refreshDetClock();
+    gNotifyDb = c.dbp.db;
+}
+
 /// BLPOP / BRPOP: keys..., timeout. Reply *2 [key, value] or nil array.
 private void blockingPop(ref Conn c, const(RVal)[] args, bool fromLeft,
         ref ByteBuffer o, ref Arena arena) nothrow
@@ -12023,7 +12431,7 @@ private void blockingPop(ref Conn c, const(RVal)[] args, bool fromLeft,
         }
     for (;;)
     {
-        refreshDetClock(); // real time passed while parked ⇒ observe expiries
+        servePass(c); // real time passed while parked ⇒ observe expiries
         // re-check key ACL on every pass: a blocked client whose key permission
         // was revoked while it waited must be rejected when the command is
         // reprocessed on wake (Valkey behaviour). BLPOP/BRPOP need read+write.
@@ -12125,7 +12533,7 @@ private void blockingZPop(ref Conn c, const(RVal)[] args, bool popMax,
         }
     for (;;)
     {
-        refreshDetClock();
+        servePass(c);
         // re-check key ACL on every pass (see blockingPop) — perms may have been
         // revoked while blocked. BZPOPMIN/MAX need read+write.
         if (gAclActive && c.user !is null && !c.user.root.allKeys)
@@ -12272,7 +12680,7 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
     auto nil = gRespProto >= 3 ? "_\r\n" : nilReply;
     for (;;)
     {
-        refreshDetClock();
+        servePass(c);
         attempt.clear();
         RVal cmd2;
         size_t pos = 0;

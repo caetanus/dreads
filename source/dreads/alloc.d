@@ -257,6 +257,9 @@ public enum uint RAFT_ALLOC_SLOT = MAX_SHARDS - 1;
 /// EVERY thread that touches a ByteBuffer or a Dict needs a slot of its own.
 public enum uint LUA_ALLOC_SLOT = MAX_SHARDS - 2;
 public enum uint DASH_ALLOC_SLOT = MAX_SHARDS - 3; /// ditto
+/// Threads policy: the AOF's staging buffers, which any thread may grow (under
+/// a lock, see Aof.room). Partitions never get this far.
+public enum uint AOF_ALLOC_SLOT = MAX_SHARDS - 4;
 public enum uint MAX_DATA_SHARDS = MAX_SHARDS - 3; /// slots left for shards
 
 /// Keyspace (data) plane — every RObj value routes here; drives maxmemory.

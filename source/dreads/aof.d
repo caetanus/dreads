@@ -94,6 +94,11 @@ private uint aofGetU32(scope const(ubyte)[] d, size_t i) @nogc nothrow
 
 public struct Aof
 {
+    // Threads policy: one of these per partition only STAGES records (written
+    // under the partition's lock); the group commit moves them to the one Aof
+    // that owns the file.
+    private enum FILE* STAGE = cast(FILE*) 1;
+
     private FILE* f;
     private ByteBuffer pending;
     private bool dirty;
@@ -173,6 +178,66 @@ public struct Aof
         return f !is null;
     }
 
+    /// Turns this into a staging area (see STAGE).
+    void openStage() @nogc nothrow
+    {
+        f = STAGE;
+        irMode = true;
+    }
+
+    @property bool hasPending() const @nogc nothrow
+    {
+        return !pending.empty;
+    }
+
+    /// Moves everything staged in `st` to the end of this log.
+    void take(ref Aof st) @nogc nothrow
+    {
+        room(st.pending.length);
+        pending.append(st.pending.data);
+        st.pending.clear();
+        if (st.pending.capacity > 1 << 20) // one huge value must not stay pinned
+        {
+            auto s = lockSlot();
+            st.pending.release();
+            unlockSlot(s);
+        }
+    }
+
+    // Buffers written by whichever thread is there grow in an allocator slot of
+    // their own, one thread at a time; the appends that follow find the room.
+    private void room(size_t need) @nogc nothrow
+    {
+        if (pending.capacity - pending.length >= need)
+            return;
+        auto s = lockSlot();
+        pending.reserve(need);
+        unlockSlot(s);
+    }
+
+    private static shared int slotLock;
+
+    private static uint lockSlot() @nogc nothrow @trusted
+    {
+        import core.atomic : cas, pause;
+        import dreads.alloc : gAllocShard, AOF_ALLOC_SLOT;
+
+        while (!cas(&slotLock, 0, 1))
+            pause();
+        immutable was = gAllocShard;
+        gAllocShard = AOF_ALLOC_SLOT;
+        return was;
+    }
+
+    private static void unlockSlot(uint was) @nogc nothrow @trusted
+    {
+        import core.atomic : atomicStore, MemoryOrder;
+        import dreads.alloc : gAllocShard;
+
+        gAllocShard = was;
+        atomicStore!(MemoryOrder.rel)(slotLock, 0);
+    }
+
     void close() @nogc nothrow
     {
         if (f is null)
@@ -197,6 +262,8 @@ public struct Aof
         }
         import dreads.notify : gNotifyDb;
 
+        if (f is STAGE)
+            room(7 + bytes.length);
         aofPutU32(pending, cast(uint)(3 + bytes.length));
         pending.appendByte(0); // kind RAW
         immutable ushort db = cast(ushort)(gNotifyDb < 0 ? 0 : gNotifyDb);
@@ -233,6 +300,8 @@ public struct Aof
         import dreads.notify : gNotifyDb;
 
         immutable uint plen = cast(uint)(3 + 2 + 2 + cmd.arr.length * 8 + raw.length);
+        if (f is STAGE)
+            room(4 + cast(size_t) plen);
         aofPutU32(pending, plen);
         pending.appendByte(1); // kind IR
         immutable ushort db = cast(ushort)(gNotifyDb < 0 ? 0 : gNotifyDb);
@@ -271,7 +340,7 @@ public struct Aof
     /// Hands staged bytes to the OS (survives a process crash).
     void flush() @nogc nothrow
     {
-        if (f is null || pending.empty)
+        if (f is null || pending.empty || f is STAGE)
             return;
         // A short fwrite (ENOSPC / IO error) must NOT clear pending: dropping
         // the un-written bytes silently loses data AND leaves a partial record
@@ -303,8 +372,8 @@ public struct Aof
 
         if (f is null || !dirty)
             return;
+        dirty = false; // before: a write that lands meanwhile needs the next one
         fsync(fileno(f));
-        dirty = false;
         lastFsyncUnix = time(null);
     }
 
@@ -662,9 +731,8 @@ public bool aofRewrite(ref Aof live, scope const(char)[] path,
     if (!ioOk)
         return false;
     live.close();
-    if (rename(ztmp.ptr, zpath.ptr) != 0)
-        return false;
-    return live.open(path);
+    immutable renamed = rename(ztmp.ptr, zpath.ptr) == 0;
+    return live.open(path) && renamed; // on a failure the old log goes on
 }
 
 /// Writes a SELECT-framed command stream as RAW records of about `limit` bytes
@@ -1127,9 +1195,9 @@ public long aofLoad(scope const(char)[] path, ref Keyspace ks) nothrow
 /// that shard's allocator, or the owning shard thread later frees a foreign
 /// block (the cross-allocator SIGSEGV class). The scratch buffers here are
 /// created and destroyed inside the call, under the same slot.
-/// First-key ownership routing shared by the legacy and v2 sharded replays.
-private bool aofRouteApplies(const ref RVal cmd, int ci, scope const(char)[] lname,
-        uint ownerShard, bool applyGlobals) nothrow
+/// First-key ownership routing shared by every sharded replay: the owner, or
+/// one of the two below.
+private int aofOwnerOf(const ref RVal cmd, int ci, scope const(char)[] lname) nothrow
 {
     import dreads.acl : commandRouteKeyIx;
     import dreads.slots : keyToSlot;
@@ -1138,12 +1206,60 @@ private bool aofRouteApplies(const ref RVal cmd, int ci, scope const(char)[] lna
 
     auto k = commandRouteKeyIx(ci, cast(string) lname, cmd.arr);
     if (k !is null)
-        return shardOfSlot(keyToSlot(k)) == ownerShard;
+        return cast(int) shardOfSlot(keyToSlot(k));
     if (ci == cmdIx!"flushdb" || ci == cmdIx!"flushall")
-        return true; // db-wide: every shard clears its own slice
+        return AOF_EVERY; // db-wide: every shard clears its own slice
     if (lname.length > 3 && lname[0 .. 3] == "ft.")
-        return true; // a Search definition: every shard indexes its own keys
-    return applyGlobals;
+        return AOF_EVERY; // a Search definition: every shard indexes its own keys
+    return AOF_GLOBAL;
+}
+
+private enum int AOF_EVERY = -1; // every shard applies it
+private enum int AOF_GLOBAL = -2; // server-wide state (ACL...): once
+
+private bool aofRouteApplies(const ref RVal cmd, int ci, scope const(char)[] lname,
+        uint ownerShard, bool applyGlobals) nothrow
+{
+    immutable o = aofOwnerOf(cmd, ci, lname);
+    return o == AOF_EVERY || (o == AOF_GLOBAL ? applyGlobals : cast(uint) o == ownerShard);
+}
+
+/// `ownerShard` for a replay of ONE pass over all the partitions (threads
+/// policy): `dbs` is every partition's slice, one after the other, and each
+/// command runs as the partition it belongs to.
+public enum uint AOF_ALL_OWNERS = uint.max;
+
+private void replayOnOwner(const ref RVal cmd, int op, Keyspace[] dbs, size_t db,
+        uint n, ref ByteBuffer sink, ref Arena arena) nothrow
+{
+    import dreads.acl : aclCmdIndex;
+    import dreads.alloc : gDataSlot;
+    import dreads.commands : propagationOverride;
+    import dreads.shard : tShard;
+
+    immutable perShard = dbs.length / n;
+    if (cmd.type != RType.Array || cmd.arr.length == 0 || db >= perShard)
+        return;
+    auto name = cmd.arr[0].str;
+    char[32] lb = void;
+    if (name.length > lb.length)
+        return;
+    foreach (i, ch; name)
+        lb[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
+    auto lname = cast(const(char)[]) lb[0 .. name.length];
+    if (op < 0)
+        op = aclCmdIndex(lname);
+    immutable o = aofOwnerOf(cmd, op, lname);
+    foreach (uint p; o >= 0 ? o : 0 .. o == AOF_EVERY ? n : o == AOF_GLOBAL ? 1 : o + 1)
+    {
+        tShard = p;
+        gDataSlot = p;
+        replayCommand(cmd, dbs[p * perShard + db], sink, arena, op);
+        sink.clear();
+        propagationOverride.clear();
+    }
+    tShard = 0;
+    gDataSlot = 0;
 }
 
 public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
@@ -1181,6 +1297,12 @@ public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
         // one command: route by first key, then replay if it lands here
         void routeReplay(const ref RVal cmd, int op, size_t db) nothrow
         {
+            if (ownerShard == AOF_ALL_OWNERS)
+            {
+                replayOnOwner(cmd, op, dbs, db, shardCount, sink, arena);
+                count++;
+                return;
+            }
             bool apply = true;
             int ki = op;
             if (shardCount > 1 && cmd.type == RType.Array && cmd.arr.length > 0)
@@ -1279,6 +1401,12 @@ public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
         return count;
     }
 
+    if (ownerShard == AOF_ALL_OWNERS)
+    {
+        immutable empty = inb.empty; // (an empty file has no header either)
+        fclose(f);
+        return empty ? 0 : -1; // the caller upgrades a legacy file first
+    }
     for (;;)
     {
         auto space = inb.freeSpace(64 * 1024);
