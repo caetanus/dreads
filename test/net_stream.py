@@ -2,6 +2,7 @@
 """The byte stream survives any mix of sizes and speeds, on any event driver.
 
     python3 test/net_stream.py BIN SCRATCH [PORT] [SHARDS,...]
+(tN = --threads N)
 
 32 connections, each going back and forth between runs of tiny commands and runs
 of big ones (the io_uring driver changes how it receives and sends at 16 KB),
@@ -89,7 +90,7 @@ for shards in SHARDS:
     d = os.path.join(BASE, "netstream-%d" % PORT)
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
-    srv = subprocess.Popen([BIN, "--port", str(PORT), "--shards", shards, "--dir", d], stdout=open(d + "/log", "w"), stderr=subprocess.STDOUT)
+    srv = subprocess.Popen([BIN, "--port", str(PORT), "--threads" if shards[0] == "t" else "--shards", shards.lstrip("t"), "--dir", d], stdout=open(d + "/log", "w"), stderr=subprocess.STDOUT)
     try:
         for _ in range(300):
             try:

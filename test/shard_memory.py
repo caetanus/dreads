@@ -2,6 +2,7 @@
 """Big values crossing shards arrive whole and do not stay behind in memory.
 
     python3 test/shard_memory.py BIN SCRATCH [PORT] [SHARDS]
+(tN = --threads N)
 
 Reads and writes of 1 MB, 100 KB and 5 KB values through every shard, more of
 them than a ring between two shards has slots, checked byte by byte.
@@ -31,7 +32,7 @@ def read(c, n):
 d = os.path.join(BASE, "shmem-%d" % PORT)
 shutil.rmtree(d, ignore_errors=True)
 os.makedirs(d)
-srv = subprocess.Popen([BIN, "--port", str(PORT), "--shards", SHARDS, "--dir", d], stdout=open(d + "/log", "w"), stderr=subprocess.STDOUT)
+srv = subprocess.Popen([BIN, "--port", str(PORT), "--threads" if SHARDS[0] == "t" else "--shards", SHARDS.lstrip("t"), "--dir", d], stdout=open(d + "/log", "w"), stderr=subprocess.STDOUT)
 rss = lambda: int([l for l in open("/proc/%d/status" % srv.pid) if "VmRSS" in l][0].split()[1]) // 1024
 bad = fat = 0
 try:
