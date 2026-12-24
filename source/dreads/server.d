@@ -1819,7 +1819,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
 // clean shutdown. Standalone (shards==1) has no rings — just flush the last writes.
 private void gracefulDrain() nothrow @trusted
 {
-    import dreads.shard : gShardCount;
+    import dreads.shard : gShardCount, shardHaltAll;
 
     // Publish the shutdown phase so any serve fiber that still runs before its loop
     // fully unwinds refuses new work.
@@ -1848,13 +1848,18 @@ private void gracefulDrain() nothrow @trusted
         aofSyncAll();
         return;
     }
-    // SIGTERM froze EVERY event loop (main + workers), so no shard drains itself.
-    // Drain each ring here on the main thread by impersonating the shard — safe,
-    // its consumer fiber is frozen — applying in-ring fire-and-forget publishes and
+    // Drain each ring here on the main thread by impersonating the shard — safe only
+    // because shardHaltAll stopped its reader: under load a shard's event loop goes on
+    // for a while after SIGTERM, and two readers replay a ring for ever — applying
+    // in-ring fire-and-forget publishes and
     // flushing each AOF. Then terminate the worker pools so druntime does not block
     // joining their (now-idle) threads when main() returns.
+    immutable stopped = shardHaltAll();
     foreach (i; 0 .. gShardCount)
-        shutdownDrainShard(cast(uint) i);
+        if (stopped >> i & 1)
+            shutdownDrainShard(cast(uint) i);
+        else
+            printf("dreads: shard %u did not stop in 2 s: its queue was not read\n", cast(uint) i);
     // Every AOF is on its way to disk; no final collection after this. It would
     // finalize, on this thread, reply buffers that belong to the (gone) shard
     // threads' allocators: a crash on exit, seen after load.
@@ -1984,6 +1989,7 @@ bool replyOff, replySkipNext, replyCmdExempt;
     bool authed;
     bool deletesItself; // its ACL DELUSER names its own user: reply, then close
     bool importSource; // CLIENT IMPORT-SOURCE ON: a migration/sync feeder (flags=I)
+    bool raftStaged; // the last shardPends are writes on their way through the raft log
     // CLIENT PAUSE: raw bytes of commands barriered during a pause window, replayed
     // in order once it lifts. Owned by this fiber, so a disconnect frees it cleanly.
     ByteBuffer pausedBuf;
@@ -3248,7 +3254,7 @@ private void shardDrainLoop() nothrow
     // (tDeferHops: see deferForScript)
     import dreads.raftq : SLOT_KEEP;
     import dreads.shard : myKeyspace, ShardMsg, ShardPending, shardWaitInbound,
-        shardDrainOnce, shardEnqueue, shardWake, tShard;
+        shardDrainOnce, shardEnqueue, shardReading, shardTryEnqueue, shardWake, tShard;
     import dreads.det : refreshWall;
     import core.bitop : bsf;
 
@@ -3265,8 +3271,44 @@ private void shardDrainLoop() nothrow
     //   cmd   → walk the coalesced batch, dispatch each section on MY keyspace,
     //           stage its reply for the requester shard (meta).
     //   reply → walk the coalesced reply batch, fill each pending, same-thread.
-    ulong replyTouch = void;
+    ulong replyTouch = 0;
     tDrainFiberUp = true;
+    // A reply for the ShardPending `pend` of shard `to`, sent at the end of the pass.
+    // NOTHING in `handle` may wait for room in another shard's lane: that shard could
+    // be waiting for room in ours, which only this fiber makes.
+    // (Inline where every hopped command passes; `answer` is the same, called.)
+    pragma(inline, true)
+    void answerHere(ulong to, void* pend, scope const(ubyte)[] r) nothrow
+    {
+        if (expect(to >= 64, false)) // rare wide shard id: unbatched
+        {
+            myAof().flush(); // durable before this confirm ships
+            shardEnqueue(cast(uint) to, r, pend, 0, ShardMsg.reply);
+            shardWake(cast(uint) to);
+            return;
+        }
+        // [bytes][pending][reply]; a big one goes as a block, only its address here
+        auto rb = &replyBatch[cast(size_t) to];
+        replyTouch |= 1UL << to;
+        if (expect(r.length > SLOT_KEEP, false) && stageBlock(*rb, pend, r))
+            return;
+        immutable size_t sect = 12 + r.length;
+        auto raw = rb.freeSpace(sect);
+        if (raw.length < sect) // OOM-safe: skip staging if it can't grow
+            return;
+        auto space = raw[0 .. sect];
+        *cast(uint*) space.ptr = cast(uint)(8 + r.length);
+        *cast(ulong*)(space.ptr + 4) = cast(ulong) pend;
+        space[12 .. $] = r[];
+        rb.grow(sect);
+    }
+
+    pragma(inline, false)
+    void answer(ulong to, void* pend, scope const(ubyte)[] r) nothrow
+    {
+        answerHere(to, pend, r);
+    }
+
     void handle(scope const(ubyte)[] p, void* tag, ulong meta, uint kind) nothrow
     {
         if (expect(tDeferHops, false))
@@ -3457,34 +3499,8 @@ private void shardDrainLoop() nothrow
                     // to route the reply to; drop the section rather than stage
                     // a null the requester's drain would dereference (crash).
                 }
-                else if (meta < 64)
-                {
-                    // stage: [bytes][pending][reply] into the requester's batch;
-                    // a big reply goes as a block and only its address is staged
-                    auto rb = &replyBatch[cast(size_t) meta];
-                    if (expect(reply.length > SLOT_KEEP, false) && stageBlock(*rb, pend, reply.data))
-                    {
-                        replyTouch |= 1UL << meta;
-                        continue;
-                    }
-                    immutable size_t sect = 12 + reply.length;
-                    auto raw = rb.freeSpace(sect);
-                    if (raw.length >= sect) // OOM-safe: skip staging if it can't grow
-                    {
-                        auto space = raw[0 .. sect];
-                        *cast(uint*) space.ptr = cast(uint)(8 + reply.length);
-                        *cast(ulong*)(space.ptr + 4) = cast(ulong) pend;
-                        space[12 .. $] = reply.data[];
-                        rb.grow(sect);
-                        replyTouch |= 1UL << meta;
-                    }
-                }
-                else // rare wide shard id: unbatched reply, immediate wake
-                {
-                    myAof().flush(); // durable before this immediate confirm ships
-                    shardEnqueue(cast(uint) meta, reply.data, pend, 0, ShardMsg.reply);
-                    shardWake(cast(uint) meta);
-                }
+                else
+                    answerHere(meta, pend, reply.data);
             }
         }
         else if (cast(ShardMsg) kind == ShardMsg.blockKick)
@@ -3524,8 +3540,7 @@ private void shardDrainLoop() nothrow
             }
             if (gNotifyGate) // a key that ran out
                 flushPendingNotify();
-            shardEnqueue(cast(uint) meta, reply.data, tag, 0, ShardMsg.reply);
-            shardWake(cast(uint) meta);
+            answer(meta, tag, reply.data);
         }
         else if (cast(ShardMsg) kind == ShardMsg.execBatch || cast(ShardMsg) kind == ShardMsg.execWatch)
         {
@@ -3636,8 +3651,7 @@ private void shardDrainLoop() nothrow
             if (pend0 !is null)
             {
                 myAof().flush(); // durable before the EXEC reply ships
-                shardEnqueue(cast(uint) meta, reply.data, pend0, 0, ShardMsg.reply);
-                shardWake(cast(uint) meta);
+                answer(meta, pend0, reply.data);
             }
         }
         else if (cast(ShardMsg) kind == ShardMsg.kafkaGroup)
@@ -3657,8 +3671,7 @@ private void shardDrainLoop() nothrow
                 kgroupApply(p[8 .. $], kgReply);
                 if (pend !is null)
                 {
-                    shardEnqueue(cast(uint) meta, kgReply.data, pend, 0, ShardMsg.reply);
-                    shardWake(cast(uint) meta);
+                    answer(meta, pend, kgReply.data);
                 }
             }
         }
@@ -3679,8 +3692,7 @@ private void shardDrainLoop() nothrow
                     memcpy(mem, d.data.ptr, d.data.length);
             }
             ulong[2] r = [cast(ulong) cast(size_t) mem, mem is null ? 0 : d.data.length];
-            shardEnqueue(cast(uint) meta, (cast(ubyte*) r.ptr)[0 .. 16], tag, 0, ShardMsg.reply);
-            shardWake(cast(uint) meta);
+            answer(meta, tag, (cast(ubyte*) r.ptr)[0 .. 16]);
         }
         else if (cast(ShardMsg) kind == ShardMsg.snapLoad)
         {
@@ -3715,7 +3727,8 @@ private void shardDrainLoop() nothrow
                     adb = 0;
                 RVal acmd;
                 size_t apos = 0;
-                ByteBuffer arReply; // STACK-local: shardEnqueue below yields
+                arena.reset();
+                ByteBuffer arReply;
                 if (parseValue(p[10 .. $], apos, arena, acmd) == ParseStatus.ok)
                 {
                     gRespProto = p[8] & HOP_DB_RESP3 ? 3 : 2;
@@ -3723,8 +3736,7 @@ private void shardDrainLoop() nothrow
                 }
                 if (tag !is null)
                 {
-                    shardEnqueue(cast(uint) meta, arReply.data, tag, 0, ShardMsg.reply);
-                    shardWake(cast(uint) meta);
+                    answer(meta, tag, arReply.data);
                 }
             }
         }
@@ -3748,8 +3760,7 @@ private void shardDrainLoop() nothrow
                 repNullArray(reply);
                 if (pend !is null)
                 {
-                    shardEnqueue(rq, reply.data, cast(void*) pend, 0, ShardMsg.reply);
-                    shardWake(rq);
+                    answer(rq, cast(void*) pend, reply.data);
                 }
                 return;
             }
@@ -3767,8 +3778,7 @@ private void shardDrainLoop() nothrow
                 static ByteBuffer eb; // TLS, drain fiber only
                 eb.clear();
                 repError(eb, "READONLY You can't write against a read only replica.");
-                shardEnqueue(rq, eb.data, cast(void*) pend, 0, ShardMsg.reply);
-                shardWake(rq);
+                answer(rq, cast(void*) pend, eb.data);
             }
         }
         else if (cast(ShardMsg) kind == ShardMsg.amqpPush)
@@ -3860,7 +3870,11 @@ private void shardDrainLoop() nothrow
                 b.appendByte(2);
                 b.append((&place)[0 .. 1]);
                 b.append(p[1 .. $]);
-                shardEnqueue(p[0], b.data, tag, meta, ShardMsg.watch);
+                if (!shardTryEnqueue(p[0], b.data, tag, meta, ShardMsg.watch))
+                    runTask((immutable(ubyte)[] m, uint to, size_t t, ulong rq) nothrow {
+                        shardEnqueue(to, m, cast(void*) t, rq, ShardMsg.watch);
+                        shardWake(to);
+                    }, b.data.idup, cast(uint) p[0], cast(size_t) tag, meta);
                 shardWake(p[0]);
             }
         }
@@ -3871,14 +3885,18 @@ private void shardDrainLoop() nothrow
         }
         else if (cast(ShardMsg) kind == ShardMsg.aclRun || cast(ShardMsg) kind == ShardMsg.aclSet
                 || cast(ShardMsg) kind == ShardMsg.aclLog)
-            aclMsg(cast(ShardMsg) kind, p, tag, meta);
+        {
+            immutable ack = cast(ShardMsg) kind == ShardMsg.aclSet && tag !is null;
+            aclMsg(cast(ShardMsg) kind, p, ack ? null : tag, meta);
+            if (ack) // from here, not from aclMsg: that one may wait for room
+                answer(meta, tag, null);
+        }
         else if (cast(ShardMsg) kind == ShardMsg.aofGlobal)
         {
             // (shard 0) see logGlobal
             myAof().append(p);
             myAof().flush();
-            shardEnqueue(cast(uint) meta, null, tag, 0, ShardMsg.reply);
-            shardWake(cast(uint) meta);
+            answer(meta, tag, null);
         }
         else if (cast(ShardMsg) kind == ShardMsg.nop)
         {
@@ -3967,13 +3985,16 @@ private void shardDrainLoop() nothrow
                 auto inb = gInbound.length > tShard ? gInbound[tShard] : null;
                 immutable budget = lastDrained >= DRAIN_SPIN_MIN_BATCH ? DRAIN_SPIN_BUDGET : 0;
                 int spins = 0;
-                while (inb !is null && !inb.anyReady() && spins++ < budget)
+                while (inb !is null && !replyTouch && !inb.anyReady() && spins++ < budget)
                     yield();
             }
-            if (!(tDeferHops && !tScriptHold && !tPropHold)) // a backlog to replay
+            if (replyTouch) // a full lane kept some replies here
+                yield();
+            else if (!(tDeferHops && !tScriptHold && !tPropHold)) // a backlog to replay
                 shardWaitInbound(); // park on the per-shard event ONLY when all lanes idle
+            if (!shardReading(true))
+                return; // the server is ending
             refreshWall(); // one clock read per drain pass (owner dispatches hopped cmds)
-            replyTouch = 0; // requester shards we owe a batch + single wake this pass
             if (tDeferHops && !tScriptHold && !tPropHold)
                 replayDeferred(&handle);
             lastDrained = shardDrainOnce!handle();
@@ -3993,17 +4014,17 @@ private void shardDrainLoop() nothrow
             // No-op when nothing was written (pending.empty).
             myAof().flush();
             // ship each requester's coalesced reply batch, then its ONE wake
-            while (replyTouch)
+            for (ulong t = replyTouch; t; t &= t - 1)
             {
-                immutable s = cast(uint) bsf(replyTouch);
-                if (replyBatch[s].length)
+                immutable s = cast(uint) bsf(t);
+                if (replyBatch[s].length == 0 || shardTryEnqueue(s, replyBatch[s].data, null, 0, ShardMsg.reply))
                 {
-                    shardEnqueue(s, replyBatch[s].data, null, 0, ShardMsg.reply);
                     replyBatch[s].clear();
+                    replyTouch &= ~(1UL << s);
                 }
-                shardWake(s);
-                replyTouch &= replyTouch - 1;
+                shardWake(s); // no room: more may join the batch, and the next pass tries again
             }
+            cast(void) shardReading(false);
         }
         catch (Exception)
         {
@@ -4043,9 +4064,8 @@ private bool stageBlock(ref ByteBuffer rb, void* pend, scope const(ubyte)[] repl
 // at 100-150 KB, 12-30 KB replies lose 10-30% when sent one by one).
 private enum size_t REPLY_DIRECT = 128 * 1024;
 
-// SHUTDOWN drain — runs on the MAIN thread, AFTER SIGTERM froze every event loop
-// (vibe broadcasts the term flag, so the shard drain fibers can't run themselves).
-// Shard `sid`'s consumer fiber is frozen, so the main thread safely BECOMES its
+// SHUTDOWN drain — runs on the MAIN thread, after shardHaltAll.
+// Shard `sid`'s consumer fiber has stopped, so the main thread safely BECOMES its
 // consumer: impersonate the shard (tShard/gAllocShard → slot sid so keyspace +
 // allocator + AOF route there) and apply every FIRE-AND-FORGET publish still in
 // its ring, then flush its AOF. Only amqpPush matters: a RESP cross-shard write
@@ -5023,8 +5043,20 @@ static assert(gCmdCats.length < HOP_SCRIPT);
 private void raftWriteViaHop(scope const(ubyte)[] rawCmd, ushort db, ref ByteBuffer o,
         bool fromScript = false) nothrow
 {
-    import dreads.shard : tShard, acquireShardPending, releaseShardPending,
-        shardEnqueue, shardWake, ShardMsg;
+    import dreads.shard : ShardPending, releaseShardPending, shardWake;
+
+    auto p = cast(ShardPending*) raftWriteSend(rawCmd, db, fromScript);
+    shardWake(0);
+    awaitShardPending(p);
+    o.append(p.data);
+    releaseShardPending(p);
+}
+
+/// Hand a write to the raft log's shard, without waking it. The reply comes to the
+/// ShardPending returned.
+private void* raftWriteSend(scope const(ubyte)[] rawCmd, ushort db, bool fromScript) nothrow
+{
+    import dreads.shard : tShard, acquireShardPending, shardEnqueue, ShardMsg;
 
     auto p = acquireShardPending();
     ByteBuffer hb; // STACK-local (shardEnqueue may yield under backpressure)
@@ -5032,20 +5064,7 @@ private void raftWriteViaHop(scope const(ubyte)[] rawCmd, ushort db, ref ByteBuf
     hb.appendByte(cast(char)(db & 0xFF));
     hb.append(rawCmd);
     shardEnqueue(0, hb.data, cast(void*) p, tShard, ShardMsg.raftPropose);
-    shardWake(0);
-    while (!p.ready)
-    {
-        immutable ec = p.done.emitCount;
-        if (p.ready)
-            break;
-        try
-            p.done.wait(ec);
-        catch (Exception)
-        {
-        }
-    }
-    o.append(p.data);
-    releaseShardPending(p);
+    return cast(void*) p;
 }
 
 // command is routed to the shard owning its key and applied THERE with the
@@ -7008,6 +7027,7 @@ private void flushShardPending(ref Conn c, ref ByteBuffer o,
         releaseShardPending(p);
     }
     c.shardPendCount = 0;
+    c.raftStaged = false;
 }
 
 // Ship a same-slot transaction to its key-owner shard as ONE unit (phase
@@ -10520,7 +10540,40 @@ private void scriptGate(ref Conn c, const ref RVal cmd, int opcode,
             return;
     }
     scriptHoldWait();
-    // other fibers ran: put this command's thread-local context back
+    afterWait(c);
+}
+
+/// Sends a write to the raft log's shard: `alone`, and waits for its reply, or with
+/// the connection's other writes, the replies read at the next flush.
+pragma(inline, false)
+private void raftWriteStage(ref Conn c, scope const(ubyte)[] rawCmd, bool alone, ref ByteBuffer o) nothrow
+{
+    if (c.shardPendCount == PIPELINE_CAP || (c.shardPendCount > 0 && (alone || !c.raftStaged)))
+    {
+        flushShardPending(c, o);
+        afterWait(c);
+    }
+    if (alone)
+        return raftWriteViaHop(rawCmd, cast(ushort) c.dbp.db, o);
+    c.shardPends[c.shardPendCount++] = raftWriteSend(rawCmd, cast(ushort) c.dbp.db, false);
+    c.shardTouch |= 1; // woken once, at the flush
+    c.raftStaged = true;
+}
+
+/// The writes in flight through the raft log, answered in order.
+pragma(inline, false)
+private void flushRaftWrites(ref Conn c, ref ByteBuffer o) nothrow
+{
+    if (c.pendingCount > 0)
+        flushPending(c, o);
+    if (c.raftStaged)
+        flushShardPending(c, o);
+    afterWait(c);
+}
+
+/// Other fibers ran: put this command's thread-local context back.
+private void afterWait(ref Conn c) nothrow
+{
     gRespProto = c.resp3 ? 3 : 2;
     gCmdConn = &c;
     gImportSourceActive = c.importSource;
@@ -10546,8 +10599,8 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
     }
     // Pipelining flush point: anything that is not itself a pipelinable write
     // must first reap all in-flight writes, in order.
-    if (c.pendingCount > 0 && !isDeferrableWrite(c, cmd))
-        flushPending(c, o);
+    if (expect(c.pendingCount > 0 || c.raftStaged, false) && !isDeferrableWrite(c, cmd))
+        flushRaftWrites(c, o);
     if (cmd.type != RType.Array || cmd.arr.length == 0)
         return dispatch(cmd, *c.dbp, o, arena);
     foreach (ref a; cmd.arr)
@@ -10673,7 +10726,10 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
     // way from other shards: those go first. (The keyed ones are put in order
     // further on, without waiting.)
     if (expect(c.shardPendCount > 0, false) && (opcode < 0 || gAnsweredHere[opcode]))
+    {
         flushShardPending(c, o);
+        afterWait(c);
+    }
     // IR-1 fast path: a pure data command has no case below.
     if (opcode < 0 || !gPureDispatch[opcode])
     switch (uname)
@@ -11475,7 +11531,10 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         }
     }
     if (shardOwner < 0 && c.shardPendCount > 0)
+    {
         flushShardPending(c, o);
+        afterWait(c);
+    }
 
     // cluster (phase 2a): serve CLUSTER, and MOVED-redirect keys this shard
     // doesn't own so a cluster-aware client re-routes.
@@ -12095,9 +12154,11 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             // so a pipelined client's read/write order holds.
             if (sharded())
             {
-                if (c.shardPendCount > 0)
-                    flushShardPending(c, o);
-                raftWriteViaHop(rawCmd, cast(ushort) c.dbp.db, o);
+                // Consecutive writes are in flight together: they stay in order from
+                // here to the log and on to the owner. A read takes another way, so
+                // neither may start before the other is done.
+                immutable alone = c.inMulti || c.inExec || c.scriptCaller;
+                raftWriteStage(c, rawCmd, alone, o);
                 return true;
             }
             // Inside a transaction keep it synchronous (atomicity + EXEC reply
