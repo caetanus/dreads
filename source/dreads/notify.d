@@ -179,6 +179,8 @@ bool parseNotifyFlags(scope const(char)[] s, out uint flags) @nogc nothrow
 /// another shard's channel names (`pending` right below is TLS for the same
 /// reason).
 public int gNotifyDb;
+/// The keys being deleted are evicted ones: the caller tells of it ("evicted"), not DEL.
+public bool tEvicting;
 
 pragma(inline, true) void notifyKeyspaceEvent(uint klass, scope const(char)[] event,
         scope const(char)[] key) @nogc nothrow
@@ -219,6 +221,8 @@ pragma(inline, false) private void notifyKeyspaceEventSlow(int db, uint klass,
         if (!(gNotifyFlags & klass))
             return;
     }
+    if (tEvicting && klass != NClass.evicted)
+        return;
     char[32] ksbuf = void, kebuf = void;
     immutable kn = snprintf(ksbuf.ptr, ksbuf.length, "__keyspace@%d__:", db);
     immutable en = snprintf(kebuf.ptr, kebuf.length, "__keyevent@%d__:", db);

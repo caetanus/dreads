@@ -6205,20 +6205,21 @@ private shared bool gAmqpRegInit;
 
 private void amqpRegEnsure() nothrow @trusted
 {
-    import core.atomic : cas;
+    import core.atomic : atomicLoad, atomicStore, cas, MemoryOrder, pause;
 
     if (cas(&gAmqpRegInit, false, true))
     {
         try
-            gAmqpRegMutex = new Mutex;
+            atomicStore!(MemoryOrder.rel)(*cast(shared) &gAmqpRegMutex, cast(shared) new Mutex);
         catch (Exception)
         {
         }
     }
-    // a losing racer must wait for the winner to publish the Mutex
-    while (gAmqpRegMutex is null)
-    {
-    }
+    // The first two connections may come at once, on two shards: the other waits
+    // for the Mutex. (Atomic: a plain read in an empty loop is done only once, and
+    // that shard never ended the wait.)
+    while (atomicLoad!(MemoryOrder.acq)(*cast(shared) &gAmqpRegMutex) is null)
+        pause();
 }
 
 private void amqpRegAdd(AmqpConn c, uint shardId) nothrow @trusted

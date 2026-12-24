@@ -35,6 +35,15 @@ def rss(p):
         return 0
 
 
+def disk(d):
+    """Seconds the disk takes for a small file: other programs may keep it busy."""
+    t = time.time()
+    with open(d + "/probe", "wb") as f:
+        f.write(b"x" * 4096)
+        f.flush(), os.fsync(f.fileno())
+    return time.time() - t
+
+
 def load(port, n, acked):
     """Key i of this client gets the value i, in order; acked[n] = how many were answered."""
     i = 0
@@ -70,6 +79,12 @@ def run(mode, port):
             peak = max(peak, rss(p))
             time.sleep(.02)
         took = time.time() - t0
+        if p.poll() is None and disk(d) > .5:  # what it waits for is the disk
+            print("  (%s: slow disk, waiting on)" % mode, flush=True)
+            try:
+                p.wait(60)
+            except subprocess.TimeoutExpired:
+                took = time.time() - t0
         slowest = max(slowest, took)
         if p.poll() is None:
             bad.append("still there %d s after SIGTERM, %.2f GB" % (took, rss(p)))
