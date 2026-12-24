@@ -2830,6 +2830,7 @@ private void connSink(void* ctx, RcMsg* msg) nothrow
 private void shardDrainLoop() nothrow
 {
     // (tDeferHops: see deferForScript)
+    import dreads.raftq : SLOT_KEEP;
     import dreads.shard : myKeyspace, ShardMsg, ShardPending, shardWaitInbound,
         shardDrainOnce, shardEnqueue, shardWake, tShard;
     import dreads.det : refreshWall;
@@ -3040,8 +3041,14 @@ private void shardDrainLoop() nothrow
                 }
                 else if (meta < 64)
                 {
-                    // stage: [bytes][pending][reply] into the requester's batch
+                    // stage: [bytes][pending][reply] into the requester's batch;
+                    // a big reply goes as a block and only its address is staged
                     auto rb = &replyBatch[cast(size_t) meta];
+                    if (expect(reply.length > SLOT_KEEP, false) && stageBlock(*rb, pend, reply.data))
+                    {
+                        replyTouch |= 1UL << meta;
+                        continue;
+                    }
                     immutable size_t sect = 12 + reply.length;
                     auto raw = rb.freeSpace(sect);
                     if (raw.length >= sect) // OOM-safe: skip staging if it can't grow
@@ -3400,8 +3407,7 @@ private void shardDrainLoop() nothrow
                 auto pend = cast(ShardPending*) tag;
                 if (pend is null)
                     return; // defensive: corrupt frame, nothing to fill
-                pend.reply.clear();
-                pend.reply.append(p);
+                pend.fill(p);
                 pend.ready = true;
                 pend.done.emit();
                 return;
@@ -3409,7 +3415,10 @@ private void shardDrainLoop() nothrow
             size_t pos = 0;
             while (pos + 12 <= p.length)
             {
-                immutable uint sect = *cast(const(uint)*)(p.ptr + pos);
+                uint sect = *cast(const(uint)*)(p.ptr + pos);
+                immutable block = (sect & REPLY_BLOCK) != 0;
+                if (expect(block, false))
+                    sect &= ~REPLY_BLOCK;
                 if (sect < 8 || p.length - pos - 4 < sect)
                     break; // malformed tail: drop (a pending never filled is a bug loud in tests)
                 auto pend = cast(ShardPending*)*cast(const(ulong)*)(p.ptr + pos + 4);
@@ -3418,8 +3427,10 @@ private void shardDrainLoop() nothrow
                     pos += 4 + sect; // corrupt frame staged no route: skip it
                     continue;
                 }
-                pend.reply.clear();
-                pend.reply.append(p[pos + 12 .. pos + 4 + sect]);
+                if (expect(block, false)) // [address][length]: ours from here on
+                    pend.adopt(p[pos + 12 .. pos + 28]);
+                else
+                    pend.fill(p[pos + 12 .. pos + 4 + sect]);
                 pend.ready = true;
                 pend.done.emit();
                 pos += 4 + sect;
@@ -3516,6 +3527,38 @@ private void shardDrainLoop() nothrow
         }
     }
 }
+
+// In a coalesced reply section's length word: the reply is not inline, the
+// section holds its [u64 address][u64 length] (a malloc block, handed over).
+private enum uint REPLY_BLOCK = 1u << 31;
+
+// Stage a big reply: copied once, into the block that goes to the client's shard.
+// False = no memory for it: stage it inline.
+pragma(inline, false)
+private bool stageBlock(ref ByteBuffer rb, void* pend, scope const(ubyte)[] reply) @nogc nothrow @trusted
+{
+    import core.stdc.stdlib : free, malloc;
+    import core.stdc.string : memcpy;
+
+    auto raw = rb.freeSpace(28);
+    if (raw.length < 28)
+        return false;
+    auto m = cast(ubyte*) malloc(reply.length);
+    if (m is null)
+        return false;
+    memcpy(m, reply.ptr, reply.length);
+    *cast(uint*) raw.ptr = 24 | REPLY_BLOCK;
+    *cast(ulong*)(raw.ptr + 4) = cast(ulong) pend;
+    *cast(ulong*)(raw.ptr + 12) = cast(ulong) m;
+    *cast(ulong*)(raw.ptr + 20) = reply.length;
+    rb.grow(28);
+    return true;
+}
+
+// From here on a hopped reply is written to the socket from its own block. Below,
+// one copy into the output buffer costs less than the extra send (measured: even
+// at 100-150 KB, 12-30 KB replies lose 10-30% when sent one by one).
+private enum size_t REPLY_DIRECT = 128 * 1024;
 
 // SHUTDOWN drain — runs on the MAIN thread, AFTER SIGTERM froze every event loop
 // (vibe broadcasts the term flag, so the shard drain fibers can't run themselves).
@@ -3785,7 +3828,7 @@ private void amqpDataExec(scope const(char)[][] args, ref ByteBuffer reply,
     // parse the leading reply = the other consumer's message (misdelivery).
     // Everything from here to the caller's parse is yield-free.
     reply.clear();
-    reply.append(p.reply.data);
+    reply.append(p.data);
     releaseShardPending(p);
 }
 
@@ -3961,7 +4004,7 @@ private void kafkaGroupHopImpl(scope const(char)[] routingKey,
     // re-clear AFTER the park: `reply` may be a caller-shared TLS static that
     // another fiber wrote to while we were parked (see amqpDataExec).
     reply.clear();
-    reply.append(pnd.reply.data);
+    reply.append(pnd.data);
     releaseShardPending(pnd);
 }
 
@@ -4520,7 +4563,7 @@ private void raftWriteViaHop(scope const(ubyte)[] rawCmd, ushort db, ref ByteBuf
         {
         }
     }
-    o.append(p.reply.data);
+    o.append(p.data);
     releaseShardPending(p);
 }
 
@@ -4726,7 +4769,7 @@ private void shardedSnapshotDump(ref ByteBuffer outBuf) nothrow
             {
             }
         }
-        auto r = p.reply.data;
+        auto r = p.data;
         if (r.length == 16)
         {
             auto mem = cast(ubyte*) cast(size_t)*cast(const(ulong)*) r.ptr;
@@ -5113,7 +5156,7 @@ private void scanSharded(ref Conn c, int opcode, uint db, const ref RVal cmd,
         }
     }
     // reply is *2\r\n$<L>\r\n<innerNext>\r\n<keys-array-bytes>, or an error
-    auto r = pend.reply.data;
+    auto r = pend.data;
     if (r.length && r[0] == '-') // the shard rejected it (bad TYPE, etc.) — propagate
     {
         o.append(r);
@@ -5296,7 +5339,7 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
             scatter(cmdIx!"dreads.ftstatspart", cmd, rawCmd);
             const(ubyte)[][64] sreps;
             foreach (uint sIdx; 0 .. n)
-                sreps[sIdx] = pend[sIdx].reply.data;
+                sreps[sIdx] = pend[sIdx].data;
             ByteBuffer raw2;
             Arena sar;
             RVal cmd2;
@@ -5324,7 +5367,7 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
             scatter(cmdIx!"dreads.ftstatspart", cmd1, raw1.data);
             const(ubyte)[][64] sreps;
             foreach (uint sIdx; 0 .. n)
-                sreps[sIdx] = pend[sIdx].reply.data;
+                sreps[sIdx] = pend[sIdx].data;
             ftMergeStats(cmd, sreps[0 .. n], raw2, sar, cmd2);
             foreach (uint sIdx; 0 .. n)
                 releaseShardPending(pend[sIdx]);
@@ -5352,7 +5395,7 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
             scatter(cmdIx!"dreads.ftstatspart", cmd1, raw1.data);
             const(ubyte)[][64] sreps;
             foreach (uint sIdx; 0 .. n)
-                sreps[sIdx] = pend[sIdx].reply.data;
+                sreps[sIdx] = pend[sIdx].data;
             ftMergeStats(cmd, sreps[0 .. n], raw2, sar, cmd2);
             foreach (uint sIdx; 0 .. n)
                 releaseShardPending(pend[sIdx]);
@@ -5371,7 +5414,7 @@ merge:
 
         const(ubyte)[][64] sreps;
         foreach (uint sIdx; 0 .. n)
-            sreps[sIdx] = pend[sIdx].reply.data;
+            sreps[sIdx] = pend[sIdx].data;
         ftSpellMerge(sreps[0 .. n], o);
     }
     else if (kind == BroadcastKind.ftSearch || kind == BroadcastKind.ftInfo
@@ -5382,7 +5425,7 @@ merge:
 
         const(ubyte)[][64] reps;
         foreach (uint sIdx; 0 .. n)
-            reps[sIdx] = pend[sIdx].reply.data;
+            reps[sIdx] = pend[sIdx].data;
         if (kind == BroadcastKind.ftSearch)
             ftMergeSearch(cmd.arr[1 .. $], reps[0 .. n], o);
         else if (kind == BroadcastKind.ftAggregate)
@@ -5450,9 +5493,9 @@ private void mergeSortedUnion(ShardPending*[] pend, ref ByteBuffer o) nothrow
     import core.stdc.string : memcmp;
 
     foreach (p; pend)
-        if (p.reply.data.length && p.reply.data[0] == '-')
+        if (p.data.length && p.data[0] == '-')
         {
-            o.append(p.reply.data);
+            o.append(p.data);
             return;
         }
     Arena ar;
@@ -5462,7 +5505,7 @@ private void mergeSortedUnion(ShardPending*[] pend, ref ByteBuffer o) nothrow
     foreach (i, p; pend)
     {
         size_t pos = 0;
-        auto d = p.reply.data;
+        auto d = p.data;
         if (d.length && d[0] == '~')
         {
             // (a RESP3 set: read as an array)
@@ -5509,15 +5552,15 @@ private void mergeBroadcast(BroadcastKind kind, ShardPending*[] pend, ref ByteBu
     case BroadcastKind.sumInt:
         long total = 0;
         foreach (p; pend)
-            total += parseRespInt(p.reply.data);
+            total += parseRespInt(p.data);
         repInt(o, total);
         break;
     case BroadcastKind.gateOk:
         // propagate the first error, else +OK
         foreach (p; pend)
-            if (p.reply.data.length && p.reply.data[0] == '-')
+            if (p.data.length && p.data[0] == '-')
             {
-                o.append(p.reply.data);
+                o.append(p.data);
                 return;
             }
         repSimple(o, "OK");
@@ -5526,11 +5569,11 @@ private void mergeBroadcast(BroadcastKind kind, ShardPending*[] pend, ref ByteBu
         // each reply is *M\r\n<M bulk strings>; emit *ΣM then all the bodies
         long total = 0;
         foreach (p; pend)
-            total += parseRespArrayLen(p.reply.data);
+            total += parseRespArrayLen(p.data);
         repArrayHeader(o, total < 0 ? 0 : total);
         foreach (p; pend)
         {
-            auto d = p.reply.data;
+            auto d = p.data;
             immutable body_ = respArrayBody(d);
             if (body_ > 0 && body_ <= d.length)
                 o.append(d[body_ .. $]);
@@ -5551,7 +5594,7 @@ private void mergeBroadcast(BroadcastKind kind, ShardPending*[] pend, ref ByteBu
 
         size_t live = 0;
         foreach (p; pend)
-            if (!isNil(p.reply.data))
+            if (!isNil(p.data))
                 live++;
         if (live == 0)
         {
@@ -5561,7 +5604,7 @@ private void mergeBroadcast(BroadcastKind kind, ShardPending*[] pend, ref ByteBu
         size_t pick = randBelow(live);
         foreach (p; pend)
         {
-            auto d = p.reply.data;
+            auto d = p.data;
             if (isNil(d))
                 continue;
             if (pick == 0)
@@ -5597,13 +5640,13 @@ private void mergeBroadcast(BroadcastKind kind, ShardPending*[] pend, ref ByteBu
         break;
     case BroadcastKind.firstReply:
         foreach (p; pend)
-            if (p.reply.data.length && p.reply.data[0] == '-')
+            if (p.data.length && p.data[0] == '-')
             {
-                o.append(p.reply.data);
+                o.append(p.data);
                 return;
             }
         if (pend.length)
-            o.append(pend[0].reply.data);
+            o.append(pend[0].data);
         break;
     case BroadcastKind.sortedUnion:
         mergeSortedUnion(pend, o);
@@ -5619,7 +5662,7 @@ private void mergeBroadcast(BroadcastKind kind, ShardPending*[] pend, ref ByteBu
         bool first = true;
         foreach (p; pend)
         {
-            auto d = p.reply.data;
+            auto d = p.data;
             size_t pos = 0;
             const(char)[] hdr;
             if (!respLine(d, pos, hdr) || hdr.length < 2 || hdr[0] != '*')
@@ -5915,7 +5958,7 @@ private void mergeInfoTexts(ShardPending*[] pend, ref ByteBuffer o) nothrow
     size_t nt = 0;
     foreach (p; pend)
     {
-        auto t = infoReplyText(p.reply.data);
+        auto t = infoReplyText(p.data);
         if (t !is null && nt < textsBuf.length)
             textsBuf[nt++] = t;
     }
@@ -6000,7 +6043,7 @@ private size_t collectUnionBulks(ShardPending*[] pend, const(char)[][] uniq) not
     size_t n = 0;
     foreach (p; pend)
     {
-        auto d = p.reply.data;
+        auto d = p.data;
         size_t pos = 0;
         const(char)[] hdr;
         if (!respLine(d, pos, hdr) || hdr.length < 2 || hdr[0] != '*')
@@ -6118,8 +6161,10 @@ private void shardFire(ref Conn c, int owner, int opcode, uint db, const ref RVa
 // the connection fiber blocks on a hop — at the batch boundary, not per command; while
 // it waits the event loop runs this thread's drain fiber (which delivers the replies)
 // and the other connections.
+// `direct`, if given, takes a big reply's bytes itself (sending `o` first).
 @hotText
-private void flushShardPending(ref Conn c, ref ByteBuffer o) nothrow
+private void flushShardPending(ref Conn c, ref ByteBuffer o,
+        scope bool delegate(scope const(ubyte)[]) nothrow direct = null) nothrow
 {
     import dreads.shard : ShardMsg, ShardPending, releaseShardPending, shardEnqueue,
         shardWake, tShard;
@@ -6157,7 +6202,13 @@ private void flushShardPending(ref Conn c, ref ByteBuffer o) nothrow
             {
             }
         }
-        o.append(p.reply.data);
+        if (expect(!p.special, true))
+            o.append(p.local.data);
+        else if (p.muted)
+        {
+        }
+        else if (p.data.length < REPLY_DIRECT || direct is null || !direct(p.data))
+            o.append(p.data);
         releaseShardPending(p);
     }
     c.shardPendCount = 0;
@@ -6280,7 +6331,7 @@ private bool shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) noth
         }
     }
     repArrayHeader(o, c.multiCount);
-    o.append(p.reply.data);
+    o.append(p.data);
     releaseShardPending(p);
     return true;
 }
@@ -6455,7 +6506,7 @@ private void shardFireBlocking(ref Conn c, int owner, int opcode, uint db,
             }
         }
     }
-    o.append(p.reply.data);
+    o.append(p.data);
     releaseShardPending(p);
 }
 
@@ -7171,8 +7222,7 @@ private void threadMsg(scope const(ubyte)[] p, void* tag, ulong meta, TMsg k) no
     case TMsg.reply:
         {
             auto pend = cast(ShardPending*) tag;
-            pend.reply.clear();
-            pend.reply.append(p);
+            pend.fill(p);
             pend.ready = true;
             pend.done.emit();
             return;
@@ -8189,6 +8239,43 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
             outb.clear();
         }
 
+        // Reap the chunk's shard hops (their replies come last, in order). A reply
+        // that arrived as a block of its own goes to the socket from there,
+        // behind what `outb` holds, instead of through `outb`.
+        void reapShards()
+        {
+            if (c.subMode || !c.pendingInval.empty)
+                return flushShardPending(*c, outb);
+            bool gone;
+            bool direct(scope const(ubyte)[] r) nothrow
+            {
+                if (gone)
+                    return true; // keep reaping: the slots must go back
+                try
+                {
+                    myAof().flush(); // durable before the reply ships (`r` may be local)
+                    flushOut();
+                    if (c.tls !is null)
+                        tlsSend(c, r);
+                    else
+                    {
+                        c.wlock.lock();
+                        scope (exit)
+                            c.wlock.unlock();
+                        tcp.write(r);
+                    }
+                    c.totNetOut += r.length;
+                }
+                catch (Exception)
+                    gone = true; // peer vanished: the next flushOut says so
+                return true;
+            }
+
+            flushShardPending(*c, outb, &direct);
+            if (gone)
+                throw new Exception("peer vanished");
+        }
+
         // Drop this connection's pause-park accounting (see gBlockedClients).
         void pauseUnblock()
         {
@@ -8254,7 +8341,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 arena.reset();
             }
             if (c.shardPendCount > 0)
-                flushShardPending(*c, outb);
+                reapShards();
             if (c.pendingCount > 0)
                 flushPending(*c, outb);
             myAof().flush();
@@ -8446,7 +8533,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 // Reap the chunk's in-flight shard hops + pipelined writes (their
                 // replies come last, in order) before flushing the batch to the client.
                 if (c.shardPendCount > 0)
-                    flushShardPending(*c, outb);
+                    reapShards();
                 if (c.pendingCount > 0)
                     flushPending(*c, outb);
                 myAof().flush();
@@ -8525,9 +8612,14 @@ private void flushPending(ref Conn c, ref ByteBuffer o) nothrow
 {
     foreach (i; 0 .. c.pendingCount)
     {
+        immutable h = cast(size_t) c.pendingWrites[i];
+        immutable before = o.length;
+        scope (exit)
+            if (h & PENDING_MUTE)
+                o.truncate(before);
         try
         {
-            if (!gReplicator.awaitWrite(c.pendingWrites[i], o))
+            if (!gReplicator.awaitWrite(cast(void*)(h & ~PENDING_MUTE), o))
                 repError(o, "READONLY You can't write against a read only replica.");
         }
         catch (Exception)
@@ -8867,12 +8959,31 @@ private void postCommand(ref Conn c, ref ByteBuffer o, size_t replyPre) @nogc no
         if (c.replySkipNext)
         {
             o.truncate(replyPre);
+            muteLastPending(c);
             c.replySkipNext = false;
         }
         else if (c.replyOff)
+        {
             o.truncate(replyPre);
+            muteLastPending(c);
+        }
     }
 }
+
+// The suppressed command's reply may still be on its way (from another shard, or
+// from a raft commit). If one is pending the last one is its own: CLIENT REPLY
+// itself reaps whatever came before, and under OFF everything since is mute.
+pragma(inline, false)
+private void muteLastPending(ref Conn c) @nogc nothrow @trusted
+{
+    if (c.shardPendCount > 0)
+        (cast(ShardPending*) c.shardPends[c.shardPendCount - 1]).mute();
+    if (c.pendingCount > 0)
+        *cast(size_t*)&c.pendingWrites[c.pendingCount - 1] |= PENDING_MUTE;
+}
+
+// Set in a c.pendingWrites handle (a pointer): the client does not want the reply.
+private enum size_t PENDING_MUTE = 1;
 
 /// MULTI queue-time check: true if the command may be QUEUED; otherwise writes
 /// the same error a plain call would get (unknown command / wrong arity) and
@@ -9070,8 +9181,7 @@ private bool shardLocalOrdered(ref Conn c, const ref RVal cmd, scope const(ubyte
     import dreads.shard : acquireShardPending;
 
     auto p = acquireShardPending();
-    p.reply.clear();
-    immutable keep = runDataCommand(c, cmd, rawCmd, p.reply, arena, opcode);
+    immutable keep = runDataCommand(c, cmd, rawCmd, p.local, arena, opcode);
     p.ready = true;
     if (c.shardPendCount == PIPELINE_CAP)
         flushShardPending(c, o);
