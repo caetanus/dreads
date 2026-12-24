@@ -1133,8 +1133,14 @@ private final class RaftWorker
         if (rd.persistUpto > 0)
             log.awaitDurable(rd.persistUpto); // yields under the fiber-lock
         node.onPersisted(rd.persistUpto);
-        auto committed = node.takeCommitted();
-        shipCommitted(committed);
+        // Only what fits: a wait for room here would hold nodeMtx, and with it the tick
+        // and its heartbeats. (A leader just elected may have its whole log to apply:
+        // it was deposed for its silence, and so was the next one.) The next tick, 20 ms
+        // later, goes on; the queue holds much more than is applied in that time. Half
+        // of it stays free for the replies below.
+        immutable room = rep.commitQ.room;
+        if (room > COMMIT_CAP / 2)
+            shipCommitted(node.takeCommitted(room - COMMIT_CAP / 2));
         // rd.messages is node-owned (takeReady snapshot); safe to send here
         // because no other cycle can run takeReady while we hold the lock.
         foreach (ref m; rd.messages)
