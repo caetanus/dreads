@@ -51,13 +51,23 @@ def run_acl(mode, port):
             check("a script obeys", [x("EVAL", "return redis.call('GET','other')", 0)[:7] for x in lim], [b"-NOPERM"] * 8)
             check("no ACL in a script", cs[0]("EVAL", "return redis.call('ACL','SETUSER','s','on')", 0)[:1], b"-")
         # refused commands, whoever refused them, are in the one log
-        cs[0]("ACL", "LOG", "RESET")
-        for i, x in enumerate(lim):
-            x("GET", "log%d" % i)
-        time.sleep(.05)
-        for x in cs[:8]:
-            log = x("ACL", "LOG", 50)
-            check("log", (len(log), len({e[e.index(b"entry-id") + 1] for e in log})), (8, 8))
+        # as soon as they are answered: a RESET leaves none of them, a LOG misses none
+        late = 0
+        for n in range(150):
+            for i, x in enumerate(lim):
+                x("GET", "early%d" % i)
+            cs[n % 16]("ACL", "LOG", "RESET")
+            late += len(cs[(n + 1) % 16]("ACL", "LOG", 50))
+        check("log after a reset", late, 0)
+        for n in range(150):
+            cs[n % 16]("ACL", "LOG", "RESET")
+            [x.s.sendall(b"*2\r\n$3\r\nGET\r\n$4\r\nlog%d\r\n" % i) for i, x in enumerate(lim)]
+            [x.read() for x in lim]
+            log = cs[(n + 1) % 16]("ACL", "LOG", 50)
+            got = (len(log), len({e[e.index(b"entry-id") + 1] for e in log}))
+            if got != (8, 8):
+                check("log", got, (8, 8))
+                break
         # a bad rule changes nothing
         was = users(cs[0])
         check("bad rule", cs[1]("ACL", "SETUSER", "u", "off", "nonsense")[:4], b"-ERR")
