@@ -1776,10 +1776,11 @@ void aclEncodeCanonicalSetuser(const(AclUser)* u, ref ByteBuffer o) @trusted not
 /// Apply a canonical ACL command on the REPLAY / raft-commit path (never a live
 /// client — the server layer handles those). `args` is the command minus "ACL":
 /// `[SETUSER, name, reset, …]` or `[DELUSER, name, …]`.
-void aclApplyCanonical(const(RVal)[] args) @trusted nothrow
+/// Returns the changed user (SETUSER), or null.
+AclUser* aclApplyCanonical(const(RVal)[] args, ulong id = 0) @trusted nothrow
 {
     if (args.length < 2)
-        return;
+        return null;
     static bool eqIC(scope const(char)[] a, scope const(char)[] b) @nogc nothrow @safe
     {
         if (a.length != b.length)
@@ -1796,9 +1797,7 @@ void aclApplyCanonical(const(RVal)[] args) @trusted nothrow
 
     if (eqIC(args[0].str, "setuser"))
     {
-        auto u = aclGetOrCreate(args[1].str);
-        if (u is null)
-            return;
+        auto u = aclGetOrCreate(args[1].str, id);
         const(char)[] err;
         foreach (ref r; args[2 .. $])
         {
@@ -1809,12 +1808,12 @@ void aclApplyCanonical(const(RVal)[] args) @trusted nothrow
             }
         }
         gAclActive = true;
+        return u;
     }
-    else if (eqIC(args[0].str, "deluser"))
-    {
+    if (eqIC(args[0].str, "deluser"))
         foreach (ref a; args[1 .. $])
             cast(void) aclDelUser(a.str);
-    }
+    return null;
 }
 
 /// Append a canonical `ACL SETUSER … reset …` for EVERY user — the ACL half of
@@ -1846,19 +1845,28 @@ bool aclCheckPassword(const(AclUser)* u, scope const(char)[] pass) @trusted noth
 
 import dreads.dict : Dict;
 
-private __gshared Dict!(AclUser*) gUsers;
-private __gshared bool gAclInited;
-private __gshared ulong gUserSeq; // monotonic user-id source (0 = "no user")
+// Each thread that serves clients has its own registry (TLS) and reads no other.
+// The main thread (shard 0) makes the changes, one at a time, and passes the
+// result to the others (aclInstall in server.d): all of them go through the same
+// states, and a user has the same id everywhere.
+private Dict!(AclUser*) gUsers;
+private bool gAclInited;
+private ulong gUserSeq; // monotonic user-id source (0 = "no user")
 
-/// Malloc + construct a fresh, disabled, no-permission user with `name`.
-AclUser* aclNewUser(scope const(char)[] name) @trusted nothrow
+/// Malloc + construct a fresh, disabled, no-permission user with `name`. `id` 0:
+/// the next one of this thread.
+AclUser* aclNewUser(scope const(char)[] name, ulong id = 0) @trusted nothrow
 {
     import core.lifetime : emplace;
     import core.stdc.stdlib : malloc;
 
     auto u = cast(AclUser*) malloc(AclUser.sizeof);
     emplace(u);
-    u.id = ++gUserSeq;
+    if (id == 0)
+        id = ++gUserSeq;
+    else if (id > gUserSeq)
+        gUserSeq = id;
+    u.id = id;
     u.name = cast(const(char)[]) mallocDup(name);
     return u;
 }
@@ -1914,11 +1922,11 @@ AclUser* aclUser(scope const(char)[] name) @nogc nothrow
 }
 
 /// The user, creating a fresh disabled one if absent (ACL SETUSER semantics).
-AclUser* aclGetOrCreate(scope const(char)[] name) @trusted nothrow
+AclUser* aclGetOrCreate(scope const(char)[] name, ulong id = 0) @trusted nothrow
 {
     if (auto u = aclUser(name))
         return u;
-    auto u = aclNewUser(name);
+    auto u = aclNewUser(name, id);
     gUsers.set(name, u);
     return u;
 }
@@ -1933,7 +1941,9 @@ bool aclDelUser(scope const(char)[] name) @trusted nothrow
         return false;
     auto u = *pp;
     gUsers.remove(name);
-    aclFreeUser(u);
+    // Connections (of any protocol) still point to it. It stays, without a single
+    // permission; what it held is freed.
+    aclResetUser(u);
     return true;
 }
 
@@ -2007,8 +2017,12 @@ struct AclLogEntry
     const(char)[] cinfo() const @nogc nothrow @trusted return => ciBuf[0 .. ciN];
 }
 
-private __gshared Vector!AclLogEntry gAclLog; // index 0 = oldest, last = newest
-private __gshared ulong gAclLogSeq;
+// Kept by the main thread; the others send it their entries (gAclLogSend).
+private Vector!AclLogEntry gAclLog; // index 0 = oldest, last = newest
+private ulong gAclLogSeq;
+/// Set by the server: true = the entry went to the thread that keeps the log.
+public __gshared bool function(string reason, string ctx, scope const(char)[] obj,
+        scope const(char)[] user, scope const(char)[] cinfo, long nowMs) nothrow @nogc gAclLogSend;
 public __gshared long gAclLogMaxLen = 128; // CONFIG acllog-max-len
 
 // ACL denial metrics — surfaced by INFO stats (acl_access_denied_*). Bumped on
@@ -2020,6 +2034,8 @@ public __gshared ulong gAclDeniedAuth, gAclDeniedCmd, gAclDeniedKey,
 void aclLogAdd(string reason, string ctx, scope const(char)[] obj,
         scope const(char)[] user, scope const(char)[] cinfo, long nowMs) @trusted nothrow @nogc
 {
+    if (gAclLogSend !is null && gAclLogSend(reason, ctx, obj, user, cinfo, nowMs))
+        return;
     // count the denial for INFO metrics (before the log-enabled gate)
     switch (reason)
     {

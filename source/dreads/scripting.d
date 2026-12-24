@@ -664,8 +664,7 @@ extern (C) private int luaSha1Hex(lua_State* L) nothrow @nogc
 /// command errors. Unrestricted / no-ACL callers always pass.
 extern (C) private int luaAclCheckCmd(lua_State* L) nothrow @nogc
 {
-    import dreads.acl : aclUserById, aclUnrestricted, aclCanRunCmd, aclCmdIndex,
-        aclDeniedKey;
+    import dreads.acl : aclCmdIndex;
 
     immutable argc = lua_gettop(L);
     if (argc < 1)
@@ -682,32 +681,52 @@ extern (C) private int luaAclCheckCmd(lua_State* L) nothrow @nogc
     }
     if (cidx < 0)
         return raiseErr(L, "ERR Invalid command passed to server.acl_check_cmd()");
-    auto u = aclUserById(gCtx.userId);
-    if (gCtx.userId == 0 || u is null || aclUnrestricted(u))
+    RVal[32] argbuf = void;
+    size_t n = 0;
+    foreach (li; 1 .. argc + 1)
     {
-        lua_pushboolean(L, 1); // no ACL in force for this caller
-        return 1;
+        if (n >= argbuf.length)
+            break;
+        size_t sl;
+        auto sp = lua_tolstring(L, cast(int) li, &sl);
+        argbuf[n].type = RType.BulkString;
+        argbuf[n].str = sp is null ? "" : cast(string) sp[0 .. sl];
+        n++;
     }
-    bool allowed = aclCanRunCmd(u, cidx);
-    if (allowed) // command permitted — now the key patterns
+    bool allowed;
+    if (gCtx.viaPool)
     {
-        RVal[32] argbuf = void;
-        size_t n = 0;
-        foreach (li; 1 .. argc + 1)
-        {
-            if (n >= argbuf.length)
-                break;
-            size_t sl;
-            auto sp = lua_tolstring(L, cast(int) li, &sl);
-            argbuf[n].type = RType.BulkString;
-            argbuf[n].str = sp is null ? "" : cast(string) sp[0 .. sl];
-            n++;
-        }
-        if (aclDeniedKey(u, cast(const(char)[]) lc[0 .. clen], argbuf[0 .. n]) !is null)
-            allowed = false;
+        alias AskFn = bool function(scope const(RVal)[]) @nogc nothrow;
+        allowed = (cast(AskFn)&poolAclCheck)(argbuf[0 .. n]);
     }
+    else
+        allowed = aclAllows(gCtx.userId, argbuf[0 .. n]);
     lua_pushboolean(L, allowed ? 1 : 0);
     return 1;
+}
+
+/// May user `id` (0: no ACL in force) run this command, with these keys? On a
+/// thread with a registry.
+private bool aclAllows(ulong id, scope const(RVal)[] arr) nothrow @nogc
+{
+    import dreads.acl : aclUserById, aclUnrestricted, aclCanRunCmd, aclCmdIndex,
+        aclDeniedKey;
+
+    if (id == 0)
+        return true;
+    auto u = aclUserById(id);
+    if (u is null || arr.length == 0) // deleted while its script runs
+        return false;
+    if (aclUnrestricted(u))
+        return true;
+    char[64] lc = void;
+    auto nm = arr[0].str;
+    if (nm.length > lc.length)
+        return false;
+    foreach (i, ch; nm)
+        lc[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
+    auto lname = cast(const(char)[]) lc[0 .. nm.length];
+    return aclCanRunCmd(u, aclCmdIndex(lname)) && aclDeniedKey(u, lname, arr) is null;
 }
 
 /// loadstring stub: always nil (see the setglobal note).
@@ -993,7 +1012,7 @@ private int redisCallImpl(lua_State* L, bool raise) nothrow @nogc
                     "PUNSUBSCRIBE", "MULTI", "EXEC", "DISCARD", "WATCH",
                     "SCRIPT", "FUNCTION", "FCALL", "FCALL_RO", "EVAL",
                     "EVALSHA", "EVAL_RO", "EVALSHA_RO", "MONITOR", "SYNC",
-                    "PSYNC", "RESET", "AUTH", "HELLO":
+                    "PSYNC", "RESET", "AUTH", "HELLO", "ACL":
                 enum ns = "ERR This Redis command is not allowed from script";
                 lua_createtable(L, 0, 1);
                 lua_pushlstring(L, ns.ptr, ns.length);
@@ -1328,7 +1347,13 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
         import dreads.stream : nowMs;
 
         auto u = aclUserById(userId);
-        if (u !is null && !aclUnrestricted(u))
+        if (u is null) // deleted while its script runs
+        {
+            reply.clear();
+            repError(reply, "NOPERM The user of this script no longer exists");
+            return 0;
+        }
+        if (!aclUnrestricted(u))
         {
             // an ACL denial inside a script is logged with the "lua" context and
             // the calling command (eval); the object is the offending command/
@@ -1583,6 +1608,7 @@ private enum CmdOp : ubyte
 {
     call, // one redis.call
     release, // the script ended: finish its writes here, let the clients back in
+    aclCheck, // redis.acl_check_cmd: only the shards know the users
     fence, // sharded raft: hold the node's other proposals...
     unfence // ...and let them go
 }
@@ -1652,6 +1678,16 @@ private void bindBridgeContext(Keyspace* ks) nothrow @nogc
         gCtx.clock = detNow();
         gCtx.userId = gPendingScriptUser;
     }
+}
+
+/// The same question for the requester's shard, from the Lua thread.
+private bool poolAclCheck(scope const(RVal)[] arr) nothrow
+{
+    encodeCmd(gCmdSlot.bytes, arr);
+    gCmdSlot.userId = gCtx.userId;
+    gCmdSlot.begin = false;
+    gCmdSlot.op = CmdOp.aclCheck;
+    return cmdSlotRun(gPoolShard) && gCmdSlot.status == 0;
 }
 
 /// Bridge (Lua thread): post one command to the thread that owns its key (the
@@ -2293,6 +2329,15 @@ private void serveCmdSlot() nothrow
             gScriptShardDone(slot.doneDbs);
         scriptHoldEnd();
         return;
+    case CmdOp.aclCheck:
+        {
+            arena.reset();
+            RVal c;
+            size_t at = 0;
+            slot.status = parseValue(slot.bytes.data, at, arena, c) == ParseStatus.ok
+                && aclAllows(slot.userId, c.arr) ? 0 : 1;
+            return;
+        }
     case CmdOp.fence:
         slot.status = gScriptFence(true) ? 0 : 2;
         return;

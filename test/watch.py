@@ -155,7 +155,7 @@ def one(mode, port, bad):
         check("pipelined", r, [b"+OK", b"+OK", b"1", b"+OK", b"+QUEUED", [b":2"], b"2"])
 
 
-def order(mode, port, bad):
+def order(port, bad):
     """What is answered at once waits for the replies of the commands before it."""
     c = C(port)
     for cmds in [(("MULTI",), ("DISCARD",)), (("WATCH", "x"),), (("UNWATCH",),), (("SELECT", 0),), (("ACL", "WHOAMI"),), (("PUBLISH", "c", "m"),),
@@ -166,8 +166,6 @@ def order(mode, port, bad):
             if r[0] != b"v%d" % i:
                 bad.append("GET then %s: the first reply was %r" % (cmds[0][0], r[0]))
                 break
-    if mode == "raft4":  # KNOWN BUG, not checked: ACL SETUSER from several shards corrupts memory there
-        return
     # a refused command too
     c("ACL", "SETUSER", "u", "on", ">p", "~*", "+@all", "-dbsize")
     u = C(port)
@@ -233,7 +231,7 @@ def run(mode, port):
     p, bad, note = start(mode, port, d), [], []
     try:
         one(mode, port, bad)
-        order(mode, port, bad)
+        order(port, bad)
         if "raft" not in mode:  # KNOWN GAP: there a transaction is many log entries, and others get in between
             note.append(race(port, bad, lambda k, v: ("SET", k, v), "SET"))
         # what a transaction wrote is there after a kill
