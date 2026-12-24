@@ -727,7 +727,7 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
                     return false;
                 n = n * 10 + (ch - '0');
             }
-            if (n < 1 || n > 64)
+            if (n < 1 || n > 60) // each needs an allocator slot (64 + thread, see acl.d)
                 return false;
             cfg.threads = n;
             return true;

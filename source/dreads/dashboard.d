@@ -251,7 +251,7 @@ private bool dashPubsub(scope const(RVal)[] arr, ref ByteBuffer reply) nothrow
 // allowed. Effects propagate through the redis.call sink inside the script, as usual.
 private bool dashEval(scope const(RVal)[] arr, ref Keyspace ks, ref ByteBuffer reply, ref Arena arena) nothrow
 {
-    import dreads.scripting : evalCommand;
+    import dreads.scripting : evalCommand, scriptSetPendingUser;
     import dreads.resp : repError;
 
     if (arr.length == 0)
@@ -283,6 +283,7 @@ private bool dashEval(scope const(RVal)[] arr, ref Keyspace ks, ref ByteBuffer r
         repError(reply, "ERR dashboard: writes disabled (set dashboard-write yes)");
         return true;
     }
+    scriptSetPendingUser(0); // no ACL session here
     evalCommand(arr[1 .. $], ks, reply, arena, bySha, readOnly);
     return true;
 }

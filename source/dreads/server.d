@@ -30,7 +30,7 @@ import dreads.acl : AclUser, aclUser, aclInit, aclCheckPassword, aclGetOrCreate,
     aclUnrestricted, aclDescribeCommands, aclDescribeKeys, aclDescribeChannels,
     aclEncodeCanonicalSetuser, aclApplyCanonical, aclCanAccessChannel, aclKeyDenied,
     aclDeniedKey, aclCanRunCmdSub, aclCmdHasSubRule, aclIsContainer, aclLogAdd,
-    aclLogReset, aclLogCount, aclLogAt, gAclLogMaxLen, gAclActive, aclDeniedDb,
+    aclLogReset, gAclLogSend, aclNewUser, aclFreeUser, aclLogCount, aclLogAt, gAclLogMaxLen, gAclActive, aclDeniedDb,
     aclCanAccessDb, aclCanAccessKey, forEachCommandKey;
 import dreads.aclcat : cmdIx, gCmdCats;
 import dreads.authpw : initAuthPw;
@@ -917,10 +917,17 @@ private void noteExpired(scope const(char)[] key) @nogc nothrow
 
 private size_t watchBucket(scope const(char)[] key) @nogc nothrow pure @safe
 {
+    immutable h = plainHash(key);
+    return cast(size_t)((h ^ (h >> 32)) % WATCH_BUCKETS);
+}
+
+// FNV-1a: the same on every thread and in every run (off the hot path only).
+private ulong plainHash(scope const(char)[] key) @nogc nothrow pure @safe
+{
     ulong h = 0xcbf29ce484222325;
     foreach (ch; key)
         h = (h ^ ch) * 0x100000001b3;
-    return cast(size_t)((h ^ (h >> 32)) % WATCH_BUCKETS);
+    return h;
 }
 
 private void watchTouch(scope const(char)[] key) @nogc nothrow @trusted
@@ -1305,7 +1312,9 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         import dreads.commands : gAclApplyHook, gScriptApplyHook;
         import dreads.scripting : gScriptPersist;
 
-        gAclApplyHook = &aclApplyCanonical; // apply-path (replay/commit) ACL
+        gAclApplyHook = &aclApplyLogged; // apply-path (replay/commit) ACL
+        gAclLogSend = &aclLogSend;
+        tAclHome = true;
         gScriptApplyHook = &scriptCommand; // apply-path SCRIPT (raft/snapshot)
         gScriptPersist = gConfig.persistScripts;
     }
@@ -1314,6 +1323,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     // shard's allocator (see setupAof).
     gKeyActivity = createManualEvent();
     gPauseEvt = createManualEvent();
+    tAclFree = createManualEvent();
     {
         import dreads.notify : gNotifyPublish, gPublishHook, parseNotifyFlags;
 
@@ -1950,6 +1960,7 @@ bool replyOff, replySkipNext, replyCmdExempt;
     // AUTH). Enforcement is `command in c.user's cap_set` (see dreads.acl).
     AclUser* user;
     bool authed;
+    bool deletesItself; // its ACL DELUSER names its own user: reply, then close
     bool importSource; // CLIENT IMPORT-SOURCE ON: a migration/sync feeder (flags=I)
     // CLIENT PAUSE: raw bytes of commands barriered during a pause window, replayed
     // in order once it lifts. Owned by this fiber, so a disconnect frees it cleanly.
@@ -3809,6 +3820,14 @@ private void shardDrainLoop() nothrow
                             cast(const(char)[]) p[4 + cl .. $]);
             }
         }
+        else if (cast(ShardMsg) kind == ShardMsg.raftServer)
+        {
+            if (p.length > 2 && gReplicator.proposeServerWrite(p[2 .. $], *cast(const(ushort)*) p.ptr))
+                gReplicator.nudgeProposals();
+        }
+        else if (cast(ShardMsg) kind == ShardMsg.aclRun || cast(ShardMsg) kind == ShardMsg.aclSet
+                || cast(ShardMsg) kind == ShardMsg.aclLog)
+            aclMsg(cast(ShardMsg) kind, p, tag, meta);
         else if (cast(ShardMsg) kind == ShardMsg.aofGlobal)
         {
             // (shard 0) see logGlobal
@@ -5017,6 +5036,10 @@ private void appliedWrite(uint db, const ref RVal cmd) nothrow
     propagationOverride.clear();
     noteWrite(cmd);
     signalReadyKeys(cast(int) db, *(sharded() ? myKeyspace2(db) : &gDbs[db]));
+    if (gNotifyGate)
+        flushPendingNotify();
+    if (gTrackCount)
+        flushTrackingInval(0);
 }
 
 private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
@@ -7014,6 +7037,7 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
     }
     catch (Exception)
         assert(false, "shard thread event alloc failed");
+    aclBootLoad(); // before the first client
     version (Windows)
         enum sopts = TCPListenOptions.reuseAddress;
     else
@@ -7127,6 +7151,13 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
             // reclaim THIS shard's off-loop UNLINK blocks into ITS allocator
             if (gLazyFree !is null)
                 gLazyFree.drainReclaimed(100_000);
+            if (gExpireDelPending) // see raftServerWrite
+            {
+                import dreads.shard : shardWake;
+
+                gExpireDelPending = false;
+                shardWake(0);
+            }
             maintExpireTick();
         }, true);
         cast(void) setTimer(1.seconds, () @trusted nothrow { maintEvictionTick(); }, true);
@@ -7592,7 +7623,10 @@ private enum TMsg : uint
     block, // a blocking command for this home thread; meta = requester, tag = partition
     kick, // a parked client was cancelled: every waiter re-checks
     ready, // payload[0] = a partition written to while clients wait on it
-    pub // [u32 chanLen][chan][msg] for this thread's subscribers
+    pub, // [u32 chanLen][chan][msg] for this thread's subscribers
+    aclRun, // as in ShardMsg
+    aclSet,
+    aclLog
 }
 
 private __gshared ShardInboundT[] gThreadIn;
@@ -7725,6 +7759,12 @@ private void threadMsg(scope const(ubyte)[] p, void* tag, ulong meta, TMsg k) no
                     cast(const(char)[]) p[4 + cl .. $]);
             return;
         }
+    case TMsg.aclRun:
+        return aclMsg(ShardMsg.aclRun, p, tag, meta);
+    case TMsg.aclSet:
+        return aclMsg(ShardMsg.aclSet, p, tag, meta);
+    case TMsg.aclLog:
+        return aclMsg(ShardMsg.aclLog, p, tag, meta);
     case TMsg.block:
     case TMsg.cmd:
         break;
@@ -8117,6 +8157,7 @@ private void policyThreadEntry(uint i, ushort port) nothrow
     {
         gKeyActivity = createManualEvent();
         gPauseEvt = createManualEvent();
+        aclBootLoad(); // before the first client and the first message
         runTask(() nothrow { threadMsgLoop(); });
         if (gUnixAdopt.length > i)
             runTask(() nothrow { unixAdoptLoop(); }); // unix-socket clients dealt to this thread
@@ -8162,6 +8203,8 @@ private void startPolicyThreads(ushort port) nothrow
         foreach (_; 0 .. gConfig.threads)
             gThreadIn ~= new ShardInboundT(gConfig.threads);
     }
+    aclBootDump();
+    gAclFansOut = true;
     runTask(() nothrow { threadMsgLoop(); }); // the main thread is thread 0
     try
         foreach (i; 1 .. gConfig.threads)
@@ -8419,6 +8462,8 @@ private void startShards(ushort port) nothrow
     tShard = 0;
     if (gConfig.shardPin)
         pinShardThread(0); // shard 0 = the main thread
+    aclBootDump();
+    gAclFansOut = true;
     runTask(() nothrow { shardDrainLoop(); }); // shard 0's drain fiber (main thread)
     try
         foreach (i; 1 .. gShardCount)
@@ -9176,36 +9221,427 @@ private void logGlobal(scope const(ubyte)[] raw) nothrow
     releaseShardPending(p);
 }
 
-// Replicate an ACL mutation. Under raft: propose the log form and block until
-// commit — the commit re-applies it on every node (leader included, idempotent).
-// Standalone: append to the AOF. Returns false (error already written) if a
-// follower can't take the write. Rare control-plane command, so a blocking
-// round-trip is fine.
-private bool propagateAclLog(scope const(ubyte)[] logForm, ref ByteBuffer o) nothrow
+// --- Users (ACL) --------------------------------------------------------------
+// Every thread has its own registry (dreads.acl). Changes are made by the main
+// thread, one at a time: work out the user's new state, write it to the log, put it
+// in the registry here and pass it on. The client is answered once all have it.
+
+private bool tAclHome; // TLS: this is the main thread
+private __gshared bool gAclFansOut; // the other shards are up, set by startShards
+private __gshared ByteBuffer gAclBoot; // the users as they were then, for each shard
+private bool tAclBusy; // (main thread) a change is under way: it may wait on raft
+private LocalManualEvent tAclFree;
+
+// A thread is a shard, or one of the threads policy: there tShard may be naming a
+// partition, and messages between threads have rings of their own.
+private uint aclThreads() nothrow
 {
-    import dreads.stream : nowMs;
+    import dreads.shard : gShardCount;
+
+    return gThreadsPolicy ? gConfig.threads : gShardCount;
+}
+
+private void aclSend(uint to, scope const(ubyte)[] p, void* tag, ulong meta, ShardMsg k) nothrow
+{
+    import dreads.shard : shardEnqueue, shardWake;
+
+    if (gThreadsPolicy)
+    {
+        TMsg t;
+        switch (k)
+        {
+        case ShardMsg.aclRun: t = TMsg.aclRun; break;
+        case ShardMsg.aclSet: t = TMsg.aclSet; break;
+        case ShardMsg.aclLog: t = TMsg.aclLog; break;
+        default: t = TMsg.reply;
+        }
+        threadSend(to, p, tag, meta, t);
+        return;
+    }
+    shardEnqueue(to, p, tag, meta, k);
+    shardWake(to);
+}
+
+// The receiving side of the three, on any thread.
+private void aclMsg(ShardMsg k, scope const(ubyte)[] p, void* tag, ulong meta) nothrow @trusted
+{
+    if (k == ShardMsg.aclRun)
+        runTask(&aclRunTask, p.idup, cast(uint) meta, cast(size_t) tag);
+    else if (k == ShardMsg.aclLog)
+        aclLogTake(p);
+    else
+    {
+        if (p.length > 8)
+            cast(void) aclInstallOwn(p[8 .. $], *cast(const(ulong)*) p.ptr);
+        if (tag !is null)
+            aclSend(cast(uint) meta, null, tag, 0, ShardMsg.reply);
+    }
+}
+
+/// ACL SETUSER / DELUSER / LOG from any thread: reply in `o`.
+private void aclChange(scope const(ubyte)[] raw, ref ByteBuffer o) nothrow
+{
+    import dreads.shard : tShard, acquireShardPending, releaseShardPending;
+
+    immutable proto = gRespProto;
+    if (tAclHome)
+        aclChangeHere(raw, proto, o);
+    else
+    {
+        auto p = acquireShardPending();
+        ByteBuffer b; // on the stack: an enqueue may yield
+        b.appendByte(cast(char) proto);
+        b.append(raw);
+        aclSend(0, b.data, cast(void*) p, gThreadsPolicy ? tThread : tShard, ShardMsg.aclRun);
+        awaitShardPending(p);
+        o.append(p.data);
+        releaseShardPending(p);
+    }
+    gRespProto = proto; // it waited
+}
+
+// (main thread) An aclRun: in a fiber of its own, the drain must not wait.
+private void aclRunTask(immutable(ubyte)[] msg, uint shard, size_t tag) nothrow
+{
+    ByteBuffer o;
+    aclChangeHere(msg[1 .. $], msg[0], o);
+    aclSend(shard, o.data, cast(void*) tag, 0, ShardMsg.reply);
+}
+
+private void aclChangeHere(scope const(ubyte)[] raw, int proto, ref ByteBuffer o) nothrow
+{
+    Arena arena;
+    RVal cmd;
+    size_t pos = 0;
+    if (parseValue(raw, pos, arena, cmd) != ParseStatus.ok || cmd.arr.length < 2)
+        return repError(o, "ERR invalid ACL command");
+    if (eqICDebug(cmd.arr[1].str, "LOG"))
+    {
+        gRespProto = proto;
+        return aclLogCommand(cmd.arr, o);
+    }
+    immutable del = eqICDebug(cmd.arr[1].str, "DELUSER");
+    if (cmd.arr.length < 3)
+        return repError(o, del ? "ERR wrong number of arguments for 'acl|deluser' command"
+                : "ERR wrong number of arguments for 'acl|setuser' command");
+    if (!del)
+        foreach (ch; cmd.arr[2].str)
+            if (ch == ' ' || ch == '\0')
+                return repError(o, "ERR Usernames can't contain spaces or null characters");
+    // ACL mutations replicate; a follower can't accept them
+    if (gReplicator !is null && !gReplicator.isLeader)
+        return repError(o, "READONLY You can't write against a read only replica.");
+    if (del)
+        foreach (ref a; cmd.arr[2 .. $])
+            if (a.str == "default")
+                return repError(o, "ERR The 'default' user cannot be removed");
+
+    while (tAclBusy)
+        try
+            tAclFree.wait();
+        catch (Exception)
+        {
+        }
+    tAclBusy = true;
+    scope (exit)
+    {
+        tAclBusy = false;
+        tAclFree.emit();
+    }
+    long gone = 0;
+    ByteBuffer canon; // what everybody applies, and the log keeps
+    if (del)
+    {
+        foreach (i, ref a; cmd.arr[2 .. $])
+        {
+            bool again = false;
+            foreach (ref b; cmd.arr[2 .. 2 + i])
+                again |= b.str == a.str;
+            gone += !again && aclUser(a.str) !is null;
+        }
+        canon.append(raw);
+    }
+    else if (!aclNextState(cmd.arr, canon, o))
+        return;
 
     if (gReplicator !is null)
     {
-        static ByteBuffer discard; // the commit's OK reply is already sent locally
-        discard.clear();
+        import dreads.stream : nowMs;
+
+        ByteBuffer ignored;
         try
         {
-            if (!gReplicator.proposeWrite(logForm, nowMs(), 0, discard))
-            {
-                repError(o, "READONLY You can't write against a read only replica.");
-                return false;
-            }
+            // applied by the commit, on this node too (aclApplyLogged)
+            if (!gReplicator.proposeWrite(canon.data, nowMs(), 0, ignored))
+                return repError(o, "READONLY You can't write against a read only replica.");
         }
         catch (Exception)
-        {
-            repError(o, "ERR replication error");
-            return false;
-        }
+            return repError(o, "ERR replication error");
     }
     else
-        logGlobal(logForm);
+    {
+        if (gAofGroup)
+        {
+            logGlobal(canon.data);
+            aofBeforeReply();
+        }
+        else if (myAof().enabled)
+        {
+            myAof().append(canon.data); // this thread's file has all the users
+            myAof().flush();
+        }
+        aclInstall(canon.data);
+    }
+    if (gAclFansOut)
+        aclEverywhere();
+    if (del)
+        repInt(o, gone);
+    else
+        repSimple(o, "OK");
+}
+
+// The whole definition of the user after these rules, hashed: a replay never runs
+// the KDF. Works on a copy, so a bad rule changes nothing.
+private bool aclNextState(scope const(RVal)[] arr, ref ByteBuffer canon, ref ByteBuffer o) nothrow
+{
+    auto u = aclNewUser(arr[2].str, 1); // never in the registry: the id is nobody's
+    scope (exit)
+        aclFreeUser(u);
+    const(char)[] err;
+    try
+    {
+        if (auto old = aclUser(arr[2].str))
+        {
+            ByteBuffer was;
+            aclEncodeCanonicalSetuser(old, was);
+            Arena a;
+            RVal w;
+            size_t pos = 0;
+            if (parseValue(was.data, pos, a, w) == ParseStatus.ok)
+                foreach (ref r; w.arr[3 .. $])
+                    cast(void) aclApplyRule(u, r.str, err);
+        }
+        foreach (ref r; arr[3 .. $])
+            if (!aclApplyRule(u, r.str, err))
+            {
+                repError(o, err); // "ERR Error in ACL SETUSER modifier…"
+                return false;
+            }
+    }
+    catch (Exception)
+    {
+        repError(o, "ERR ACL SETUSER failed to hash a password");
+        return false;
+    }
+    aclEncodeCanonicalSetuser(u, canon);
     return true;
+}
+
+// From the log: a replay at boot, a raft commit, a snapshot.
+private void aclApplyLogged(const(RVal)[] args) nothrow
+{
+    import dreads.alloc : gAllocShard;
+
+    if (!tAclHome)
+        return;
+    ByteBuffer b;
+    repArrayHeader(b, args.length + 1);
+    repBulk(b, "ACL");
+    foreach (ref a; args)
+        repBulk(b, a.str);
+    // a boot replay works for each shard in turn; the registry is this thread's
+    immutable was = gAllocShard;
+    gAllocShard = 0;
+    aclInstall(b.data);
+    gAllocShard = was;
+}
+
+// (main thread) Put a canonical change in the registry and pass it on.
+private void aclInstall(scope const(ubyte)[] canon) nothrow
+{
+    immutable id = aclInstallOwn(canon, 0);
+    if (!gAclFansOut)
+        return;
+    foreach (uint s; 1 .. aclThreads())
+    {
+        ByteBuffer b; // on the stack: an enqueue may yield
+        b.append((&id)[0 .. 1]);
+        b.append(canon);
+        aclSend(s, b.data, null, 0, ShardMsg.aclSet);
+    }
+}
+
+// This thread's registry and connections. Returns the changed user's id.
+private ulong aclInstallOwn(scope const(ubyte)[] canon, ulong id) nothrow
+{
+    Arena arena;
+    RVal cmd;
+    size_t pos = 0;
+    if (parseValue(canon, pos, arena, cmd) != ParseStatus.ok || cmd.arr.length < 3)
+        return 0;
+    if (auto u = aclApplyCanonical(cmd.arr[1 .. $], id))
+    {
+        // a channel permission change may revoke a live subscriber's active
+        // subscriptions — disconnect those (pardon the rest)
+        aclKillRevokedSubscribers(u);
+        return u.id;
+    }
+    // users deleted: disconnect who was logged in as one of them
+    Vector!ulong ids;
+    snapshotConnIds(ids);
+    foreach (cid; ids[])
+    {
+        auto s = connById(cid);
+        if (s.isNull)
+            continue;
+        auto p = &s.get();
+        if (p.user !is null && !p.deletesItself)
+            foreach (ref a; cmd.arr[2 .. $])
+                if (p.user.name == a.str)
+                    killConn(p);
+    }
+    return 0;
+}
+
+// (main thread) Wait until every shard has what was passed on: the lanes are FIFO.
+private void aclEverywhere() nothrow
+{
+    import dreads.shard : acquireShardPending, releaseShardPending;
+    import dreads.alloc : MAX_SHARDS;
+
+    ShardPending*[MAX_SHARDS] pend;
+    foreach (uint s; 1 .. aclThreads())
+    {
+        pend[s] = acquireShardPending();
+        aclSend(s, null, cast(void*) pend[s], 0, ShardMsg.aclSet);
+    }
+    foreach (uint s; 1 .. aclThreads())
+    {
+        awaitShardPending(pend[s]);
+        releaseShardPending(pend[s]);
+    }
+}
+
+// The registry for the shards about to start: [u64 id][u64 length][canonical]...
+private void aclBootDump() nothrow
+{
+    gAclBoot.clear();
+    cast(void) aclEachUser((AclUser* u) @nogc nothrow {
+        ulong[2] head = [u.id, 0];
+        immutable at = gAclBoot.length;
+        gAclBoot.append(head[]);
+        aclEncodeCanonicalSetuser(u, gAclBoot);
+        *(() @trusted => cast(ulong*)(gAclBoot.data.ptr + at + 8))() = gAclBoot.length - at - 16;
+        return 0;
+    });
+}
+
+private void aclBootLoad() nothrow @trusted
+{
+    immutable active = gAclActive;
+    auto d = gAclBoot.data;
+    while (d.length >= 16)
+    {
+        ulong[2] head = void;
+        (cast(ubyte*) head.ptr)[0 .. 16] = d[0 .. 16];
+        cast(void) aclInstallOwn(d[16 .. 16 + cast(size_t) head[1]], head[0]);
+        d = d[16 + cast(size_t) head[1] .. $];
+    }
+    if (!active) // only the default user: nothing to enforce yet
+        gAclActive = false;
+}
+
+// A refused command, for the log the main thread keeps.
+private bool aclLogSend(string reason, string ctx, scope const(char)[] obj,
+        scope const(char)[] user, scope const(char)[] cinfo, long now) nothrow @nogc @trusted
+{
+    if (tAclHome || !gAclFansOut)
+        return false;
+    static size_t cut(size_t n) @nogc nothrow => n > 255 ? 255 : n; // the log keeps less
+    // reason and ctx are literals: their addresses are good on any thread
+    ulong[8] head = [cast(ulong) reason.ptr, reason.length, cast(ulong) ctx.ptr, ctx.length,
+        cast(ulong) now, cut(obj.length), cut(user.length), cut(cinfo.length)];
+    ubyte[64 + 3 * 255] m = void;
+    m[0 .. 64] = (cast(ubyte*) head.ptr)[0 .. 64];
+    size_t n = 64;
+    const(char)[][3] parts = [obj, user, cinfo];
+    foreach (t; parts)
+    {
+        m[n .. n + cut(t.length)] = cast(const(ubyte)[]) t[0 .. cut(t.length)];
+        n += cut(t.length);
+    }
+    if (gThreadsPolicy && (tInPart || tOuter != 0))
+        return true; // a send may yield, which nobody may do in there: not logged
+    alias Send = void function(uint, scope const(ubyte)[], void*, ulong, ShardMsg) nothrow @nogc;
+    (cast(Send)&aclSend)(0, m[0 .. n], null, 0, ShardMsg.aclLog);
+    return true;
+}
+
+private void aclLogTake(scope const(ubyte)[] p) nothrow @trusted
+{
+    if (p.length < 64)
+        return;
+    ulong[8] h = void;
+    (cast(ubyte*) h.ptr)[0 .. 64] = p[0 .. 64];
+    auto t = cast(const(char)[]) p[64 .. $];
+    aclLogAdd((cast(immutable(char)*) h[0])[0 .. h[1]], (cast(immutable(char)*) h[2])[0 .. h[3]],
+            t[0 .. h[5]], t[h[5] .. h[5] + h[6]], t[h[5] + h[6] .. h[5] + h[6] + h[7]], cast(long) h[4]);
+}
+
+private void aclLogCommand(scope const(RVal)[] arr, ref ByteBuffer o) nothrow
+{
+    if (arr.length == 3 && eqICDebug(arr[2].str, "RESET"))
+    {
+        aclLogReset();
+        repSimple(o, "OK");
+        return;
+    }
+    if (arr.length > 3)
+    {
+        repError(o, "ERR unknown subcommand or wrong number of"
+                ~ " arguments for 'LOG'. Try ACL HELP.");
+        return;
+    }
+    long lim = 10; // Valkey's default entry count
+    if (arr.length == 3 && !parseLong(arr[2].str, lim))
+    {
+        repError(o, "ERR Got a non-integer or invalid count argument for 'ACL LOG'");
+        return;
+    }
+    immutable total = aclLogCount();
+    size_t n = (lim < 0 || lim > total) ? total : cast(size_t) lim;
+    import dreads.stream : nowMs;
+
+    auto now = nowMs();
+    repArrayHeader(o, n);
+    static ByteBuffer ab; // TLS for age-seconds
+    foreach (i; 0 .. n)
+    {
+        auto e = aclLogAt(i); // 0 = newest
+        repMapHeader(o, 10);
+        repBulk(o, "count");
+        repInt(o, cast(long) e.count);
+        repBulk(o, "reason");
+        repBulk(o, e.reason);
+        repBulk(o, "context");
+        repBulk(o, e.ctx);
+        repBulk(o, "object");
+        repBulk(o, e.obj);
+        repBulk(o, "username");
+        repBulk(o, e.user);
+        repBulk(o, "age-seconds");
+        ab.clear();
+        appendAge(ab, now - e.created);
+        repBulk(o, cast(const(char)[]) ab.data);
+        repBulk(o, "client-info");
+        repBulk(o, e.cinfo);
+        repBulk(o, "entry-id");
+        repInt(o, cast(long) e.id);
+        repBulk(o, "timestamp-created");
+        repInt(o, e.created);
+        repBulk(o, "timestamp-last-updated");
+        repInt(o, e.updated);
+    }
 }
 
 // Channel ACL for the pub/sub commands: which args are channels depends on the
@@ -10230,115 +10666,24 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
                     return true;
                 }
             case "SETUSER":
-                {
-                    if (cmd.arr.length < 3)
-                    {
-                        repError(o, "ERR wrong number of arguments for 'acl|setuser' command");
-                        return true;
-                    }
-                    foreach (ch; cmd.arr[2].str)
-                        if (ch == ' ' || ch == '\0')
-                        {
-                            repError(o, "ERR Usernames can't contain spaces or null characters");
-                            return true;
-                        }
-                    // ACL mutations replicate; a follower can't accept them
-                    if (gReplicator !is null && !gReplicator.isLeader)
-                    {
-                        repError(o, "READONLY You can't write against a read only replica.");
-                        return true;
-                    }
-                    auto u = aclGetOrCreate(cmd.arr[2].str);
-                    const(char)[] err;
-                    try
-                    {
-                        foreach (ref r; cmd.arr[3 .. $])
-                            if (!aclApplyRule(u, r.str, err))
-                            {
-                                repError(o, err); // "ERR Error in ACL SETUSER modifier…"
-                                return true;
-                            }
-                    }
-                    catch (Exception)
-                    {
-                        repError(o, "ERR ACL SETUSER failed to hash a password");
-                        return true;
-                    }
-                    gAclActive = true; // enforcement turns on once ACL is used
-                    // a channel permission change may revoke a live subscriber's
-                    // active subscriptions — disconnect those (pardon the rest)
-                    aclKillRevokedSubscribers(u);
-                    // replicate the canonical, fully-hashed form (deterministic
-                    // replay — followers never re-run the Argon2 KDF)
-                    static ByteBuffer canon;
-                    canon.clear();
-                    aclEncodeCanonicalSetuser(u, canon);
-                    if (!propagateAclLog(canon.data, o))
-                        return true;
-                    repSimple(o, "OK");
-                    return true;
-                }
+                aclChange(rawCmd, o);
+                return true;
             case "DELUSER":
                 {
-                    if (cmd.arr.length < 3)
-                    {
-                        repError(o, "ERR wrong number of arguments for 'acl|deluser' command");
-                        return true;
-                    }
-                    if (gReplicator !is null && !gReplicator.isLeader)
-                    {
-                        repError(o, "READONLY You can't write against a read only replica.");
-                        return true;
-                    }
-                    // the default user can never be removed
-                    foreach (ref a; cmd.arr[2 .. $])
-                        if (a.str == "default")
-                        {
-                            repError(o, "ERR The 'default' user cannot be removed");
-                            return true;
-                        }
                     // a client authed as a to-be-deleted user is disconnected after
-                    // this reply (Valkey behaviour). Decide BEFORE deleting — the
-                    // AclUser (and c.user.name) is freed by aclDelUser.
-                    bool selfDeleted = false;
+                    // this reply (Valkey behaviour); the others, by aclInstall
                     if (c.authed && c.user !is null)
                         foreach (ref a; cmd.arr[2 .. $])
                             if (a.str == c.user.name)
-                            {
-                                selfDeleted = true;
-                                break;
-                            }
-                    // disconnect OTHER sessions authed as a deleted user (the
-                    // self connection is handled after the reply via selfDeleted).
-                    // Done BEFORE aclDelUser frees the AclUser (we compare c.user).
+                                c.deletesItself = true;
+                    immutable at = o.length;
+                    aclChange(rawCmd, o);
+                    if (c.deletesItself && o.data[at] != '-')
                     {
-                        Vector!ulong ids;
-                        snapshotConnIds(ids);
-                        foreach (ref a; cmd.arr[2 .. $])
-                            foreach (id; ids[])
-                            {
-                                auto s = connById(id);
-                                if (s.isNull)
-                                    continue;
-                                auto p = &s.get();
-                                if (p !is &c && p.user !is null && p.user.name == a.str)
-                                    killConn(p);
-                            }
-                    }
-                    long n = 0;
-                    foreach (ref a; cmd.arr[2 .. $])
-                        if (aclDelUser(a.str))
-                            n++;
-                    // DELUSER is already canonical + idempotent — log it verbatim
-                    if (!propagateAclLog(rawCmd, o))
-                        return true;
-                    repInt(o, n);
-                    if (selfDeleted)
-                    {
-                        c.user = null; // avoid dangling deref before the socket closes
                         c.authed = false;
                         return false; // close the connection after the reply flushes
                     }
+                    c.deletesItself = false;
                     return true;
                 }
             case "USERS":
@@ -10470,58 +10815,7 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
                 }
             case "LOG":
                 {
-                    if (cmd.arr.length == 3 && eqICDebug(cmd.arr[2].str, "RESET"))
-                    {
-                        aclLogReset();
-                        repSimple(o, "OK");
-                        return true;
-                    }
-                    if (cmd.arr.length > 3)
-                    {
-                        repError(o, "ERR unknown subcommand or wrong number of"
-                                ~ " arguments for 'LOG'. Try ACL HELP.");
-                        return true;
-                    }
-                    long lim = 10; // Valkey's default entry count
-                    if (cmd.arr.length == 3 && !parseLong(cmd.arr[2].str, lim))
-                    {
-                        repError(o, "ERR Got a non-integer or invalid count argument for 'ACL LOG'");
-                        return true;
-                    }
-                    immutable total = aclLogCount();
-                    size_t n = (lim < 0 || lim > total) ? total : cast(size_t) lim;
-                    import dreads.stream : nowMs;
-
-                    auto now = nowMs();
-                    repArrayHeader(o, n);
-                    static ByteBuffer ab; // TLS for age-seconds
-                    foreach (i; 0 .. n)
-                    {
-                        auto e = aclLogAt(i); // 0 = newest
-                        repMapHeader(o, 10);
-                        repBulk(o, "count");
-                        repInt(o, cast(long) e.count);
-                        repBulk(o, "reason");
-                        repBulk(o, e.reason);
-                        repBulk(o, "context");
-                        repBulk(o, e.ctx);
-                        repBulk(o, "object");
-                        repBulk(o, e.obj);
-                        repBulk(o, "username");
-                        repBulk(o, e.user);
-                        repBulk(o, "age-seconds");
-                        ab.clear();
-                        appendAge(ab, now - e.created);
-                        repBulk(o, cast(const(char)[]) ab.data);
-                        repBulk(o, "client-info");
-                        repBulk(o, e.cinfo);
-                        repBulk(o, "entry-id");
-                        repInt(o, cast(long) e.id);
-                        repBulk(o, "timestamp-created");
-                        repInt(o, e.created);
-                        repBulk(o, "timestamp-last-updated");
-                        repInt(o, e.updated);
-                    }
+                    aclChange(rawCmd, o);
                     return true;
                 }
             case "HELP":
@@ -11331,8 +11625,8 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         {
             immutable sob = o.length;
             scriptCommand(args, o);
-            // upload persistence (config persist-scripts, mirrors
-            // propagateAclLog): a successful LOAD/FLUSH is durable global
+            // upload persistence (config persist-scripts, like
+            // aclChange): a successful LOAD/FLUSH is durable global
             // state — proposed through raft when replicating (a failover
             // must not lose the cache: the client never re-EVALs), else
             // appended verbatim to shard 0's AOF. EVAL never enters the
@@ -11361,11 +11655,13 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
                                 {
                                     import dreads.stream : nowMs;
 
-                                    static ByteBuffer sdiscard;
-                                    sdiscard.clear();
+                                    ByteBuffer sdiscard;
                                     try
-                                        cast(void) gReplicator.proposeWrite(rawCmd,
-                                                nowMs(), 0, sdiscard);
+                                        if (sharded()) // the log is the main thread's
+                                            raftWriteViaHop(rawCmd, 0, sdiscard);
+                                        else
+                                            cast(void) gReplicator.proposeWrite(rawCmd,
+                                                    nowMs(), 0, sdiscard);
                                     catch (Exception)
                                     {
                                     }
@@ -12193,9 +12489,8 @@ import dreads.mem : usedMemory; // jemalloc accounting (shared with INFO)
 
 private size_t gEvictCursor; // TLS: eviction walks THIS shard's keyspace only
 
-// Set when an expiry/eviction DEL was tryPut to the raft proposal queue (which
-// skips the consumer wake to stay @nogc); the periodic timer nudges the consumer
-// to drain them. Avoids waking the raft loop when nothing is pending.
+// Set by raftServerWrite, which wakes nobody (to stay @nogc); the periodic timer
+// does it. Avoids waking the raft loop when nothing is pending.
 private bool gExpireDelPending; // TLS: per-shard active-expire state
 
 /// Approximate LRU eviction: sample live keys, evict the coldest, repeat.
@@ -12213,33 +12508,66 @@ private bool expireReap(scope const(char)[] key, ubyte db) @nogc nothrow
     // entry's injected clock, so delete in place — no fresh DEL to propagate.
     if (gApplying)
         return true;
-    static ByteBuffer del; // main-loop-only scratch (single writer)
-    del.clear();
-    repArrayHeader(del, 2);
-    repBulk(del, "DEL");
-    repBulk(del, key);
     if (gReplicator is null)
     {
         // standalone: the DEL is the master's own — log it, then delete locally.
         if (myAof().enabled)
+        {
+            static ByteBuffer del; // TLS
+            del.clear();
+            repArrayHeader(del, 2);
+            repBulk(del, "DEL");
+            repBulk(del, key);
             myAof().append(del.data);
+        }
         return true;
     }
-    if (gReplicator.isLeader)
+    // The leader puts a look at the key in the log. Applied, with the entry's
+    // clock, it finds the time is up and removes the key: on every node, at the
+    // same point of the log. (Neither a DEL nor removing it here right away would
+    // do: a write to the key may be in the log already, before or after this.)
+    if (gReplicator.isLeader && !reapAsked(key, db))
     {
-        // leader (Redis-primary model): propose the DEL so every follower drops
-        // the same key from the log — the removal becomes a single agreed truth —
-        // and delete locally ONLY if it was enqueued. If the propose was dropped
-        // (queue full), KEEP the key (it reads nil, retries next access): deleting
-        // it locally without propagating would fork the truth on the followers.
-        if (gReplicator.proposeServerWrite(del.data, db))
-        {
-            gExpireDelPending = true; // wake the consumer on the next timer tick
-            return true;
-        }
-        return false;
+        noteExpired(key); // from now on nobody sees it: a change for WATCH
+        static ByteBuffer look; // TLS
+        look.clear();
+        repArrayHeader(look, 2);
+        repBulk(look, "EXISTS");
+        repBulk(look, key);
+        if (!raftServerWrite(look.data, db))
+            tReapAsked[tReapLast] = 0; // no room: the next access asks again
     }
-    return false; // follower: never self-expire — wait for the leader's DEL
+    return false; // reads as nil meanwhile; a follower waits for the leader
+}
+
+// The log is asked once per key and second, however often it is read meanwhile.
+private ulong[256] tReapAsked; // TLS: [hash and db : 44][second : 20]
+private uint tReapLast;
+
+private bool reapAsked(scope const(char)[] key, ubyte db) @nogc nothrow
+{
+    immutable h = plainHash(key) ^ (ulong(db) * 0x9E37_79B9_7F4A_7C15UL);
+    immutable mark = (h & ~0xF_FFFFUL) | ((nowMs() >> 10) & 0xF_FFFF);
+    tReapLast = cast(uint)(h >> 20) & 255;
+    if (tReapAsked[tReapLast] == mark)
+        return true;
+    tReapAsked[tReapLast] = mark;
+    return false;
+}
+
+// Into the raft log, from any thread, without yielding. False: no room.
+private bool raftServerWrite(scope const(ubyte)[] cmd, ushort db) @nogc nothrow
+{
+    import dreads.shard : tShard, shardTryEnqueue;
+
+    gExpireDelPending = true; // the timer wakes the consumer
+    if (tShard == 0)
+        return gReplicator.proposeServerWrite(cmd, db);
+    static ByteBuffer b; // TLS
+    b.clear();
+    b.append((&db)[0 .. 1]);
+    b.append(cmd);
+    return shardTryEnqueue(0, b.data, null, 0, ShardMsg.raftServer);
 }
 
 // volatile-* only touches keys with a TTL; *-random picks a sampled key blindly
@@ -12321,8 +12649,7 @@ private bool evictOneVictim(ref Keyspace ks, bool volatileOnly, bool randomPick)
             // unlike expiry — we propose best-effort and don't gate the local
             // delete on it: memory pressure can't wait. A dropped eviction DEL is
             // a rare edge (queue full under load) that self-heals on re-eviction.
-            cast(void) gReplicator.proposeServerWrite(delCmd.data, cast(ushort) ks.db);
-            gExpireDelPending = true; // wake the consumer on the next timer tick
+            cast(void) raftServerWrite(delCmd.data, cast(ushort) ks.db);
         }
         else if (myAof().enabled)
             myAof().append(delCmd.data);
@@ -15310,9 +15637,7 @@ package void pubsubIntrospect(const(RVal)[] args, ref ByteBuffer o) nothrow
 
 // Focused ACL handler for the dashboard bridge. ACL is a server-layer command (not in
 // the commands.d dispatch the bridge uses), so it was unreachable via /api/exec. This
-// reuses the SAME primitives the client path uses (aclGetOrCreate / aclApplyRule /
-// aclEncodeCanonicalSetuser / propagateAclLog / aclDelUser / aclEachUser) — writes
-// propagate identically — minus the client-session self-delete logic (the dashboard is
+// goes through the same aclChange the client path uses — minus the client-session self-delete logic (the dashboard is
 // admin, has no ACL session). Gated upstream by dashboard-admin. LIST/GETUSER return
 // each user as its canonical "ACL SETUSER …" array (dashboard-friendly, editable).
 package void aclDashboardCommand(scope const(RVal)[] arr, scope const(ubyte)[] rawCmd, ref ByteBuffer o) nothrow
@@ -15366,81 +15691,8 @@ package void aclDashboardCommand(scope const(RVal)[] arr, scope const(ubyte)[] r
         else
             aclEncodeCanonicalSetuser(found, o);
         return;
-    case "SETUSER":
-        if (arr.length < 3)
-        {
-            repError(o, "ERR wrong number of arguments for 'acl|setuser' command");
-            return;
-        }
-        if (gReplicator !is null && !gReplicator.isLeader)
-        {
-            repError(o, "READONLY You can't write against a read only replica.");
-            return;
-        }
-        auto u = aclGetOrCreate(arr[2].str);
-        const(char)[] err;
-        try
-        {
-            foreach (ref r; arr[3 .. $])
-                if (!aclApplyRule(u, r.str, err))
-                {
-                    repError(o, err);
-                    return;
-                }
-        }
-        catch (Exception)
-        {
-            repError(o, "ERR ACL SETUSER failed to hash a password");
-            return;
-        }
-        gAclActive = true;
-        aclKillRevokedSubscribers(u);
-        static ByteBuffer canon;
-        canon.clear();
-        aclEncodeCanonicalSetuser(u, canon);
-        if (!propagateAclLog(canon.data, o))
-            return;
-        repSimple(o, "OK");
-        return;
-    case "DELUSER":
-        if (arr.length < 3)
-        {
-            repError(o, "ERR wrong number of arguments for 'acl|deluser' command");
-            return;
-        }
-        if (gReplicator !is null && !gReplicator.isLeader)
-        {
-            repError(o, "READONLY You can't write against a read only replica.");
-            return;
-        }
-        foreach (ref a; arr[2 .. $])
-            if (a.str == "default")
-            {
-                repError(o, "ERR The 'default' user cannot be removed");
-                return;
-            }
-        // disconnect any live session authed as a deleted user (security)
-        {
-            Vector!ulong ids;
-            snapshotConnIds(ids);
-            foreach (ref a; arr[2 .. $])
-                foreach (id; ids[])
-                {
-                    auto s = connById(id);
-                    if (s.isNull)
-                        continue;
-                    auto p = &s.get();
-                    if (p.user !is null && p.user.name == a.str)
-                        killConn(p);
-                }
-        }
-        long n = 0;
-        foreach (ref a; arr[2 .. $])
-            if (aclDelUser(a.str))
-                n++;
-        if (!propagateAclLog(rawCmd, o)) // ACL DELUSER is already canonical + idempotent
-            return;
-        repInt(o, n);
+    case "SETUSER", "DELUSER":
+        aclChange(rawCmd, o);
         return;
     default:
         repError(o, "ERR unknown ACL subcommand or wrong number of arguments");
