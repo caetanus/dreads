@@ -832,6 +832,8 @@ public bool aofLayout(scope const(char)[] path, out uint count, out char[16] tag
     count = 1; // no sidecar: one file
     tag[] = 0;
     char[540] z = void;
+    scope (exit)
+        dropLeftovers(path);
     cast(void) snprintf(z.ptr, z.length, "%.*s.shards", cast(int) path.length, path.ptr);
     auto f = fopen(z.ptr, "rb");
     if (f is null)
@@ -851,6 +853,26 @@ public bool aofLayout(scope const(char)[] path, out uint count, out char[16] tag
         return finishSwitch(path, v, old);
     }
     return true;
+}
+
+// What a conversion that never reached its switch left behind.
+private void dropLeftovers(scope const(char)[] path) nothrow
+{
+    import core.stdc.stdio : remove;
+    import dreads.alloc : MAX_SHARDS;
+
+    static immutable string[2] kinds = [".new", ".canon"];
+    char[540] z = void;
+    foreach (uint i; 0 .. cast(uint) MAX_SHARDS)
+        foreach (k; kinds)
+        {
+            cast(void) aofShardFile(path, i, z[], k);
+            if (auto f = fopen(z.ptr, "rb"))
+            {
+                fclose(f);
+                cast(void) remove(z.ptr);
+            }
+        }
 }
 
 /// Makes the `n` files written as <file>.new the log, in place of `old` files.
@@ -1379,6 +1401,10 @@ public long aofLoad(scope const(char)[] path, ref Keyspace ks) nothrow
 /// block (the cross-allocator SIGSEGV class). The scratch buffers here are
 /// created and destroyed inside the call, under the same slot.
 /// First-key ownership routing shared by the legacy and v2 sharded replays.
+/// Set by a sharded replay that met server-wide state outside shard 0's file: an
+/// older version logged it wherever the client was connected.
+public __gshared bool gAofStrayGlobals;
+
 private bool aofRouteApplies(const ref RVal cmd, int ci, scope const(char)[] lname,
         uint ownerShard, bool applyGlobals) nothrow
 {
@@ -1394,6 +1420,8 @@ private bool aofRouteApplies(const ref RVal cmd, int ci, scope const(char)[] lna
         return true; // db-wide: every shard clears its own slice
     if (lname.length > 3 && lname[0 .. 3] == "ft.")
         return true; // a Search definition: every shard indexes its own keys
+    if (ownerShard != 0)
+        gAofStrayGlobals = true;
     return applyGlobals;
 }
 

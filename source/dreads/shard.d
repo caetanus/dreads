@@ -277,6 +277,11 @@ public enum ShardMsg : uint
     /// Self-sent, empty: wakes this shard's drain to replay the hops it put
     /// aside while a script held the shard.
     nop = 15,
+
+    /// A change to server-wide state (users, scripts) for shard 0's AOF: all of
+    /// them go to that one file, so a replay meets them in the order they were
+    /// made. Payload: the RESP command; an empty reply once it is written.
+    aofGlobal = 16,
 }
 
 // A reply slot owned by the REQUESTER thread. Passed by pointer to the owner (which
