@@ -107,9 +107,9 @@ public __gshared void function(scope const(char)[] key) nothrow @nogc gTrackInva
 /// propagates and whether to delete it locally NOW:
 ///   true  = delete locally now (standalone; OR deterministic apply re-execution
 ///           where every node reaps identically under the injected clock)
-///   false = do NOT delete — the leader proposed a DEL that will delete it on
-///           commit (the single agreed truth), or this is a follower that must
-///           never self-expire. The key reads as nil meanwhile (the view), but
+///   false = do NOT delete — the leader put a check of the key in the log, which
+///           deletes it on every node, or this is a follower that must never
+///           self-expire. The key reads as nil meanwhile (the view), but
 ///           its physical death waits for the committed DEL.
 /// Null (unit tests / pre-install) = behave as before: delete locally.
 public alias ExpireReapHook = bool function(scope const(char)[] key, ubyte db) @nogc nothrow;
@@ -120,9 +120,8 @@ public __gshared ExpireReapHook gExpireReapHook;
 /// frozen to the entry's stamp), so every node reaps identically and the delete
 /// is local with no new DEL to propagate — reading it lets the reap hook tell a
 /// deterministic apply apart from a live, node-local read.
-/// JUSTIFIED __gshared exception: replication apply runs on the raft loop with
-/// the write path quiesced (single-writer window); word-size bool.
-public __gshared bool gApplying;
+/// Per thread: each shard applies its own keys while the others serve clients.
+public bool gApplying;
 
 /// CLIENT PAUSE state (server layer owns the barrier/replay; kept here so INFO in
 /// the data plane can read it without a module cycle). `gPauseUntilMs` is the

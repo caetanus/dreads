@@ -302,6 +302,21 @@ public enum ShardMsg : uint
     /// An execBatch behind the watched keys of its shard: [u32 bytes][records]
     /// [sections]. An empty reply: one of them had changed, nothing ran.
     execWatch = 18,
+
+    /// ACL SETUSER / DELUSER / LOG for the main thread, which makes every change to
+    /// the users and keeps the log: [u8 RESP version][command]. An ordinary reply.
+    aclRun = 19,
+
+    /// The main thread's result, for this shard's own registry: [u64 user id]
+    /// [canonical command]. Empty: only answer (everything before it is applied).
+    aclSet = 20,
+
+    /// A refused command for the main thread's ACL LOG (see aclLogSend).
+    aclLog = 21,
+
+    /// A write no client waits for (an eviction, a key whose time is up) for the
+    /// raft log, which only the main thread feeds: [u16 db][command].
+    raftServer = 22,
 }
 
 // A reply slot owned by the REQUESTER thread. Passed by pointer to the owner (which
@@ -509,6 +524,13 @@ public void shardEnqueue2(uint dst, scope const(ubyte)[] hdr, scope const(ubyte)
 
 /// Wake shard `dst`'s drain if it is parked (a no-op if it is actively draining — the
 /// common case under load, so no syscall). Called ONCE per batch per touched shard.
+/// shardEnqueue for code that must not yield: false when the lane is full. Does not
+/// wake the consumer either.
+public bool shardTryEnqueue(uint dst, scope const(ubyte)[] payload, void* tag, ulong meta, ShardMsg k) @nogc nothrow
+{
+    return gInbound[dst].lanes[tShard].push(payload, tag, meta, cast(uint) k);
+}
+
 public void shardWake(uint dst) nothrow
 {
     gInbound[dst].wake();
