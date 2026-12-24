@@ -104,7 +104,24 @@ def across(ports, lead, bad, secs=3):
     def write(n):
         x = C(lead)
         while time.time() < end:
-            x.many(("MULTI",), *[("APPEND", k, n) for k in ks], ("EXEC",))
+            r = x.many(("MULTI",), ("PUBLISH", "done", n), *[("APPEND", k, n) for k in ks], ("ZADD", "rl", 1, n), ("PUBLISH", "done", n),
+                       ("ZREMRANGEBYSCORE", "rl", 0, 1), ("GEOADD", "g", 1, 1, n), ("HGETALL", "none"), ("EXEC",))[-1]
+            told[n] = told.get(n, 0) + 2
+            if len(r) != len(ks) + 6 or r[0] != b":1" or r[-4] != b":1" or r[-3] != b":1" or r[-1] != [] or r[1][:1] != b":" or b":0" in r[1:-4]:
+                errs.append("EXEC with PUBLISH: %r" % r)
+                return
+
+    def listen():
+        x = C(lead)
+        x("SUBSCRIBE", "done")
+        ready.set()
+        while True:
+            m = x.read()
+            if m[2] == b"end":
+                return
+            heard[m[2].decode()] = heard.get(m[2].decode(), 0) + 1
+
+    told, heard, ready = {}, {}, threading.Event()
 
     def move(n):
         x, i = C(lead), n
@@ -123,7 +140,16 @@ def across(ports, lead, bad, secs=3):
             errs.append(repr(e))
 
     ts = [threading.Thread(target=guard, args=(write, n)) for n in "pqr"] + [threading.Thread(target=guard, args=(move, n)) for n in range(4)]
+    ear = threading.Thread(target=guard, args=(listen,))
+    ear.start(), ready.wait(5)
     [t.start() for t in ts], [t.join() for t in ts]
+    # one that does not run says nothing
+    x, y = C(lead), C(lead)
+    x.many(("WATCH", "x"), ("GET", "x")), y("SET", "x", 2)
+    r = x.many(("MULTI",), ("PUBLISH", "done", "never"), ("SET", "x", 3), ("EXEC",))[-1]
+    c("PUBLISH", "done", "end"), ear.join(10)
+    if r is not None or told != heard:
+        bad.append("PUBLISH in EXEC: sent %r, heard %r; aborted: %r" % (told, heard, r))
     for p in ports:
         for _ in range(50):
             got = C(p).many(*[("GET", k) for k in ks]), C(p).many(*[("GET", k) for k in acc])
