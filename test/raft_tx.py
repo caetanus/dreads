@@ -91,6 +91,52 @@ def halves(ports, lead, bad, secs=2):
         bad.append("half a transaction seen %d times, e.g. %r; values seen %r %s" % (len(torn), torn[:1], [len(x) for x in seen.values()], errs[:1]))
 
 
+def across(ports, lead, bad, secs=3):
+    """Keys all over the shards: transactions run whole and in one order, WATCH covers all of its keys."""
+    ks, acc, errs, end = ["x%d" % i for i in range(12)], ["m%d" % i for i in range(6)], [], time.time() + secs
+    moved, c = [0] * 4, C(lead)
+    r = c.many(("MULTI",), *[("SET", k, 100) for k in acc], ("LPUSH", acc[0], 1), ("INCRBY", acc[1], 0), ("STRLEN", acc[2]), ("HGETALL", "none"), ("EXEC",))[-1]
+    if r != [b"+OK"] * 6 + [b"-WRONGTYPE Operation against a key holding the wrong kind of value", b":100", b":3", []]:
+        bad.append("across shards, EXEC: %r" % r)
+    c.many(("DEL", "ix"), ("MULTI",), ("FT.CREATE", "ix", "SCHEMA", "t", "TAG"), ("SET", "x", 1), ("SET", "y", 1), ("EXEC",))
+    c.many(*[("HSET", "doc%d" % i, "t", "a") for i in range(40)])
+
+    def write(n):
+        x = C(lead)
+        while time.time() < end:
+            x.many(("MULTI",), *[("APPEND", k, n) for k in ks], ("EXEC",))
+
+    def move(n):
+        x, i = C(lead), n
+        while time.time() < end:
+            i += 1
+            a, b = acc[i % 6], acc[(i * 5 + 1 + n) % 6]
+            if a == b:
+                continue
+            _, va, vb = x.many(("WATCH", a, b), ("GET", a), ("GET", b))
+            moved[n] += x.many(("MULTI",), ("SET", a, int(va) - 1), ("SET", b, int(vb) + 1), ("EXEC",))[-1] is not None
+
+    def guard(f, *a):
+        try:
+            f(*a)
+        except Exception as e:
+            errs.append(repr(e))
+
+    ts = [threading.Thread(target=guard, args=(write, n)) for n in "pqr"] + [threading.Thread(target=guard, args=(move, n)) for n in range(4)]
+    [t.start() for t in ts], [t.join() for t in ts]
+    for p in ports:
+        for _ in range(50):
+            got = C(p).many(*[("GET", k) for k in ks]), C(p).many(*[("GET", k) for k in acc])
+            found = C(p)("FT.SEARCH", "ix", "@t:{a}", "LIMIT", 0, 0)
+            if len(set(got[0])) == 1 and sum(map(int, got[1])) == 600 and found == [b":40"]:
+                break
+            time.sleep(.1)
+        else:
+            bad.append("across shards, node %d: %d orders of the same writes, sum %d of 600, FT.SEARCH %r" % (ports.index(p), len(set(got[0])), sum(map(int, got[1])), found))
+    if errs or min(moved) == 0:
+        bad.append("across shards: moved %r %s" % (moved, errs[:1]))
+
+
 def adding(ports, lead, bad, restart, secs=6):
     """WATCH, GET, SET + 1, while a follower loses everything and is given a snapshot."""
     keys, done, errs, end = ["c%d" % i for i in range(5)], [0] * 10, [], time.time() + secs
@@ -184,6 +230,7 @@ def run(shards, base):
             if wrong:
                 bad.append("%s: %d of %d differ, e.g. %r" % ("leader" if p == lead else "follower", len(wrong), N, got[wrong[0]]))
         halves(ports, lead, bad)
+        across(ports, lead, bad)
 
         def restart():
             p = [p for p in ports if p != lead][0]
