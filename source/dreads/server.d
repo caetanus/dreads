@@ -8216,6 +8216,9 @@ private void aclChangeHere(scope const(ubyte)[] raw, int proto, ref ByteBuffer o
         return repError(o, "ERR invalid ACL command");
     if (eqICDebug(cmd.arr[1].str, "LOG"))
     {
+        // what the others refused before this is behind them in the same queue
+        if (gAclFansOut)
+            aclEverywhere();
         gRespProto = proto;
         return aclLogCommand(cmd.arr, o);
     }
