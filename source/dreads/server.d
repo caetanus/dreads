@@ -6232,6 +6232,8 @@ private void flushShardPending(ref Conn c, ref ByteBuffer o,
 private bool shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) nothrow
 {
     import dreads.acl : aclCmdIndex;
+    import dreads.aclcat : cmdIx;
+    import dreads.commands : cmdWriteByIdx;
     import dreads.shard : tShard, acquireShardPending, releaseShardPending,
         shardEnqueue, shardWake, ShardMsg;
 
@@ -6270,6 +6272,10 @@ private bool shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) noth
                 break;
             }
             immutable int opc = aclCmdIndex(qlname);
+            // Under raft a write goes through the log. Run by the owner's drain it
+            // would be acknowledged and never reach the other nodes.
+            if (gReplicator !is null && opc >= 0 && (cmdWriteByIdx(opc) || opc == cmdIx!"getex"))
+                return false;
             immutable so = shardOwnerOf(qcmd, opc, qlname);
             if (so == SHARD_CROSSSLOT || so < 0)
                 return false; // cross-slot, or keyless/server-layer
