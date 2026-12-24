@@ -358,6 +358,10 @@ public ShardPending* acquireShardPending() nothrow @trusted
 /// Return a slot to this thread's free-list.
 public void releaseShardPending(ShardPending* p) nothrow @trusted
 {
+    import dreads.raftq : SLOT_KEEP;
+
+    if (p.reply.capacity > SLOT_KEEP)
+        p.reply.release(); // the pool holds as many slots as were ever in flight
     p.next = tPendFree;
     tPendFree = p;
 }
