@@ -4,9 +4,9 @@
 // on the owning shard thread:
 //
 //     socket cipher ──BIO rbio──▶ SSL_read ──▶ plaintext (the parser's inb)
-//     reply plain ──SSL_write──▶ BIO wbio ──▶ cipher ──▶ socket
+//     reply plain ──SSL_write──▶ outBioWrite ──▶ cipher ──▶ socket
 //
-// No SSL call ever yields (memory BIOs only), so each burst of SSL work is
+// No SSL call ever yields (the BIOs only touch memory), so each burst of SSL work is
 // atomic under the cooperative scheduler; callers serialize cipher-drain +
 // socket-write under the connection's wlock so TLS records hit the wire in
 // SSL's output order.
@@ -54,8 +54,13 @@ private extern (C) @nogc nothrow
     const(BIO_METHOD)* BIO_s_mem();
     BIO* BIO_new(const(BIO_METHOD)* m);
     int BIO_write(BIO* b, const(void)* data, int dlen);
-    int BIO_read(BIO* b, void* data, int dlen);
-    size_t BIO_ctrl_pending(BIO* b);
+    int BIO_free(BIO* b);
+    BIO_METHOD* BIO_meth_new(int type, const(char)* name);
+    int BIO_meth_set_write(BIO_METHOD* m, int function(BIO*, const(char)*, int) @nogc nothrow);
+    int BIO_meth_set_ctrl(BIO_METHOD* m, long function(BIO*, int, long, void*) @nogc nothrow);
+    void BIO_set_data(BIO* b, void* p);
+    void* BIO_get_data(BIO* b);
+    void BIO_set_init(BIO* b, int init);
 
     ulong ERR_get_error();
     void ERR_error_string_n(ulong e, char* buf, size_t len);
@@ -151,6 +156,7 @@ SSL_CTX* tlsServerCtx(scope const(char)[] certFile, scope const(char)[] keyFile,
     zk[0 .. keyFile.length] = keyFile;
     zk[keyFile.length] = 0;
 
+    cast(void) makeOutBio(); // before any connection's thread needs it
     auto ctx = SSL_CTX_new(TLS_server_method());
     if (ctx is null)
     {
@@ -205,6 +211,7 @@ SSL_CTX* tlsServerCtx(scope const(char)[] certFile, scope const(char)[] keyFile,
 /// Client context for tests/outbound (no peer verification unless caFile given).
 SSL_CTX* tlsClientCtx(scope const(char)[] caFile) @trusted @nogc nothrow
 {
+    cast(void) makeOutBio(); // before any connection's thread needs it
     auto ctx = SSL_CTX_new(TLS_client_method());
     if (ctx is null)
         return null;
@@ -239,6 +246,40 @@ public __gshared SSL_CTX* gTlsCtx;
 // Per-connection engine
 // ---------------------------------------------------------------------------
 
+// The engine's output BIO: records go straight to the end of TlsConn.records. A
+// memory BIO would zero its space, take a copy, and give us another.
+private __gshared BIO_METHOD* gOutBio; // made with the first context, at boot
+
+private extern (C) int outBioWrite(BIO* b, const(char)* p, int n) @trusted @nogc nothrow
+{
+    auto t = cast(TlsConn*) BIO_get_data(b);
+    if (n <= 0)
+        return 0;
+    immutable was = t.records.length;
+    t.records.append(p[0 .. n]);
+    return t.records.length - was == n ? n : -1; // out of memory: the session fails
+}
+
+private extern (C) long outBioCtrl(BIO*, int cmd, long, void*) @nogc nothrow
+{
+    enum BIO_CTRL_FLUSH = 11;
+    return cmd == BIO_CTRL_FLUSH ? 1 : 0;
+}
+
+private bool makeOutBio() @trusted @nogc nothrow
+{
+    enum BIO_TYPE_SOURCE_SINK = 0x0400;
+    if (gOutBio !is null)
+        return true;
+    auto m = BIO_meth_new(BIO_TYPE_SOURCE_SINK | 0x7F, "dreads");
+    if (m is null)
+        return false;
+    cast(void) BIO_meth_set_write(m, &outBioWrite);
+    cast(void) BIO_meth_set_ctrl(m, &outBioCtrl);
+    gOutBio = m;
+    return true;
+}
+
 /// One TLS session over memory BIOs. Created and freed ON THE OWNING SHARD
 /// THREAD (the allocator contract). The rbio/wbio are owned by the SSL after
 /// SSL_set_bio — SSL_free releases them.
@@ -246,7 +287,8 @@ struct TlsConn
 {
     SSL* ssl;
     BIO* rbio; // we write socket cipher IN here
-    BIO* wbio; // SSL writes cipher OUT here; we drain to the socket
+    BIO* wbio; // SSL writes cipher OUT here: outBioWrite appends it to `records`
+    private ByteBuffer records; // cipher not yet taken by drainCipher
     bool failed;
     private ByteBuffer pendingPlain; // plaintext SSL_write couldn't take yet
 
@@ -260,12 +302,18 @@ struct TlsConn
             return null;
         t.ssl = SSL_new(ctx);
         t.rbio = BIO_new(BIO_s_mem());
-        t.wbio = BIO_new(BIO_s_mem());
+        t.wbio = makeOutBio() ? BIO_new(gOutBio) : null;
         if (t.ssl is null || t.rbio is null || t.wbio is null)
         {
+            if (t.rbio !is null)
+                cast(void) BIO_free(t.rbio);
+            if (t.wbio !is null)
+                cast(void) BIO_free(t.wbio);
             t.free();
             return null;
         }
+        BIO_set_data(t.wbio, t);
+        BIO_set_init(t.wbio, 1);
         SSL_set_bio(t.ssl, t.rbio, t.wbio); // SSL owns both from here
         if (server)
             SSL_set_accept_state(t.ssl);
@@ -280,11 +328,8 @@ struct TlsConn
 
         if (ssl !is null)
             SSL_free(ssl); // frees rbio/wbio too
-        else
-        {
-            // set_bio never ran: nothing owns the BIOs (leak-free even here)
-        }
         pendingPlain.release();
+        records.release();
         cfree(&this);
     }
 
@@ -354,18 +399,13 @@ struct TlsConn
     /// write itself, so records keep SSL's order on the wire.
     void drainCipher(ref ByteBuffer dst) @trusted @nogc nothrow
     {
-        for (;;)
-        {
-            immutable pend = BIO_ctrl_pending(wbio);
-            if (pend == 0)
-                return;
-            auto space = dst.freeSpace(pend > 64 * 1024 ? 64 * 1024 : pend);
-            immutable n = BIO_read(wbio, space.ptr,
-                    space.length > int.max ? int.max : cast(int) space.length);
-            if (n <= 0)
-                return;
-            dst.grow(n);
-        }
+        import std.algorithm.mutation : swap;
+
+        if (dst.empty) // trade buffers: nobody appends to what is being written out
+            swap(records, dst);
+        else
+            dst.append(records.data);
+        records.clear();
     }
 
     /// Best-effort close_notify (cipher lands in wbio; caller drains+writes).
