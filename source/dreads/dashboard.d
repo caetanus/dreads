@@ -24,7 +24,8 @@ version (DreadsDashboard):
 import core.atomic : atomicOp, atomicLoad, atomicFence;
 import core.time : seconds, msecs;
 
-import vibe.core.net : listenTCP, TCPConnection, TCPListener;
+import dreads.listen : listenTCP;
+import vibe.core.net : TCPConnection, TCPListener;
 import vibe.core.stream : IOMode;
 import vibe.core.sync : createSharedManualEvent, ManualEvent;
 import vibe.core.taskpool : TaskPool;
