@@ -66,6 +66,9 @@ public __gshared Replicator gReplicator;
 public __gshared int function(scope const(ubyte)[] raw, ushort db, ulong clock,
         uint reqShard, void* clientPend, ref ByteBuffer reply) nothrow gShardedApply;
 
+/// A write was applied to gDbs[db] (one shard): the server wakes who waits for it.
+public __gshared void function(uint db) nothrow gAppliedHook;
+
 /// Sharded snapshot dump / install (server.d): under --shards the keyspace lives
 /// in the per-shard partitions, which only their own threads may touch — gDbs is
 /// not it. Null when shards == 1 (the gDbs path below is then exact).
@@ -123,6 +126,7 @@ private struct Pending
     // a sharded write never parks a spawned fiber on a raft slot (the crash).
     uint reqShard;
     void* clientPend;
+    bool resp3; // the client's protocol: the apply frames the reply in it
     bool write; // a client write not applied (or failed) yet, see unapplied
 }
 
@@ -299,6 +303,7 @@ final class Replicator
         p.ackResult = false;
         p.idx = 0; // set when proposed; a reused slot must not carry a stale index
         p.reqShard = 0;
+        p.resp3 = false;
         p.clientPend = null; // default: an awaited slot (proposeAsync), not fire-and-forget
         p.reply.clear();
         return p;
@@ -328,6 +333,7 @@ final class Replicator
         // entry payload = 8-byte clock header + 2-byte db index + raw command
         // bytes, built into the slot's own buffer so it stays valid across a
         // backpressure wait. The db index routes the apply to gDbs[db] (multi-db).
+        slot.resp3 = gRespProto >= 3;
         slot.reqBuf.clear();
         ubyte[10] hdr = void;
         foreach (i; 0 .. 8)
@@ -381,7 +387,7 @@ final class Replicator
     /// reply READONLY itself (this returns false without proposing). `clientPend` is
     /// carried opaquely to the apply and back to the client's drain.
     bool proposeForClient(scope const(ubyte)[] rawCmd, ulong clock, ushort db,
-            uint reqShard, void* clientPend) nothrow
+            uint reqShard, void* clientPend, bool resp3) nothrow
     {
         if (!atomicLoad(leaderFlag))
             return false;
@@ -390,6 +396,7 @@ final class Replicator
         auto slot = acquireSlot();
         slot.reqShard = reqShard;
         slot.clientPend = clientPend;
+        slot.resp3 = resp3;
         slot.reqBuf.clear();
         ubyte[10] hdr = void;
         foreach (i; 0 .. 8)
@@ -594,6 +601,12 @@ final class Replicator
         immutable uint reqShard = slot ? slot.reqShard : 0;
         void* clientPend = slot ? slot.clientPend : null;
 
+        // the reply goes to the client that sent this, not to the last one served
+        immutable savedProto = gRespProto;
+        gRespProto = slot !is null && slot.resp3 ? 3 : 2;
+        scope (exit)
+            gRespProto = savedProto;
+
         gApplying = true;
         // Sharded: route the committed command to the shard owning its key and
         // apply it THERE with this injected clock (the AOF's per-shard routing).
@@ -605,6 +618,8 @@ final class Replicator
         if (r == 0)
             dispatch(cmd, gDbs[db], reply, arena, clock); // injected clock, routed db
         gApplying = false;
+        if (r == 0 && gAppliedHook !is null)
+            gAppliedHook(cast(uint) db);
         if (slot is null)
             return; // follower / server write: nobody to ack
         if (clientPend !is null)

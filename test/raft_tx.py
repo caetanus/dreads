@@ -3,7 +3,8 @@
 
     python3 test/raft_tx.py BIN SCRATCH [PORT] [SHARDS,...]
 
-3 nodes: MULTI/EXEC over keys of every shard (reads, writes, GETEX),
+3 nodes: MULTI/EXEC over keys of every shard (reads, writes, GETEX), and the
+commands that change something without being in the write table,,
 compared on the followers; then the leader is killed and the new one is asked.
 Uses PORT..PORT+2 and +100 for each shard count, 10 ports apart.
 """
@@ -76,6 +77,29 @@ def run(shards, base):
             if r != want:
                 bad.append("EXEC %d: %r" % (i, r))
             c("SET", "p%d" % i, "v")
+        # commands outside the write table that change something all the same
+        ev = lambda cmd: ("EVAL", "return redis.call(unpack(ARGV))", 1, cmd[1]) + cmd
+        taken = []
+        for i in range(N // 4):
+            for how in ("plain", "script"):
+                s, h, l, z = ["{%s%d}%s" % (how, i, x) for x in "shlz"]
+                f = ev if how == "script" else lambda cmd: cmd
+                c.many(("SET", s, "v"), ("HSET", h, "f", "v"), ("RPUSH", l, 1, 2, 3, 4), ("ZADD", z, 1, "a", 2, "b"))
+                c.many(f(("GETEX", s, "EX", 900)), f(("HGETEX", h, "EX", 900, "FIELDS", 1, "f")), f(("BLPOP", l, 1)), f(("BZPOPMIN", z, 1)))
+                c("EVAL", "return redis.call('BLMOVE',KEYS[1],KEYS[2],'LEFT','LEFT',1)", 2, l, l + "d")
+                taken.append((s, h, l, z))
+        for p in ports:
+            x = C(p)
+            look = lambda: [(x("TTL", s) > b":800", x("HTTL", h, "FIELDS", 1, "f") > [b":800"], x("LRANGE", l, 0, -1), x("LLEN", l + "d"), x("ZCARD", z)) for s, h, l, z in taken]
+            for _ in range(20):
+                got = look()
+                wrong = [i for i in range(len(taken)) if got[i] != (True, True, [b"3", b"4"], b":1", b":1")]
+                if not wrong:
+                    break
+                time.sleep(.1)
+            if wrong:
+                bad.append("%s: GETEX HGETEX BLPOP BLMOVE BZPOPMIN, %d of %d differ, e.g. %s %r" % (
+                    "leader" if p == lead else "follower", len(wrong), len(taken), taken[wrong[0]][0], got[wrong[0]]))
         want = [(b"v", b"1", [b"1", b"2", b"3"], True, b"v")] * N
         for p in ports:
             for _ in range(30):
