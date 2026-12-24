@@ -1959,7 +1959,7 @@ public void startLuaScriptPool() nothrow
             box.ev.initialize(false, false);
         gMailSpin = usableCpus() > gCmdQs.length ? 2000 : 0;
         gLuaPool = new shared TaskPool(1, "lua");
-        gLuaPool.runTaskH(&luaThreadEntry);
+        gLuaPool.runTask(&luaThreadEntry); // not runTaskH: see startShards
         runTask(() nothrow { scriptCmdDrain(0); }); // the other shards start their own
         gLuaPoolUp = true;
     }

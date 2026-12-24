@@ -7588,7 +7588,10 @@ private void startShards(ushort port) nothrow
         foreach (i; 1 .. gShardCount)
         {
             auto pool = new shared TaskPool(1, "shard");
-            pool.runTaskH(&shardThreadEntry, cast(uint) i, port);
+            // Not runTaskH: it waits for the task to begin, and lets other fibers run.
+            // One of them applies the raft log: with the lane of a shard yet to be
+            // started full, it spun for room and this loop never went on.
+            pool.runTask(&shardThreadEntry, cast(uint) i, port);
             gShardPools ~= pool;
         }
     catch (Exception)
