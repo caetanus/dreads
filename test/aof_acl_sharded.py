@@ -73,7 +73,8 @@ def pair(i, a, b):
     p.wait()
 
 
-ts = [threading.Thread(target=pair, args=(i, a, b)) for i, (a, b) in enumerate(PAIRS)]
+done = []  # a thread that dies on an exception is a failure too
+ts = [threading.Thread(target=lambda *a: (pair(*a), done.append(a)), args=(i, a, b)) for i, (a, b) in enumerate(PAIRS)]
 [t.start() for t in ts]
 [t.join() for t in ts]
-sys.exit(1 if bad else 0)
+sys.exit(1 if bad or len(done) != len(PAIRS) else 0)
