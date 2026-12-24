@@ -1595,7 +1595,7 @@ private struct CmdSlot
     ulong userId; // calling ACL user (0 = no enforcement), rides the round-trip
     bool isWrite;
     int resp; // gRespProto to run the command at (script's setresp)
-    ByteBuffer reply;
+    const(ubyte)[] reply; // in the serving shard's own buffer, until its next call
     int status; // 0 ok / 1 readonly-replica / 2 repl error
     bool needDone; // outcome: call gScriptShardDone on this shard at the end
     ulong doneDbs; // release: databases written here (see gScriptShardDone)
@@ -1698,7 +1698,7 @@ private int poolRoundTrip(scope const(RVal)[] arr, bool isWrite, ref ByteBuffer 
     }
     if (gCmdSlot.needDone)
         gPoolWrote[shard] |= 1UL << gCtx.db;
-    reply.append(gCmdSlot.reply.data);
+    reply.append(gCmdSlot.reply);
     return gCmdSlot.status; // gScriptWrote is set by the shard that ran it
 }
 
@@ -2256,6 +2256,9 @@ private void serveCmdSlot() nothrow
 {
     static Arena arena;
     static ByteBuffer eff;
+    // One per shard, never one in the slot: a buffer grows in the allocator of the
+    // thread that writes it, and the next call may be another shard's.
+    static ByteBuffer reply;
     import dreads.obj : NUM_DBS;
     import dreads.replicator : gReplicator;
     import dreads.shard : siblingDb;
@@ -2277,7 +2280,10 @@ private void serveCmdSlot() nothrow
     case CmdOp.call:
         break;
     }
-    slot.reply.clear();
+    reply.clear();
+    slot.reply = null;
+    scope (exit)
+        slot.reply = reply.data;
     slot.status = 0;
     slot.needDone = false;
     tServedCall = true;
@@ -2301,10 +2307,10 @@ private void serveCmdSlot() nothrow
     {
         auto dbi = slot.db < NUM_DBS ? slot.db : 0;
         slot.status = executeScriptCommand(*siblingDb(dbi), cmd, cmd.arr,
-                slot.isWrite, slot.clock, slot.userId, slot.resp, arena, slot.reply, eff);
+                slot.isWrite, slot.clock, slot.userId, slot.resp, arena, reply, eff);
     }
     else
-        repError(slot.reply, "ERR internal script command error");
+        repError(reply, "ERR internal script command error");
     slot.needDone = slot.isWrite && gScriptShardWrote !is null && gScriptShardWrote();
 }
 
