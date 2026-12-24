@@ -6030,8 +6030,11 @@ private void flushShardPending(ref Conn c, ref ByteBuffer o,
             {
             }
         }
-        if (expect(!p.isBlock, true))
+        if (expect(!p.special, true))
             o.append(p.local.data);
+        else if (p.muted)
+        {
+        }
         else if (p.data.length < REPLY_DIRECT || direct is null || !direct(p.data))
             o.append(p.data);
         releaseShardPending(p);
@@ -7245,9 +7248,14 @@ private void flushPending(ref Conn c, ref ByteBuffer o) nothrow
 {
     foreach (i; 0 .. c.pendingCount)
     {
+        immutable h = cast(size_t) c.pendingWrites[i];
+        immutable before = o.length;
+        scope (exit)
+            if (h & PENDING_MUTE)
+                o.truncate(before);
         try
         {
-            if (!gReplicator.awaitWrite(c.pendingWrites[i], o))
+            if (!gReplicator.awaitWrite(cast(void*)(h & ~PENDING_MUTE), o))
                 repError(o, "READONLY You can't write against a read only replica.");
         }
         catch (Exception)
@@ -7580,12 +7588,31 @@ private void postCommand(ref Conn c, ref ByteBuffer o, size_t replyPre) @nogc no
         if (c.replySkipNext)
         {
             o.truncate(replyPre);
+            muteLastPending(c);
             c.replySkipNext = false;
         }
         else if (c.replyOff)
+        {
             o.truncate(replyPre);
+            muteLastPending(c);
+        }
     }
 }
+
+// The suppressed command's reply may still be on its way (from another shard, or
+// from a raft commit). If one is pending the last one is its own: CLIENT REPLY
+// itself reaps whatever came before, and under OFF everything since is mute.
+pragma(inline, false)
+private void muteLastPending(ref Conn c) @nogc nothrow @trusted
+{
+    if (c.shardPendCount > 0)
+        (cast(ShardPending*) c.shardPends[c.shardPendCount - 1]).mute();
+    if (c.pendingCount > 0)
+        *cast(size_t*)&c.pendingWrites[c.pendingCount - 1] |= PENDING_MUTE;
+}
+
+// Set in a c.pendingWrites handle (a pointer): the client does not want the reply.
+private enum size_t PENDING_MUTE = 1;
 
 /// MULTI queue-time check: true if the command may be QUEUED; otherwise writes
 /// the same error a plain call would get (unknown command / wrong arity) and
