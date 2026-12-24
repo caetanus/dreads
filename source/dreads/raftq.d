@@ -268,6 +268,12 @@ final class CrossQueue
         }
     }
 
+    /// Producer: how many items fit now.
+    size_t room() const @nogc nothrow
+    {
+        return ring.mask + 1 - ring.length;
+    }
+
     /// Non-blocking push that does NOT wake the consumer — @nogc-safe for the
     /// data path (an expiry/eviction DEL proposed from @nogc code, where blocking
     /// on backpressure OR a non-@nogc event emit is forbidden). Returns false if
