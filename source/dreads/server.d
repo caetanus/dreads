@@ -57,7 +57,7 @@ import dreads.mem : Arena, ByteBuffer;
 import dreads.alloc : ConnAllocator;
 import emplace.vector : Vector;
 import emplace.smartptr : Shared, Weak;
-import dreads.notify : flushPendingNotify, gNotifyFlags, gNotifyGate, gNotifyDb;
+import dreads.notify : flushPendingNotify, gNotifyFlags, gNotifyGate, gNotifyDb, tEvicting;
 import dreads.stream : nowMs;
 import dreads.obj : Keyspace, gDbs, NUM_DBS, RESP_DBS,
     ObjType, gBlockedClients, gConnectedClients,
@@ -4940,6 +4940,9 @@ private void raftDispatch(const ref RVal cmd, uint db, ref ByteBuffer reply, ref
 
     auto ks = sharded() ? myKeyspace2(db) : &gDbs[db];
     immutable part = isUnitPart(cmd);
+    scope (exit)
+        if (gConfig.maxmemory)
+            raftMakeRoom();
     if (!part && !isRaftUnit(cmd))
     {
         gApplying = true;
@@ -4952,6 +4955,7 @@ private void raftDispatch(const ref RVal cmd, uint db, ref ByteBuffer reply, ref
         return repNullArray(reply);
     if (!part)
         repArrayHeader(reply, cmd.arr.length - 2);
+    immutable evicting = !part && evictionArrived(cmd);
     gApplying = true;
     foreach (ref raw; cmd.arr[part ? 1 : 2 .. $])
     {
@@ -4962,7 +4966,11 @@ private void raftDispatch(const ref RVal cmd, uint db, ref ByteBuffer reply, ref
         immutable at = reply.length;
         if (part)
             reply.append("\0\0\0\0"); // the length of the reply, for raftGather
+        tEvicting = evicting;
         cast(void) dispatch(q, *ks, reply, arena, clock);
+        tEvicting = false;
+        if (evicting && reply.data[at .. $] == ":1\r\n")
+            noteEvicted(q.arr[1].str);
         if (part)
             (() @trusted => *cast(uint*)(reply.data.ptr + at) = cast(uint)(reply.length - at - 4))();
         propagationOverride.clear();
@@ -5366,6 +5374,7 @@ private bool raftExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) nothr
         return false;
     immutable restricted = gAclActive && c.user !is null && !aclUnrestricted(c.user);
     ByteBuffer cmds;
+    ByteBuffer refused; // which commands, 1: no memory
     size_t later = 0;
     bool logs = false;
     size_t qpos = 0;
@@ -5376,6 +5385,7 @@ private bool raftExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) nothr
         if (parseValue(c.multiQueue.data, qpos, arena, q) != ParseStatus.ok)
             return false;
         immutable op = opcodeOf(q);
+        refused.appendByte(0);
         if (isLater(op) && !restricted)
         {
             later++;
@@ -5385,8 +5395,15 @@ private bool raftExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) nothr
             return false;
         if (restricted && !aclAllowsKeyed(c, q, op, gCmdCats[op].name))
             return false;
-        if (sharded() && shardOwnerOf(q, op, gCmdCats[op].name) == SHARD_CROSSSLOT)
+        immutable owner = sharded() ? shardOwnerOf(q, op, gCmdCats[op].name) : 0;
+        if (owner == SHARD_CROSSSLOT)
             return false;
+        if (gConfig.maxmemory && raftRefuses(op, owner))
+        {
+            *(() @trusted => cast(ubyte*) &refused.data[$ - 1])() = 1;
+            later++;
+            continue;
+        }
         logs |= raftLogsByIdx(op);
         repBulk(cmds, cast(const(char)[]) c.multiQueue.data[at .. qpos]);
     }
@@ -5430,11 +5447,16 @@ private bool raftExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) nothr
         rpos++;
     rpos++;
     qpos = 0;
-    foreach (_; 0 .. c.multiCount)
+    foreach (i; 0 .. c.multiCount)
     {
         RVal q;
         immutable at = qpos;
         cast(void) parseValue(c.multiQueue.data, qpos, arena, q);
+        if (refused.data[i])
+        {
+            repOom(opcodeOf(q), o);
+            continue;
+        }
         if (!isLater(opcodeOf(q)))
         {
             immutable end = replyEnd(r.data, rpos);
@@ -11018,6 +11040,17 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         if (raftLogsByIdx(shardOpcode))
         {
             import dreads.stream : nowMs;
+
+            if (gConfig.maxmemory && raftRefuses(shardOpcode, shardOwner))
+            {
+                if (c.pendingCount > 0) // the replies on their way go first
+                    flushPending(c, o);
+                if (c.shardPendCount > 0)
+                    flushShardPending(c, o);
+                afterWait(c);
+                repOom(shardOpcode, o);
+                return true;
+            }
             import dreads.shard : sharded, tShard;
 
             // Sharded + raft: the single raft group per node lives on shard 0
@@ -11077,14 +11110,30 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
 pragma(inline, false)
 private bool refusedByMaxmemory(int cidx, ref ByteBuffer o) nothrow
 {
-    if (!cmdDenyOomByIdx(cidx) || freeMemoryIfNeeded())
+    import dreads.shard : tShard;
+
+    if (gReplicator !is null ? !raftRefuses(cidx, tShard) : !cmdDenyOomByIdx(cidx) || freeMemoryIfNeeded())
         return false;
+    repOom(cidx, o);
+    return true;
+}
+
+private void repOom(int cidx, ref ByteBuffer o) nothrow
+{
     // refused before running: a rejected_call (not a call) + a leaf OOM error
     statRejected(cidx);
     enum oom = "OOM command not allowed when used memory > 'maxmemory'.";
     statErrorReply(oom);
     repError(o, oom);
-    return true;
+}
+
+/// Raft leader: no room for this command on the shard of its keys (-1: no keys). Asked
+/// before the write is put in the log; there it is applied on every node.
+private bool raftRefuses(int cidx, int owner) nothrow
+{
+    import dreads.shard : shardIsFull, tShard;
+
+    return cmdDenyOomByIdx(cidx) && shardIsFull(owner < 0 ? tShard : cast(uint) owner) && gReplicator.isLeader;
 }
 
 /// The data tail every executed command ends in: the maxmemory gate, the @nogc
@@ -11889,13 +11938,172 @@ private void evictionMode(out bool volatileOnly, out bool randomPick) nothrow
 // Returns false when nothing is evictable (empty, or volatile-only with no TTLs).
 private bool evictOneVictim(ref Keyspace ks, bool volatileOnly, bool randomPick) nothrow
 {
-    import dreads.notify : notifyKeyspaceEvent, NClass, gNotifyDb;
+    bool reaped;
+    auto victim = pickVictim(ks, volatileOnly, randomPick, reaped);
+    if (reaped)
+        return true;
+    if (victim is null)
+        return false; // nothing evictable
+    // Built BEFORE ks.d.del below (victim is a non-owning slice freed by del).
+    if (myAof().enabled)
+    {
+        static ByteBuffer delCmd; // TLS scratch
+        delCmd.clear();
+        repArrayHeader(delCmd, 2);
+        repBulk(delCmd, "DEL");
+        repBulk(delCmd, victim);
+        myAof().append(delCmd.data);
+    }
+    noteEvicted(victim);
+    ks.d.del(victim);
+    noteWriteKey(victim);
+    return true;
+}
+
+/// The key `victim` is evicted: tell who wants to know. (gNotifyDb: its database.)
+private void noteEvicted(scope const(char)[] victim) nothrow
+{
+    import dreads.notify : notifyKeyspaceEvent, NClass;
     import dreads.obj : gEvictedKeys;
 
+    notifyKeyspaceEvent(NClass.evicted, "evicted", victim);
+    if (gTrackCount) // CLIENT TRACKING: an evicted key invalidates cached copies
+    {
+        trackInvalidateKey(victim);
+        gExpireKeys.set(victim, Unit()); // server-caused: exempt from NOLOOP
+    }
+    gEvictedKeys++;
+}
+
+// UNDER RAFT the leader only chooses the keys: they go by a transaction of DELs in
+// the log, on every node at the same point. A key that one node dropped by itself
+// would be missing there for the entries still on their way (COPY, INCR...).
+private struct EvictAsk
+{
+    ulong first; // hash of its first DEL
+    ulong at; // when, ms (0: free)
+    uint keys;
+}
+
+private EvictAsk[8] tEvictAsks; // TLS: transactions on their way
+
+/// (after an entry was applied, and each second) This shard's memory, for shardIsFull;
+/// on the leader, choose what goes when it nears the limit.
+pragma(inline, false)
+private void raftMakeRoom() nothrow
+{
+    import core.atomic : atomicStore, MemoryOrder;
+    import dreads.shard : gShardRoom, memLimit, tShard;
+
+    enum BATCH = 64;
+    immutable used = usedMemory();
+    immutable limit = memLimit();
+    auto room = &gShardRoom[tShard];
+    atomicStore!(MemoryOrder.raw)(room.used, used);
+    if (used <= limit)
+        atomicStore!(MemoryOrder.raw)(room.nothingLeft, false);
+    // a little early: the keys go only once the log has been round the nodes
+    immutable goal = limit - limit / 32;
+    if (gConfig.maxmemory == 0 || used <= goal || gConfig.maxmemoryPolicy == "noeviction"
+            || !gReplicator.isLeader || tScriptHold)
+        return;
+    immutable now = nowMs();
+    size_t asked = 0;
+    foreach (ref a; tEvictAsks)
+    {
+        if (a.at != 0 && now - a.at > 2000)
+            a.at = 0; // lost (no room in a queue, another leader)
+        if (a.at != 0)
+            asked += a.keys;
+    }
+    size_t keys = 0;
+    foreach (ref d; myDbSlice())
+        keys += d.length;
+    if (keys == 0)
+        return atomicStore!(MemoryOrder.raw)(room.nothingLeft, used > limit);
+    immutable size_t need = cast(size_t)((used - goal) / (used / keys + 1)) + 1;
+    // in batches: not a transaction for each key while it stays at the limit
+    if (need <= asked || (asked != 0 && need - asked < BATCH / 4))
+        return;
+    size_t left = need - asked;
+    if (left < BATCH / 4)
+        left = keys / 64 < left ? left : keys / 64 < BATCH / 4 ? keys / 64 : BATCH / 4;
+    bool volatileOnly, randomPick;
+    evictionMode(volatileOnly, randomPick);
+    bool any = asked != 0;
+    foreach (ref d; myDbSlice())
+        foreach (ref a; tEvictAsks)
+        {
+            if (left == 0)
+                break;
+            if (a.at != 0)
+                continue;
+            ByteBuffer dels;
+            uint n = 0;
+            ulong first;
+            while (n < BATCH && n < left && dels.length < 3000)
+            {
+                bool reaped;
+                auto victim = pickVictim(d, volatileOnly, randomPick, reaped);
+                any |= reaped || victim !is null;
+                if (victim is null)
+                    break; // (reaped: it asked the log by itself)
+                ByteBuffer del;
+                repArrayHeader(del, 2);
+                repBulk(del, "DEL");
+                repBulk(del, victim);
+                if (n++ == 0)
+                    first = plainHash(cast(const(char)[]) del.data);
+                repBulk(dels, cast(const(char)[]) del.data);
+            }
+            if (n == 0)
+                break; // the next database
+            ByteBuffer unit;
+            repArrayHeader(unit, 2 + n);
+            repBulk(unit, "MULTI");
+            repBulk(unit, ""); // no watched keys
+            unit.append(dels.data);
+            if (!raftServerWrite(unit.data, cast(ushort) d.db))
+                return; // no room in the queue: after the next entry
+            a = EvictAsk(first, now, n);
+            left -= n;
+        }
+    atomicStore!(MemoryOrder.raw)(room.nothingLeft, !any && used > limit);
+    if (tShard == 0)
+        gReplicator.nudgeProposals();
+    else
+    {
+        import dreads.shard : shardWake;
+
+        shardWake(0);
+    }
+}
+
+/// Is this transaction one raftMakeRoom asked for?
+private bool evictionArrived(const ref RVal unit) nothrow
+{
+    ulong h = 0;
+    foreach (ref a; tEvictAsks)
+        if (a.at != 0)
+        {
+            if (h == 0)
+                h = plainHash(unit.arr[2].str);
+            if (a.first == h)
+            {
+                a.at = 0;
+                return true;
+            }
+        }
+    return false;
+}
+
+/// A key to evict: null if there is none, or (`reaped`) one that had expired went.
+private const(char)[] pickVictim(ref Keyspace ks, bool volatileOnly, bool randomPick, out bool reaped) nothrow
+{
     gNotifyDb = ks.db; // "evicted" fires on the victim db's channel
     auto cap = ks.d.capacity;
     if (cap == 0 || ks.length == 0)
-        return false;
+        return null;
     const(char)[] victim;
     uint victimLru = uint.max;
     size_t seen = 0;
@@ -11915,7 +12123,8 @@ private bool evictOneVictim(ref Keyspace ks, bool volatileOnly, bool randomPick)
             {
                 cast(void) ks.lookup(ks.d.keyAt(i));
                 gEvictCursor = i + 1;
-                return true;
+                reaped = true;
+                return null;
             }
             if (!volatileOnly || obj.expireAtMs != 0)
             {
@@ -11936,39 +12145,7 @@ private bool evictOneVictim(ref Keyspace ks, bool volatileOnly, bool randomPick)
         scanned++;
     }
     gEvictCursor = i + 1;
-    if (victim is null)
-        return false; // nothing evictable
-    // Propagate the eviction DEL so every node drops the SAME victim — else a
-    // follower keeps a key the leader evicted (a fork). Under raft the leader
-    // proposes it (commit applies it everywhere); standalone logs it to the AOF.
-    // Built BEFORE ks.d.del below (victim is a non-owning slice freed by del).
-    {
-        static ByteBuffer delCmd; // TLS scratch
-        delCmd.clear();
-        repArrayHeader(delCmd, 2);
-        repBulk(delCmd, "DEL");
-        repBulk(delCmd, victim);
-        if (gReplicator !is null)
-        {
-            // Eviction frees memory NOW (leader deletes below regardless), so —
-            // unlike expiry — we propose best-effort and don't gate the local
-            // delete on it: memory pressure can't wait. A dropped eviction DEL is
-            // a rare edge (queue full under load) that self-heals on re-eviction.
-            cast(void) raftServerWrite(delCmd.data, cast(ushort) ks.db);
-        }
-        else if (myAof().enabled)
-            myAof().append(delCmd.data);
-    }
-    notifyKeyspaceEvent(NClass.evicted, "evicted", victim);
-    if (gTrackCount) // CLIENT TRACKING: an evicted key invalidates cached copies
-    {
-        trackInvalidateKey(victim);
-        gExpireKeys.set(victim, Unit()); // server-caused: exempt from NOLOOP
-    }
-    ks.d.del(victim);
-    noteWriteKey(victim);
-    gEvictedKeys++;
-    return true;
+    return victim;
 }
 
 // Write path: free memory synchronously before an allocating write. Evicts across
@@ -12108,6 +12285,9 @@ private void runEvictionCycle() nothrow
 {
     import dreads.obj : gActiveEviction;
     import dreads.shard : memLimit;
+
+    if (gReplicator !is null)
+        return raftMakeRoom();
 
     if (!gActiveEviction || gConfig.maxmemory == 0
         || gConfig.maxmemoryPolicy == "noeviction")

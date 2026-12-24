@@ -38,6 +38,29 @@ public ulong memLimit() nothrow @nogc @trusted
     return share == 0 && gConfig.maxmemory != 0 ? 1 : share;
 }
 
+/// Raft: what each shard's keys take, for the thread that is about to put a write in
+/// the log (there it can no longer be refused). Written by the shard itself, after
+/// each entry it applies.
+align(64) public struct ShardRoom
+{
+    shared ulong used;
+    shared bool nothingLeft; /// over the limit, and no key to evict
+}
+
+public __gshared ShardRoom[64] gShardRoom;
+
+/// Raft: no more data for this shard.
+public bool shardIsFull(uint shard) nothrow @nogc @trusted
+{
+    import core.atomic : atomicLoad, MemoryOrder;
+    import dreads.config : gConfig;
+
+    return gConfig.maxmemory != 0
+        && atomicLoad!(MemoryOrder.raw)(gShardRoom[shard].used) > memLimit()
+        && (gConfig.maxmemoryPolicy == "noeviction"
+            || atomicLoad!(MemoryOrder.raw)(gShardRoom[shard].nothingLeft));
+}
+
 /// True iff sharding is active. The ONE hot-path check — a load of a constant global,
 /// so a shards=1 build predicts it not-taken and pays ~nothing.
 public bool sharded() @nogc nothrow @trusted
