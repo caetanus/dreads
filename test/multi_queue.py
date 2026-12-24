@@ -4,8 +4,8 @@ and the users too (SELECT, AUTH, ACL...), and runs in its place there.
 
     python3 test/multi_queue.py BIN SCRATCH [PORT] [MODE,...]
 
-MODE: 1, 4 (shards), raft, raft4. Replies as Redis 8 and Valkey 9 give them.
-Uses PORT..PORT+3 and +100.
+MODE: 1, 4 (shards), raft, raft4, and the others test/watch.py knows. Replies as Redis 8 and Valkey 9 give them.
+Uses PORT..PORT+9 and +100.
 """
 import os, sys
 sys.argv[3:3] = [] if len(sys.argv) > 3 else ["19430"]
@@ -117,7 +117,7 @@ def run(mode, port):
 
 
 if __name__ == "__main__":
-    modes = sys.argv[4].split(",") if len(sys.argv) > 4 else ["1", "4", "raft", "raft4"]
+    modes = sys.argv[4].split(",") if len(sys.argv) > 4 else list(MODES)
     if len(modes) == 1:
         sys.exit(not run(modes[0], PORT))
     ps = [subprocess.Popen([sys.executable, __file__, BIN, BASE, str(PORT + i), m]) for i, m in enumerate(modes)]
