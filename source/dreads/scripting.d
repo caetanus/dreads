@@ -319,7 +319,7 @@ public __gshared void function(scope const(ubyte)[] raw, ushort db, ref ByteBuff
 /// Runs on the owner right after a script's write: bump WATCH, and tell whether
 /// anybody there needs gScriptShardDone. Asking then is enough: a client that
 /// blocks on this shard later has already seen the write.
-public __gshared bool function() nothrow gScriptShardWrote;
+public __gshared bool function(const ref RVal cmd) nothrow gScriptShardWrote;
 
 /// Runs on the shards that asked for it, once, when the script ends: wake the
 /// blocked clients, flush the AOF. `dbs` = bit per written database.
@@ -2333,7 +2333,7 @@ private void serveCmdSlot() nothrow
     }
     else
         repError(reply, "ERR internal script command error");
-    slot.needDone = slot.isWrite && gScriptShardWrote !is null && gScriptShardWrote();
+    slot.needDone = slot.isWrite && gScriptShardWrote !is null && gScriptShardWrote(cmd);
 }
 
 /// Redis reply -> Lua value conversion rules.

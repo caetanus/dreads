@@ -293,6 +293,15 @@ public enum ShardMsg : uint
     /// them go to that one file, so a replay meets them in the order they were
     /// made. Payload: the RESP command; an empty reply once it is written.
     aofGlobal = 16,
+
+    /// WATCH, and EXEC for the watched keys of shards that do not run the
+    /// transaction: [u8 verify][records] (see WatchedKey in server.d). The reply
+    /// is the count of each key, or one byte: still the same.
+    watch = 17,
+
+    /// An execBatch behind the watched keys of its shard: [u32 bytes][records]
+    /// [sections]. An empty reply: one of them had changed, nothing ran.
+    execWatch = 18,
 }
 
 // A reply slot owned by the REQUESTER thread. Passed by pointer to the owner (which
