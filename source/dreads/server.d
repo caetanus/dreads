@@ -7584,6 +7584,10 @@ private void policyThreadEntry(uint i, ushort port) nothrow
         cast(void) listenTCP(port, delegate(TCPConnection conn) @trusted nothrow {
             serveClient(conn);
         }, TCPListenOptions.reuseAddress | TCPListenOptions.reusePort);
+        if (gConfig.tlsPort != 0)
+            cast(void) listenTCP(gConfig.tlsPort, delegate(TCPConnection conn) @trusted nothrow {
+                serveClient(conn, true);
+            }, TCPListenOptions.reuseAddress | TCPListenOptions.reusePort);
     }
     catch (Exception)
     {
