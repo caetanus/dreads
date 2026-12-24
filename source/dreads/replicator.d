@@ -85,11 +85,102 @@ private immutable VOID_UNIT = cast(immutable(ubyte)[]) "*1\r\n$5\r\nMULTI\r\n";
 public __gshared void function(ref ByteBuffer outBuf) nothrow gShardedSnapshotDump;
 public __gshared void function(scope const(ubyte)[] data) nothrow gShardedSnapshotLoad;
 
-// In-flight proposals keyed by log index on the raft thread (idx % RING).
-// Bounded by concurrent in-flight writes (connections x pipeline depth), far
-// below RING; a stale wrap-around is impossible because the slot travels with
-// the entry rather than being looked up long after.
-private enum RING = 1 << 16;
+/// Who waits for each entry of the log (raft thread only). As big as what is under
+/// way needs: clients decide that, and an entry whose place were taken by a later one
+/// would never be answered.
+private struct WaitTable
+{
+    import core.stdc.stdlib : calloc, free;
+
+    private Pending** at; // place = index % size; Pending.idx tells whose it is
+    private size_t mask;
+
+    @disable this(this);
+
+    private static Pending** make(size_t n) nothrow @nogc @trusted
+    {
+        auto p = cast(Pending**) calloc(n, (Pending*).sizeof);
+        assert(p !is null, "out of memory");
+        return p;
+    }
+
+    void put(Index idx, Pending* slot) nothrow @nogc @trusted
+    {
+        slot.idx = idx;
+        if (at is null)
+        {
+            at = make(1 << 10);
+            mask = (1 << 10) - 1;
+        }
+        while (at[idx & mask] !is null)
+            grow();
+        at[idx & mask] = slot;
+    }
+
+    // Twice the size: two entries apart in the old table are apart in this one too.
+    private void grow() nothrow @nogc @trusted
+    {
+        auto n = make((mask + 1) * 2);
+        immutable m = mask * 2 + 1;
+        foreach (p; at[0 .. mask + 1])
+            if (p !is null)
+                n[p.idx & m] = p;
+        free(at);
+        at = n;
+        mask = m;
+    }
+
+    /// The one waiting for this entry (null: none), who leaves the table.
+    Pending* take(Index idx) nothrow @nogc @trusted
+    {
+        if (at is null)
+            return null;
+        auto p = at[idx & mask];
+        if (p is null || p.idx != idx)
+            return null;
+        at[idx & mask] = null;
+        return p;
+    }
+
+    /// Each one waiting for an entry in from..upto leaves, and goes to `dg`.
+    void takeRange(Index from, Index upto, scope void delegate(Pending*) nothrow dg) nothrow @trusted
+    {
+        for (size_t i = 0; at !is null && i <= mask; i++)
+        {
+            auto p = at[i];
+            if (p !is null && p.idx >= from && p.idx <= upto)
+            {
+                at[i] = null;
+                dg(p);
+            }
+        }
+    }
+}
+
+unittest
+{
+    WaitTable t;
+    auto ps = new Pending[5000];
+    foreach (i; 0 .. 5000)
+        t.put(1000 + 3 * i, &ps[i]); // some entries have nobody waiting
+    assert(t.take(1001) is null);
+    foreach (i; 0 .. 2000)
+        assert(t.take(1000 + 3 * i) is &ps[i]);
+    assert(t.take(1000) is null);
+    size_t n;
+    t.takeRange(1000 + 3 * 4000, Index.max, (Pending* p) { n++; assert(p.idx >= 13_000); });
+    assert(n == 1000);
+    foreach (i; 2000 .. 4000)
+        assert(t.take(1000 + 3 * i) is &ps[i]);
+    assert(t.take(1000 + 3 * 4000) is null);
+    foreach (i; 0 .. 10)
+        t.put(1 + i, &ps[i]);
+    n = 0;
+    t.takeRange(0, 4, (Pending* p) { n++; assert(p.idx <= 4); });
+    assert(n == 4 && t.take(4) is null && t.take(5) is &ps[4]);
+}
+
+private immutable LOST_LEAD = "-READONLY You can't write against a read only replica.\r\n";
 
 // Max messages drained from one Ready cycle onto the stack (broadcast to a tiny
 // cluster + a reply); any excess is simply re-sent next heartbeat.
@@ -200,6 +291,9 @@ final class Replicator
     // as the pool grows, then reused forever — never per write (malloc-backed
     // Vec keeps the free list zero-GC).
     private Vec!(Pending*) freeSlots;
+    // Every slot there is. One under way is known only to the queues and the raft
+    // thread's malloc'd memory, where the GC does not look: it would take it away.
+    private Pending*[] allSlots;
 
     /// Client writes proposed here and neither applied nor failed yet (main loop
     /// only). A script waits for zero before its first call.
@@ -309,6 +403,7 @@ final class Replicator
         else
         {
             p = new Pending; // GC: one-time as the pool grows, then reused
+            allSlots ~= p;
             p.done = createManualEvent();
         }
         p.ready = false;
@@ -422,8 +517,43 @@ final class Replicator
         slot.write = true;
         unapplied++;
         proposed++;
-        propQ.put(slot.reqBuf.data, cast(void*) slot, 0, CommitKind.apply);
+        // Never wait here: this is the fiber that takes the other shards' messages, and
+        // the raft thread may be waiting for what they answer to.
+        if (!backlogRuns && propQ.tryPut(slot.reqBuf.data, cast(void*) slot, 0, CommitKind.apply))
+            propQ.nudge();
+        else
+        {
+            backlog.put(slot);
+            if (!backlogRuns)
+            {
+                backlogRuns = true;
+                try
+                    runTask(&sendBacklog); // (a closure would be allocated on every call)
+                catch (Exception)
+                    assert(false, "raft: no fiber for the backlog");
+            }
+        }
         return true;
+    }
+
+    // Proposals the queue had no room for, in order. While there are any, a fiber
+    // sends them, and new ones line up behind.
+    private Vec!(Pending*) backlog;
+    private bool backlogRuns;
+
+    private void sendBacklog() nothrow
+    {
+        import std.algorithm.mutation : swap;
+
+        Vec!(Pending*) now;
+        while (backlog.length)
+        {
+            now.clear();
+            swap(now, backlog);
+            foreach (slot; now[])
+                propQ.put(slot.reqBuf.data, cast(void*) slot, 0, CommitKind.apply);
+        }
+        backlogRuns = false;
     }
 
     /// Fire-and-forget propose of a SERVER-originated write — an expiry or
@@ -569,6 +699,16 @@ final class Replicator
     private void wakeSlot(Pending* slot, bool failed, bool ackResult) nothrow
     {
         settled(slot);
+        if (slot.clientPend !is null) // the one who waits is on another shard
+        {
+            import dreads.shard : shardEnqueue, shardWake, ShardMsg;
+
+            immutable to = slot.reqShard;
+            shardEnqueue(to, cast(const(ubyte)[]) LOST_LEAD, slot.clientPend, 0, ShardMsg.reply);
+            shardWake(to);
+            releaseSlot(slot);
+            return;
+        }
         slot.failed = failed;
         slot.ackResult = ackResult;
         slot.ready = true;
@@ -786,7 +926,7 @@ private final class RaftWorker
     private RaftNode* node;
     private VibeTransport transport;
     private TaskMutex nodeMtx; // serialises node access across this thread's fibers
-    private Pending*[RING] pendingByIndex; // index -> client slot (or null)
+    private WaitTable waiting;
 
     this(Replicator rep)
     {
@@ -840,13 +980,13 @@ private final class RaftWorker
     private void proposalLoop() nothrow
     {
         static ByteBuffer buf;
-        Pending*[MSG_CAP] failed = void;
+        Vec!(Pending*) failed;
         while (true)
         {
             try
             {
                 rep.propQ.waitData();
-                size_t nFail = 0;
+                failed.clear();
                 {
                     nodeMtx.lock();
                     scope (exit)
@@ -862,25 +1002,19 @@ private final class RaftWorker
                         // slot to track, reply, or fail — just replicate it.
                         if (idx == 0)
                         {
-                            if (tag !is null && nFail < MSG_CAP)
-                                failed[nFail++] = cast(Pending*) tag;
+                            if (tag !is null)
+                                failed.put(cast(Pending*) tag);
                         }
                         else if (tag !is null)
-                        {
-                            auto slot = cast(Pending*) tag;
-                            slot.idx = idx; // so a step-down can fail uncommitted ones
-                            pendingByIndex[idx % RING] = slot;
-                        }
-                        else
-                            pendingByIndex[idx % RING] = null; // no slot: apply gets a null tag
+                            waiting.put(idx, cast(Pending*) tag);
                     }
                     node.flush();
                     auto rd = node.takeReady();
                     processReadyLocked(rd);
                 }
                 // Reject lost-leadership proposals after releasing the lock.
-                foreach (i; 0 .. nFail)
-                    rep.commitQ.put(null, cast(void*) failed[i], 0, CommitKind.fail);
+                foreach (p; failed[])
+                    rep.commitQ.put(null, cast(void*) p, 0, CommitKind.fail);
             }
             catch (Exception)
             {
@@ -968,12 +1102,17 @@ private final class RaftWorker
         // will never commit, so redirect their waiting clients (and clear the
         // ring slots before the replacement entries reuse them).
         if (rd.truncatedFrom > 0)
-            failTruncated(rd.truncatedFrom);
+            failWaiting(rd.truncatedFrom, Index.max);
         // A leader's snapshot must reach the keyspace before its later entries:
         // ship it first, in order, through the same commit stream.
         if (rd.applySnapshot !is null)
+        {
             rep.commitQ.put(rd.applySnapshot.data, null,
                     cast(ulong) rd.applySnapshot.lastIncludedIndex, CommitKind.snapshot);
+            // Entries of ours that it covers are not applied one by one any more: what
+            // became of them is not known here, and nobody else will answer for them.
+            failWaiting(0, rd.applySnapshot.lastIncludedIndex);
+        }
         if (rd.persistUpto > 0)
             log.awaitDurable(rd.persistUpto); // yields under the fiber-lock
         node.onPersisted(rd.persistUpto);
@@ -993,13 +1132,7 @@ private final class RaftWorker
     {
         foreach (ref e; committed)
         {
-            Pending* slot = null;
-            auto slotp = pendingByIndex[e.index % RING];
-            if (slotp !is null)
-            {
-                slot = slotp;
-                pendingByIndex[e.index % RING] = null;
-            }
+            auto slot = waiting.take(e.index);
             rep.commitQ.put(e.payload, cast(void*) slot, cast(ulong) e.index, CommitKind.apply);
         }
     }
@@ -1029,26 +1162,16 @@ private final class RaftWorker
             atomicStore(rep.compactWanted, true);
     }
 
-    // Fail every pending client write at index >= `from`: those log entries were
-    // just truncated (a new leader overwrote this node's uncommitted tail), so
-    // they will never commit — the waiting client must be redirected, not left
-    // hanging, and the slot must be cleared before the replacement entries reuse
-    // the same ring positions. This is driven by the node reporting the exact
-    // truncation point (Ready.truncatedFrom); step-down alone is NOT enough,
+    // Fail every client write waiting for an entry in from..upto: a new leader
+    // overwrote it (it will never commit) or sent a snapshot in its place. The client
+    // must be redirected, not left hanging, and the place in the table freed before a
+    // new entry takes the same index. Step-down alone is NOT enough to fail them,
     // since an uncommitted entry may still commit via a follower that had it.
-    private void failTruncated(Index from) nothrow
+    private void failWaiting(Index from, Index upto) nothrow
     {
-        if (from == 0)
-            return;
-        foreach (i; 0 .. RING)
-        {
-            auto slot = pendingByIndex[i];
-            if (slot !is null && slot.idx >= from)
-            {
-                pendingByIndex[i] = null;
-                rep.commitQ.put(null, cast(void*) slot, 0, CommitKind.fail);
-            }
-        }
+        waiting.takeRange(from, upto, (Pending* p) nothrow {
+            rep.commitQ.put(null, cast(void*) p, 0, CommitKind.fail);
+        });
     }
 
     private void publishStatus() nothrow

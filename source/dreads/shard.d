@@ -122,6 +122,7 @@ final class ShardInbound
     import vibe.core.sync : ManualEvent, createSharedManualEvent;
 
     RingCore[] lanes; // lanes[src] = the SPSC ring from shard src to THIS shard
+    shared bool reading; // see shardReading
     shared(ManualEvent) hasData; // consumer parks here when all lanes are empty
     shared bool parked; // consumer published it is parked (so producers know to wake)
 
@@ -477,7 +478,71 @@ public void releaseShardPending(ShardPending* p) nothrow @trusted
     tPendFree = p;
 }
 
-import core.atomic : atomicLoad, atomicStore, atomicFence;
+import core.atomic : atomicLoad, atomicStore, atomicFence, MemoryOrder;
+
+/// The server is on its way out. A shard that sees it takes no more messages (from
+/// then on the main thread reads its lanes, and a lane has ONE reader), and a fiber
+/// that waits for room in a lane, which nobody will make, stops where it is: a thread
+/// with a fiber that keeps yielding never ends its event loop.
+public shared bool gHalt;
+private bool tHalting; // (TLS) the main thread, doing the above
+
+// False on the main thread: nothing to wait for, give the message up.
+pragma(inline, false)
+private bool haltPark() nothrow
+{
+    import core.time : seconds;
+    import vibe.core.core : sleep;
+
+    if (tHalting)
+        return false;
+    shardReading(false); // if this is the fiber that reads the lanes
+    while (true)
+        try
+            sleep(60.seconds);
+        catch (Exception)
+        {
+        }
+}
+
+/// The fiber that reads this shard's lanes says when it does. False: it must not.
+public bool shardReading(bool on) @nogc nothrow
+{
+    auto inb = gInbound[tShard];
+    atomicStore!(MemoryOrder.rel)(inb.reading, on);
+    if (!on || !atomicLoad!(MemoryOrder.acq)(gHalt))
+        return true;
+    atomicStore!(MemoryOrder.rel)(inb.reading, false);
+    return false;
+}
+
+/// (main thread) Stop every shard's reader. Bit s of the result: shard s's lanes may
+/// be read from here now.
+public ulong shardHaltAll() nothrow @trusted
+{
+    import core.thread : Thread;
+    import core.time : msecs;
+
+    tHalting = true;
+    atomicStore(gHalt, true);
+    // By now a reader that started without seeing it has its mark in view (the mark
+    // is a plain store, so that a pass costs nothing).
+    Thread.sleep(2.msecs);
+    ulong stopped = 0;
+    foreach (_; 0 .. 2000)
+    {
+        stopped = 0;
+        foreach (i, inb; gInbound)
+            if (i == tShard || !atomicLoad!(MemoryOrder.acq)(inb.reading))
+                stopped |= 1UL << i;
+        if (stopped == (gInbound.length >= 64 ? ulong.max : (1UL << gInbound.length) - 1))
+            break;
+        foreach (i; 0 .. gInbound.length)
+            shardWake(cast(uint) i);
+        Thread.sleep(1.msecs);
+    }
+    return stopped;
+}
 
 /// Enqueue a message from THIS shard (tShard) onto shard `dst`'s inbound, WITHOUT
 /// waking the consumer. Pure SPSC: writes only lanes[tShard], which only this thread
@@ -503,6 +568,8 @@ public void shardEnqueue(uint dst, scope const(ubyte)[] payload, void* tag, ulon
         catch (Exception)
         {
         }
+        if (atomicLoad!(MemoryOrder.raw)(gHalt) && !haltPark())
+            return;
     }
 }
 
@@ -525,6 +592,8 @@ public void shardEnqueue2(uint dst, scope const(ubyte)[] hdr, scope const(ubyte)
         catch (Exception)
         {
         }
+        if (atomicLoad!(MemoryOrder.raw)(gHalt) && !haltPark())
+            return;
     }
 }
 
