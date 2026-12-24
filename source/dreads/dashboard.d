@@ -517,7 +517,7 @@ public void startDashboard(ushort respPort) nothrow
     {
         gDashStop = createSharedManualEvent();
         gDashPool = new shared TaskPool(1, "dash");
-        gDashPool.runTaskH(&dashThreadEntry);
+        gDashPool.runTask(&dashThreadEntry); // not runTaskH: see startShards
         gDashUp = true;
     }
     catch (Exception)
