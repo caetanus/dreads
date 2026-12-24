@@ -1022,6 +1022,19 @@ private struct WatchedKey
     const(char)[] key;
 }
 
+/// The one place that writes a record; nextWatched is the one that reads it.
+private void putWatched(ref ByteBuffer b, uint owner, ushort db, scope const(char)[] key,
+        ulong count = 0, ulong place = 0) nothrow @trusted
+{
+    uint[2] head = [owner, db];
+    ulong[2] at = [count, place];
+    immutable uint n = cast(uint) key.length;
+    b.append(head[]);
+    b.append(at[]);
+    b.append((&n)[0 .. 1]);
+    b.append(key);
+}
+
 private bool nextWatched(scope const(ubyte)[] d, ref size_t pos, out WatchedKey w) @nogc nothrow @trusted
 {
     if (d.length - pos < WATCH_HEAD)
@@ -1126,18 +1139,9 @@ private void watchKeys(ref Conn c, scope const(RVal)[] keys) nothrow @trusted
         immutable owner = sharded() ? cast(uint) shardOfSlot(keyToSlot(k.str)) : 0;
         // (raft: this shard's too are asked for through the log's shard)
         immutable local = !sharded() || (owner == tShard && gReplicator is null);
-        uint[2] head = [owner, db];
-        ulong[2] count;
-        if (local)
-        {
-            count[0] = watchVersion(db, k.str);
-            count[1] = gReplicator is null ? 0 : gReplicator.appliedIndex;
-        }
-        immutable uint n = cast(uint) k.str.length;
-        c.watched.append(head[]);
-        c.watched.append(count[]);
-        c.watched.append((&n)[0 .. 1]);
-        c.watched.append(k.str);
+        immutable count = local ? watchVersion(db, k.str) : 0;
+        putWatched(c.watched, owner, db, k.str, count,
+                local && gReplicator !is null ? gReplicator.appliedIndex : 0);
         c.watchedCount++;
         if (!local)
             remote |= 1UL << owner;
@@ -10750,9 +10754,7 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
                 {
                     immutable wp = shardOfKey(k.str);
                     immutable bit = 1UL << wp;
-                    uint[5] head = [wp, cast(uint) c.dbp.db, 0, 0, cast(uint) k.str.length];
-                    c.watched.append(head[]); // see WatchedKey
-                    c.watched.append(k.str);
+                    putWatched(c.watched, wp, cast(ushort) c.dbp.db, k.str);
                     partReap(wp, cast(ushort) c.dbp.db, k.str);
                     if (c.watchParts & bit)
                         continue;
