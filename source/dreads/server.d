@@ -551,7 +551,7 @@ private bool setupAof(const(char)[] path) nothrow
     long total = 0;
     if (relayout)
         foreach (uint j; 0 .. span)
-            if (!aofCanonical(aofFileFor(path, j, nb[]), slice(0), j == 0))
+            if (!aofCanonical(aofFileFor(path, j, nb[]), j == 0))
             {
                 printf("dreads: AOF re-shard: cannot rewrite the old file %u\n", j);
                 return false;
@@ -658,13 +658,15 @@ private bool setupAof(const(char)[] path) nothrow
 // A log's history only makes sense to the instance that wrote it: an MSET or a
 // SINTERSTORE names keys that belong to different shards under the new count, a
 // FLUSHALL covers the keys of its own file. Before a re-shard each old file is
-// therefore replayed whole, alone, on an empty keyspace, and replaced by the
-// commands that rebuild it — one key each, so they can be routed.
-private bool aofCanonical(scope const(char)[] file, Keyspace[] dbs, bool globals) nothrow
+// therefore replayed whole, by a server that is a single instance for the time it
+// takes, and replaced by the commands that rebuild it — one key each, so they can
+// be routed.
+private bool aofCanonical(scope const(char)[] file, bool globals) nothrow @trusted
 {
     import core.stdc.stdio : fclose, fopen;
 
     import dreads.aof : aofLoadSharded, aofRewrite;
+    import dreads.shard : gShardCount;
 
     char[520] zb = void;
     if (file.length >= zb.length)
@@ -675,15 +677,20 @@ private bool aofCanonical(scope const(char)[] file, Keyspace[] dbs, bool globals
     if (f is null)
         return true; // nothing there
     fclose(f);
+    immutable count = gShardCount;
+    gShardCount = 1;
     scope (exit)
-        foreach (ref ks; dbs)
+    {
+        foreach (ref ks; gDbs)
             ks.clear();
-    if (aofLoadSharded(file, dbs, 0, 1) < 0)
+        gShardCount = count;
+    }
+    if (aofLoadSharded(file, gDbs[], 0, 1) < 0)
         return false;
     Aof tmp;
     scope (exit)
         tmp.close();
-    return aofRewrite(tmp, file, dbs, globals);
+    return aofRewrite(tmp, file, gDbs[], globals);
 }
 
 // THIS thread's AOF (its shard's own file; slot 0 when unsharded). The slot
@@ -10920,6 +10927,15 @@ private bool serveBlockingSwitch(ref Conn c, scope const(char)[] uname,
     }
 }
 
+// Each pass of a blocking serve starts here. Other commands ran while the client
+// was parked: the clock moved, and the ambient db is the last one's. The effects
+// below (the pop's log record, an expired key's DEL, their events) go by it.
+private void servePass(ref Conn c) nothrow
+{
+    refreshDetClock();
+    gNotifyDb = c.dbp.db;
+}
+
 /// BLPOP / BRPOP: keys..., timeout. Reply *2 [key, value] or nil array.
 private void blockingPop(ref Conn c, const(RVal)[] args, bool fromLeft,
         ref ByteBuffer o, ref Arena arena) nothrow
@@ -10953,7 +10969,7 @@ private void blockingPop(ref Conn c, const(RVal)[] args, bool fromLeft,
         }
     for (;;)
     {
-        refreshDetClock(); // real time passed while parked ⇒ observe expiries
+        servePass(c); // real time passed while parked ⇒ observe expiries
         // re-check key ACL on every pass: a blocked client whose key permission
         // was revoked while it waited must be rejected when the command is
         // reprocessed on wake (Valkey behaviour). BLPOP/BRPOP need read+write.
@@ -11055,7 +11071,7 @@ private void blockingZPop(ref Conn c, const(RVal)[] args, bool popMax,
         }
     for (;;)
     {
-        refreshDetClock();
+        servePass(c);
         // re-check key ACL on every pass (see blockingPop) — perms may have been
         // revoked while blocked. BZPOPMIN/MAX need read+write.
         if (gAclActive && c.user !is null && !c.user.root.allKeys)
@@ -11202,7 +11218,7 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
     auto nil = gRespProto >= 3 ? "_\r\n" : nilReply;
     for (;;)
     {
-        refreshDetClock();
+        servePass(c);
         attempt.clear();
         RVal cmd2;
         size_t pos = 0;

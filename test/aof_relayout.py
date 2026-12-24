@@ -4,7 +4,7 @@
     python3 test/aof_relayout.py BIN SCRATCH [PORT]
 
 Writes a history full of commands whose keys end up on different shards after
-the change (MSET, SINTERSTORE, RENAME, DEL k1 k2..., FLUSHALL, other dbs, TTLs,
+the change (MSET, SINTERSTORE, RENAME, SWAPDB, DEL k1 k2..., FLUSHALL, other dbs, TTLs,
 a user, a Search index), restarts with another shard count and compares the whole keyspace; then
 restarts once more with the same count. The pairs run in parallel.
 """
@@ -77,6 +77,9 @@ def history(c, single, search):
         for i in range(0, 20, 2):
             c("SINTERSTORE", "i%d" % i, "s%d" % i, "s%d" % (i + 1))
             c("RENAME", "k%d" % (20 + i), "moved%d" % i)
+        c("SELECT", 7)
+        c("MSET", "sw1", 1, "sw2", 2)
+        c("SWAPDB", 7, 5)
     for i in range(20):
         c("HSET", "doc:%d" % i, "t", "ab"[i % 2])
     c("SELECT", 5)
