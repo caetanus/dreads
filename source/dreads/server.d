@@ -127,7 +127,7 @@ private final class UnixAdoptQ
     }
 }
 
-private __gshared UnixAdoptQ[] gUnixAdopt; // [shard]; empty = no unixsocket
+private __gshared UnixAdoptQ[] gUnixAdopt; // [serving thread]; empty = no unixsocket
 private __gshared int gUnixListenFd = -1;
 
 private void listenUnixSocket(string path, uint perm) @trusted nothrow
@@ -177,7 +177,8 @@ private void listenUnixSocket(string path, uint perm) @trusted nothrow
     if (perm)
         chmod(cpath, perm);
     gUnixListenFd = fd;
-    gUnixAdopt.length = gShardCount;
+    // (threads policy: gShardCount counts partitions; the event loops are fewer)
+    gUnixAdopt.length = gThreadsPolicy ? gConfig.threads : gShardCount;
     foreach (ref q; gUnixAdopt)
         q = new UnixAdoptQ();
     runTask(() nothrow { unixAdoptLoop(); }); // shard 0 = this (main) thread
@@ -7578,6 +7579,8 @@ private void policyThreadEntry(uint i, ushort port) nothrow
         gKeyActivity = createManualEvent();
         gPauseEvt = createManualEvent();
         runTask(() nothrow { threadMsgLoop(); });
+        if (gUnixAdopt.length > i)
+            runTask(() nothrow { unixAdoptLoop(); }); // unix-socket clients dealt to this thread
         cast(void) listenTCP(port, delegate(TCPConnection conn) @trusted nothrow {
             serveClient(conn);
         }, TCPListenOptions.reuseAddress | TCPListenOptions.reusePort);
