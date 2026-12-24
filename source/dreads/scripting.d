@@ -33,9 +33,25 @@ private __gshared Dict!StrVal gScriptBc;
 // portable (pthreads on POSIX, SRWLOCK on Windows); allocated once at startup.
 private __gshared Mutex gLuaLock;
 
+// gLuaLock is held for as long as a script runs, and that script may be waiting for
+// a shard to serve its next call: a shard thread that takes gLuaLock (INFO did, for
+// one number) stops the server for good. The tables other threads look into have
+// this one: held for the lookup alone, never while Lua runs. The Lua thread changes
+// them under both, and reads them under the first.
+private __gshared Mutex gTablesLock;
+
+private auto withTables(alias fn)()
+{
+    gTablesLock.lock_nothrow();
+    scope (exit)
+        gTablesLock.unlock_nothrow();
+    return fn();
+}
+
 shared static this()
 {
     gLuaLock = new Mutex;
+    gTablesLock = new Mutex;
     // dispatch reaches Redis Functions (and the script-cache count for INFO)
     // through these hooks (no import cycle)
     import dreads.commands : gFcallHook, gFunctionHook, gScriptCountHook,
@@ -61,18 +77,24 @@ private bool scriptWrites(scope const(char)[] uname, const ref RVal cmd) @nogc n
         return bodyMayWrite(a1);
     if (uname == "EVALSHA")
     {
-        auto body_ = cachedScript(a1); // takes its own lock
-        return body_ is null ? true : bodyMayWrite(body_); // uncached => NOSCRIPT later
+        char[40] sha = void;
+        if (a1.length != sha.length)
+            return true;
+        foreach (i, c; a1)
+            sha[i] = c >= 'A' && c <= 'Z' ? cast(char)(c + 32) : c;
+        return withTables!(() {
+            auto v = gScripts.get(sha[]);
+            return v is null || bodyMayWrite(v.rawView()); // uncached => NOSCRIPT later
+        });
     }
     // FCALL: the registry stores 'R' (no-writes) or 'W' as the last meta byte.
-    gLuaLock.lock_nothrow();
-    scope (exit)
-        gLuaLock.unlock_nothrow();
-    auto meta = gFns.get(a1);
-    if (meta is null)
-        return true; // unknown function => let it through the gate to error
-    auto raw = meta.rawView();
-    return raw.length == 0 || raw[$ - 1] != 'R';
+    return withTables!(() {
+        auto meta = gFns.get(a1);
+        if (meta is null)
+            return true; // unknown function => let it through the gate to error
+        auto raw = meta.rawView();
+        return raw.length == 0 || raw[$ - 1] != 'R';
+    });
 }
 
 /// A shebang script is read-only only when its first line carries `no-writes`;
@@ -144,10 +166,7 @@ private bool scriptOverMaxmemory() nothrow @nogc
 /// Number of scripts in the EVAL cache (INFO Memory: number_of_cached_scripts).
 public size_t cachedScriptCount() nothrow @nogc
 {
-    gLuaLock.lock_nothrow();
-    scope (exit)
-        gLuaLock.unlock_nothrow();
-    return gScripts.length;
+    return withTables!(() => gScripts.length);
 }
 
 /// Remove one cached script by its (lowercase) sha1 — for the dashboard. Redis
@@ -157,10 +176,12 @@ public bool scriptRemove(scope const(char)[] shaLower) nothrow @nogc
     gLuaLock.lock_nothrow();
     scope (exit)
         gLuaLock.unlock_nothrow();
-    immutable had = gScripts.get(shaLower) !is null;
-    gScripts.remove(shaLower);
     gScriptBc.remove(shaLower);
-    return had;
+    return withTables!(() {
+        immutable had = gScripts.get(shaLower) !is null;
+        gScripts.remove(shaLower);
+        return had;
+    });
 }
 
 /// Scripts-as-durable-state switch (config `persist-scripts`, default yes):
@@ -176,9 +197,9 @@ public void scriptDumpAll(ref ByteBuffer buf) nothrow @nogc
 {
     import dreads.resp : repArrayHeader, repBulk;
 
-    gLuaLock.lock_nothrow();
+    gTablesLock.lock_nothrow();
     scope (exit)
-        gLuaLock.unlock_nothrow();
+        gTablesLock.unlock_nothrow();
     foreach (i; 0 .. gScripts.capacity)
     {
         if (!gScripts.slotLive(i))
@@ -191,14 +212,14 @@ public void scriptDumpAll(ref ByteBuffer buf) nothrow @nogc
 }
 
 /// Append every cached script as a RESP array of [sha1, source] pairs — for the
-/// dashboard's "list all scripts" (guarded by gLuaLock, so it is thread-safe).
+/// dashboard's "list all scripts" (any thread).
 public void appendScriptsResp(ref ByteBuffer o) nothrow @nogc
 {
     import core.stdc.stdio : snprintf;
 
-    gLuaLock.lock_nothrow();
+    gTablesLock.lock_nothrow();
     scope (exit)
-        gLuaLock.unlock_nothrow();
+        gTablesLock.unlock_nothrow();
 
     char[24] h = void;
     size_t n = 0;
@@ -2711,7 +2732,7 @@ public void evalCommand(const(RVal)[] args, ref Keyspace ks, ref ByteBuffer o,
         body_ = args[0].str;
         sha1Hex(body_, sha);
         if (gScripts.get(sha[]) is null)
-            gScripts.set(sha[], StrVal.ofRaw(body_)); // EVAL populates the cache too
+            withTables!(() { gScripts.set(sha[], StrVal.ofRaw(body_)); }); // EVAL populates the cache too
     }
     gScriptSource[0 .. 40] = sha[]; // tag client-facing errors with this source
     gScriptSourceLen = 40;
@@ -2916,22 +2937,6 @@ private bool startsWithCode(scope const(char)[] m) nothrow @nogc
     return i > 0 && i < m.length && m[i] == ' ';
 }
 
-/// Cached script body for a 40-char sha (any case), or null. The slice stays
-/// valid until SCRIPT FLUSH; callers must use it immediately.
-public const(char)[] cachedScript(scope const(char)[] sha) nothrow @nogc
-{
-    if (sha.length != 40)
-        return null;
-    char[40] lower = void;
-    foreach (i, c; sha)
-        lower[i] = c >= 'A' && c <= 'Z' ? cast(char)(c + 32) : c;
-    gLuaLock.lock_nothrow();
-    scope (exit)
-        gLuaLock.unlock_nothrow();
-    auto v = gScripts.get(lower[]);
-    return v is null ? null : v.rawView();
-}
-
 /// SCRIPT LOAD/EXISTS/FLUSH
 public void scriptCommand(const(RVal)[] args, ref ByteBuffer o) nothrow
 {
@@ -3016,7 +3021,7 @@ public void scriptCommand(const(RVal)[] args, ref ByteBuffer o) nothrow
             }
             lua_settop(gL, 0);
             if (gScripts.get(sha[]) is null)
-                gScripts.set(sha[], StrVal.ofRaw(args[1].str));
+                withTables!(() { gScripts.set(sha[], StrVal.ofRaw(args[1].str)); });
             repBulk(o, sha[]);
             return;
         }
@@ -3039,7 +3044,7 @@ public void scriptCommand(const(RVal)[] args, ref ByteBuffer o) nothrow
     case "FLUSH":
         {
             // optional ASYNC/SYNC mode: dreads flushes synchronously either way
-            gScripts.clear();
+            withTables!(() { gScripts.clear(); });
             gScriptBc.clear(); // drop the cached bytecode alongside the source
             if (gL !is null) // drop the compiled-chunk cache too
             {
@@ -3189,7 +3194,7 @@ extern (C) private int luaRegisterFunction(lua_State* L) nothrow @nogc
     mv.append(gLoadingLibName);
     mv.appendByte(0);
     mv.appendByte(noWrites ? 'R' : 'W');
-    gFns.set(fname, StrVal.ofRaw(cast(const(char)[]) mv.data));
+    withTables!(() { gFns.set(fname, StrVal.ofRaw(cast(const(char)[]) mv.data)); });
     gLoadNames.append(fname);
     gLoadNames.appendByte(0);
     return 0;
@@ -3241,7 +3246,7 @@ private bool runLibraryBody(scope const(char)[] lib, scope const(char)[] body_,
         {
             if (ch == 0)
             {
-                gFns.del(names[start .. i]);
+                withTables!(() { gFns.del(names[start .. i]); });
                 start = i + 1;
             }
         }
@@ -3401,7 +3406,7 @@ private size_t dropLibFunctions(scope const(char)[] lib) nothrow
         if (ch != 0)
             continue;
         auto fname = names[start .. i];
-        gFns.del(fname);
+        withTables!(() { gFns.del(fname); });
         if (gL !is null)
         {
             lua_getfield(gL, LUA_REGISTRYINDEX, "dreads_functions");
@@ -3516,7 +3521,7 @@ public void functionCommand(const(RVal)[] args, ref Keyspace ks, ref ByteBuffer 
     }
     if (eqICKeyword(sub, "FLUSH"))
     {
-        gFns.clear();
+        withTables!(() { gFns.clear(); });
         gLibCode.clear();
         if (gL !is null)
         {

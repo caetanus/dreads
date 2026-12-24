@@ -324,6 +324,10 @@ public enum ShardMsg : uint
     /// owner as a `watch` with its place in the log. In the lane behind every write
     /// up to that place, so the owner has applied them when it answers.
     raftWatch = 23,
+
+    /// RAFT COMPACT / ADDNODE / REMOVENODE for the main thread: the raw command. An
+    /// ordinary reply.
+    raftAdmin = 24,
 }
 
 // A reply slot owned by the REQUESTER thread. Passed by pointer to the owner (which
