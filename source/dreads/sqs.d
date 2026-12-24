@@ -8,7 +8,8 @@
 // AOF for free.
 module dreads.sqs;
 
-import vibe.core.net : listenTCP, TCPConnection;
+import dreads.listen : listenTCP;
+import vibe.core.net : TCPConnection;
 import vibe.core.stream : IOMode;
 import core.time : seconds;
 import dreads.mem : ByteBuffer;

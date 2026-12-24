@@ -19,7 +19,8 @@ import core.stdc.stdio : printf;
 import core.time : seconds, msecs;
 
 import vibe.core.core : runEventLoop, runTask, setTimer, yield;
-import vibe.core.net : TCPConnection, connectTCP, listenTCP, TCPListenOptions;
+import dreads.listen : listenTCP;
+import vibe.core.net : TCPConnection, connectTCP, TCPListenOptions;
 import vibe.core.stream : IOMode;
 import vibe.core.sync : LocalManualEvent, TaskMutex, createManualEvent;
 import vibe.core.task : Task;
