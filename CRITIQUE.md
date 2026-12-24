@@ -235,7 +235,9 @@ or clearly mark as accepted drift.
 > **Fixed (2026-12-24).** Each shard counts the changes to its own keys (4096 buckets
 > by key hash); WATCH and EXEC ask the owner. A write to another key aborts EXEC only
 > when both fall in the same bucket.
-> Not yet decided/closed; the most important remaining *semantic* gap.
+> Under raft a transaction is one log entry, and every node decides by the log whether
+> its watched keys had changed. Still run one by one: transactions with keys of several
+> shards, or with commands the server layer serves (PUBLISH, EVAL...).
 
 ### 8. SCAN behavior is filtered but cursor semantics differ
 

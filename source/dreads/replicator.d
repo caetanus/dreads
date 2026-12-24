@@ -66,8 +66,18 @@ public __gshared Replicator gReplicator;
 public __gshared int function(scope const(ubyte)[] raw, ushort db, ulong clock,
         uint reqShard, void* clientPend, ref ByteBuffer reply) nothrow gShardedApply;
 
-/// A write was applied to gDbs[db] (one shard): the server wakes who waits for it.
-public __gshared void function(uint db, const ref RVal cmd) nothrow gAppliedHook;
+/// Every entry, in log order, on the main thread, before it is applied. False: a
+/// transaction whose watched keys changed, which must not run.
+public __gshared bool function(const ref RVal cmd, ulong idx) nothrow gLogOrderHook;
+/// The state behind those answers, for a snapshot; and what to start from when one
+/// is loaded (it may bring a record of its own).
+public __gshared void function(ref ByteBuffer) nothrow gLogOrderDump;
+public __gshared void function(ulong idx) nothrow gLogOrderReset; /// ditto
+/// Apply one entry on this thread's keyspace and do what follows a write.
+public __gshared void function(const ref RVal cmd, uint db, ref ByteBuffer reply,
+        ref Arena arena, ulong clock) nothrow gApplyHook;
+/// A transaction that must not run: the entry without its commands.
+private immutable VOID_UNIT = cast(immutable(ubyte)[]) "*1\r\n$5\r\nMULTI\r\n";
 
 /// Sharded snapshot dump / install (server.d): under --shards the keyspace lives
 /// in the per-shard partitions, which only their own threads may touch — gDbs is
@@ -194,9 +204,12 @@ final class Replicator
     /// Client writes proposed here and neither applied nor failed yet (main loop
     /// only). A script waits for zero before its first call.
     uint unapplied;
+    /// How many were ever proposed here. They are settled in this order, so the last
+    /// `unapplied` of them are the ones under way. Main thread only.
+    package ulong proposed;
 
     // Applier bookkeeping (main loop only).
-    private ulong appliedIndex;
+    package ulong appliedIndex;
     private ulong lastCompactApplied;
 
     // Hybrid-logical-clock state (main loop only): the highest timestamp seen so
@@ -344,6 +357,7 @@ final class Replicator
         slot.reqBuf.append(rawCmd);
         slot.write = true;
         unapplied++;
+        proposed++;
         propQ.put(slot.reqBuf.data, cast(void*) slot, 0, CommitKind.apply);
         return cast(void*) slot;
     }
@@ -407,6 +421,7 @@ final class Replicator
         slot.reqBuf.append(rawCmd);
         slot.write = true;
         unapplied++;
+        proposed++;
         propQ.put(slot.reqBuf.data, cast(void*) slot, 0, CommitKind.apply);
         return true;
     }
@@ -514,10 +529,12 @@ final class Replicator
                     final switch (cast(CommitKind) kind)
                     {
                     case CommitKind.apply:
-                        applyOne(payload.data, tag, arena, reply);
+                        applyOne(payload.data, tag, meta, arena, reply);
                         appliedIndex = meta;
                         break;
                     case CommitKind.snapshot:
+                        if (gLogOrderReset !is null)
+                            gLogOrderReset(meta);
                         loadSnapshot(payload.data, arena, reply);
                         appliedIndex = meta;
                         break;
@@ -561,7 +578,7 @@ final class Replicator
     // Apply one committed [clock:8][db:2][rawCmd] entry to the keyspace,
     // resolving it against its logged clock and routing to its logged db;
     // fill the reply slot for a locally-proposed one.
-    private void applyOne(scope const(ubyte)[] p, void* tag, ref Arena arena, ref ByteBuffer reply) nothrow
+    private void applyOne(scope const(ubyte)[] p, void* tag, ulong idx, ref Arena arena, ref ByteBuffer reply) nothrow
     {
         if (p == NOOP_PAYLOAD || p.length < 10)
         {
@@ -590,6 +607,12 @@ final class Replicator
                 wakeSlot(cast(Pending*) tag, false, false);
             return;
         }
+        if (gLogOrderHook !is null && !gLogOrderHook(cmd, idx))
+        {
+            raw = VOID_UNIT;
+            pos = 0;
+            cast(void) parseValue(raw, pos, arena, cmd);
+        }
         import dreads.commands : dispatch;
 
         // Mark the deterministic re-execution window: a lazy expiry fired here
@@ -607,7 +630,6 @@ final class Replicator
         scope (exit)
             gRespProto = savedProto;
 
-        gApplying = true;
         // Sharded: route the committed command to the shard owning its key and
         // apply it THERE with this injected clock (the AOF's per-shard routing).
         // The apply loop NEVER blocks — a remote key is fired to its owner, which
@@ -615,11 +637,14 @@ final class Replicator
         // clientPend). Standalone / shards==1: the single-thread gDbs[db] dispatch.
         immutable r = (gShardedApply is null) ? 0
             : gShardedApply(raw, cast(ushort) db, clock, reqShard, clientPend, reply);
-        if (r == 0)
+        if (r == 0 && gApplyHook !is null)
+            gApplyHook(cmd, cast(uint) db, reply, arena, clock);
+        else if (r == 0)
+        {
+            gApplying = true;
             dispatch(cmd, gDbs[db], reply, arena, clock); // injected clock, routed db
-        gApplying = false;
-        if (r == 0 && gAppliedHook !is null)
-            gAppliedHook(cast(uint) db, cmd);
+            gApplying = false;
+        }
         if (slot is null)
             return; // follower / server write: nobody to ack
         if (clientPend !is null)
@@ -722,6 +747,8 @@ final class Replicator
             if (gScriptPersist)
                 scriptDumpAll(dump);
         }
+        if (gLogOrderDump !is null)
+            gLogOrderDump(dump);
         ctlQ.put(dump.data, null, appliedIndex, CtlKind.compact);
         lastCompactApplied = appliedIndex;
     }

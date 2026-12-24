@@ -236,8 +236,7 @@ def run(mode, port):
     try:
         one(mode, port, bad)
         order(port, bad)
-        if "raft" not in mode:  # KNOWN GAP: there a transaction is many log entries, and others get in between
-            note.append(race(port, bad, lambda k, v: ("SET", k, v), "SET"))
+        note.append(race(port, bad, lambda k, v: ("SET", k, v), "SET"))
         # what a transaction wrote is there after a kill
         c, ks = C(port), ["d%d" % i for i in range(N)]
         for k in ks:
