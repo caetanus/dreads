@@ -862,23 +862,26 @@ private void watchTouch(scope const(char)[] key) @nogc nothrow @trusted
 pragma(inline, false)
 private void watchTouchCmd(scope const(RVal)[] arr) nothrow @trusted
 {
+    keysWritten!(watchTouch, () { tWatchAll++; })(arr);
+}
+
+/// Call `key` for each key the command may have changed, or `all` (FLUSHALL...).
+private void keysWritten(alias key, alias all)(scope const(RVal)[] arr) nothrow @trusted
+{
     import dreads.acl : forEachCommandKey;
 
     char[32] lc = void;
     if (arr.length == 0 || arr[0].str.length > lc.length)
-    {
-        tWatchAll++;
-        return;
-    }
+        return all();
     foreach (i, ch; arr[0].str)
         lc[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
     auto lname = cast(const(char)[]) lc[0 .. arr[0].str.length];
     size_t written, seen;
-    forEachCommandKey!((scope const(char)[] key, bool, bool nw) @nogc nothrow @trusted {
+    forEachCommandKey!((scope const(char)[] k, bool, bool nw) @nogc nothrow @trusted {
         seen++;
         if (nw)
         {
-            watchTouch(key);
+            key(k);
             written++;
         }
         return true;
@@ -886,10 +889,10 @@ private void watchTouchCmd(scope const(RVal)[] arr) nothrow @trusted
     if (written)
         return;
     if (seen == 0)
-        tWatchAll++; // FLUSHALL, SWAPDB...
+        all(); // FLUSHALL, SWAPDB...
     else // a group read moves the group: its keys count as read in the table
-        forEachCommandKey!((scope const(char)[] key, bool, bool) @nogc nothrow @trusted {
-            watchTouch(key);
+        forEachCommandKey!((scope const(char)[] k, bool, bool) @nogc nothrow @trusted {
+            key(k);
             return true;
         })(lname, arr);
 }
@@ -931,14 +934,15 @@ private void watchTick() @nogc nothrow
 }
 
 // A watched key, as the connection keeps it and as the owner receives it:
-//   [u32 owner][u32 db][u64 count][u32 length][key]
-private enum WATCH_HEAD = 20;
+//   [u32 owner][u32 db][u64 count][u64 place in the raft log][u32 length][key]
+private enum WATCH_HEAD = 28;
 
 private struct WatchedKey
 {
     uint owner;
     ushort db;
     ulong count;
+    ulong place;
     const(char)[] key;
 }
 
@@ -947,12 +951,13 @@ private bool nextWatched(scope const(ubyte)[] d, ref size_t pos, out WatchedKey 
     if (d.length - pos < WATCH_HEAD)
         return false;
     auto p = d.ptr + pos;
-    immutable n = *cast(const(uint)*)(p + 16);
+    immutable n = *cast(const(uint)*)(p + 24);
     if (n > d.length - pos - WATCH_HEAD)
         return false;
     w.owner = *cast(const(uint)*) p;
     w.db = cast(ushort) *cast(const(uint)*)(p + 4);
     w.count = *cast(const(ulong)*)(p + 8);
+    w.place = *cast(const(ulong)*)(p + 16);
     w.key = cast(const(char)[]) p[WATCH_HEAD .. WATCH_HEAD + n];
     pos += WATCH_HEAD + n;
     return true;
@@ -1009,11 +1014,13 @@ private void askOwners(ulong owners, bool verify, const(ByteBuffer)* recs,
     {
         immutable s = cast(uint) bsf(m);
         ByteBuffer b; // on the stack: an enqueue may yield
-        b.appendByte(verify);
+        immutable byLog = !verify && gReplicator !is null;
+        b.appendByte(byLog ? cast(ubyte) s : verify);
         appendWatched(b, s, recs);
         pend[s] = acquireShardPending();
-        shardEnqueue(s, b.data, cast(void*) pend[s], tShard, ShardMsg.watch);
-        shardWake(s);
+        immutable to = byLog ? 0 : s;
+        shardEnqueue(to, b.data, cast(void*) pend[s], tShard, byLog ? ShardMsg.raftWatch : ShardMsg.watch);
+        shardWake(to);
     }
     for (ulong m = owners; m; m &= m - 1)
     {
@@ -1041,12 +1048,18 @@ private void watchKeys(ref Conn c, scope const(RVal)[] keys) nothrow @trusted
             if (w.db == db && w.key == k.str)
                 continue next; // the first WATCH of a key is the one that counts
         immutable owner = sharded() ? cast(uint) shardOfSlot(keyToSlot(k.str)) : 0;
-        immutable local = !sharded() || owner == tShard;
+        // (raft: this shard's too are asked for through the log's shard)
+        immutable local = !sharded() || (owner == tShard && gReplicator is null);
         uint[2] head = [owner, db];
-        ulong count = local ? watchVersion(db, k.str) : 0;
+        ulong[2] count;
+        if (local)
+        {
+            count[0] = watchVersion(db, k.str);
+            count[1] = gReplicator is null ? 0 : gReplicator.appliedIndex;
+        }
         immutable uint n = cast(uint) k.str.length;
         c.watched.append(head[]);
-        c.watched.append((&count)[0 .. 1]);
+        c.watched.append(count[]);
         c.watched.append((&n)[0 .. 1]);
         c.watched.append(k.str);
         c.watchedCount++;
@@ -1062,10 +1075,10 @@ private void watchKeys(ref Conn c, scope const(RVal)[] keys) nothrow @trusted
         WatchedKey w;
         while (nextWatched(c.watched.data, pos, w))
         {
-            if (w.owner == s && i + 8 <= r.length)
+            if (w.owner == s && i + 16 <= r.length)
             {
-                *cast(ulong*)(c.watched.data.ptr + at + 8) = *cast(const(ulong)*)(r.ptr + i);
-                i += 8;
+                (cast(ulong*)(c.watched.data.ptr + at + 8))[0 .. 2] = (cast(const(ulong)*)(r.ptr + i))[0 .. 2];
+                i += 16;
             }
             at = pos;
         }
@@ -1321,9 +1334,14 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             if (gShardCount > 1)
                 gShardedApply = &raftShardedApply; // raft apply routes to shards
             {
-                import dreads.replicator : gAppliedHook;
+                import dreads.replicator : gApplyHook, gLogOrderHook, gLogOrderDump, gLogOrderReset;
+                import dreads.commands : gWatchLoadHook;
 
-                gAppliedHook = &appliedWrite;
+                gApplyHook = &raftDispatch;
+                gLogOrderHook = &logOrder;
+                gLogOrderDump = &logOrderDump;
+                gLogOrderReset = &logOrderReset;
+                gWatchLoadHook = &logOrderLoad;
             }
                 {
                     import dreads.replicator : gShardedSnapshotDump, gShardedSnapshotLoad;
@@ -3354,18 +3372,19 @@ private void shardDrainLoop() nothrow
         }
         else if (cast(ShardMsg) kind == ShardMsg.watch)
         {
-            // [u8 verify][records] -> one byte, or the count of each key
+            // [u8 verify][records] -> one byte, or [count][place] of each key
             reply.clear();
-            if (p.length && p[0])
+            if (p.length && p[0] == 1)
                 reply.appendByte(watchedIntact(p[1 .. $]));
             else
             {
-                size_t wpos = 1;
+                immutable placed = p.length >= 9 && p[0] == 2;
+                size_t wpos = placed ? 9 : 1;
                 WatchedKey w;
                 while (nextWatched(p, wpos, w))
                 {
-                    immutable n = watchVersion(w.db, w.key);
-                    reply.append((&n)[0 .. 1]);
+                    ulong[2] n = [watchVersion(w.db, w.key), placed ? *cast(const(ulong)*)(p.ptr + 1) : 0];
+                    reply.append(n[]);
                 }
             }
             if (gNotifyGate) // a key that ran out
@@ -3549,7 +3568,7 @@ private void shardDrainLoop() nothrow
             // meta = its shard. The reply hops STRAIGHT to that ShardPending — the
             // same cross-shard reply path a command hop uses — so the apply loop
             // never waits. tag is null on a follower → apply only, no reply.
-            import dreads.obj : gApplying, NUM_DBS;
+            import dreads.obj : NUM_DBS;
 
             if (p.length >= 10)
             {
@@ -3565,11 +3584,7 @@ private void shardDrainLoop() nothrow
                 if (parseValue(p[10 .. $], apos, arena, acmd) == ParseStatus.ok)
                 {
                     gRespProto = p[8] & HOP_DB_RESP3 ? 3 : 2;
-                    gApplying = true;
-                    cast(void) dispatch(acmd, *myKeyspace(cast(uint) adb), arReply,
-                            arena, clk);
-                    gApplying = false;
-                    appliedWrite(cast(uint) adb, acmd);
+                    raftDispatch(acmd, cast(uint) adb, arReply, arena, clk);
                 }
                 if (tag !is null)
                 {
@@ -3591,6 +3606,18 @@ private void shardDrainLoop() nothrow
             immutable rq = cast(uint) meta;
             auto pend = cast(ShardPending*) tag;
             bool ok = false;
+            if (p.length >= 2 && gReplicator !is null && gReplicator.isLeader && !unitMayRun(p[2 .. $]))
+            {
+                gRespProto = p[0] & HOP_DB_RESP3 ? 3 : 2;
+                reply.clear();
+                repNullArray(reply);
+                if (pend !is null)
+                {
+                    shardEnqueue(rq, reply.data, cast(void*) pend, 0, ShardMsg.reply);
+                    shardWake(rq);
+                }
+                return;
+            }
             if (p.length >= 2)
             {
                 immutable ushort adb = cast(ushort)(((p[0] & 0x3F) << 8) | p[1]);
@@ -3687,6 +3714,19 @@ private void shardDrainLoop() nothrow
                 if (4 + cast(size_t) cl <= p.length)
                     cast(void) gPubSub.publish(cast(const(char)[]) p[4 .. 4 + cl],
                             cast(const(char)[]) p[4 + cl .. $]);
+            }
+        }
+        else if (cast(ShardMsg) kind == ShardMsg.raftWatch)
+        {
+            if (p.length > 1)
+            {
+                immutable ulong place = gReplicator.appliedIndex;
+                ByteBuffer b; // on the stack: an enqueue may yield
+                b.appendByte(2);
+                b.append((&place)[0 .. 1]);
+                b.append(p[1 .. $]);
+                shardEnqueue(p[0], b.data, tag, meta, ShardMsg.watch);
+                shardWake(p[0]);
             }
         }
         else if (cast(ShardMsg) kind == ShardMsg.raftServer)
@@ -4866,6 +4906,283 @@ private enum ubyte HOP_DB_RESP3 = 0x40;
 
 /// After a write from the raft log reached THIS thread's keyspace: what the
 /// normal write path does for those who wait for data here.
+private void raftDispatch(const ref RVal cmd, uint db, ref ByteBuffer reply, ref Arena arena,
+        ulong clock) nothrow
+{
+    import dreads.obj : gApplying;
+
+    auto ks = sharded() ? myKeyspace2(db) : &gDbs[db];
+    if (!isRaftUnit(cmd))
+    {
+        gApplying = true;
+        cast(void) dispatch(cmd, *ks, reply, arena, clock);
+        gApplying = false;
+        appliedWrite(db, cmd);
+        return;
+    }
+    if (cmd.arr.length <= 2) // a watched key had changed (see logOrder)
+        return repNullArray(reply);
+    repArrayHeader(reply, cmd.arr.length - 2);
+    gApplying = true;
+    foreach (ref raw; cmd.arr[2 .. $])
+    {
+        RVal q;
+        size_t pos = 0;
+        if (parseValue(cast(const(ubyte)[]) raw.str, pos, arena, q) != ParseStatus.ok)
+            break; // impossible: parsed by the leader, and by logOrder
+        cast(void) dispatch(q, *ks, reply, arena, clock);
+        propagationOverride.clear();
+        if (raftLogsByIdx(opcodeOf(q)))
+            noteWriteInside(q);
+    }
+    gApplying = false;
+    // whoever waits is woken at the end
+    wakeKeyActivity();
+    signalReadyKeys(cast(int) db, *ks);
+    if (gNotifyGate)
+        flushPendingNotify();
+    if (gTrackCount)
+        flushTrackingInval(0);
+}
+
+private int opcodeOf(const ref RVal cmd) nothrow
+{
+    char[32] lc = void;
+    if (cmd.type != RType.Array || cmd.arr.length == 0 || cmd.arr[0].str.length > lc.length)
+        return -1;
+    foreach (i, ch; cmd.arr[0].str)
+        lc[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
+    return aclCmdIndex(cast(const(char)[]) lc[0 .. cmd.arr[0].str.length]);
+}
+
+// A TRANSACTION IS ONE ENTRY of the raft log: MULTI <watched> <command>..., each
+// command as the client sent it. (A client's own MULTI never gets to the log.)
+// <watched> is [u32 bucket][u64 place] for each watched key: how far this node had
+// applied the log when the client began to watch.
+private bool isRaftUnit(const ref RVal cmd) @nogc nothrow
+{
+    return cmd.type == RType.Array && cmd.arr.length && cmd.arr[0].str == "MULTI";
+}
+
+// The shard with all of its keys (commands without keys go along), or -1.
+private int raftUnitOwner(const ref RVal unit) nothrow
+{
+    int owner = -1;
+    Arena a;
+    foreach (ref raw; unit.arr[2 .. $])
+    {
+        RVal q;
+        size_t pos = 0;
+        if (parseValue(cast(const(ubyte)[]) raw.str, pos, a, q) != ParseStatus.ok)
+            return -1;
+        immutable op = opcodeOf(q);
+        if (op < 0)
+            return -1;
+        immutable so = shardOwnerOf(q, op, gCmdCats[op].name);
+        if (so == SHARD_CROSSSLOT || (so >= 0 && owner >= 0 && so != owner))
+            return -1;
+        if (so >= 0)
+            owner = so;
+    }
+    return owner;
+}
+
+// Where in the log each group of keys was last written: the same on every node,
+// because it is made of the log alone. Main thread only.
+private ulong* tLogPlace; // [WATCH_BUCKETS]
+private ulong tLogPlaceAll; // FLUSHALL...
+
+private bool logOrder(const ref RVal cmd, ulong idx) nothrow @trusted
+{
+    logOrderInit();
+    static ulong at; // TLS, for the two below
+    at = idx;
+    alias touch = keysWritten!((scope const(char)[] k) @nogc nothrow { tLogPlace[watchBucket(k)] = at; },
+            () { tLogPlaceAll = at; });
+    if (!isRaftUnit(cmd))
+    {
+        if (cmd.type == RType.Array && cmd.arr.length && !eqICDebug(cmd.arr[0].str, "ACL")
+                && !eqICDebug(cmd.arr[0].str, "SCRIPT"))
+            touch(cmd.arr);
+        return true;
+    }
+    if (cmd.arr.length < 2)
+        return true;
+    auto w = cast(const(ubyte)[]) cmd.arr[1].str;
+    for (; w.length >= 12; w = w[12 .. $])
+    {
+        immutable place = *cast(const(ulong)*)(w.ptr + 4);
+        if (tLogPlaceAll > place || tLogPlace[*cast(const(uint)*) w.ptr % WATCH_BUCKETS] > place)
+            return false;
+    }
+    Arena a;
+    foreach (ref raw; cmd.arr[2 .. $])
+    {
+        RVal q;
+        size_t pos = 0;
+        if (parseValue(cast(const(ubyte)[]) raw.str, pos, a, q) == ParseStatus.ok && raftLogsByIdx(opcodeOf(q)))
+            touch(q.arr);
+    }
+    return true;
+}
+
+private void logOrderInit() nothrow @nogc @trusted
+{
+    import core.stdc.stdlib : calloc;
+
+    if (tLogPlace is null)
+    {
+        tLogPlace = cast(ulong*) calloc(WATCH_BUCKETS, ulong.sizeof);
+        tUnitWrites = cast(ulong*) calloc(WATCH_BUCKETS, ulong.sizeof);
+    }
+    assert(tLogPlace !is null && tUnitWrites !is null, "out of memory");
+}
+
+// (leader) The last transaction proposed that writes to each group of keys, by its
+// number among this node's proposals.
+private ulong* tUnitWrites; // [WATCH_BUCKETS]
+
+/// Before a transaction is proposed: false if it is known to fail, because a key it
+/// watched was written, or is by a transaction under way. That saves an entry; and
+/// of two clients after one key, always in step, the same one would lose each time:
+/// now the one refused is back first.
+private bool unitMayRun(scope const(ubyte)[] raw) nothrow @trusted
+{
+    // "*N\r\n$5\r\nMULTI\r\n": other writes are not parsed here
+    size_t nl = 0;
+    while (nl < raw.length && nl < 24 && raw[nl] != '\n')
+        nl++;
+    if (raw.length < nl + 10 || cast(const(char)[]) raw[nl + 1 .. nl + 10] != "$5\r\nMULTI")
+        return true;
+    Arena a;
+    RVal u;
+    size_t pos = 0;
+    if (parseValue(raw, pos, a, u) != ParseStatus.ok || !isRaftUnit(u) || u.arr.length < 2)
+        return true;
+    logOrderInit();
+    immutable settled = gReplicator.proposed - gReplicator.unapplied;
+    auto w = cast(const(ubyte)[]) u.arr[1].str;
+    for (; w.length >= 12; w = w[12 .. $])
+    {
+        immutable place = *cast(const(ulong)*)(w.ptr + 4);
+        immutable b = *cast(const(uint)*) w.ptr % WATCH_BUCKETS;
+        if (tLogPlaceAll > place || tLogPlace[b] > place || tUnitWrites[b] > settled)
+            return false;
+    }
+    foreach (ref r; u.arr[2 .. $])
+    {
+        RVal q;
+        pos = 0;
+        if (parseValue(cast(const(ubyte)[]) r.str, pos, a, q) == ParseStatus.ok && raftLogsByIdx(opcodeOf(q)))
+            keysWritten!((scope const(char)[] k) @nogc nothrow @trusted {
+                tUnitWrites[watchBucket(k)] = gReplicator.proposed + 1;
+            }, () {})(q.arr);
+    }
+    return true;
+}
+
+// In a snapshot: WATCH <all> <each bucket>, in binary.
+private void logOrderDump(ref ByteBuffer o) nothrow @trusted
+{
+    logOrderInit();
+    repArrayHeader(o, 3);
+    repBulk(o, "WATCH");
+    repBulk(o, (cast(const(char)*)&tLogPlaceAll)[0 .. 8]);
+    repBulk(o, (cast(const(char)*) tLogPlace)[0 .. WATCH_BUCKETS * 8]);
+}
+
+private void logOrderReset(ulong idx) nothrow
+{
+    logOrderInit();
+    tLogPlace[0 .. WATCH_BUCKETS] = 0;
+    tLogPlaceAll = idx; // a snapshot without the record: anything may have changed
+    tLogLoading = true;
+}
+
+private bool tLogLoading;
+
+private void logOrderLoad(const(RVal)[] args) nothrow @trusted
+{
+    if (!tLogLoading || args.length != 2 || args[0].str.length != 8 || args[1].str.length != WATCH_BUCKETS * 8)
+        return;
+    tLogLoading = false;
+    tLogPlaceAll = *cast(const(ulong)*) args[0].str.ptr;
+    (cast(ubyte*) tLogPlace)[0 .. WATCH_BUCKETS * 8] = cast(const(ubyte)[]) args[1].str;
+}
+
+/// EXEC of a raft leader. False: not one that can be an entry (nothing to log, keys
+/// of several shards, a command dispatch does not serve alone): run it one by one.
+private bool raftExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) nothrow
+{
+    import dreads.stream : nowMs;
+
+    if (c.multiCount == 0 || c.tracking)
+        return false;
+    immutable restricted = gAclActive && c.user !is null && !aclUnrestricted(c.user);
+    ByteBuffer b;
+    repArrayHeader(b, 2 + c.multiCount);
+    repBulk(b, "MULTI");
+    {
+        ByteBuffer w;
+        size_t pos = 0;
+        WatchedKey k;
+        while (nextWatched(c.watched.data, pos, k))
+        {
+            immutable uint bucket = cast(uint) watchBucket(k.key);
+            w.append((&bucket)[0 .. 1]);
+            w.append((&k.place)[0 .. 1]);
+        }
+        repBulk(b, cast(const(char)[]) w.data);
+    }
+    bool logs = false;
+    int owner = -1;
+    size_t qpos = 0;
+    foreach (_; 0 .. c.multiCount)
+    {
+        RVal q;
+        immutable at = qpos;
+        if (parseValue(c.multiQueue.data, qpos, arena, q) != ParseStatus.ok)
+            return false;
+        immutable op = opcodeOf(q);
+        if (op < 0 || !gPureDispatch[op])
+            return false;
+        if (restricted && !aclAllowsKeyed(c, q, op, gCmdCats[op].name))
+            return false;
+        if (sharded())
+        {
+            immutable so = shardOwnerOf(q, op, gCmdCats[op].name);
+            if (so == SHARD_CROSSSLOT || (so >= 0 && owner >= 0 && so != owner))
+                return false;
+            if (so >= 0)
+                owner = so;
+        }
+        logs |= raftLogsByIdx(op);
+        repBulk(b, cast(const(char)[]) c.multiQueue.data[at .. qpos]);
+    }
+    if (!logs)
+        return false;
+    immutable db = cast(ushort) c.dbp.db;
+    if (sharded())
+        raftWriteViaHop(b.data, db, o);
+    else
+    {
+        if (!unitMayRun(b.data))
+        {
+            repNullArray(o);
+            return true;
+        }
+        bool ok = false;
+        try
+            ok = gReplicator.proposeWrite(b.data, nowMs(), db, o);
+        catch (Exception)
+        {
+        }
+        if (!ok)
+            repError(o, "READONLY You can't write against a read only replica.");
+    }
+    return true;
+}
+
 private void appliedWrite(uint db, const ref RVal cmd) nothrow
 {
     // the log is the record: an effect left here would pass for the next read's
@@ -4907,8 +5224,25 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
     immutable opcode = aclCmdIndex(lname);
     immutable rslot = commandRouteSlot(opcode, cast(string) lname, cmd.arr);
     // keyless or crossslot → apply on shard 0 (this thread) directly
-    immutable owner = (rslot < 0 || rslot == ROUTE_CROSSSLOT)
+    int owner = (rslot < 0 || rslot == ROUTE_CROSSSLOT)
         ? cast(int) tShard : cast(int) shardOfSlot(cast(ushort) rslot);
+    if (isRaftUnit(cmd) && cmd.arr.length > 2)
+    {
+        owner = raftUnitOwner(cmd);
+        if (owner < 0)
+        {
+            // from a leader with another shard count: its keys are in several here
+            ByteBuffer mine; // `raw` and the arena are used again below
+            mine.append(raw);
+            Arena a;
+            RVal u;
+            pos = 0;
+            cast(void) parseValue(mine.data, pos, a, u);
+            foreach (ref q; u.arr[2 .. $])
+                cast(void) raftShardedApply(cast(const(ubyte)[]) q.str, db, clock, reqShard, null, reply);
+            return 1;
+        }
+    }
 
     // Search definitions live on EVERY shard: fire the apply to the others
     // (no reply — shard 0's own apply below answers the client). Each ring is
@@ -4940,8 +5274,7 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
         // the reply to the client's ShardPending (a self-hop when reqShard==0).
         reply.clear();
         gRespProto = proto;
-        cast(void) dispatch(cmd, *myKeyspace(db), reply, aarena, clock, opcode);
-        appliedWrite(db, cmd);
+        raftDispatch(cmd, db, reply, aarena, clock);
         if (clientPend !is null)
         {
             shardEnqueue(reqShard, reply.data, clientPend, 0, ShardMsg.reply);
@@ -5128,7 +5461,8 @@ private void shardedSnapshotLoad(scope const(ubyte)[] data) nothrow
             auto lname = cast(const(char)[]) lb[0 .. name.length];
             immutable op = aclCmdIndex(lname);
             immutable slot = commandRouteSlot(op, cast(string) lname, cmd.arr);
-            if (slot >= 0 && slot != ROUTE_CROSSSLOT)
+            // (WATCH: logOrderDump's record, for this thread; it holds no keys)
+            if (slot >= 0 && slot != ROUTE_CROSSSLOT && lname != "watch")
                 owner = cast(int) shardOfSlot(cast(ushort) slot);
         }
         if (owner < 0 && name.length == 9 && (name[0] == 'F' || name[0] == 'f')
@@ -9002,6 +9336,8 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
                 shardExecAsUnit(c, o, arena, unitOwner);
                 return true;
             }
+            if (gReplicator !is null && gReplicator.isLeader && raftExecAsUnit(c, o, arena))
+                return true;
             repArrayHeader(o, c.multiCount);
             size_t qpos = 0;
             bool keep = true;

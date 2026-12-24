@@ -4,11 +4,14 @@
     python3 test/raft_tx.py BIN SCRATCH [PORT] [SHARDS,...]
 
 3 nodes: MULTI/EXEC over keys of every shard (reads, writes, GETEX), and the
-commands that change something without being in the write table,,
-compared on the followers; then the leader is killed and the new one is asked.
+commands that change something without being in the write table,
+compared on the followers; no node ever shows half of a transaction; clients that
+WATCH and add while a follower is wiped and comes back from a snapshot, after which
+all nodes have the same counters, and no increment is lost; then the leader is
+killed and the new one is asked.
 Uses PORT..PORT+2 and +100 for each shard count, 10 ports apart.
 """
-import os, shutil, socket, subprocess, sys, time
+import os, shutil, socket, subprocess, sys, threading, time
 
 BIN, BASE = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 18720
@@ -57,15 +60,85 @@ def state(port):
              c("GET", "p%d" % i)) for i in range(N)]
 
 
+def halves(ports, lead, bad, secs=2):
+    """Both keys are always written together: every node shows them equal."""
+    end, seen, torn, errs = time.time() + secs, {p: set() for p in ports}, [], []
+
+    def guard(f, *a):
+        try:
+            f(*a)
+        except Exception as e:
+            errs.append(repr(e))
+
+    def write(n):
+        c, i = C(lead), 0
+        while time.time() < end:
+            i += 1
+            v = "%d.%d" % (n, i)
+            c.many(("MULTI",), ("SET", "{h}a", v), ("SET", "{h}b", v), ("EXEC",))
+
+    def look(p):
+        c = C(p)
+        while time.time() < end:
+            for a, b in c.many(*[("MGET", "{h}a", "{h}b")] * 10):
+                seen[p].add(a)
+                if a != b:
+                    torn.append((p, a, b))
+
+    ts = [threading.Thread(target=guard, args=(write, n)) for n in range(3)] + [threading.Thread(target=guard, args=(look, p)) for p in ports]
+    [t.start() for t in ts], [t.join() for t in ts]
+    if torn or errs or min(map(len, seen.values())) < 5:
+        bad.append("half a transaction seen %d times, e.g. %r; values seen %r %s" % (len(torn), torn[:1], [len(x) for x in seen.values()], errs[:1]))
+
+
+def adding(ports, lead, bad, restart, secs=6):
+    """WATCH, GET, SET + 1, while a follower loses everything and is given a snapshot."""
+    keys, done, errs, end = ["c%d" % i for i in range(5)], [0] * 10, [], time.time() + secs
+    c = C(lead)
+    for k in keys:
+        c("SET", k, 0)
+
+    def work(n):
+        try:
+            x, k = C(lead), keys[n % len(keys)]
+            while time.time() < end:
+                v = x.many(("WATCH", k), ("GET", k))[1]
+                done[n] += x.many(("MULTI",), ("SET", k, int(v) + 1), ("EXEC",))[-1] is not None
+        except Exception as e:
+            errs.append(repr(e))
+
+    ts = [threading.Thread(target=work, args=(n,)) for n in range(10)]
+    [t.start() for t in ts]
+    time.sleep(1)
+    restart()
+    [t.join() for t in ts]
+    want = [b"%d" % sum(done[i::len(keys)]) for i in range(len(keys))]
+    got = {}
+    for p in ports:
+        for _ in range(50):
+            got[p] = C(p).many(*[("GET", k) for k in keys])
+            if got[p] == want:
+                break
+            time.sleep(.1)
+    if errs or any(g != want for g in got.values()) or min(done) == 0:
+        bad.append("WATCH and add: done %r, nodes have %r %s" % (want, list(got.values()), errs[:1]))
+    return sum(done)
+
+
 def run(shards, base):
-    ports, ps, bad = [base, base + 1, base + 2], {}, []
-    for i, p in enumerate(ports):
+    ports, ps, bad, n = [base, base + 1, base + 2], {}, [], 0
+
+    def start(p):
+        i = ports.index(p)
         d = os.path.join(BASE, "rtx-%d" % p)
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d)
         peers = ",".join("%d@127.0.0.1:%d" % (j + 1, q + 100) for j, q in enumerate(ports) if j != i)
         ps[p] = subprocess.Popen([BIN, "--port", str(p), "--shards", shards, "--dir", d, "--raft-node-id", str(i + 1), "--raft-port", str(p + 100),
                                   "--raft-peers", peers], stdout=open(d + "/log", "w"), stderr=subprocess.STDOUT)
+
+    for p in ports:
+        start(p)
     try:
         lead = leader(ports)
         c = C(lead)
@@ -110,6 +183,25 @@ def run(shards, base):
             wrong = [i for i in range(N) if got[i] != want[i]]
             if wrong:
                 bad.append("%s: %d of %d differ, e.g. %r" % ("leader" if p == lead else "follower", len(wrong), N, got[wrong[0]]))
+        halves(ports, lead, bad)
+
+        def restart():
+            p = [p for p in ports if p != lead][0]
+            ps[p].kill(), ps[p].wait()
+            time.sleep(.3)
+            if c("RAFT", "COMPACT") != b"+OK":
+                bad.append("RAFT COMPACT refused")
+            start(p)
+            for _ in range(100):
+                try:
+                    if C(p)("GET", "c0") is not None:
+                        return
+                except (OSError, EOFError):
+                    pass
+                time.sleep(.05)
+            bad.append("the wiped follower did not come back")
+
+        n = adding(ports, lead, bad, restart)
         ps[lead].kill(), ps[lead].wait()
         rest = [p for p in ports if p != lead]
         got = state(leader(rest))
@@ -122,7 +214,7 @@ def run(shards, base):
         [p.kill() for p in ps.values()], [p.wait() for p in ps.values()]
     for b in bad[:8]:
         print("  FAIL %s shards: %s" % (shards, b[:220]))
-    print("%s %s shard(s)" % ("FAIL" if bad else "ok  ", shards), flush=True)
+    print("%s %s shard(s), %d added" % ("FAIL" if bad else "ok  ", shards, n), flush=True)
     return not bad
 
 
