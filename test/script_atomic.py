@@ -213,7 +213,7 @@ def standalone(shards):
             time.sleep(0.05)
             t = time.time()
             check("ping during a script", k("PING"), "PONG")
-            check("ping is quick", time.time() - t, lambda d: d < 0.5)
+            check("ping is quick", time.time() - t, lambda d: d < 0.1)
             g = C()
             g.send(("GET", key))
             g.s.settimeout(0.2)

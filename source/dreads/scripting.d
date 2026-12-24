@@ -1537,7 +1537,7 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
 import core.atomic : atomicFence, atomicLoad, atomicStore, cas, MemoryOrder, pause;
 import core.sync.event : Event;
 import core.time : MonoTime, msecs;
-import vibe.core.core : runTask, sleep;
+import vibe.core.core : runTask, sleep, yield;
 import vibe.core.sync : createManualEvent, createSharedManualEvent, LocalManualEvent, ManualEvent;
 import vibe.core.taskpool : TaskPool;
 
@@ -1732,7 +1732,11 @@ private __gshared Event gLuaEvt; // each side parks after a short spin
 private shared bool gLuaParked;
 private __gshared int gMailSpin; // 0 when there is no CPU to spare for spinning
 private int gAttended = -1; // Lua thread: the shard serving its box
+private __gshared bool gAttendedByReq; // Lua thread: the box is served by the EVAL's own fiber
 private enum ATTEND_BUDGET = 5.msecs; // then the loop runs again, behind the gate
+private enum ATTEND_AGAIN = 1.msecs; // each later turn, for a script that keeps calling
+private enum ATTEND_CHECK = 32; // calls between two looks at the clock
+private bool tMailBusy; // this shard left its box in the middle of a stream of calls
 private bool tServedCall; // this thread ran a redis.call since the flag was cleared
 private uint tReqOut; // this thread's requests now with the Lua thread
 
@@ -1753,6 +1757,8 @@ private void attendMail(uint shard, MonoTime until) nothrow
 {
     auto box = &gMail[shard];
     int spins = 0;
+    uint calls = 0;
+    tMailBusy = false;
     for (;;)
     {
         immutable m = atomicLoad!(MemoryOrder.acq)(box.word);
@@ -1760,10 +1766,14 @@ private void attendMail(uint shard, MonoTime until) nothrow
         {
             immutable last = gCmdSlot.op == CmdOp.release;
             serveCmdSlot();
-            atomicStore!(MemoryOrder.rel)(box.word, last ? Mail.left : Mail.idle);
+            // A script that calls without a pause never leaves the box idle: the
+            // time is up for it too, or this thread's clients wait for luck.
+            immutable busy = !last && ++calls % ATTEND_CHECK == 0 && MonoTime.currTime >= until;
+            tMailBusy = busy;
+            atomicStore!(MemoryOrder.rel)(box.word, last || busy ? Mail.left : Mail.idle);
             atomicStore!(MemoryOrder.rel)(*cast(shared(bool)*)&gCmdSlot.ready, true);
             unpark(gLuaParked, gLuaEvt);
-            if (last)
+            if (last || busy)
                 return;
             spins = 0;
             continue;
@@ -1854,7 +1864,10 @@ private bool cmdSlotRun(uint shard) nothrow
     catch (Exception)
         return false;
     if (gCmdSlot.attending)
+    {
         gAttended = cast(int) shard;
+        gAttendedByReq = false;
+    }
     return true;
 }
 
@@ -2157,6 +2170,7 @@ private static void luaThreadEntry() nothrow
                     if (++gPoolGen == 0)
                         gPoolGen = 1;
                     gAttended = slot.attended ? cast(int) slot.shard : -1;
+                    gAttendedByReq = slot.attended;
                     gScriptWrote = false;
                     gRespProto = slot.clientResp; // frame the final reply here
                     scope (exit)
@@ -2186,10 +2200,10 @@ private static void luaThreadEntry() nothrow
                 atomicStore(gScriptRunning, false); // before the client can ask
                 immutable attended = slot.attended; // the slot is reused once ready
                 atomicStore(*cast(shared(bool)*)&slot.ready, true);
-                if (attended && mail(Mail.detach))
+                if (attended && mail(Mail.detach) && gAttendedByReq)
                 {
                 } // it reads slot.ready on its way out
-                else
+                else // (the box may have passed to the shard's other fiber)
                     slot.done.emit();
             }
         }
@@ -2229,8 +2243,10 @@ public void scriptCmdDrain(uint shard) nothrow
                 if (gCmdSlot.op == CmdOp.call && gCmdSlot.begin)
                     scriptHoldTurn();
                 serveCmdSlot();
-                if (gCmdSlot.op == CmdOp.call && gCmdSlot.begin)
-                    until = MonoTime.currTime + ATTEND_BUDGET;
+                // (one that keeps calling gets the box again after each turn of the loop)
+                if (gCmdSlot.op == CmdOp.call && (gCmdSlot.begin || tMailBusy))
+                    until = MonoTime.currTime + (gCmdSlot.begin ? ATTEND_BUDGET : ATTEND_AGAIN);
+                tMailBusy = false;
                 // stay for the next call while the script is young (without a
                 // spare CPU: only once it proved to make more than one)
                 immutable stay = gCmdSlot.op == CmdOp.call && gReplicator is null
@@ -2244,6 +2260,8 @@ public void scriptCmdDrain(uint shard) nothrow
                 gCmdSlot.done.emit();
                 if (stay)
                     attendMail(shard, until);
+                if (tMailBusy)
+                    yield(); // the next call may be here already: the loop first
             }
         }
         catch (Exception)
