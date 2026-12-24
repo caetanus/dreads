@@ -519,7 +519,7 @@ private bool setupAof(const(char)[] path) nothrow
     import core.stdc.stdio : fclose, fopen, fprintf, fscanf, remove, snprintf;
 
     import dreads.alloc : gAllocShard, setAllocShard;
-    import dreads.aof : aofLoadSharded, aofRewrite;
+    import dreads.aof : aofLoadSharded, aofRewrite, gAofDamaged;
     import dreads.shard : gShardCount, gShardKs, tShard;
 
     immutable uint n = gShardCount > 1 ? gShardCount : 1;
@@ -546,6 +546,7 @@ private bool setupAof(const(char)[] path) nothrow
     gFtLoading = true;
     scope (exit)
         gFtLoading = false;
+    auto damaged = new bool[](n); // files to rewrite before they are appended to
     immutable uint span = storedN > n ? storedN : n; // superset (crash-mid-migration safe)
     char[520] nb = void;
     long total = 0;
@@ -573,7 +574,9 @@ private bool setupAof(const(char)[] path) nothrow
         if (!relayout)
         {
             // layout matches: file i holds exactly shard i's commands
+            gAofDamaged = false;
             immutable r = aofLoadSharded(aofFileFor(path, i, nb[]), slice(i), i, n, true);
+            damaged[i] = gAofDamaged;
             if (r < 0)
             {
                 printf("dreads: cannot read AOF (shard %u)\n", i);
@@ -620,25 +623,26 @@ private bool setupAof(const(char)[] path) nothrow
             printf("dreads: cannot open AOF for append (shard %u)\n", i);
             return false;
         }
-    if (relayout)
+    // compact each shard's file down to exactly its own keys, then drop the
+    // files of the old layout that no shard owns any more
+    foreach (uint i; 0 .. n)
     {
-        // compact each shard's file down to exactly its own keys, then drop the
-        // files of the old layout that no shard owns any more
-        foreach (uint i; 0 .. n)
+        if (!relayout && !damaged[i])
+            continue;
+        setAllocShard(i);
+        tShard = i; // the rewrite re-emits THIS shard's Search definitions
+        scope (exit)
         {
-            setAllocShard(i);
-            tShard = i; // the rewrite re-emits THIS shard's Search definitions
-            scope (exit)
-            {
-                setAllocShard(0);
-                tShard = 0;
-            }
-            if (!aofRewrite(gAofs[i], aofFileFor(path, i, nb[]), slice(i), i == 0))
-            {
-                printf("dreads: AOF re-shard rewrite failed (shard %u)\n", i);
-                return false;
-            }
+            setAllocShard(0);
+            tShard = 0;
         }
+        if (!aofRewrite(gAofs[i], aofFileFor(path, i, nb[]), slice(i), i == 0))
+        {
+            printf("dreads: AOF rewrite failed (shard %u)\n", i);
+            return false;
+        }
+    }
+    if (relayout)
         foreach (uint j; n .. span)
         {
             char[520] zb = void;
@@ -646,7 +650,6 @@ private bool setupAof(const(char)[] path) nothrow
                     cast(int) path.length, path.ptr, j);
             cast(void) remove(zb.ptr);
         }
-    }
     if (auto f = fopen(sb.ptr, "wb")) // sb still holds the sidecar path
     {
         fprintf(f, "%u\n", n);
@@ -664,7 +667,7 @@ private bool setupAofThreads(const(char)[] path) nothrow
 {
     import core.stdc.stdio : fclose, fopen, fprintf, fscanf, remove, snprintf;
 
-    import dreads.aof : aofLoadSharded, aofRewrite, AOF_ALL_OWNERS;
+    import dreads.aof : aofLoadSharded, aofRewrite, AOF_ALL_OWNERS, gAofDamaged;
     import dreads.shard : gShardKs;
 
     uint storedN = 1;
@@ -682,6 +685,7 @@ private bool setupAofThreads(const(char)[] path) nothrow
         fclose(f);
     }
     long total = 0;
+    gAofDamaged = false;
     foreach (uint i; 0 .. storedN)
     {
         if (!pure1 && !aofCanonical(aofFileFor(path, i, nb[]), i == 0))
@@ -705,7 +709,7 @@ private bool setupAofThreads(const(char)[] path) nothrow
         printf("dreads: cannot open AOF for append\n");
         return false;
     }
-    if (storedN > 1)
+    if (storedN > 1 || gAofDamaged)
     {
         if (!aofRewrite(gAofLog, path, gShardKs))
         {
@@ -726,6 +730,13 @@ private bool setupAofThreads(const(char)[] path) nothrow
     foreach (ref st; gAofStages)
         st.a.openStage();
     gAofGroup = true;
+    try
+        startAofSyncer();
+    catch (Exception)
+    {
+        printf("dreads: cannot start the AOF sync thread\n");
+        return false;
+    }
     return true;
 }
 
@@ -1182,7 +1193,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             if (gThreadsPolicy)
             {
                 forEachPartition(() nothrow { maintEvictionTick(); });
-                aofSyncAll();
+                aofWriteAll();
             }
             else
                 maintEvictionTick(); // clock pin + LRU clock + eviction + AOF fsync
@@ -6754,13 +6765,50 @@ pragma(inline, true) private void aofBeforeReply() nothrow @nogc @trusted
         aofCommit();
 }
 
-// Everything staged by anybody, written and on disk (the 1s tick, SAVE, exit).
-private void aofSyncAll() nothrow @nogc @trusted
+// The 1s tick: records nobody replied for (an expired key's DEL) get written.
+private void aofWriteAll() nothrow @nogc @trusted
 {
     if (!gAofGroup)
         return;
     tAofMask = ulong.max;
     aofCommit();
+}
+
+// "everysec": the fsync has a thread of its own. On a disk that cannot keep up
+// one call takes many seconds, and no client's thread may be the one waiting.
+// (It touches no buffer: it needs no allocator slot.)
+private void startAofSyncer()
+{
+    import core.thread : Thread;
+
+    auto t = new Thread(&aofSyncLoop, 64 * 1024);
+    t.isDaemon = true;
+    t.start();
+}
+
+private void aofSyncLoop()
+{
+    import core.thread : Thread;
+    import core.time : seconds;
+
+    for (;;)
+    {
+        Thread.sleep(1.seconds);
+        aofSyncFile();
+    }
+}
+
+// Everything staged by anybody, written and on disk (SAVE, exit).
+private void aofSyncAll() nothrow @nogc @trusted
+{
+    if (!gAofGroup)
+        return;
+    aofWriteAll();
+    aofSyncFile();
+}
+
+private void aofSyncFile() nothrow @nogc @trusted
+{
     aofLockInt(gAofSyncing);
     gAofLog.fsyncNow();
     atomicStore!(MemoryOrder.rel)(gAofSyncing, 0);

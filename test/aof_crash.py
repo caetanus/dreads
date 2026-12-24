@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """What was answered survives kill -9, and a replay rebuilds the same keyspace.
 
-    python3 test/aof_crash.py BIN SCRATCH [PORT] [THREADS] [ROUNDS] [crash|replay]
+    python3 test/aof_crash.py BIN SCRATCH [PORT] [THREADS] [ROUNDS] [torn|crash|replay]
 
 THREADS: N = --threads N, s1 = a single shard (s2+ refuses the cross-shard MSETs).
 
+torn:   the log ends in half a record, or in garbage; life goes on after it.
 crash:  writers, readers and rewrites run flat out, the server is killed, and on
         restart every acknowledged write is there, no counter is behind a value
         somebody READ, and an MSET is there whole or not at all.
@@ -64,6 +65,8 @@ def boot(d):
     for _ in range(400):
         try:
             c = Client()
+            if THREADS[0] != "s" and "threads > 1" not in str(c("EVAL", "return 1", 0)):
+                raise SystemExit("this binary does not know --threads")
             return p, c
         except OSError:
             if p.poll() is not None:
@@ -251,13 +254,43 @@ def replay(rnd, d):
     p.wait()
 
 
-for name, fn in (("crash", crash), ("replay", replay)):
+def torn(rnd, d):
+    """The log ends in half a record (or in a senseless one): what is written
+    after the restart must survive the next one."""
+    for how in ("cut", "garbage"):
+        shutil.rmtree(d)
+        os.makedirs(d)
+        p, a = boot(d)
+        for i in range(100):
+            a("SET", "a%d" % i, i)
+        for step in range(3):
+            p.kill()
+            p.wait()
+            log = max((os.path.join(d, x) for x in os.listdir(d) if ".aof" in x and x[-1] in "f123456789"), key=os.path.getsize)
+            if how == "cut":
+                os.truncate(log, os.path.getsize(log) - 5)
+            else:
+                open(log, "ab").write(b"\0\0\0\1zzzzzzzzzz")
+            p, a = boot(d)
+            n = a("DBSIZE")
+            for i in range(50):
+                a("SET", "b%d:%d" % (step, i), i)
+            p.kill()
+            p.wait()
+            p, a = boot(d)
+            got = a("DBSIZE")
+            check("torn %d: %s, %d keys" % (step, how, got), got == n + 50 and n >= 99 + 49 * step, (n, got))
+        p.kill()
+        p.wait()
+
+
+for name, fn in (("torn", torn), ("crash", crash), ("replay", replay)):
     if ONLY and name != ONLY:
         continue
     d = os.path.join(BASE, "aof-crash-%d-%s" % (PORT, name))
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
-    for rnd in range(ROUNDS):
+    for rnd in range(ROUNDS if name != "torn" else 1):
         fn(rnd, d)
 print("FAILS", len(bad))
 sys.exit(1 if bad else 0)

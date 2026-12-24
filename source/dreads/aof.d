@@ -908,6 +908,7 @@ private struct AofRecReader
     FILE* f;
     ByteBuffer inb;
     size_t pos;
+    ulong taken; // bytes of the whole records handed out
     bool truncated;
     bool corrupt;
 
@@ -957,7 +958,72 @@ private struct AofRecReader
         db = cast(ushort)((d[pos + 5] << 8) | d[pos + 6]);
         payload = d[pos + 7 .. pos + 4 + len];
         pos += 4 + len;
+        taken += 4 + cast(ulong) len;
         return true;
+    }
+}
+
+/// Set when a replay stopped at a record that makes no sense: the log must be
+/// rewritten from what was loaded (the damaged file is kept, see keepDamaged)
+/// before anything is appended to it. The caller clears it.
+public __gshared bool gAofDamaged;
+
+/// A crash can cut the last write short. Replay ignores the torn record, but the
+/// log goes on being appended to: left there, it would hide every later record
+/// from the next replay. The bytes past `good` are set aside in `<path>.cut`.
+private void cutTornTail(scope const(char)* zpath, ulong good) nothrow
+{
+    version (Posix)
+    {
+        import core.stdc.stdio : fseek, snprintf, SEEK_SET;
+        import core.sys.posix.unistd : truncate;
+
+        char[540] zcut = void;
+        cast(void) snprintf(zcut.ptr, zcut.length, "%s.cut", zpath);
+        ulong cut = 0;
+        if (auto f = fopen(zpath, "rb"))
+        {
+            if (fseek(f, cast(long) good, SEEK_SET) == 0)
+                if (auto o = fopen(zcut.ptr, "wb"))
+                {
+                    ubyte[4096] b = void;
+                    for (size_t n; (n = fread(b.ptr, 1, b.length, f)) > 0; cut += n)
+                        cast(void) fwrite(b.ptr, 1, n, o);
+                    fclose(o);
+                }
+            fclose(f);
+        }
+        immutable ok = truncate(zpath, cast(long) good) == 0;
+        fprintf(stderr, "dreads: AOF %s ended in a torn record: %llu bytes %s %s\n", zpath, cut,
+                ok ? "moved to".ptr : "could NOT be cut; copied to".ptr, zcut.ptr);
+        if (!ok)
+            gAofDamaged = true;
+    }
+}
+
+/// A second name for a file that is about to be replaced: `<path>.corrupt[.N]`.
+private void keepDamaged(scope const(char)* zpath) nothrow
+{
+    gAofDamaged = true;
+    version (Posix)
+    {
+        import core.stdc.stdio : snprintf;
+        import core.sys.posix.unistd : link;
+
+        char[540] z = void;
+        foreach (i; 0 .. 100)
+        {
+            if (i == 0)
+                cast(void) snprintf(z.ptr, z.length, "%s.corrupt", zpath);
+            else
+                cast(void) snprintf(z.ptr, z.length, "%s.corrupt.%d", zpath, i);
+            if (link(zpath, z.ptr) == 0)
+            {
+                fprintf(stderr, "dreads: the damaged AOF is kept as %s\n", z.ptr);
+                return;
+            }
+        }
+        fprintf(stderr, "dreads: could not keep a copy of the damaged AOF %s\n", zpath);
     }
 }
 
@@ -1293,6 +1359,7 @@ public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
         ubyte kind;
         ushort rdb;
         const(ubyte)[] payload;
+        ulong good = 16; // the header, then every record applied whole
 
         // one command: route by first key, then replay if it lands here
         void routeReplay(const ref RVal cmd, int op, size_t db) nothrow
@@ -1391,13 +1458,27 @@ public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
                 corrupt = true;
                 break;
             }
+            good = 16 + rd.taken;
         }
         if (rd.corrupt)
             corrupt = true;
+        immutable headerOnly = good == 16 && !corrupt && !rd.truncated;
+        if (headerOnly)
+        {
+            import core.stdc.stdio : ftell;
+
+            rd.truncated = ftell(f) < 16; // not even the header is whole
+            good = rd.truncated ? 0 : 16;
+        }
         fclose(f);
         if (corrupt)
+        {
             fprintf(stderr, "dreads: AOF %s corrupt after %lld commands; stopped replay\n",
                     zpath.ptr, count);
+            keepDamaged(zpath.ptr);
+        }
+        else if (rd.truncated)
+            cutTornTail(zpath.ptr, good);
         return count;
     }
 
@@ -1407,6 +1488,7 @@ public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
         fclose(f);
         return empty ? 0 : -1; // the caller upgrades a legacy file first
     }
+    ulong good = 0; // bytes of the commands applied
     for (;;)
     {
         auto space = inb.freeSpace(64 * 1024);
@@ -1462,13 +1544,19 @@ public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
             }
         }
         inb.consume(pos);
+        good += pos;
         if (corrupt || n == 0)
             break;
     }
     fclose(f);
     if (corrupt)
+    {
         fprintf(stderr, "dreads: AOF %s corrupt after %lld commands; stopped replay\n",
                 zpath.ptr, count);
+        keepDamaged(zpath.ptr);
+    }
+    else if (!inb.empty)
+        cutTornTail(zpath.ptr, good);
     return count;
 }
 
