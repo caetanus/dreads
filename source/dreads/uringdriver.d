@@ -6,10 +6,13 @@ module dreads.uringdriver;
 // What moves to the ring (per thread, created on first use):
 //   * each connected socket keeps ONE multishot recv armed; the kernel drops
 //     arrivals into a provided-buffer pool and `read` copies them out — no
-//     recv syscall, no epoll registration for the socket;
+//     recv syscall, no epoll registration for the socket. A socket whose
+//     input piles up gets one RECV at a time into the reader's buffer
+//     instead, until its reads are small again;
 //   * `write` copies into a per-socket output buffer and completes at once;
 //     the buffers are flushed as SEND SQEs once per loop turn, so N sockets
-//     cost one io_uring_enter instead of N send syscalls;
+//     cost one io_uring_enter instead of N send syscalls. A big write is
+//     sent at once from the caller's buffer: there the copy costs more;
 //   * listeners keep a multishot accept armed; connect is OP_CONNECT.
 //
 // What stays on epoll: timers, events (shard wake eventfd), signals, DNS,
@@ -52,13 +55,15 @@ private enum uint CQ_ENTRIES = 1024; // small on purpose: the CQ cycles through 
 private enum uint POOL_BUFS = 256; // provided buffers per thread (the whole pool cycles through the cache)
 private enum uint POOL_BUF_SIZE = 2048;
 private enum ushort POOL_GROUP = 0;
-private enum size_t RX_CAP = 256 * 1024; // queued input per socket before recv is paused
+private enum size_t RX_BULK = 16 * 1024; // queued input that moves a socket to direct RECV
+private enum uint RX_SMALLS = 64; // small direct RECVs in a row that move it back to the pool
+private enum size_t SEND_BIG = 16 * 1024; // a write this big goes out at once, uncopied
 private enum size_t OUT_CAP = 4 * 1024 * 1024; // buffered output before a write waits
-private enum size_t BUF_KEEP = 256 * 1024; // output buffers above this are freed when drained
+private enum size_t BUF_KEEP = 64 * 1024; // output buffers above this are freed when drained
 private enum int SOCK_CLOEXEC_ = 0x80000;
-/// Experiment switch (DREADS_URING_DIRECTSEND=1): send() inline when idle.
+/// Experiment switch (DREADS_URING_DIRECTSEND=1): send() any size inline when idle.
 package __gshared bool gDirectSend;
-/// Receive strategy default (DREADS_URING_RECV=direct): direct RECV.
+/// Receive strategy (DREADS_URING_RECV=direct): direct RECV always.
 package __gshared bool gDirectRecv;
 /// Experiment (DREADS_URING_FLUSH=N): submit queued sends every N sockets.
 package __gshared uint gFlushEvery;
@@ -113,7 +118,7 @@ private enum Kind : ubyte
 private enum : ushort
 {
     F_RECV = 1 << 0, // multishot recv armed (its final CQE not seen yet)
-    F_RXPAUSE = 1 << 1, // recv cancelled: too much input queued
+    F_BULK = 1 << 1, // multishot recv cancelled; direct RECV once the queue is empty
     F_EOF = 1 << 2,
     F_CLOSING = 1 << 3, // last reference released; closed once idle
     F_SENDING = 1 << 4, // a SEND is in flight
@@ -170,6 +175,7 @@ private struct Slot
     // pipelined sockets), true = one RECV at a time into the reader's own
     // buffer (no pool, no extra copy)
     bool direct;
+    uint smalls; // direct RECVs under POOL_BUF_SIZE in a row
     ubyte* dPtr; // where the in-flight / last direct RECV lands
     size_t orphan; // bytes that landed at dPtr after their read was cancelled
 
@@ -586,6 +592,7 @@ nothrow:
             return maybeFinalize(s, fd);
         if (res > 0)
         {
+            s.smalls = res < POOL_BUF_SIZE ? s.smalls + 1 : 0;
             if (s.readCb !is null && !s.readWait && s.readBuf.ptr + s.readDone is s.dPtr)
                 s.readDone += res;
             else
@@ -669,7 +676,7 @@ nothrow:
         if (s.direct)
             return;
         if (s.kind != Kind.stream || s.err
-                || (s.flags & (F_RECV | F_EOF | F_CLOSING | F_STARVED | F_RXPAUSE)))
+                || (s.flags & (F_RECV | F_EOF | F_CLOSING | F_STARVED | F_BULK)))
             return;
         if (s.state != ConnectionState.connected && s.state != ConnectionState.activeClose)
             return;
@@ -730,11 +737,6 @@ nothrow:
         s.rxBytes -= n;
         if (gave)
             m_pool.publish();
-        if ((s.flags & F_RXPAUSE) && s.rxBytes < RX_CAP / 2)
-        {
-            s.flags &= ~F_RXPAUSE;
-            maybeArm(s, fd);
-        }
         return n;
     }
 
@@ -754,6 +756,49 @@ nothrow:
         s.rxBytes = 0;
     }
 
+    /// Get input coming for the pending read / waitForData: from the pool, or
+    /// straight into the reader's buffer once a bulk socket's queue is empty and
+    /// its multishot recv has ended (two receivers would reorder the stream).
+    private void arm(Slot* s, size_t fd) @trusted
+    {
+        if (!toDirect(s))
+            return maybeArm(s, fd);
+        if (s.readWait)
+            submitPoll(s, fd);
+        else
+            submitRecvDirect(s, fd);
+    }
+
+    private bool toDirect(Slot* s) @trusted
+    {
+        if (!(s.flags & F_BULK) || s.rxCount || s.err || (s.flags & (F_RECV | F_EOF | F_CLOSING)))
+            return false;
+        s.flags &= ~F_BULK;
+        s.direct = true;
+        s.smalls = 0;
+        return true;
+    }
+
+    /// The reads are small again: back to the pool, unless something is in flight.
+    private bool backToPool(Slot* s) @trusted
+    {
+        if (s.smalls < RX_SMALLS || s.orphan || gDirectRecv || (s.flags & (F_RECV | F_POLL)))
+            return false;
+        s.direct = false;
+        return true;
+    }
+
+    private void submitPoll(Slot* s, size_t fd) @trusted
+    {
+        auto e = sqe();
+        e.opcode = OP_POLL_ADD;
+        e.fd = cast(int) fd;
+        e.opFlags = 1; // POLLIN, one shot
+        e.userData = ud(U_POLLIN, fd, s.gen);
+        s.flags |= F_POLL;
+        m_inflight++;
+    }
+
     private void serviceRead(Slot* s, size_t fd) @trusted
     {
         if (s.readCb is null)
@@ -769,7 +814,7 @@ nothrow:
             else if (s.err)
                 st = readErrStatus(s.err);
             else
-                return;
+                return arm(s, fd);
         }
         else
         {
@@ -783,7 +828,7 @@ nothrow:
                 st = readErrStatus(s.err);
             else
             {
-                maybeArm(s, fd);
+                arm(s, fd);
                 return;
             }
         }
@@ -960,10 +1005,11 @@ nothrow:
         {
             assert(hasBuf, "dreads uring: recv data without a buffer");
             rxPush(s, bid, cast(uint) c.res);
-            if (s.rxBytes > RX_CAP && (s.flags & F_RECV) && !(s.flags & F_RXPAUSE))
+            if (s.rxBytes > RX_BULK && !(s.flags & F_BULK))
             {
-                s.flags |= F_RXPAUSE;
-                cancel(ud(U_RECV, fd, s.gen));
+                s.flags |= F_BULK;
+                if (s.flags & F_RECV)
+                    cancel(ud(U_RECV, fd, s.gen));
             }
         }
         else
@@ -1349,7 +1395,8 @@ nothrow:
         }
         assert(s.readCb is null, "Concurrent reads are not allowed.");
         immutable size_t fd = socket;
-        if (s.direct)
+        // (an immediate read must see what is in the kernel: the pool has nothing yet)
+        if (s.direct && (mode == IOMode.immediate || !backToPool(s)))
             return readDirect(s, fd, socket, buffer, mode, on_read_finish);
         immutable n = rxCopy(s, fd, buffer);
         if (n && (mode != IOMode.all || n == buffer.length))
@@ -1369,7 +1416,9 @@ nothrow:
         }
         if (mode == IOMode.immediate)
         {
-            on_read_finish(socket, n ? IOStatus.ok : IOStatus.wouldBlock, n);
+            if (toDirect(s))
+                return readDirect(s, fd, socket, buffer, mode, on_read_finish);
+            on_read_finish(socket, IOStatus.wouldBlock, 0); // (with n it returned above)
             return;
         }
         s.readCb = on_read_finish;
@@ -1378,7 +1427,7 @@ nothrow:
         s.readDone = n;
         s.readWait = false;
         m_waiters++;
-        maybeArm(s, fd);
+        arm(s, fd);
     }
 
     final override void cancelRead(StreamSocketFD socket) @trusted
@@ -1426,18 +1475,10 @@ nothrow:
         if (s.direct)
         {
             if (!(s.flags & (F_POLL | F_RECV)))
-            {
-                auto e = sqe();
-                e.opcode = OP_POLL_ADD;
-                e.fd = cast(int) cast(size_t) socket;
-                e.opFlags = 1; // POLLIN, one shot
-                e.userData = ud(U_POLLIN, cast(size_t) socket, s.gen);
-                s.flags |= F_POLL;
-                m_inflight++;
-            }
+                submitPoll(s, socket);
         }
         else
-            maybeArm(s, cast(size_t) socket);
+            arm(s, socket);
     }
 
     final override void write(StreamSocketFD socket, const(ubyte)[] buffer, IOMode mode,
@@ -1467,7 +1508,7 @@ nothrow:
         }
         assert(s.writeCb is null, "Concurrent writes are not allowed.");
         immutable size_t fd = socket;
-        if (gDirectSend && s.outLen == 0 && !(s.flags & F_SENDING))
+        if ((buffer.length >= SEND_BIG || gDirectSend) && s.outLen == 0 && !(s.flags & F_SENDING))
         {
             immutable r = .send(cast(int) fd, buffer.ptr, buffer.length, MSG_NOSIGNAL_ | 0x40 /* MSG_DONTWAIT */);
             if (r == buffer.length)
@@ -1477,7 +1518,7 @@ nothrow:
             }
             if (r > 0)
                 buffer = buffer[r .. $];
-            else if (errno != EAGAIN)
+            else if (errno != EAGAIN && errno != EINTR)
             {
                 s.err = errno;
                 s.state = ConnectionState.closed;

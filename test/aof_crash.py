@@ -60,6 +60,14 @@ class Client:
 
 
 def boot(d):
+    # after a kill -9 the kernel takes some ms to undo an io_uring: until then
+    # the dead server's port still accepts (and then resets)
+    for _ in range(400):
+        try:
+            socket.create_connection(("127.0.0.1", PORT)).close()
+            time.sleep(0.005)
+        except OSError:
+            break
     p = subprocess.Popen([BIN, "--port", str(PORT), "--shards" if THREADS[0] == "s" else "--threads", THREADS.lstrip("s"), "--appendonly", AOF, "--dir", d],
                          stdout=open(d + "/log", "a"), stderr=subprocess.STDOUT, cwd=d)
     for _ in range(400):
