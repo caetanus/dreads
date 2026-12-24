@@ -67,7 +67,7 @@ public __gshared int function(scope const(ubyte)[] raw, ushort db, ulong clock,
         uint reqShard, void* clientPend, ref ByteBuffer reply) nothrow gShardedApply;
 
 /// A write was applied to gDbs[db] (one shard): the server wakes who waits for it.
-public __gshared void function(uint db) nothrow gAppliedHook;
+public __gshared void function(uint db, const ref RVal cmd) nothrow gAppliedHook;
 
 /// Sharded snapshot dump / install (server.d): under --shards the keyspace lives
 /// in the per-shard partitions, which only their own threads may touch — gDbs is
@@ -619,7 +619,7 @@ final class Replicator
             dispatch(cmd, gDbs[db], reply, arena, clock); // injected clock, routed db
         gApplying = false;
         if (r == 0 && gAppliedHook !is null)
-            gAppliedHook(cast(uint) db);
+            gAppliedHook(cast(uint) db, cmd);
         if (slot is null)
             return; // follower / server write: nobody to ack
         if (clientPend !is null)

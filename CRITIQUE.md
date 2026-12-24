@@ -232,7 +232,9 @@ This can break real clients that use `WATCH` under concurrent unrelated writes.
 For drop-in behavior, this is one of the more important semantic gaps to close
 or clearly mark as accepted drift.
 
-> **Open.** Global-epoch WATCH is unchanged — still safe-but-stricter than Redis.
+> **Fixed (2026-12-24).** Each shard counts the changes to its own keys (4096 buckets
+> by key hash); WATCH and EXEC ask the owner. A write to another key aborts EXEC only
+> when both fall in the same bucket.
 > Not yet decided/closed; the most important remaining *semantic* gap.
 
 ### 8. SCAN behavior is filtered but cursor semantics differ
@@ -318,7 +320,7 @@ single-node command surface with a stronger, different replication model".
 2. Update `DRIFT.md` for RESP3/expiry/Raft/notifications — **partly done** (RESP3 + expiry updated; Raft wording pending).
 3. Add Valkey blackbox for `DBSIZE`/`KEYS`/`SCAN`/`INFO`/untouched-expired — **behavior fixed + unit tests**; the live-oracle blackbox is still TODO.
 4. Notification blackbox (pub/sub captured with replies) — **TODO**.
-5. Decide global-epoch `WATCH` (temporary vs accepted drift) — **open**.
+5. Decide global-epoch `WATCH` (temporary vs accepted drift) — **done**: per key.
 6. Compatibility matrix by command family (compatible / drift / unknown) — **TODO**.
 7. Run sequences through restart/AOF rewrite — AOF write path is **benchmarked**; correctness-through-restart blackbox is **TODO**.
 
