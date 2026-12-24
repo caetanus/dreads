@@ -35,7 +35,7 @@ import dreads.acl : AclUser, aclUser, aclInit, aclCheckPassword, aclGetOrCreate,
 import dreads.aclcat : cmdIx, gCmdCats;
 import dreads.authpw : initAuthPw;
 import dreads.aof : Aof, aofLoad, aofRewrite, aofShardFile;
-import dreads.commands : dispatch, globMatch, globMatchAny, isWriteCommand, isPausedByWrite,
+import dreads.commands : dispatch, dispatchPlain, globMatch, globMatchAny, isWriteCommand, isPausedByWrite,
     cmdWriteByIdx, cmdDenyOomByIdx, raftLogsByIdx, gScriptWritesHook, propagationOverride, parseLong, gWriteNoOp;
 import dreads.shard : sharded, myKeyspace, ShardPending;
 import vibe.core.taskpool : TaskPool;
@@ -3445,7 +3445,8 @@ private void shardDrainLoop() nothrow
                     else
                     {
                         immutable errPrev = gTotalErrorReplies;
-                        cast(void) dispatch(cmd, *myKeyspace(db), reply, arena, 0, opcode);
+                        if (!dispatchPlain(cmd, *myKeyspace(db), reply, opcode))
+                            cast(void) dispatch(cmd, *myKeyspace(db), reply, arena, 0, opcode);
                         // commandstats/errorstats on the OWNER (phase 2.5c): the
                         // requester's executeCommand returns at the hop, before
                         // its stats tail, so a hopped command was counted
@@ -10113,7 +10114,7 @@ private bool authenticateConn(ref Conn c, scope const(char)[] who, scope const(c
 // caller already checked `gAclActive && c.user !is null`. Runs at toplevel/queue
 // time AND again on EXEC replay — a user's permissions may have been revoked
 // after a command was queued, and Valkey re-checks at execution time.
-private bool aclDenies(ref Conn c, const ref RVal cmd, string uname,
+private bool aclDenies(ref Conn c, const ref RVal cmd,
         scope const(char)[] name, ref ByteBuffer o) nothrow
 {
     // An all-permissions, already-authed user (default/admin) can't be denied
@@ -10142,8 +10143,8 @@ private bool aclDenies(ref Conn c, const ref RVal cmd, string uname,
     }
     if (expect(!(c.authed && aclCanRunCmdSub(c.user, cidx, sub)), false))
     {
-        bool alwaysOk = uname == "AUTH" || uname == "HELLO"
-            || uname == "RESET" || uname == "QUIT";
+        immutable alwaysOk = lname == "auth" || lname == "hello"
+            || lname == "reset" || lname == "quit";
         if (!alwaysOk)
         {
             if (!c.authed)
@@ -10276,12 +10277,15 @@ private enum size_t PENDING_MUTE = 1;
 /// MULTI queue-time check: true if the command may be QUEUED; otherwise writes
 /// the same error a plain call would get (unknown command / wrong arity) and
 /// returns false. Arity comes from dreads.cmdarity (0 = unchecked).
-private bool multiQueueable(int opcode, scope const(char)[] uname, scope const(char)[] name,
-        scope const(char)[] lname, size_t argc, ref ByteBuffer o) @nogc nothrow
+private bool multiQueueable(int opcode, scope const(char)[] uname, scope const(char)[] lname,
+        const ref RVal cmd, ref ByteBuffer o) nothrow
 {
+    import dreads.aclcat : cmdIx;
     import dreads.cmdarity : gCmdArity, UNIMPL;
     import dreads.commands : arityErr, unknownCmd;
 
+    auto name = cmd.arr[0].str;
+    immutable argc = cmd.arr.length;
     if (opcode < 0)
     {
         // dreads-native top-level commands that are not in the Valkey table
@@ -10301,6 +10305,38 @@ private bool multiQueueable(int opcode, scope const(char)[] uname, scope const(c
         arityErr(o, lname);
         return false;
     }
+    if (opcode == cmdIx!"save" || opcode == cmdIx!"shutdown")
+    {
+        repError(o, opcode == cmdIx!"save" ? "ERR Command 'save' not allowed inside a transaction"
+                : "ERR Command 'shutdown' not allowed inside a transaction");
+        return false;
+    }
+    if (opcode == cmdIx!"acl")
+    {
+        static immutable subs = ["WHOAMI", "DRYRUN", "GETUSER", "SETUSER", "DELUSER", "USERS",
+            "LIST", "CAT", "GENPASS", "LOG", "HELP", "LOAD", "SAVE"];
+        foreach (x; subs)
+            if (eqICDebug(cmd.arr[1].str, x))
+                return true;
+        aclNoSuchSub(o, cmd.arr[1].str);
+        return false;
+    }
+    return true;
+}
+
+/// MULTI, DISCARD and WATCH: a wrong number of arguments is an error like any other,
+/// and dooms the transaction it is in.
+private bool txArgsWrong(ref Conn c, int opcode, scope const(char)[] lname, size_t argc,
+        ref ByteBuffer o) nothrow
+{
+    import dreads.cmdarity : gCmdArity;
+    import dreads.commands : arityErr;
+
+    immutable a = gCmdArity[opcode];
+    if (a > 0 ? argc == a : argc >= -a)
+        return false;
+    arityErr(o, lname);
+    c.multiDirty |= c.inMulti;
     return true;
 }
 
@@ -10579,169 +10615,26 @@ private void afterWait(ref Conn c) nothrow
     gImportSourceActive = c.importSource;
 }
 
-private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd,
-        ref ByteBuffer o, ref Arena arena) nothrow
+/// The commands about the connection itself, or the users: at once, or by EXEC when
+/// their turn in the transaction comes. False: the connection is to be closed.
+pragma(inline, false)
+private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd, int opcode,
+        ref ByteBuffer o) nothrow
 {
-    // NOTE: per-command CLIENT bookkeeping (tot-net-in/tot-cmds, CLIENT REPLY
-    // suppression, idle= timestamp) is done by the serve loop around this call, NOT
-    // here — a scope(exit) in this hot nothrow function measurably hurt throughput
-    // (LDC emits try/finally cleanup that pessimizes the common path).
-    // CLIENT TRACKING: the redirect target died while an invalidation was pending.
-    // Tell this (RESP3) client once, ahead of its next reply, then drop the dead
-    // redirect. It can re-arm with a fresh REDIRECT afterwards.
-    if (c.trackRedirBroken && c.resp3)
-    {
-        o.append(">2\r\n");
-        repBulk(o, "tracking-redir-broken");
-        repInt(o, cast(long) c.trackRedir);
-        c.trackRedirBroken = false;
-        c.trackRedir = 0;
-    }
-    // Pipelining flush point: anything that is not itself a pipelinable write
-    // must first reap all in-flight writes, in order.
-    if (expect(c.pendingCount > 0 || c.raftStaged, false) && !isDeferrableWrite(c, cmd))
-        flushRaftWrites(c, o);
-    if (cmd.type != RType.Array || cmd.arr.length == 0)
-        return dispatch(cmd, *c.dbp, o, arena);
-    foreach (ref a; cmd.arr)
-    {
-        if (a.type != RType.BulkString && a.type != RType.SimpleString)
-            return dispatch(cmd, *c.dbp, o, arena);
-    }
-    auto name = cmd.arr[0].str;
-    // 32 covers every command token (longest is GEORADIUSBYMEMBER_RO, 20) — must
-    // NOT be shorter than the longest name, or that command would take the raw
-    // `return dispatch` path below and SKIP ACL enforcement (a silent bypass).
-    char[32] nbuf = void;
-    if (name.length > nbuf.length)
-        return dispatch(cmd, *c.dbp, o, arena);
-    // The uppercase name, built on first use: only the rare gates below (pause,
-    // ACL denial, MULTI queueing) read it, never a pure data command.
-    string unameCache = null;
-    string uname()
-    {
-        if (unameCache is null)
-        {
-            foreach (i, ch; name)
-                nbuf[i] = ch >= 'a' && ch <= 'z' ? cast(char)(ch - 32) : ch;
-            unameCache = cast(string) nbuf[0 .. name.length];
-        }
-        return unameCache;
-    }
-
-    // record the last command name (lowercase) for CLIENT LIST's cmd= field
-    // (name.length <= nbuf.length == lastCmdBuf.length here)
-    // IR-1: the bookkeeping lowercases the name — resolve the opcode ONCE from
-    // it; the pause/ACL gates and the transaction switch below are all rare (or
-    // gated) for a pure data command, which runs straight through to
-    // executeCommand with the opcode in hand.
-    // A connection mostly repeats its command: when the raw token is byte-equal
-    // to the previous one, lastCmdBuf and the opcode are already right.
-    immutable rawW = name.length - 1 < 8 ? rawNameWord(name) : 0;
-    int opcodeV;
-    if (rawW != 0 && name.length == c.lastRawLen && rawW == c.lastRawW)
-        opcodeV = c.lastOpcode;
-    else
-    {
-        foreach (i, ch; name)
-            c.lastCmdBuf[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
-        c.lastCmdLen = cast(ubyte) name.length;
-        opcodeV = aclCmdIndex(cast(const(char)[]) c.lastCmdBuf[0 .. c.lastCmdLen]);
-        c.lastRawW = rawW;
-        c.lastRawLen = rawW != 0 ? cast(ubyte) name.length : 0;
-        c.lastOpcode = opcodeV;
-    }
-    auto lname = cast(const(char)[]) c.lastCmdBuf[0 .. c.lastCmdLen];
-    immutable int opcode = opcodeV;
-    // stash the raw arg[1] token so a container command can render as
-    // `container|subcommand` in CLIENT LIST. Only a container's is ever shown
-    // (appendConnInfo tests aclIsContainer), so a data command skips the copy;
-    // an unknown name keeps it, leaving that verdict to appendConnInfo.
-    if (cmd.arr.length >= 2 && (opcode < 0 || gCmdIsContainer[opcode]))
-    {
-        auto sub = cmd.arr[1].str;
-        immutable sn = sub.length <= c.lastArgBuf.length ? sub.length : c.lastArgBuf.length;
-        foreach (i; 0 .. sn)
-        {
-            immutable ch = sub[i];
-            c.lastArgBuf[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
-        }
-        c.lastArgLen = cast(ubyte) sn;
-    }
-    else
-        c.lastArgLen = 0;
-
-    if (expect(tSlowGate != 0, false) && tScriptHold)
-        scriptGate(c, cmd, opcode, lname);
-
-    // CLIENT PAUSE barrier — before ACL/dispatch/AOF. A matching command (ALL, or a
-    // write in WRITE mode) is buffered raw and replayed when the window lifts; CLIENT
-    // is exempt so UNPAUSE always lands. Never executed nor logged while barriered.
-    // MULTI queuing is NOT barriered (commands still return QUEUED under a pause);
-    // the transaction is instead held as a unit at EXEC iff it queued a write.
-    // A pause is rare — keep it off the branch predictor's hot path (expect false).
-    if (expect(tSlowGate != 0, false) && gPauseUntilMs != 0 && opcode != cmdIx!"client" && c.id != gPauseIssuer)
-    {
-        if (nowMs() >= gPauseUntilMs)
-            setPauseUntil(0); // window elapsed — run normally
-        else
-        {
-            bool barrier;
-            if (opcode == cmdIx!"exec")
-                barrier = gPauseAll || c.multiHasWrite; // hold the whole txn
-            else if (c.inMulti)
-                barrier = false; // let MULTI/queued commands reach the queue
-            else
-                barrier = gPauseAll || heldByWritePause(uname, cmd);
-            if (barrier)
-            {
-                c.pausedBuf.append(rawCmd);
-                if (c.pausedBuf.length > gConfig.clientQueryBufferLimit)
-                    return false; // guard: a client flooding the barrier is disconnected
-                return true; // barriered
-            }
-        }
-    }
-
-    // ACL enforcement — a single `command ∈ cap_set` test, only while ACL is in
-    // use (gAclActive false in the default no-ACL deployment => zero cost). The
-    // always-allowed connection commands run regardless so a client can (re)auth.
-    // (Key/channel-pattern checks are a follow-up; command-level only for now.)
-    if (gAclActive && c.user !is null)
-    {
-        // Ride the caller's identity into the script bridge: a redis.call inside
-        // EVAL/FCALL re-checks THIS user's permissions on the writer thread, so
-        // `+eval -set` can't smuggle a SET through a script. Invisible to Lua.
-        scriptSetPendingUser(c.user.id);
-        immutable at = o.length;
-        if (aclDenies(c, cmd, uname, name, o))
-        {
-            if (c.shardPendCount > 0)
-                behindPending(c, o, at);
-            return true;
-        }
-    }
-
-    // A command answered right here, while replies of earlier ones are on their
-    // way from other shards: those go first. (The keyed ones are put in order
-    // further on, without waiting.)
-    if (expect(c.shardPendCount > 0, false) && (opcode < 0 || gAnsweredHere[opcode]))
-    {
-        flushShardPending(c, o);
-        afterWait(c);
-    }
-    // IR-1 fast path: a pure data command has no case below.
-    if (opcode < 0 || !gPureDispatch[opcode])
-    switch (uname)
+    char[12] ub = void;
+    auto cname = gCmdCats[opcode].name;
+    foreach (i, ch; cname)
+        ub[i] = ch >= 'a' && ch <= 'z' ? cast(char)(ch - 32) : ch;
+    switch (ub[0 .. cname.length])
     {
     case "SELECT":
         {
             // per-connection database switch — pure connection state, like HELLO
             long n = -1;
-            if (cmd.arr.length == 2)
-                parseLong(cmd.arr[1].str, n);
             if (cmd.arr.length != 2)
                 repError(o, "ERR wrong number of arguments for 'select' command");
+            else if (!parseLong(cmd.arr[1].str, n))
+                repError(o, "ERR value is not an integer or out of range");
             else if (n < 0 || n >= RESP_DBS) // skin dbs (16-18) are not selectable
                 repError(o, "ERR DB index is out of range");
             else if (sharded())
@@ -10758,170 +10651,10 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             }
             return true;
         }
-    case "MULTI":
-        if (c.inMulti)
-        {
-            // a command rejected at queue time dirties the transaction: EXEC aborts
-            c.multiDirty = true;
-            repError(o, "ERR Command 'multi' not allowed inside a transaction");
-        }
-        else
-        {
-            c.inMulti = true;
-            c.multiCount = 0;
-            c.multiHasWrite = false;
-            c.multiHasScript = false;
-            c.multiDirty = false;
-            c.multiQueue.clear();
-            repSimple(o, "OK");
-        }
-        return true;
-    case "DISCARD":
-        if (!c.inMulti)
-            repError(o, "ERR DISCARD without MULTI");
-        else
-        {
-            c.inMulti = false;
-            c.multiHasWrite = false;
-            c.multiDirty = false;
-            c.multiQueue.clear();
-            c.unwatch();
-            repSimple(o, "OK");
-        }
-        return true;
-    case "WATCH":
-        if (c.inMulti)
-        {
-            c.multiDirty = true; // queue-time rejection dirties the transaction
-            repError(o, "ERR Command 'watch' not allowed inside a transaction");
-        }
-        else
-        {
-            if (gThreadsPolicy)
-            {
-                import core.atomic : atomicStore;
-                import dreads.shard : shardOfKey;
-
-                if (!c.watching)
-                {
-                    c.watching = true;
-                    c.watchParts = 0;
-                    c.watchSum = 0;
-                }
-                atomicStore(gWatchUsed, true);
-                foreach (ref k; cmd.arr[1 .. $])
-                {
-                    immutable wp = shardOfKey(k.str);
-                    immutable bit = 1UL << wp;
-                    putWatched(c.watched, wp, cast(ushort) c.dbp.db, k.str);
-                    partReap(wp, cast(ushort) c.dbp.db, k.str);
-                    if (c.watchParts & bit)
-                        continue;
-                    c.watchParts |= bit;
-                    // sampled under the lock, after the flag: see gWatchUsed
-                    partLock(wp);
-                    c.watchSum += partEpochSum(bit);
-                    partUnlock(wp);
-                }
-                repSimple(o, "OK");
-                return true;
-            }
-            if (c.pendingCount > 0) // its own writes on their way through the raft log
-                flushPending(c, o);
-            watchKeys(c, cmd.arr[1 .. $]);
-            repSimple(o, "OK");
-        }
-        return true;
     case "UNWATCH":
         c.unwatch();
         repSimple(o, "OK");
         return true;
-    case "EXEC":
-        {
-            if (!c.inMulti)
-            {
-                repError(o, "ERR EXEC without MULTI");
-                return true;
-            }
-            // a command errored while being queued -> abort the whole transaction
-            if (c.multiDirty)
-            {
-                c.inMulti = false;
-                c.multiHasWrite = false;
-                c.multiDirty = false;
-                c.multiQueue.clear();
-                c.unwatch();
-                repError(o, "EXECABORT Transaction discarded because of previous errors.");
-                return true;
-            }
-            c.inMulti = false;
-            c.multiHasWrite = false;
-            scope (exit)
-            {
-                c.multiQueue.clear();
-                c.unwatch();
-            }
-            if (c.multiHasScript && !sharded())
-            {
-                import dreads.scripting : scriptExecAlone;
-
-                scriptExecAlone();
-                gRespProto = c.resp3 ? 3 : 2; // it may have waited
-                gCmdConn = &c;
-            }
-            // The shard that will run the whole transaction (-1: not a single other
-            // one) also checks its own watched keys, right before running it.
-            immutable unitOwner = sharded() ? execUnitOwner(c, arena) : -1;
-            if (gThreadsPolicy ? c.watching && partWatchChanged(c)
-                    : c.watchedCount && !watchHolds(c, unitOwner))
-            {
-                gRespProto = c.resp3 ? 3 : 2; // it may have waited
-                repNullArray(o); // aborted EXEC: RESP3 null
-                return true;
-            }
-            gRespProto = c.resp3 ? 3 : 2;
-            // Same-slot transaction whose keys live on a REMOTE owner: ship it
-            // as ONE atomic unit (phase 2.5d). Falls through to the per-command
-            // replay when it cannot (mixed owners, server-layer commands,
-            // restricted ACL) — the documented non-atomic v1 behavior.
-            if (unitOwner >= 0)
-            {
-                shardExecAsUnit(c, o, arena, unitOwner);
-                return true;
-            }
-            if (gReplicator !is null && gReplicator.isLeader && raftExecAsUnit(c, o, arena))
-                return true;
-            repArrayHeader(o, c.multiCount);
-            size_t qpos = 0;
-            bool keep = true;
-            c.inExec = true; // queued writes stay synchronous inside EXEC
-            tExecRunning = true;
-            scope (exit)
-            {
-                c.inExec = false;
-                tExecRunning = false;
-            }
-            foreach (_; 0 .. c.multiCount)
-            {
-                RVal qcmd;
-                size_t qstart = qpos;
-                if (parseValue(c.multiQueue.data, qpos, arena, qcmd) != ParseStatus.ok)
-                    break; // impossible: queued bytes were already parsed once
-                // an earlier hop / commit of this EXEC may have let a script in
-                if (tScriptHold)
-                    scriptGate(c, qcmd, cmdIx!"exec", null);
-                // re-check ACL at execution time: the user's permissions may have
-                // been revoked after this command was queued (c.inExec makes the
-                // LOG client-info report cmd=exec). A denial becomes this slot's
-                // reply in the EXEC array; skip running the command.
-                if (gAclActive && c.user !is null && qcmd.type == RType.Array
-                        && qcmd.arr.length > 0)
-                    if (aclDenies(c, qcmd, null, qcmd.arr[0].str, o))
-                        continue;
-                keep = executeCommand(c, qcmd, c.multiQueue.data[qstart .. qpos], o, arena) && keep;
-            }
-            return keep;
-        }
     case "ACL":
         {
             if (cmd.arr.length < 2)
@@ -11236,7 +10969,7 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
                         ~ " to store users in the configuration.");
                 return true;
             default:
-                repUnknownSubcommand(o, "ACL", sub);
+                aclNoSuchSub(o, sub);
                 return true;
             }
         }
@@ -11264,7 +10997,8 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             }
             else
             {
-                repError(o, "ERR wrong number of arguments for 'auth' command");
+                repError(o, cmd.arr.length > 3 ? "ERR syntax error"
+                        : "ERR wrong number of arguments for 'auth' command");
                 return true;
             }
             // getResult() (inside authenticateConn) yields this fiber; the loop
@@ -11285,6 +11019,379 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
         c.readonlyFlag = false;
         repSimple(o, "OK");
         return true;
+    default:
+        assert(false, "not in gConnCommand");
+    }
+}
+
+// The opcodes connCommand serves.
+private immutable bool[gCmdCats.length] gConnCommand = () {
+    bool[gCmdCats.length] t;
+    foreach (i, c; gCmdCats)
+        foreach (name; ["select", "unwatch", "acl", "auth", "readonly", "readwrite"])
+            if (c.name == name)
+                t[i] = true;
+    return t;
+}();
+
+private void aclNoSuchSub(ref ByteBuffer o, scope const(char)[] sub) nothrow
+{
+    static ByteBuffer e; // TLS
+    e.clear();
+    e.append("ERR unknown subcommand '");
+    e.append(sub.length > 128 ? sub[0 .. 128] : sub);
+    e.append("'. Try ACL HELP.");
+    repError(o, cast(const(char)[]) e.data);
+}
+
+private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd,
+        ref ByteBuffer o, ref Arena arena) nothrow
+{
+    // NOTE: per-command CLIENT bookkeeping (tot-net-in/tot-cmds, CLIENT REPLY
+    // suppression, idle= timestamp) is done by the serve loop around this call, NOT
+    // here — a scope(exit) in this hot nothrow function measurably hurt throughput
+    // (LDC emits try/finally cleanup that pessimizes the common path).
+    // CLIENT TRACKING: the redirect target died while an invalidation was pending.
+    // Tell this (RESP3) client once, ahead of its next reply, then drop the dead
+    // redirect. It can re-arm with a fresh REDIRECT afterwards.
+    if (c.trackRedirBroken && c.resp3)
+    {
+        o.append(">2\r\n");
+        repBulk(o, "tracking-redir-broken");
+        repInt(o, cast(long) c.trackRedir);
+        c.trackRedirBroken = false;
+        c.trackRedir = 0;
+    }
+    // Pipelining flush point: anything that is not itself a pipelinable write
+    // must first reap all in-flight writes, in order.
+    if (expect(c.pendingCount > 0 || c.raftStaged, false) && !isDeferrableWrite(c, cmd))
+        flushRaftWrites(c, o);
+    if (cmd.type != RType.Array || cmd.arr.length == 0)
+        return dispatch(cmd, *c.dbp, o, arena);
+    foreach (ref a; cmd.arr)
+    {
+        if (a.type != RType.BulkString && a.type != RType.SimpleString)
+            return dispatch(cmd, *c.dbp, o, arena);
+    }
+    auto name = cmd.arr[0].str;
+    // 32 covers every command token (longest is GEORADIUSBYMEMBER_RO, 20) — must
+    // NOT be shorter than the longest name, or that command would take the raw
+    // `return dispatch` path below and SKIP ACL enforcement (a silent bypass).
+    char[32] nbuf = void;
+    if (name.length > nbuf.length)
+        return dispatch(cmd, *c.dbp, o, arena);
+    // The uppercase name, built on first use: only the rare gates below (pause,
+    // ACL denial, MULTI queueing) read it, never a pure data command.
+    string unameCache = null;
+    string uname()
+    {
+        if (unameCache is null)
+        {
+            foreach (i, ch; name)
+                nbuf[i] = ch >= 'a' && ch <= 'z' ? cast(char)(ch - 32) : ch;
+            unameCache = cast(string) nbuf[0 .. name.length];
+        }
+        return unameCache;
+    }
+
+    // record the last command name (lowercase) for CLIENT LIST's cmd= field
+    // (name.length <= nbuf.length == lastCmdBuf.length here)
+    // IR-1: the bookkeeping lowercases the name — resolve the opcode ONCE from
+    // it; the pause/ACL gates and the transaction switch below are all rare (or
+    // gated) for a pure data command, which runs straight through to
+    // executeCommand with the opcode in hand.
+    // A connection mostly repeats its command: when the raw token is byte-equal
+    // to the previous one, lastCmdBuf and the opcode are already right.
+    immutable rawW = name.length - 1 < 8 ? rawNameWord(name) : 0;
+    int opcodeV;
+    if (rawW != 0 && name.length == c.lastRawLen && rawW == c.lastRawW)
+        opcodeV = c.lastOpcode;
+    else
+    {
+        foreach (i, ch; name)
+            c.lastCmdBuf[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
+        c.lastCmdLen = cast(ubyte) name.length;
+        opcodeV = aclCmdIndex(cast(const(char)[]) c.lastCmdBuf[0 .. c.lastCmdLen]);
+        c.lastRawW = rawW;
+        c.lastRawLen = rawW != 0 ? cast(ubyte) name.length : 0;
+        c.lastOpcode = opcodeV;
+    }
+    auto lname = cast(const(char)[]) c.lastCmdBuf[0 .. c.lastCmdLen];
+    immutable int opcode = opcodeV;
+    // stash the raw arg[1] token so a container command can render as
+    // `container|subcommand` in CLIENT LIST. Only a container's is ever shown
+    // (appendConnInfo tests aclIsContainer), so a data command skips the copy;
+    // an unknown name keeps it, leaving that verdict to appendConnInfo.
+    if (cmd.arr.length >= 2 && (opcode < 0 || gCmdIsContainer[opcode]))
+    {
+        auto sub = cmd.arr[1].str;
+        immutable sn = sub.length <= c.lastArgBuf.length ? sub.length : c.lastArgBuf.length;
+        foreach (i; 0 .. sn)
+        {
+            immutable ch = sub[i];
+            c.lastArgBuf[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
+        }
+        c.lastArgLen = cast(ubyte) sn;
+    }
+    else
+        c.lastArgLen = 0;
+
+    if (expect(tSlowGate != 0, false) && tScriptHold)
+        scriptGate(c, cmd, opcode, lname);
+
+    // CLIENT PAUSE barrier — before ACL/dispatch/AOF. A matching command (ALL, or a
+    // write in WRITE mode) is buffered raw and replayed when the window lifts; CLIENT
+    // is exempt so UNPAUSE always lands. Never executed nor logged while barriered.
+    // MULTI queuing is NOT barriered (commands still return QUEUED under a pause);
+    // the transaction is instead held as a unit at EXEC iff it queued a write.
+    // A pause is rare — keep it off the branch predictor's hot path (expect false).
+    if (expect(tSlowGate != 0, false) && gPauseUntilMs != 0 && opcode != cmdIx!"client" && c.id != gPauseIssuer)
+    {
+        if (nowMs() >= gPauseUntilMs)
+            setPauseUntil(0); // window elapsed — run normally
+        else
+        {
+            bool barrier;
+            if (opcode == cmdIx!"exec")
+                barrier = gPauseAll || c.multiHasWrite; // hold the whole txn
+            else if (c.inMulti)
+                barrier = false; // let MULTI/queued commands reach the queue
+            else
+                barrier = gPauseAll || heldByWritePause(uname, cmd);
+            if (barrier)
+            {
+                c.pausedBuf.append(rawCmd);
+                if (c.pausedBuf.length > gConfig.clientQueryBufferLimit)
+                    return false; // guard: a client flooding the barrier is disconnected
+                return true; // barriered
+            }
+        }
+    }
+
+    // ACL enforcement — a single `command ∈ cap_set` test, only while ACL is in
+    // use (gAclActive false in the default no-ACL deployment => zero cost). The
+    // always-allowed connection commands run regardless so a client can (re)auth.
+    // (Key/channel-pattern checks are a follow-up; command-level only for now.)
+    if (gAclActive && c.user !is null)
+    {
+        // Ride the caller's identity into the script bridge: a redis.call inside
+        // EVAL/FCALL re-checks THIS user's permissions on the writer thread, so
+        // `+eval -set` can't smuggle a SET through a script. Invisible to Lua.
+        scriptSetPendingUser(c.user.id);
+        immutable at = o.length;
+        if (aclDenies(c, cmd, name, o))
+        {
+            if (c.shardPendCount > 0)
+                behindPending(c, o, at);
+            return true;
+        }
+    }
+
+    // A command answered right here, while replies of earlier ones are on their
+    // way from other shards: those go first. (The keyed ones are put in order
+    // further on, without waiting.)
+    if (expect(c.shardPendCount > 0, false) && (opcode < 0 || gAnsweredHere[opcode]))
+    {
+        flushShardPending(c, o);
+        afterWait(c);
+    }
+    // IR-1 fast path: a pure data command has no case below.
+    if (opcode < 0 || !gPureDispatch[opcode])
+    switch (uname)
+    {
+    case "SELECT", "UNWATCH", "ACL", "AUTH", "READONLY", "READWRITE":
+        if (c.inMulti)
+            break; // queued as any other
+        return connCommand(c, cmd, rawCmd, opcode, o);
+    case "MULTI":
+        if (txArgsWrong(c, opcode, lname, cmd.arr.length, o))
+            return true;
+        if (c.inMulti)
+        {
+            // a command rejected at queue time dirties the transaction: EXEC aborts
+            c.multiDirty = true;
+            repError(o, "ERR Command 'multi' not allowed inside a transaction");
+        }
+        else
+        {
+            c.inMulti = true;
+            c.multiCount = 0;
+            c.multiHasWrite = false;
+            c.multiHasScript = false;
+            c.multiDirty = false;
+            c.multiQueue.clear();
+            repSimple(o, "OK");
+        }
+        return true;
+    case "DISCARD":
+        if (txArgsWrong(c, opcode, lname, cmd.arr.length, o))
+            return true;
+        if (!c.inMulti)
+            repError(o, "ERR DISCARD without MULTI");
+        else
+        {
+            c.inMulti = false;
+            c.multiHasWrite = false;
+            c.multiDirty = false;
+            c.multiQueue.clear();
+            c.unwatch();
+            repSimple(o, "OK");
+        }
+        return true;
+    case "WATCH":
+        if (txArgsWrong(c, opcode, lname, cmd.arr.length, o))
+            return true;
+        if (c.inMulti)
+        {
+            c.multiDirty = true; // queue-time rejection dirties the transaction
+            repError(o, "ERR Command 'watch' not allowed inside a transaction");
+        }
+        else
+        {
+            if (gThreadsPolicy)
+            {
+                import core.atomic : atomicStore;
+                import dreads.shard : shardOfKey;
+
+                if (!c.watching)
+                {
+                    c.watching = true;
+                    c.watchParts = 0;
+                    c.watchSum = 0;
+                }
+                atomicStore(gWatchUsed, true);
+                foreach (ref k; cmd.arr[1 .. $])
+                {
+                    immutable wp = shardOfKey(k.str);
+                    immutable bit = 1UL << wp;
+                    putWatched(c.watched, wp, cast(ushort) c.dbp.db, k.str);
+                    partReap(wp, cast(ushort) c.dbp.db, k.str);
+                    if (c.watchParts & bit)
+                        continue;
+                    c.watchParts |= bit;
+                    // sampled under the lock, after the flag: see gWatchUsed
+                    partLock(wp);
+                    c.watchSum += partEpochSum(bit);
+                    partUnlock(wp);
+                }
+                repSimple(o, "OK");
+                return true;
+            }
+            if (c.pendingCount > 0) // its own writes on their way through the raft log
+                flushPending(c, o);
+            watchKeys(c, cmd.arr[1 .. $]);
+            repSimple(o, "OK");
+        }
+        return true;
+    case "EXEC":
+        {
+            if (!c.inMulti)
+            {
+                repError(o, "ERR EXEC without MULTI");
+                return true;
+            }
+            // a command errored while being queued -> abort the whole transaction
+            immutable argsWrong = cmd.arr.length != 1;
+            if (c.multiDirty || argsWrong)
+            {
+                c.inMulti = false;
+                c.multiHasWrite = false;
+                c.multiDirty = false;
+                c.multiQueue.clear();
+                c.unwatch();
+                repError(o, argsWrong ? "EXECABORT Transaction discarded because of: wrong"
+                        ~ " number of arguments for 'exec' command"
+                        : "EXECABORT Transaction discarded because of previous errors.");
+                return true;
+            }
+            c.inMulti = false;
+            c.multiHasWrite = false;
+            scope (exit)
+            {
+                c.multiQueue.clear();
+                c.unwatch();
+            }
+            if (c.multiHasScript && !sharded())
+            {
+                import dreads.scripting : scriptExecAlone;
+
+                scriptExecAlone();
+                gRespProto = c.resp3 ? 3 : 2; // it may have waited
+                gCmdConn = &c;
+            }
+            // The shard that will run the whole transaction (-1: not a single other
+            // one) also checks its own watched keys, right before running it.
+            immutable unitOwner = sharded() ? execUnitOwner(c, arena) : -1;
+            if (gThreadsPolicy ? c.watching && partWatchChanged(c)
+                    : c.watchedCount && !watchHolds(c, unitOwner))
+            {
+                gRespProto = c.resp3 ? 3 : 2; // it may have waited
+                repNullArray(o); // aborted EXEC: RESP3 null
+                return true;
+            }
+            gRespProto = c.resp3 ? 3 : 2;
+            // Same-slot transaction whose keys live on a REMOTE owner: ship it
+            // as ONE atomic unit (phase 2.5d). Falls through to the per-command
+            // replay when it cannot (mixed owners, server-layer commands,
+            // restricted ACL) — the documented non-atomic v1 behavior.
+            if (unitOwner >= 0)
+            {
+                shardExecAsUnit(c, o, arena, unitOwner);
+                return true;
+            }
+            if (gReplicator !is null && gReplicator.isLeader && raftExecAsUnit(c, o, arena))
+                return true;
+            repArrayHeader(o, c.multiCount);
+            size_t qpos = 0;
+            bool keep = true;
+            c.inExec = true; // queued writes stay synchronous inside EXEC
+            tExecRunning = true;
+            scope (exit)
+            {
+                c.inExec = false;
+                tExecRunning = false;
+            }
+            foreach (_; 0 .. c.multiCount)
+            {
+                RVal qcmd;
+                size_t qstart = qpos;
+                if (parseValue(c.multiQueue.data, qpos, arena, qcmd) != ParseStatus.ok)
+                    break; // impossible: queued bytes were already parsed once
+                // an earlier hop / commit of this EXEC may have let a script in
+                if (tScriptHold)
+                    scriptGate(c, qcmd, cmdIx!"exec", null);
+                // re-check ACL at execution time: the user's permissions may have
+                // been revoked after this command was queued (c.inExec makes the
+                // LOG client-info report cmd=exec). A denial becomes this slot's
+                // reply in the EXEC array; skip running the command.
+                if (gAclActive && c.user !is null && qcmd.type == RType.Array
+                        && qcmd.arr.length > 0)
+                {
+                    immutable at = o.length;
+                    if (aclDenies(c, qcmd, qcmd.arr[0].str, o))
+                    {
+                        if (c.shardPendCount > 0)
+                            behindPending(c, o, at);
+                        continue;
+                    }
+                }
+                auto qraw = c.multiQueue.data[qstart .. qpos];
+                immutable qop = opcodeOf(qcmd);
+                if (qop >= 0 && gConnCommand[qop])
+                {
+                    if (c.shardPendCount > 0) // replies on their way go first
+                    {
+                        flushShardPending(c, o);
+                        afterWait(c);
+                    }
+                    keep = connCommand(c, qcmd, qraw, qop, o) && keep;
+                    afterWait(c); // AUTH and ACL wait
+                }
+                else
+                    keep = executeCommand(c, qcmd, qraw, o, arena) && keep;
+            }
+            return keep;
+        }
     case "RESET":
         {
             c.inMulti = false;
@@ -11310,11 +11417,13 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
         // Queue-time validation (Redis/Valkey parity): an unknown command or a
         // wrong argument count is rejected NOW and poisons the transaction, so
         // EXEC answers EXECABORT and nothing in it runs.
-        if (!multiQueueable(opcode, uname, cmd.arr[0].str, lname, cmd.arr.length, o))
+        if (!multiQueueable(opcode, uname, lname, cmd, o))
         {
             c.multiDirty = true;
             return true;
         }
+        if (opcode == cmdIx!"quit") // leaves now
+            return executeCommand(c, cmd, rawCmd, o, arena, opcode, lname);
         c.multiQueue.append(rawCmd);
         c.multiCount++;
         if (heldByWritePause(uname, cmd)) // remember so EXEC can be held by a WRITE pause
@@ -11635,6 +11744,11 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     {
     case "SSUBSCRIBE":
         {
+            if (c.inExec)
+            {
+                repError(o, "ERR SSUBSCRIBE isn't allowed for a DENY BLOCKING client");
+                return true;
+            }
             if (args.length == 0)
             {
                 repError(o, "ERR wrong number of arguments for 'ssubscribe' command");
@@ -11907,6 +12021,11 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         }
     case "MONITOR":
         {
+            if (c.inExec)
+            {
+                repError(o, "ERR MONITOR isn't allowed for DENY BLOCKING client");
+                return true;
+            }
             if (gMonitors.length < 64)
             {
                 enterSubMode(c); // monitors receive an async stream, like subscribers
@@ -11939,6 +12058,19 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         {
             import core.stdc.stdlib : exit;
 
+            foreach (ref a; args)
+                if (eqICDebug(a.str, "ABORT") && args.length == 1)
+                {
+                    repError(o, "ERR No shutdown in progress.");
+                    return true;
+                }
+                else if (!eqICDebug(a.str, "NOSAVE") && !eqICDebug(a.str, "SAVE")
+                        && !eqICDebug(a.str, "NOW") && !eqICDebug(a.str, "FORCE")
+                        && !eqICDebug(a.str, "SAFE"))
+                {
+                    repError(o, "ERR syntax error");
+                    return true;
+                }
             myAof().flush();
             myAof().fsyncNow();
             aofSyncAll();
@@ -12232,7 +12364,7 @@ private bool runDataCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     immutable errPrev = gTotalErrorReplies; // leaf-vs-propagated guard (see stats.d)
     auto outBefore = o.length;
     gWriteNoOp = false; // a write command may flag itself a no-op (SETBIT/BITFIELD)
-    auto keep = dispatch(cmd, *c.dbp, o, arena, 0, cidx); // integer dispatch: no re-resolution
+    auto keep = dispatchPlain(cmd, *c.dbp, o, cidx) || dispatch(cmd, *c.dbp, o, arena, 0, cidx); // integer dispatch: no re-resolution
     immutable errored = o.length > outBefore && o.data[outBefore] == '-';
     // errorstats/total: only a REAL leaf error (a nested command — e.g. a script's
     // redis.call — that failed already bumped the counter during dispatch, so the
@@ -14020,7 +14152,7 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
         servePass(c);
         if (isStream && c.remoteBlock && remoteBlockCancelled(c, o, nil))
             return true;
-        if (gAclActive && c.user !is null && aclDenies(c, cmd, null, uname, o))
+        if (gAclActive && c.user !is null && aclDenies(c, cmd, uname, o))
             return true;
         if (!isStream && !oneShot)
         {
@@ -14451,7 +14583,7 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
         }
         // re-check ACL on every pass — perms may have been revoked while blocked
         // (the woken command is reprocessed, so it must be re-validated).
-        if (gAclActive && c.user !is null && aclDenies(c, cmd2, null, verb, o))
+        if (gAclActive && c.user !is null && aclDenies(c, cmd2, verb, o))
             return;
         // Dispatch on the FIRST attempt (to validate args / surface a wrong-typed
         // source) and whenever the source has data. An empty source blocks.
@@ -14599,7 +14731,7 @@ private void xreadBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
             return;
         }
         // re-check ACL on every pass — perms may have been revoked while blocked.
-        if (gAclActive && c.user !is null && aclDenies(c, cmd2, null, "xread", o))
+        if (gAclActive && c.user !is null && aclDenies(c, cmd2, "xread", o))
             return;
         dispatch(cmd2, *c.dbp, attempt, arena);
         auto rep = cast(const(char)[]) attempt.data;
@@ -14703,7 +14835,7 @@ private void xreadgroupBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
             return;
         }
         // re-check ACL every pass — perms may have been revoked while blocked
-        if (gAclActive && c.user !is null && aclDenies(c, cmd2, null, "xreadgroup", o))
+        if (gAclActive && c.user !is null && aclDenies(c, cmd2, "xreadgroup", o))
             return;
         dispatch(cmd2, *c.dbp, attempt, arena);
         propagationOverride.clear();

@@ -82,6 +82,52 @@ public __gshared ScriptCountHook gScriptCountHook;
 /// Redis's proto-max-bulk-len default: 512MB per string value.
 private enum MAX_STRING_LEN = 512UL * 1024 * 1024;
 
+/// GET key and SET key value, exactly as `dispatch` serves them. They have a small
+/// function of their own among the hot ones: inside that huge switch they moved with
+/// every change to it, now and then onto cache sets the rest of the path uses.
+/// False: not one of them, nothing was done.
+@hotText
+public bool dispatchPlain(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, int idx) @nogc nothrow
+{
+    import dreads.det : freezeClock;
+
+    static bool text(ref const RVal a)
+    {
+        return a.type == RType.BulkString || a.type == RType.SimpleString;
+    }
+
+    immutable isGet = idx == cmdIx!"get";
+    if (!isGet && idx != cmdIx!"set")
+        return false;
+    if (cmd.type != RType.Array || cmd.arr.length != (isGet ? 2 : 3)
+            || !text(cmd.arr[0]) || !text(cmd.arr[1]) || (!isGet && !text(cmd.arr[2])))
+        return false;
+    freezeClock(0);
+    gNotifyDb = ks.db;
+    auto key = cmd.arr[1].str;
+    if (isGet)
+    {
+        bool wrong;
+        auto obj = ks.lookupTyped(key, ObjType.str, wrong);
+        if (wrong)
+            repWrongType(o);
+        else if (obj is null)
+            repNullBulk(o);
+        else
+            repStrVal(o, obj.str);
+        return true;
+    }
+    repSimple(o, "OK");
+    ulong oldTtl;
+    bool isNew;
+    auto obj = ks.setStrGet!false(key, cmd.arr[2].str, oldTtl, isNew);
+    if (oldTtl != 0)
+        ks.retimeExpire(key, oldTtl, 0);
+    obj.expireAtMs = 0;
+    notifyKeyspaceEvent(NClass.str, "set", key);
+    return true;
+}
+
 /// Executes one client command, appending the reply to o.
 /// Returns false when the connection should be closed (QUIT).
 public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref Arena arena,

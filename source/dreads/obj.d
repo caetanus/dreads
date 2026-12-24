@@ -1020,13 +1020,22 @@ public struct Keyspace
     /// reports the overwritten value's expire (0 when new/none) so the caller
     /// can retime the expiry index without having looked the key up itself.
     @hotText
-    RObj* setStrGet(scope const(char)[] k, scope const(char)[] v,
+    ///
+    /// `seen`: the caller has just looked the key up. If not, a key that may have run
+    /// out (or have fields that did) is looked up here first, for what that does to it.
+    RObj* setStrGet(bool seen = true)(scope const(char)[] k, scope const(char)[] v,
             out ulong oldTtl, out bool isNew) @nogc nothrow @trusted
     {
         import core.lifetime : moveEmplace;
 
         bool existed;
         auto p = d.upsert(k, existed);
+        static if (!seen)
+            if (existed && (p.expireAtMs != 0 || p.type != ObjType.str))
+            {
+                lookup(k);
+                return setStrGet!true(k, v, oldTtl, isNew);
+            }
         if (existed)
         {
             oldTtl = p.expireAtMs;
