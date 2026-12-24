@@ -2981,6 +2981,9 @@ private void shardDrainLoop() nothrow
                         else
                             pubsubIntrospect(cmd.arr[1 .. $], reply);
                     }
+                    else if (gConfig.maxmemory && refusedByMaxmemory(opcode, reply))
+                    {
+                    }
                     else
                     {
                         immutable errPrev = gTotalErrorReplies;
@@ -3151,6 +3154,9 @@ private void shardDrainLoop() nothrow
                 }
                 else if (opcode == cmdIx!"debug")
                     debugCmd(cx, cmd.arr[1 .. $], reply); // SLEEP only (see router)
+                else if (gConfig.maxmemory && refusedByMaxmemory(opcode, reply))
+                {
+                }
                 else
                 {
                     cast(void) dispatch(cmd, *myKeyspace(db), reply, arena, 0, opcode);
@@ -10966,6 +10972,21 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     return runDataCommand(c, cmd, rawCmd, o, arena, cidx);
 }
 
+/// The maxmemory gate, on the shard that holds the key: make room, or refuse the
+/// command (true: the error is in `o`).
+pragma(inline, false)
+private bool refusedByMaxmemory(int cidx, ref ByteBuffer o) nothrow
+{
+    if (!cmdDenyOomByIdx(cidx) || freeMemoryIfNeeded())
+        return false;
+    // refused before running: a rejected_call (not a call) + a leaf OOM error
+    statRejected(cidx);
+    enum oom = "OOM command not allowed when used memory > 'maxmemory'.";
+    statErrorReply(oom);
+    repError(o, oom);
+    return true;
+}
+
 /// The data tail every executed command ends in: the maxmemory gate, the @nogc
 /// dispatch, commandstats, and — for a write that changed something — WATCH
 /// epoch, blocked-reader wakes, AOF and CLIENT TRACKING. ONE implementation,
@@ -10975,15 +10996,8 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
 private bool runDataCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd,
         ref ByteBuffer o, ref Arena arena, int cidx) nothrow
 {
-    if (gConfig.maxmemory && cmdDenyOomByIdx(cidx) && !freeMemoryIfNeeded())
-    {
-        // refused before running: a rejected_call (not a call) + a leaf OOM error
-        statRejected(cidx);
-        enum oom = "OOM command not allowed when used memory > 'maxmemory'.";
-        statErrorReply(oom);
-        repError(o, oom);
+    if (gConfig.maxmemory && refusedByMaxmemory(cidx, o))
         return true;
-    }
     immutable errPrev = gTotalErrorReplies; // leaf-vs-propagated guard (see stats.d)
     auto outBefore = o.length;
     gWriteNoOp = false; // a write command may flag itself a no-op (SETBIT/BITFIELD)
@@ -11797,7 +11811,11 @@ private bool evictOneVictim(ref Keyspace ks, bool volatileOnly, bool randomPick)
 // every database (like Redis samples all dbs); budgeted so one command can't stall.
 private bool freeMemoryIfNeeded() nothrow
 {
-    if (usedMemory() <= gConfig.maxmemory)
+    import core.time : MonoTime;
+    import dreads.shard : memLimit;
+
+    immutable limit = memLimit();
+    if (usedMemory() <= limit)
         return true;
     if (gConfig.maxmemoryPolicy == "noeviction")
         return false;
@@ -11806,21 +11824,28 @@ private bool freeMemoryIfNeeded() nothrow
     refreshDetClock();
     bool volatileOnly, randomPick;
     evictionMode(volatileOnly, randomPick);
-    // Evict across EVERY database (Redis samples all dbs), not just db 0.
-    foreach (_; 0 .. 128) // eviction budget per triggering command
+    // A key table that doubles jumps by megabytes at once: thousands of keys have to
+    // go, so the budget is time, not a count (which refused writes meanwhile).
+    MonoTime until;
+    for (uint round = 1;; round++)
     {
+        // Evict across EVERY database (Redis samples all dbs), not just db 0.
         bool any = false;
-        foreach (ref d; gDbs)
+        foreach (ref d; myDbSlice())
         {
-            if (usedMemory() <= gConfig.maxmemory)
+            if (usedMemory() <= limit)
                 return true;
             if (evictOneVictim(d, volatileOnly, randomPick))
                 any = true;
         }
         if (!any)
             break; // nothing evictable in any db
+        if (round == 128)
+            until = MonoTime.currTime + 10.msecs;
+        else if (round % 128 == 0 && MonoTime.currTime > until)
+            break;
     }
-    return usedMemory() <= gConfig.maxmemory;
+    return usedMemory() <= limit;
 }
 
 // Timer path (opt-in `active-eviction`): Redis evicts on a cron too — a key can
@@ -11917,6 +11942,7 @@ private void maintEvictionTick() @trusted nothrow
 private void runEvictionCycle() nothrow
 {
     import dreads.obj : gActiveEviction;
+    import dreads.shard : memLimit;
 
     if (!gActiveEviction || gConfig.maxmemory == 0
         || gConfig.maxmemoryPolicy == "noeviction")
@@ -11930,10 +11956,10 @@ private void runEvictionCycle() nothrow
     foreach (ref d; myDbSlice())
     {
         size_t budget = 0;
-        while (usedMemory() > gConfig.maxmemory && budget++ < 1024)
+        while (usedMemory() > memLimit() && budget++ < 1024)
             if (!evictOneVictim(d, volatileOnly, randomPick))
                 break; // nothing evictable in this db
-        if (usedMemory() <= gConfig.maxmemory)
+        if (usedMemory() <= memLimit())
             break;
     }
 }
