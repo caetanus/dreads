@@ -5264,17 +5264,136 @@ private void logOrderLoad(const(RVal)[] args) nothrow @trusted
     (cast(ubyte*) tLogPlace)[0 .. WATCH_BUCKETS * 8] = cast(const(ubyte)[]) args[1].str;
 }
 
+// What a transaction's entry in the raft log may hold: commands dispatch serves alone,
+// on the shard of their keys. (Vector sets, search and scripts do more than that.)
+private immutable bool[gCmdCats.length] gUnitCmd = () {
+    bool[gCmdCats.length] t;
+    foreach (i, pure_; gPureDispatch)
+        t[i] = pure_;
+    foreach (i, c; gCmdCats)
+    {
+        foreach (name; ["bitfield", "bitfield_ro", "bitop", "copy", "delifeq", "dump", "geoadd",
+                "geodist", "geohash", "geopos", "georadius", "georadius_ro", "georadiusbymember",
+                "georadiusbymember_ro", "geosearch", "geosearchstore", "hexpire", "hexpireat",
+                "hexpiretime", "hgetdel", "hgetex", "hpersist", "hpexpire", "hpexpireat",
+                "hpexpiretime", "hpttl", "hsetex", "httl", "lcs", "move", "msetex", "object",
+                "pfmerge", "rename", "renamenx", "restore", "sort", "sort_ro", "substr",
+                "xautoclaim", "xclaim", "xgroup", "xinfo", "xpending", "xsetid", "xtrim",
+                "zdiff", "zdiffstore", "zinter", "zintercard", "zinterstore", "zlexcount",
+                "zrangestore", "zremrangebylex", "zremrangebyrank", "zremrangebyscore",
+                "zunion", "zunionstore"])
+            if (c.name == name)
+                t[i] = true;
+        if (c.name.length > 5 && c.name[0 .. 5] == "json.")
+            t[i] = true;
+    }
+    return t;
+}();
+
+unittest
+{
+    foreach (i, cc; gCmdCats)
+        if (gUnitCmd[i])
+            assert(broadcastKindOf(cast(int) i) == BroadcastKind.none && !gCmdBlockingHop[i], cc.name);
+}
+
+/// The end of the RESP reply that begins at `pos`.
+private size_t replyEnd(scope const(ubyte)[] d, size_t pos) @safe @nogc nothrow pure
+{
+    for (size_t left = 1; left != 0 && pos < d.length; left--)
+    {
+        immutable type = d[pos++];
+        long n = 0;
+        bool neg;
+        for (; pos < d.length && d[pos] != '\n'; pos++)
+            if (d[pos] == '-')
+                neg = true;
+            else if (d[pos] >= '0' && d[pos] <= '9')
+                n = n * 10 + (d[pos] - '0');
+        pos++;
+        if (neg)
+            continue;
+        switch (type)
+        {
+        case '$', '=', '!':
+            pos += cast(size_t) n + 2;
+            break;
+        case '*', '~', '>':
+            left += cast(size_t) n;
+            break;
+        case '%':
+            left += 2 * cast(size_t) n;
+            break;
+        case '|':
+            left += 2 * cast(size_t) n + 1;
+            break;
+        default:
+        }
+    }
+    return pos;
+}
+
+@safe @nogc nothrow pure unittest
+{
+    static size_t end(string s, size_t at = 0)
+    {
+        import std.string : representation;
+
+        return replyEnd(s.representation, at);
+    }
+
+    assert(end("+OK\r\n:1\r\n") == 5 && end("+OK\r\n:1\r\n", 5) == 9);
+    assert(end("$-1\r\n+OK\r\n") == 5 && end("*-1\r\n+OK\r\n") == 5 && end("_\r\n+OK\r\n") == 3);
+    assert(end("$2\r\n\r\n\r\n:1\r\n") == 8 && end("$0\r\n\r\n:1\r\n") == 6);
+    assert(end("*2\r\n*1\r\n:1\r\n$1\r\na\r\n:7\r\n") == 19);
+    assert(end("%1\r\n+a\r\n*0\r\n:7\r\n") == 12 && end(",-1.5e10\r\n:7\r\n") == 10);
+}
+
 /// EXEC of a raft leader. False: not one that can be an entry (nothing to log, a
 /// command dispatch does not serve alone): run it one by one.
+/// PUBLISH changes no data: it runs here, once the entry is applied. A subscriber
+/// finds what the transaction wrote, and hears nothing of one that did not run.
 private bool raftExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) nothrow
 {
-    import dreads.stream : nowMs;
+    import dreads.aclcat : cmdIx;
+
+    static bool isLater(int op) @nogc nothrow
+    {
+        return op == cmdIx!"publish" || op == cmdIx!"spublish";
+    }
 
     if (c.multiCount == 0 || c.tracking)
         return false;
     immutable restricted = gAclActive && c.user !is null && !aclUnrestricted(c.user);
+    ByteBuffer cmds;
+    size_t later = 0;
+    bool logs = false;
+    size_t qpos = 0;
+    foreach (_; 0 .. c.multiCount)
+    {
+        RVal q;
+        immutable at = qpos;
+        if (parseValue(c.multiQueue.data, qpos, arena, q) != ParseStatus.ok)
+            return false;
+        immutable op = opcodeOf(q);
+        if (isLater(op) && !restricted)
+        {
+            later++;
+            continue;
+        }
+        if (op < 0 || !gUnitCmd[op])
+            return false;
+        if (restricted && !aclAllowsKeyed(c, q, op, gCmdCats[op].name))
+            return false;
+        if (sharded() && shardOwnerOf(q, op, gCmdCats[op].name) == SHARD_CROSSSLOT)
+            return false;
+        logs |= raftLogsByIdx(op);
+        repBulk(cmds, cast(const(char)[]) c.multiQueue.data[at .. qpos]);
+    }
+    if (!logs)
+        return false;
     ByteBuffer b;
-    repArrayHeader(b, 2 + c.multiCount);
+    repArrayHeader(b, 2 + c.multiCount - later);
     repBulk(b, "MULTI");
     {
         ByteBuffer w;
@@ -5288,49 +5407,66 @@ private bool raftExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) nothr
         }
         repBulk(b, cast(const(char)[]) w.data);
     }
-    bool logs = false;
-    size_t qpos = 0;
+    b.append(cmds.data);
+    if (later == 0)
+    {
+        raftRunUnit(c, b.data, o);
+        return true;
+    }
+    ByteBuffer r;
+    raftRunUnit(c, b.data, r);
+    afterWait(c);
+    if (r.length < 3 || r.data[0] != '*' || r.data[1] == '-') // refused, or a watched key had changed
+    {
+        o.append(r.data);
+        return true;
+    }
+    repArrayHeader(o, c.multiCount);
+    c.inExec = true;
+    scope (exit)
+        c.inExec = false;
+    size_t rpos = 0;
+    while (r.data[rpos] != '\n')
+        rpos++;
+    rpos++;
+    qpos = 0;
     foreach (_; 0 .. c.multiCount)
     {
         RVal q;
         immutable at = qpos;
-        if (parseValue(c.multiQueue.data, qpos, arena, q) != ParseStatus.ok)
-            return false;
-        immutable op = opcodeOf(q);
-        if (op < 0 || !gPureDispatch[op])
-            return false;
-        if (restricted && !aclAllowsKeyed(c, q, op, gCmdCats[op].name))
-            return false;
-        if (sharded())
+        cast(void) parseValue(c.multiQueue.data, qpos, arena, q);
+        if (!isLater(opcodeOf(q)))
         {
-            if (shardOwnerOf(q, op, gCmdCats[op].name) == SHARD_CROSSSLOT)
-                return false;
+            immutable end = replyEnd(r.data, rpos);
+            o.append(r.data[rpos .. end]);
+            rpos = end;
+            continue;
         }
-        logs |= raftLogsByIdx(op);
-        repBulk(b, cast(const(char)[]) c.multiQueue.data[at .. qpos]);
-    }
-    if (!logs)
-        return false;
-    immutable db = cast(ushort) c.dbp.db;
-    if (sharded())
-        raftWriteViaHop(b.data, db, o);
-    else
-    {
-        if (!unitMayRun(b.data))
-        {
-            repNullArray(o);
-            return true;
-        }
-        bool ok = false;
-        try
-            ok = gReplicator.proposeWrite(b.data, nowMs(), db, o);
-        catch (Exception)
-        {
-        }
-        if (!ok)
-            repError(o, "READONLY You can't write against a read only replica.");
+        cast(void) executeCommand(c, q, c.multiQueue.data[at .. qpos], o, arena);
+        if (c.shardPendCount > 0)
+            flushShardPending(c, o);
+        afterWait(c);
     }
     return true;
+}
+
+private void raftRunUnit(ref Conn c, scope const(ubyte)[] unit, ref ByteBuffer o) nothrow
+{
+    import dreads.stream : nowMs;
+
+    immutable db = cast(ushort) c.dbp.db;
+    if (sharded())
+        return raftWriteViaHop(unit, db, o);
+    if (!unitMayRun(unit))
+        return repNullArray(o);
+    bool ok = false;
+    try
+        ok = gReplicator.proposeWrite(unit, nowMs(), db, o);
+    catch (Exception)
+    {
+    }
+    if (!ok)
+        repError(o, "READONLY You can't write against a read only replica.");
 }
 
 private void appliedWrite(uint db, const ref RVal cmd) nothrow
