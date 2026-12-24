@@ -18,7 +18,8 @@ fails = 0
 
 
 class Err(str):
-    pass
+    def __radd__(self, other):  # summing replies: say which error came instead
+        raise RuntimeError("the server said: " + str(self))
 
 
 class C:

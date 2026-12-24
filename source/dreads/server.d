@@ -845,6 +845,331 @@ private const(char)[] aofFileFor(return scope const(char)[] base, uint i, return
 // N threads' unsynchronized `++` lost increments (a lost bump = a missed WATCH
 // invalidation = EXEC on stale data).
 public ulong gWriteEpoch; // bumped on every effective write (WATCH + INFO changes)
+
+// --- WATCH ---------------------------------------------------------------------
+// Each thread counts the changes to ITS keys, in buckets by key hash. WATCH asks
+// the key's owner for the count, EXEC brings it back, and the owner compares: a
+// message each way, no shared memory. A change to another key of the same bucket
+// aborts an EXEC for nothing (1 in WATCH_BUCKETS), never the reverse.
+// Counting costs a hash per write, so it runs only while somebody watches: after
+// some seconds without, a write pays one flag test. A watch older than that sees
+// the gap (tWatchAll moves when counting resumes after a write).
+private enum WATCH_BUCKETS = 4096;
+private enum WATCH_IDLE_TICKS = 5; // seconds
+private bool tWatchOn;
+private bool tWatchMissed; // a key ran out while nobody counted
+private ubyte tWatchIdle;
+private ulong tWatchAll; // changes to every key, or to nobody knows which
+private ulong tWatchOffEpoch; // gWriteEpoch when the counting stopped
+private ulong* tWatchCount; // [WATCH_BUCKETS], allocated by the first WATCH
+
+/// A write changed something: `cmd` says which keys. Counts it for WATCH and wakes
+/// who waits for any activity; one test when there is neither.
+pragma(inline, true)
+private void noteWrite(const ref RVal cmd) nothrow
+{
+    gWriteEpoch++;
+    if (expect(tKeyWaiters != 0, false))
+        noteWriteSlow(cmd);
+}
+
+/// The same inside a script or a transaction: who waits is woken at its end.
+private void noteWriteInside(const ref RVal cmd) nothrow
+{
+    gWriteEpoch++;
+    if (tWatchOn)
+        watchTouchCmd(cmd.arr);
+}
+
+pragma(inline, false)
+private void noteWriteSlow(const ref RVal cmd) nothrow
+{
+    if (tWatchOn)
+        watchTouchCmd(cmd.arr);
+    wakeKeyActivity();
+}
+
+private void noteWriteKey(scope const(char)[] key) @nogc nothrow
+{
+    gWriteEpoch++;
+    if (tWatchOn)
+        watchTouch(key);
+}
+
+private void noteWriteAll() @nogc nothrow
+{
+    gWriteEpoch++;
+    tWatchAll++;
+}
+
+private void noteExpired(scope const(char)[] key) @nogc nothrow
+{
+    if (gThreadsPolicy)
+    {
+        gWriteEpoch++; // the section's end counts it for the partition (partEnd)
+        return;
+    }
+    if (tWatchOn)
+        watchTouch(key);
+    else
+        tWatchMissed = true;
+}
+
+private size_t watchBucket(scope const(char)[] key) @nogc nothrow pure @safe
+{
+    ulong h = 0xcbf29ce484222325;
+    foreach (ch; key)
+        h = (h ^ ch) * 0x100000001b3;
+    return cast(size_t)((h ^ (h >> 32)) % WATCH_BUCKETS);
+}
+
+private void watchTouch(scope const(char)[] key) @nogc nothrow @trusted
+{
+    tWatchCount[watchBucket(key)]++;
+}
+
+pragma(inline, false)
+private void watchTouchCmd(scope const(RVal)[] arr) nothrow @trusted
+{
+    import dreads.acl : forEachCommandKey;
+
+    char[32] lc = void;
+    if (arr.length == 0 || arr[0].str.length > lc.length)
+    {
+        tWatchAll++;
+        return;
+    }
+    foreach (i, ch; arr[0].str)
+        lc[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
+    auto lname = cast(const(char)[]) lc[0 .. arr[0].str.length];
+    size_t written, seen;
+    forEachCommandKey!((scope const(char)[] key, bool, bool nw) @nogc nothrow @trusted {
+        seen++;
+        if (nw)
+        {
+            watchTouch(key);
+            written++;
+        }
+        return true;
+    })(lname, arr);
+    if (written)
+        return;
+    if (seen == 0)
+        tWatchAll++; // FLUSHALL, SWAPDB...
+    else // a group read moves the group: its keys count as read in the table
+        forEachCommandKey!((scope const(char)[] key, bool, bool) @nogc nothrow @trusted {
+            watchTouch(key);
+            return true;
+        })(lname, arr);
+}
+
+/// The count for a key of this thread. Looking it up first settles an expiry.
+private ulong watchVersion(ushort db, scope const(char)[] key) nothrow @trusted
+{
+    import core.stdc.stdlib : calloc;
+
+    if (tWatchCount is null)
+    {
+        tWatchCount = cast(ulong*) calloc(WATCH_BUCKETS, ulong.sizeof);
+        assert(tWatchCount !is null, "out of memory");
+    }
+    if (!tWatchOn)
+    {
+        if (tWatchMissed || gWriteEpoch != tWatchOffEpoch)
+            tWatchAll++;
+        tWatchMissed = false;
+        tWatchOn = true;
+        tKeyWaiters |= WATCH_BIT;
+    }
+    tWatchIdle = 0;
+    refreshDetClock();
+    gNotifyDb = db;
+    cast(void)(sharded() ? myKeyspace2(db) : &gDbs[db]).lookup(key);
+    return tWatchAll + tWatchCount[watchBucket(key)];
+}
+
+/// Once a second on every thread.
+private void watchTick() @nogc nothrow
+{
+    if (tWatchOn && ++tWatchIdle > WATCH_IDLE_TICKS)
+    {
+        tWatchOn = false;
+        tKeyWaiters &= ~WATCH_BIT;
+        tWatchOffEpoch = gWriteEpoch;
+    }
+}
+
+// A watched key, as the connection keeps it and as the owner receives it:
+//   [u32 owner][u32 db][u64 count][u32 length][key]
+private enum WATCH_HEAD = 20;
+
+private struct WatchedKey
+{
+    uint owner;
+    ushort db;
+    ulong count;
+    const(char)[] key;
+}
+
+private bool nextWatched(scope const(ubyte)[] d, ref size_t pos, out WatchedKey w) @nogc nothrow @trusted
+{
+    if (d.length - pos < WATCH_HEAD)
+        return false;
+    auto p = d.ptr + pos;
+    immutable n = *cast(const(uint)*)(p + 16);
+    if (n > d.length - pos - WATCH_HEAD)
+        return false;
+    w.owner = *cast(const(uint)*) p;
+    w.db = cast(ushort) *cast(const(uint)*)(p + 4);
+    w.count = *cast(const(ulong)*)(p + 8);
+    w.key = cast(const(char)[]) p[WATCH_HEAD .. WATCH_HEAD + n];
+    pos += WATCH_HEAD + n;
+    return true;
+}
+
+/// Owner side: are these keys (all of this thread) as they were?
+private bool watchedIntact(scope const(ubyte)[] recs) nothrow
+{
+    size_t pos = 0;
+    WatchedKey w;
+    while (nextWatched(recs, pos, w))
+        if (watchVersion(w.db, w.key) != w.count)
+            return false;
+    return true;
+}
+
+private void appendWatched(ref ByteBuffer b, uint owner, const(ByteBuffer)* from) nothrow @trusted
+{
+    size_t pos = 0, at = 0;
+    WatchedKey w;
+    while (nextWatched(from.data, pos, w))
+    {
+        if (w.owner == owner)
+            b.append(from.data[at .. pos]);
+        at = pos;
+    }
+}
+
+private void awaitShardPending(ShardPending* p) nothrow
+{
+    while (!p.ready)
+    {
+        immutable ec = p.done.emitCount;
+        if (p.ready)
+            break;
+        try
+            p.done.wait(ec);
+        catch (Exception)
+        {
+        }
+    }
+}
+
+/// Send each owner in `owners` its keys of `recs` ([u8 verify][records]) and hand
+/// its answer to `dg`.
+private void askOwners(ulong owners, bool verify, const(ByteBuffer)* recs,
+        scope void delegate(uint, scope const(ubyte)[]) nothrow dg) nothrow
+{
+    import core.bitop : bsf;
+    import dreads.shard : tShard, acquireShardPending, releaseShardPending, shardEnqueue, shardWake;
+
+    ShardPending*[64] pend;
+    for (ulong m = owners; m; m &= m - 1)
+    {
+        immutable s = cast(uint) bsf(m);
+        ByteBuffer b; // on the stack: an enqueue may yield
+        b.appendByte(verify);
+        appendWatched(b, s, recs);
+        pend[s] = acquireShardPending();
+        shardEnqueue(s, b.data, cast(void*) pend[s], tShard, ShardMsg.watch);
+        shardWake(s);
+    }
+    for (ulong m = owners; m; m &= m - 1)
+    {
+        immutable s = cast(uint) bsf(m);
+        awaitShardPending(pend[s]);
+        dg(s, pend[s].data);
+        releaseShardPending(pend[s]);
+    }
+}
+
+/// WATCH key [key ...]
+private void watchKeys(ref Conn c, scope const(RVal)[] keys) nothrow @trusted
+{
+    import dreads.shard : tShard, shardOfSlot;
+    import dreads.slots : keyToSlot;
+
+    immutable db = cast(ushort) c.dbp.db;
+    immutable first = c.watched.length;
+    ulong remote = 0;
+    next: foreach (ref k; keys)
+    {
+        size_t pos = 0;
+        WatchedKey w;
+        while (nextWatched(c.watched.data, pos, w))
+            if (w.db == db && w.key == k.str)
+                continue next; // the first WATCH of a key is the one that counts
+        immutable owner = sharded() ? cast(uint) shardOfSlot(keyToSlot(k.str)) : 0;
+        immutable local = !sharded() || owner == tShard;
+        uint[2] head = [owner, db];
+        ulong count = local ? watchVersion(db, k.str) : 0;
+        immutable uint n = cast(uint) k.str.length;
+        c.watched.append(head[]);
+        c.watched.append((&count)[0 .. 1]);
+        c.watched.append((&n)[0 .. 1]);
+        c.watched.append(k.str);
+        c.watchedCount++;
+        if (!local)
+            remote |= 1UL << owner;
+    }
+    if (remote == 0)
+        return;
+    ByteBuffer added;
+    added.append(c.watched.data[first .. $]);
+    askOwners(remote, false, &added, (uint s, scope const(ubyte)[] r) nothrow @trusted {
+        size_t pos = first, at = first, i = 0;
+        WatchedKey w;
+        while (nextWatched(c.watched.data, pos, w))
+        {
+            if (w.owner == s && i + 8 <= r.length)
+            {
+                *cast(ulong*)(c.watched.data.ptr + at + 8) = *cast(const(ulong)*)(r.ptr + i);
+                i += 8;
+            }
+            at = pos;
+        }
+    });
+}
+
+/// EXEC: are the watched keys untouched? Those of shard `later` (-1: none) are left
+/// to it. This thread's come last: from there to the transaction nothing else runs.
+private bool watchHolds(ref Conn c, int later) nothrow
+{
+    import dreads.shard : tShard;
+
+    if (!sharded())
+        return watchedIntact(c.watched.data);
+    ulong remote = 0;
+    size_t pos = 0;
+    WatchedKey w;
+    while (nextWatched(c.watched.data, pos, w))
+        if (w.owner != tShard && w.owner != later)
+            remote |= 1UL << w.owner;
+    bool ok = true;
+    if (remote)
+        askOwners(remote, true, &c.watched, (uint, scope const(ubyte)[] r) nothrow {
+            if (r.length != 1 || r[0] != 1)
+                ok = false;
+        });
+    if (!ok)
+        return false;
+    if (tScriptHold)
+        scriptHoldWait();
+    ByteBuffer mine;
+    appendWatched(mine, tShard, &c.watched);
+    return watchedIntact(mine.data);
+}
+
 // Monotonic client-id source. `shared` + atomic increment: under thread-per-shard
 // every listener thread mints ids, and a plain `++` would hand two conns the same
 // id (breaking the no-ABA guarantee CLIENT KILL/UNBLOCK rely on). Connect-time
@@ -1190,6 +1515,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         // Wire the expiry->tracking-invalidation hook (a key removed by expiry
         // queues a CLIENT TRACKING invalidation, gated by gTrackCount).
         gTrackInvalidateHook = (scope const(char)[] key) @nogc nothrow {
+            noteExpired(key);
             if (gTrackCount)
             {
                 trackInvalidateKey(key);
@@ -1636,11 +1962,25 @@ bool replyOff, replySkipNext, replyCmdExempt;
     bool multiDirty; // a queue-time error occurred => EXEC must EXECABORT
     size_t multiCount;
     ByteBuffer multiQueue;
-    // WATCH state: conservative — any write since WATCH aborts EXEC
+    // WATCH under the threads policy: the partitions of the keys (bitmap) and the
+    // sum of their write epochs at WATCH time
     bool watching;
-    ulong watchEpoch;
-    ulong watchParts; // threads policy: the partitions WATCHed (bitmap)...
-    ulong watchSum; // ...and the sum of their write epochs at WATCH time
+    ulong watchParts;
+    ulong watchSum;
+    // WATCH: the keys, their owners and the owners' counts (see WatchedKey)
+    uint watchedCount;
+    ByteBuffer watched;
+
+    void unwatch() nothrow
+    {
+        watching = false;
+        watchedCount = 0;
+        if (watched.length > 4096)
+            watched.release();
+        else
+            watched.clear();
+    }
+
     // Write pipelining (raft): consecutive writes are fired without blocking and
     // reaped in order at the next flush point (before any non-write, or at the
     // end of the read chunk). inExec forces the synchronous path so EXEC keeps
@@ -2316,12 +2656,13 @@ private Dict!WaiterQ[NUM_DBS] gWaiters;
 // free and this runs per WRITE (event-driven rule: only wake live waiters).
 // Safe on the cooperative loop: a waiter increments BEFORE its wait with no
 // yield in between, so a same-thread write can never miss a registered waiter.
-private int tKeyWaiters;
+private int tKeyWaiters; // | WATCH_BIT while changes are counted for WATCH
+private enum int WATCH_BIT = 1 << 30;
 
 // The gated XREAD fan-out wake (see tKeyWaiters).
 private void wakeKeyActivity() nothrow
 {
-    if (tKeyWaiters != 0)
+    if (tKeyWaiters & ~WATCH_BIT)
         cast(void) gKeyActivity.emit();
 }
 
@@ -3046,8 +3387,7 @@ private void shardDrainLoop() nothrow
                     if (cmdWriteByIdx(opcode) && !gWriteNoOp && reply.length
                             && reply.data[0] != '-')
                     {
-                        gWriteEpoch++;
-                        wakeKeyActivity();
+                        noteWrite(cmd);
                         signalReadyKeys(cast(int) db, *myKeyspace(db));
                         // AOF-per-shard (phase 2.6): the OWNER logs the hopped
                         // write — same tail contract as the local path (an
@@ -3132,7 +3472,28 @@ private void shardDrainLoop() nothrow
             {
             }
         }
-        else if (cast(ShardMsg) kind == ShardMsg.execBatch)
+        else if (cast(ShardMsg) kind == ShardMsg.watch)
+        {
+            // [u8 verify][records] -> one byte, or the count of each key
+            reply.clear();
+            if (p.length && p[0])
+                reply.appendByte(watchedIntact(p[1 .. $]));
+            else
+            {
+                size_t wpos = 1;
+                WatchedKey w;
+                while (nextWatched(p, wpos, w))
+                {
+                    immutable n = watchVersion(w.db, w.key);
+                    reply.append((&n)[0 .. 1]);
+                }
+            }
+            if (gNotifyGate) // a key that ran out
+                flushPendingNotify();
+            shardEnqueue(cast(uint) meta, reply.data, tag, 0, ShardMsg.reply);
+            shardWake(cast(uint) meta);
+        }
+        else if (cast(ShardMsg) kind == ShardMsg.execBatch || cast(ShardMsg) kind == ShardMsg.execWatch)
         {
             // Same-slot transaction (phase 2.5d): execute ALL sections
             // back-to-back — this loop never yields, so the transaction is
@@ -3147,6 +3508,13 @@ private void shardDrainLoop() nothrow
             bool anyWrite = false;
             uint db0 = 0;
             size_t pos = 0;
+            bool aborted = false;
+            if (cast(ShardMsg) kind == ShardMsg.execWatch)
+            {
+                immutable n = *cast(const(uint)*) p.ptr;
+                pos = 4 + n;
+                aborted = !watchedIntact(p[4 .. pos]);
+            }
             Conn cx; // synthetic: serves blocking sections' one-shot form
             cx.remoteBlock = true;
             cx.inExec = true;
@@ -3168,6 +3536,8 @@ private void shardDrainLoop() nothrow
                 }
                 if (pend0 is null)
                     pend0 = pend;
+                if (aborted)
+                    break; // the empty reply says so
                 db0 = db;
                 cx.dbp = myKeyspace(db);
                 cx.resp3 = resp3;
@@ -3210,7 +3580,7 @@ private void shardDrainLoop() nothrow
                 if (cmdWriteByIdx(opcode) && !gWriteNoOp
                         && !(reply.length > ob && reply.data[ob] == '-'))
                 {
-                    gWriteEpoch++;
+                    noteWriteInside(cmd);
                     anyWrite = true;
                     if (myAof().enabled) // per-section: replay-equivalent (v1
                     {                    // doesn't wrap the txn in MULTI/EXEC)
@@ -3319,7 +3689,7 @@ private void shardDrainLoop() nothrow
                     cast(void) dispatch(acmd, *myKeyspace(cast(uint) adb), arReply,
                             arena, clk);
                     gApplying = false;
-                    appliedWrite(cast(uint) adb);
+                    appliedWrite(cast(uint) adb, acmd);
                 }
                 if (tag !is null)
                 {
@@ -3821,8 +4191,7 @@ private void amqpDataExec(scope const(char)[][] args, ref ByteBuffer reply,
         cast(void) dispatch(cmd, *(sharded() ? myKeyspace2(cast(uint) db) : &gDbs[db]), reply, arena, 0, opcode);
         if (cmdWriteByIdx(opcode) && !gWriteNoOp && reply.length && reply.data[0] != '-')
         {
-            gWriteEpoch++;
-            wakeKeyActivity();
+            noteWrite(cmd);
             signalReadyKeys(db, *(sharded() ? myKeyspace2(cast(uint) db) : &gDbs[db]));
             if (myAof().enabled)
             {
@@ -3949,8 +4318,7 @@ private void amqpApplyRpush(int db, scope const(char)[] key, scope const(char)[]
     cast(void) dispatch(cmd, *ks, reply, arena, 0, rpushOp);
     if (!gWriteNoOp && reply.length && reply.data[0] != '-')
     {
-        gWriteEpoch++;
-        wakeKeyActivity();
+        noteWrite(cmd);
         signalReadyKeys(db, *ks);
         if (aofOn)
         {
@@ -4643,10 +5011,11 @@ private enum ubyte HOP_DB_RESP3 = 0x40;
 
 /// After a write from the raft log reached THIS thread's keyspace: what the
 /// normal write path does for those who wait for data here.
-private void appliedWrite(uint db) nothrow
+private void appliedWrite(uint db, const ref RVal cmd) nothrow
 {
-    gWriteEpoch++;
-    wakeKeyActivity();
+    // the log is the record: an effect left here would pass for the next read's
+    propagationOverride.clear();
+    noteWrite(cmd);
     signalReadyKeys(cast(int) db, *(sharded() ? myKeyspace2(db) : &gDbs[db]));
 }
 
@@ -4713,7 +5082,7 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
         reply.clear();
         gRespProto = proto;
         cast(void) dispatch(cmd, *myKeyspace(db), reply, aarena, clock, opcode);
-        appliedWrite(db);
+        appliedWrite(db, cmd);
         if (clientPend !is null)
         {
             shardEnqueue(reqShard, reply.data, clientPend, 0, ShardMsg.reply);
@@ -6289,31 +6658,31 @@ private void flushShardPending(ref Conn c, ref ByteBuffer o,
 // command is queued (only DEBUG SLEEP is allowed through — it sleeps the
 // owner's thread exactly like Redis's whole-server stall), a restricted user
 // needs the per-slot ACL re-check, or the owner is this very shard.
-private bool shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) nothrow
+private int execUnitOwner(ref Conn c, ref Arena arena) nothrow
 {
     import dreads.acl : aclCmdIndex;
-    import dreads.shard : tShard, acquireShardPending, releaseShardPending,
-        shardEnqueue, shardWake, ShardMsg;
+    import dreads.shard : tShard;
 
     if (c.multiCount == 0)
-        return false;
-    if (gAclActive && c.user !is null && !c.user.root.allKeys)
-        return false; // per-command replay re-checks key ACL per slot
+        return -1;
+    // the replay checks each command against the user's rights again (they may have
+    // changed since it was queued); a unit is checked here, and only if all pass
+    immutable restricted = gAclActive && c.user !is null && !aclUnrestricted(c.user);
     int owner = -1;
     {
-        // pass 1: classify every queued command and find the single owner
+        // classify every queued command and find the single owner
         size_t qpos = 0;
         foreach (_; 0 .. c.multiCount)
         {
             RVal qcmd;
             if (parseValue(c.multiQueue.data, qpos, arena, qcmd) != ParseStatus.ok)
-                return false;
+                return -1;
             if (qcmd.type != RType.Array || qcmd.arr.length == 0)
-                return false;
+                return -1;
             auto name = qcmd.arr[0].str;
             char[16] nbuf = void;
             if (name.length > nbuf.length)
-                return false;
+                return -1;
             foreach (i, ch; name)
                 nbuf[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
             auto qlname = cast(const(char)[]) nbuf[0 .. name.length];
@@ -6321,11 +6690,11 @@ private bool shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) noth
             {
             case "debug":
                 if (qcmd.arr.length < 2 || !eqICDebug(qcmd.arr[1].str, "SLEEP"))
-                    return false;
+                    return -1;
                 continue; // keyless but shippable (see the drain's exec handler)
             case "migrate", "eval", "evalsha", "eval_ro", "evalsha_ro",
                  "fcall", "fcall_ro":
-                return false; // keyed but server-layer — cannot run on the drain
+                return -1; // keyed but server-layer — cannot run on the drain
             default:
                 break;
             }
@@ -6333,21 +6702,58 @@ private bool shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) noth
             // Under raft a write goes through the log. Run by the owner's drain it
             // would be acknowledged and never reach the other nodes.
             if (gReplicator !is null && raftLogsByIdx(opc))
-                return false;
+                return -1;
+            if (restricted && !aclAllowsKeyed(c, qcmd, opc, qlname))
+                return -1;
             immutable so = shardOwnerOf(qcmd, opc, qlname);
             if (so == SHARD_CROSSSLOT || so < 0)
-                return false; // cross-slot, or keyless/server-layer
+                return -1; // cross-slot, or keyless/server-layer
             if (owner < 0)
                 owner = so;
             else if (owner != so)
-                return false;
+                return -1;
         }
     }
     if (owner < 0 || (cast(uint) owner == tShard && !gThreadsPolicy))
+        return -1;
+    return owner;
+}
+
+/// May the connection's user run this keyed data command? Silent: whoever refuses
+/// it for real says so (aclDenies).
+private bool aclAllowsKeyed(ref Conn c, const ref RVal cmd, int opc, scope const(char)[] lname) nothrow
+{
+    if (opc < 0 || !c.authed)
         return false;
-    // pass 2: encode the whole transaction as one coalesced batch
+    char[32] sb = void;
+    const(char)[] sub;
+    if (cmd.arr.length >= 2 && cmd.arr[1].str.length <= sb.length)
+    {
+        foreach (i, ch; cmd.arr[1].str)
+            sb[i] = (ch >= 'A' && ch <= 'Z') ? cast(char)(ch + 32) : ch;
+        sub = cast(const(char)[]) sb[0 .. cmd.arr[1].str.length];
+    }
+    return aclCanRunCmdSub(c.user, opc, sub) && aclDeniedKey(c.user, lname, cmd.arr) is null
+        && (c.user.root.allDbs || aclDeniedDb(c.user, lname, cmd.arr, c.dbp.db) is null);
+}
+
+/// Second half: ship it to `owner`, with the watched keys that live there.
+private void shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena, int owner) nothrow
+{
+    import dreads.acl : aclCmdIndex;
+    import dreads.shard : tShard, acquireShardPending, releaseShardPending,
+        shardEnqueue, shardWake, ShardMsg;
+
+    // encode the whole transaction as one coalesced batch
     auto p = acquireShardPending();
     c.shardBc.clear();
+    if (c.watchedCount) // [u32 bytes][records] first
+    {
+        uint n = 0;
+        c.shardBc.append((&n)[0 .. 1]);
+        appendWatched(c.shardBc, owner, &c.watched);
+        *(() @trusted => cast(uint*) c.shardBc.data.ptr)() = cast(uint)(c.shardBc.length - 4);
+    }
     {
         size_t qpos = 0;
         foreach (_; 0 .. c.multiCount)
@@ -6380,30 +6786,26 @@ private bool shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) noth
             partOuterUnlock();
             releaseShardPending(p);
             repNullArray(o);
-            return true;
+            return;
         }
     }
-    shardEnqueue(cast(uint) owner, c.shardBc.data, null, tShard, ShardMsg.execBatch);
+    shardEnqueue(cast(uint) owner, c.shardBc.data, null, tShard,
+            c.watchedCount ? ShardMsg.execWatch : ShardMsg.execBatch);
     shardWake(cast(uint) owner);
     if (watched)
         partOuterUnlock();
     // synchronous wait: every section is one-shot (HOP_NOBLOCK), so the batch
     // completes in bounded time (DEBUG SLEEP included — it bounds itself)
-    while (!p.ready)
+    awaitShardPending(p);
+    gRespProto = c.resp3 ? 3 : 2;
+    if (p.data.length == 0) // a watched key had changed: nothing ran
+        repNullArray(o);
+    else
     {
-        immutable ec = p.done.emitCount;
-        if (p.ready)
-            break;
-        try
-            p.done.wait(ec);
-        catch (Exception)
-        {
-        }
+        repArrayHeader(o, c.multiCount);
+        o.append(p.data);
     }
-    repArrayHeader(o, c.multiCount);
-    o.append(p.data);
     releaseShardPending(p);
-    return true;
 }
 
 // IR-1: opcode → pure data command, served ENTIRELY by dispatch() — no case in
@@ -7443,9 +7845,26 @@ private void threadInfoKeyspace(ref ByteBuffer ib) @trusted @nogc nothrow
 }
 
 // Has any partition this connection WATCHes been written since?
-private bool partWatchChanged(ref Conn c) @trusted nothrow @nogc
+private bool partWatchChanged(ref Conn c) @trusted nothrow
 {
+    size_t pos = 0;
+    WatchedKey w;
+    while (nextWatched(c.watched.data, pos, w))
+        partReap(w.owner, w.db, w.key);
     return partEpochSum(c.watchParts) != c.watchSum;
+}
+
+// If the key's time is up, remove it now: a change like any other.
+private void partReap(uint p, ushort db, scope const(char)[] key) nothrow
+{
+    import dreads.notify : gNotifyDb;
+    import dreads.shard : partKeyspace;
+
+    refreshDetClock();
+    partBegin(p);
+    gNotifyDb = db;
+    cast(void) partKeyspace(p, db).lookup(key);
+    partEnd(p);
 }
 
 private ulong partEpochSum(ulong mask) @trusted nothrow @nogc
@@ -7784,6 +8203,8 @@ private const(ubyte)[] deferForScript(return scope const(ubyte)[] p, void* tag, 
     switch (kind)
     {
     case ShardMsg.execBatch:
+    case ShardMsg.execWatch:
+    case ShardMsg.watch:
         if (!tScriptHold && !backlog)
             return p;
         break;
@@ -7968,11 +8389,11 @@ private void installScriptShardHooks() nothrow
     gScriptShardPropose = (scope const(ubyte)[] raw, ushort db, ref ByteBuffer reply) nothrow {
         raftWriteViaHop(raw, db, reply, true);
     };
-    gScriptShardWrote = () nothrow {
+    gScriptShardWrote = (const ref RVal cmd) nothrow {
         import core.atomic : atomicLoad, MemoryOrder;
 
-        gWriteEpoch++;
-        return tKeyWaiters != 0 || gNotifyGate || myAof().enabled
+        noteWriteInside(cmd);
+        return (tKeyWaiters & ~WATCH_BIT) != 0 || gNotifyGate || myAof().enabled
             || atomicLoad!(MemoryOrder.raw)(gBlockedClients) != 0;
     };
     gScriptShardDone = (ulong dbs) nothrow {
@@ -9259,6 +9680,32 @@ private bool shardLocalOrdered(ref Conn c, const ref RVal cmd, scope const(ubyte
     return keep;
 }
 
+// What was written to `o` from `at` on answers a command that came after ones
+// whose replies are still on their way: give it a place behind them.
+private void behindPending(ref Conn c, ref ByteBuffer o, size_t at) nothrow
+{
+    import dreads.shard : acquireShardPending;
+
+    auto p = acquireShardPending();
+    p.local.append(o.data[at .. $]);
+    o.truncate(at);
+    p.ready = true;
+    if (c.shardPendCount == PIPELINE_CAP)
+        flushShardPending(c, o);
+    c.shardPends[c.shardPendCount++] = cast(void*) p;
+}
+
+// opcode -> has a case in handleCommandFull's own switch, before the routing.
+private immutable bool[gCmdCats.length] gAnsweredHere = () {
+    bool[gCmdCats.length] t;
+    foreach (i, c; gCmdCats)
+        foreach (name; ["select", "multi", "discard", "watch", "unwatch", "exec",
+                "acl", "auth", "readonly", "readwrite", "reset", "publish"])
+            if (c.name == name)
+                t[i] = true;
+    return t;
+}();
+
 private bool isScriptOp(int opcode) nothrow @nogc pure @safe
 {
     import dreads.aclcat : cmdIx;
@@ -9436,10 +9883,20 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
         // EVAL/FCALL re-checks THIS user's permissions on the writer thread, so
         // `+eval -set` can't smuggle a SET through a script. Invisible to Lua.
         scriptSetPendingUser(c.user.id);
+        immutable at = o.length;
         if (aclDenies(c, cmd, uname, name, o))
+        {
+            if (c.shardPendCount > 0)
+                behindPending(c, o, at);
             return true;
+        }
     }
 
+    // A command answered right here, while replies of earlier ones are on their
+    // way from other shards: those go first. (The keyed ones are put in order
+    // further on, without waiting.)
+    if (expect(c.shardPendCount > 0, false) && (opcode < 0 || gAnsweredHere[opcode]))
+        flushShardPending(c, o);
     // IR-1 fast path: a pure data command has no case below.
     if (opcode < 0 || !gPureDispatch[opcode])
     switch (uname)
@@ -9495,7 +9952,7 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             c.multiHasWrite = false;
             c.multiDirty = false;
             c.multiQueue.clear();
-            c.watching = false;
+            c.unwatch();
             repSimple(o, "OK");
         }
         return true;
@@ -9507,41 +9964,45 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
         }
         else
         {
-            // conservative: EXEC aborts if ANY write happened since WATCH
-            // (stricter than Redis's per-key tracking — see DRIFT.md)
-            if (!c.watching)
-            {
-                c.watching = true;
-                c.watchEpoch = gWriteEpoch;
-                c.watchParts = 0;
-                c.watchSum = 0;
-            }
             if (gThreadsPolicy)
             {
                 import core.atomic : atomicStore;
+                import dreads.shard : shardOfKey;
 
+                if (!c.watching)
+                {
+                    c.watching = true;
+                    c.watchParts = 0;
+                    c.watchSum = 0;
+                }
                 atomicStore(gWatchUsed, true);
-            }
-            if (gThreadsPolicy)
                 foreach (ref k; cmd.arr[1 .. $])
                 {
-                    import dreads.shard : shardOfKey;
-
-                    immutable bit = 1UL << shardOfKey(k.str);
+                    immutable wp = shardOfKey(k.str);
+                    immutable bit = 1UL << wp;
+                    uint[5] head = [wp, cast(uint) c.dbp.db, 0, 0, cast(uint) k.str.length];
+                    c.watched.append(head[]); // see WatchedKey
+                    c.watched.append(k.str);
+                    partReap(wp, cast(ushort) c.dbp.db, k.str);
                     if (c.watchParts & bit)
                         continue;
                     c.watchParts |= bit;
                     // sampled under the lock, after the flag: see gWatchUsed
-                    immutable wp = shardOfKey(k.str);
                     partLock(wp);
                     c.watchSum += partEpochSum(bit);
                     partUnlock(wp);
                 }
+                repSimple(o, "OK");
+                return true;
+            }
+            if (c.pendingCount > 0) // its own writes on their way through the raft log
+                flushPending(c, o);
+            watchKeys(c, cmd.arr[1 .. $]);
             repSimple(o, "OK");
         }
         return true;
     case "UNWATCH":
-        c.watching = false;
+        c.unwatch();
         repSimple(o, "OK");
         return true;
     case "EXEC":
@@ -9558,7 +10019,7 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
                 c.multiHasWrite = false;
                 c.multiDirty = false;
                 c.multiQueue.clear();
-                c.watching = false;
+                c.unwatch();
                 repError(o, "EXECABORT Transaction discarded because of previous errors.");
                 return true;
             }
@@ -9567,7 +10028,7 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             scope (exit)
             {
                 c.multiQueue.clear();
-                c.watching = false;
+                c.unwatch();
             }
             if (c.multiHasScript && !sharded())
             {
@@ -9577,18 +10038,26 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
                 gRespProto = c.resp3 ? 3 : 2; // it may have waited
                 gCmdConn = &c;
             }
-            if (c.watching && (gThreadsPolicy ? partWatchChanged(c)
-                    : c.watchEpoch != gWriteEpoch))
+            // The shard that will run the whole transaction (-1: not a single other
+            // one) also checks its own watched keys, right before running it.
+            immutable unitOwner = sharded() ? execUnitOwner(c, arena) : -1;
+            if (gThreadsPolicy ? c.watching && partWatchChanged(c)
+                    : c.watchedCount && !watchHolds(c, unitOwner))
             {
+                gRespProto = c.resp3 ? 3 : 2; // it may have waited
                 repNullArray(o); // aborted EXEC: RESP3 null
                 return true;
             }
+            gRespProto = c.resp3 ? 3 : 2;
             // Same-slot transaction whose keys live on a REMOTE owner: ship it
             // as ONE atomic unit (phase 2.5d). Falls through to the per-command
             // replay when it cannot (mixed owners, server-layer commands,
             // restricted ACL) — the documented non-atomic v1 behavior.
-            if (sharded() && shardExecAsUnit(c, o, arena))
+            if (unitOwner >= 0)
+            {
+                shardExecAsUnit(c, o, arena, unitOwner);
                 return true;
+            }
             repArrayHeader(o, c.multiCount);
             size_t qpos = 0;
             bool keep = true;
@@ -10131,7 +10600,7 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             c.multiHasWrite = false;
             c.multiDirty = false;
             c.multiQueue.clear();
-            c.watching = false;
+            c.unwatch();
             c.readonlyFlag = false;
             gPubSub.dropAll(&c.sub);
             gShardPubSub.dropAll(&c.shardSub);
@@ -10852,7 +11321,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             }
             if (wrote && !sharded()) // sharded: done where the keys live
             {
-                gWriteEpoch++;
+                noteWriteAll();
                 wakeKeyActivity();
                 signalReadyKeys(c.dbp.db, *c.dbp);
             }
@@ -11084,8 +11553,7 @@ private bool runDataCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         immutable isW = pureWrite || !propagationOverride.empty;
         if (isW)
         {
-            gWriteEpoch++; // WATCH visibility
-            wakeKeyActivity(); // wake blocked XREAD readers (fan-out)
+            noteWrite(cmd); // WATCH visibility
             signalReadyKeys(c.dbp.db, *c.dbp); // wake pop-family fronts
         }
         if (myAof().enabled)
@@ -11866,7 +12334,7 @@ private bool evictOneVictim(ref Keyspace ks, bool volatileOnly, bool randomPick)
         gExpireKeys.set(victim, Unit()); // server-caused: exempt from NOLOOP
     }
     ks.d.del(victim);
-    gWriteEpoch++;
+    noteWriteKey(victim);
     gEvictedKeys++;
     return true;
 }
@@ -11967,6 +12435,7 @@ private void amqpTtlTick() @trusted nothrow
 // Eviction tick for the databases THIS thread owns (see maintExpireTick).
 private void maintEvictionTick() @trusted nothrow
 {
+    watchTick();
     // Pin THIS cycle's clock to wall time. detNow() otherwise returns the
     // last command's frozen gClock (never reset to 0 after dispatch), which
     // is stale here — so a background eviction cycle would compare against a
@@ -12317,7 +12786,7 @@ private void migrateCommand(ref Conn c, const(RVal)[] arr, ref ByteBuffer o) not
         {
             auto k = keybuf[ki];
             c.dbp.del(k);
-            gWriteEpoch++;
+            noteWriteKey(k);
             if (myAof().enabled)
             {
                 delCmd.clear();
@@ -13291,8 +13760,7 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
                 o.append(attempt.data);
                 if (myAof().enabled)
                     myAof().append(synth.data);
-                gWriteEpoch++;
-                wakeKeyActivity();
+                noteWrite(cmd2);
                 return;
             }
         }
@@ -13523,8 +13991,7 @@ private void xreadgroupBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
             o.append(attempt.data);
             if (myAof().enabled)
                 myAof().append(synth.data);
-            gWriteEpoch++;
-            wakeKeyActivity();
+            noteWrite(cmd2);
             return;
         }
         if (!waitForActivity(&c, ec, remaining, timeoutMs))
@@ -13538,7 +14005,7 @@ private void xreadgroupBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
 /// Logs a single-key effect command (LPOP key / ZPOPMIN key ...) to the AOF.
 private void logEffect(string verb, scope const(char)[] key) nothrow
 {
-    gWriteEpoch++;
+    noteWriteKey(key);
     wakeKeyActivity();
     if (!myAof().enabled)
         return;
@@ -13740,7 +14207,7 @@ private void appendConnInfo(Conn* c, ref ByteBuffer o) nothrow
             c.capaRedirect ? "r".ptr : "".ptr,
             c.dbp.db, cast(int) c.sub.channels.length, cast(int) c.sub.patterns.length,
             cast(int) c.shardSub.channels.length,
-            c.inMulti ? cast(int) c.multiCount : -1, c.watching ? 1 : 0,
+            c.inMulti ? cast(int) c.multiCount : -1, cast(int) c.watchedCount,
             cast(int) lastCmd.length, lastCmd.ptr,
             cast(int)(c.user !is null ? c.user.name.length : 7),
             c.user !is null ? c.user.name.ptr : "default".ptr,
