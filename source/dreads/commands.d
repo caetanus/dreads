@@ -66,6 +66,7 @@ public __gshared FcallHook gFcallHook;
 // handles ACL before dispatch. Set by dreads.server at boot.
 public alias AclApplyHook = void function(const(RVal)[] args) nothrow;
 public __gshared AclApplyHook gAclApplyHook;
+public __gshared AclApplyHook gWatchLoadHook; /// ditto, for logOrderDump's record
 
 /// Apply-path hook for SCRIPT LOAD/FLUSH entries (raft commit, snapshot load):
 /// a client's SCRIPT is fully handled by the server layer before dispatch, so
@@ -4468,6 +4469,12 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                 repUnknownSubcommand(o, "COMMANDLOG", args.length ? args[0].str : "");
             break;
         }
+    case cmdIx!"watch":
+        // only in a raft snapshot (see logOrderDump); a client's is the server's
+        if (gWatchLoadHook !is null)
+            (cast(void function(const(RVal)[]) @nogc nothrow) gWatchLoadHook)(args);
+        repSimple(o, "OK");
+        break;
     case cmdIx!"acl":
         {
             // apply path only (replay/commit): apply the canonical mutation.

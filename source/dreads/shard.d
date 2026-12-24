@@ -295,8 +295,9 @@ public enum ShardMsg : uint
     aofGlobal = 16,
 
     /// WATCH, and EXEC for the watched keys of shards that do not run the
-    /// transaction: [u8 verify][records] (see WatchedKey in server.d). The reply
-    /// is the count of each key, or one byte: still the same.
+    /// transaction: [u8 verify][records] (see WatchedKey in server.d), or 2, a
+    /// place in the raft log and the records. The reply is [count][place] for each
+    /// key, or one byte: still the same.
     watch = 17,
 
     /// An execBatch behind the watched keys of its shard: [u32 bytes][records]
@@ -317,6 +318,11 @@ public enum ShardMsg : uint
     /// A write no client waits for (an eviction, a key whose time is up) for the
     /// raft log, which only the main thread feeds: [u16 db][command].
     raftServer = 22,
+
+    /// WATCH under raft: [u8 owner][records] for shard 0, which passes it on to the
+    /// owner as a `watch` with its place in the log. In the lane behind every write
+    /// up to that place, so the owner has applied them when it answers.
+    raftWatch = 23,
 }
 
 // A reply slot owned by the REQUESTER thread. Passed by pointer to the owner (which
