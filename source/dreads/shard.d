@@ -293,7 +293,11 @@ public struct ShardPending
     import dreads.mem : ByteBuffer;
     import vibe.core.sync : LocalManualEvent;
 
-    ByteBuffer reply;
+    // A big reply arrives as a block of its own (plain malloc) that now belongs
+    // to this slot; `buf` is unused then. Private: read either through `data`.
+    private ByteBuffer buf;
+    private ubyte* big;
+    private size_t bigLen;
     LocalManualEvent done;
     bool ready;
     // Cross-thread CANCEL of a remote BLOCKING hop (phase 2.5b, see server.d
@@ -310,6 +314,53 @@ public struct ShardPending
     // mean the wait it was watching has completed.
     uint genq;
     ShardPending* next; // thread-local free-list link (no per-op alloc)
+
+    /// The reply (valid until the slot is released).
+    const(ubyte)[] data() const @nogc nothrow @trusted
+    {
+        return big is null ? buf.data : big[0 .. bigLen];
+    }
+
+    /// The empty buffer of a fresh slot, for a reply made on this very thread.
+    ref ByteBuffer local() return @nogc nothrow
+    {
+        return buf;
+    }
+
+    /// Deliver a reply: copied.
+    pragma(inline, true)
+    void fill(scope const(ubyte)[] r) @nogc nothrow
+    {
+        buf.clear();
+        buf.append(r);
+    }
+
+    /// Deliver a reply: `r` holds the [address][length] of a malloc block, which
+    /// is this slot's to free from here on.
+    pragma(inline, false)
+    void adopt(scope const(ubyte)[] r) @nogc nothrow
+    {
+        assert(r.length == 16);
+        if (big !is null)
+            dropBig();
+        big = cast(ubyte*) cast(size_t)*cast(const(ulong)*) r.ptr;
+        bigLen = cast(size_t)*cast(const(ulong)*)(r.ptr + 8);
+    }
+
+    bool isBlock() const @nogc nothrow
+    {
+        return big !is null;
+    }
+
+    pragma(inline, false)
+    private void dropBig() @nogc nothrow @trusted
+    {
+        import core.stdc.stdlib : free;
+
+        free(big);
+        big = null;
+        bigLen = 0;
+    }
 }
 
 // Per-router-thread free-list of reply slots. new only as the pool grows (raft rule);
@@ -338,7 +389,7 @@ public ShardPending* acquireShardPending() nothrow @trusted
 
         tPendFree = p.next;
         p.ready = false;
-        p.reply.clear();
+        p.buf.clear();
         // relaxed: the slot is not shared while free — a seq-cst store here is
         // an implicit XCHG on x86 (~20+ cyc) on the PER-HOP hot path (measured
         // +1.3pt in the shards=2 profile)
@@ -360,8 +411,10 @@ public void releaseShardPending(ShardPending* p) nothrow @trusted
 {
     import dreads.raftq : SLOT_KEEP;
 
-    if (p.reply.capacity > SLOT_KEEP)
-        p.reply.release(); // the pool holds as many slots as were ever in flight
+    if (p.buf.capacity > SLOT_KEEP)
+        p.buf.release(); // the pool holds as many slots as were ever in flight
+    if (p.big !is null)
+        p.dropBig();
     p.next = tPendFree;
     tPendFree = p;
 }
