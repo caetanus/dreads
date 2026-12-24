@@ -518,8 +518,10 @@ private bool setupAof(const(char)[] path) nothrow
 {
     import dreads.alloc : gAllocShard, setAllocShard;
     import dreads.aof : aofLayout, aofLoadSharded, aofRewrite, aofSetLayout, aofSwitch,
-        gAofDamaged;
+        gAofDamaged, gAofStrayGlobals;
     import dreads.shard : gShardCount, gShardKs, tShard;
+
+    import core.stdc.stdio : remove;
 
     immutable uint n = gShardCount > 1 ? gShardCount : 1;
     Keyspace[] slice(uint i) @trusted nothrow
@@ -532,6 +534,7 @@ private bool setupAof(const(char)[] path) nothrow
     if (!aofLayout(path, storedN, tag))
         return false;
     immutable bool relayout = storedN != n;
+    gAofStrayGlobals = false;
     // Search indexes are derived state: during the replay FT.CREATE registers
     // the definition only, and every index is rebuilt once the data is in.
     import dreads.ftindex : gFtLoading, ftAfterLoad;
@@ -544,7 +547,7 @@ private bool setupAof(const(char)[] path) nothrow
     long total = 0;
     if (relayout)
         foreach (uint j; 0 .. storedN)
-            if (!aofCanonical(aofFileFor(path, j, nb[]), j == 0))
+            if (!aofCanonical(aofFileFor(path, j, nb[])))
             {
                 printf("dreads: AOF re-shard: cannot rewrite the old file %u\n", j);
                 return false;
@@ -578,13 +581,13 @@ private bool setupAof(const(char)[] path) nothrow
         }
         else
         {
-            // shard count changed: every old file (canonical by now) may hold
+            // shard count changed: every old file (its canonical form) may hold
             // keys now owned by ANY shard — route every command through the
-            // live router. Globals (ACL) apply once, on the shard-0 pass.
+            // live router.
             foreach (uint fsrc; 0 .. storedN)
             {
-                immutable r = aofLoadSharded(aofFileFor(path, fsrc, nb[]), slice(i),
-                        i, n, i == 0);
+                immutable r = aofLoadSharded(aofShardFile(path, fsrc, nb[], ".canon"), slice(i),
+                        i, n, false);
                 if (r < 0)
                 {
                     printf("dreads: cannot read AOF (%u)\n", fsrc);
@@ -609,7 +612,9 @@ private bool setupAof(const(char)[] path) nothrow
     printf("dreads: AOF replayed %lld commands across %u shard(s)%s\n", total, n,
             relayout ? " (re-sharded)".ptr : "".ptr);
     gAofPath = path;
-    if (relayout)
+    // (stray users: gather them in shard 0's file, once, with the same switch)
+    immutable bool rewriteAll = relayout || gAofStrayGlobals;
+    if (rewriteAll)
     {
         // each shard's own keys, in files beside the old ones; then all at once
         foreach (uint i; 0 .. n)
@@ -635,6 +640,9 @@ private bool setupAof(const(char)[] path) nothrow
             printf("dreads: AOF re-shard: cannot switch to the new files\n");
             return false;
         }
+        if (relayout)
+            foreach (uint j; 0 .. storedN)
+                cast(void) remove(aofShardFile(path, j, nb[], ".canon").ptr);
     }
     else if (tag[0] != 0) // another policy's mark on the same layout
     {
@@ -652,7 +660,7 @@ private bool setupAof(const(char)[] path) nothrow
         }
     foreach (uint i; 0 .. n)
     {
-        if (!damaged[i])
+        if (rewriteAll || !damaged[i])
             continue;
         setAllocShard(i);
         tShard = i;
@@ -692,12 +700,12 @@ private bool setupAofThreads(const(char)[] path) nothrow
     gAofDamaged = false;
     foreach (uint i; 0 .. storedN)
     {
-        if (!pure1 && !aofCanonical(aofFileFor(path, i, nb[]), i == 0))
+        if (!pure1 && !aofCanonical(aofFileFor(path, i, nb[])))
         {
             printf("dreads: cannot rewrite the old AOF (file %u)\n", i);
             return false;
         }
-        immutable r = aofLoadSharded(aofFileFor(path, i, nb[]), gShardKs, AOF_ALL_OWNERS, T_PARTS);
+        immutable r = aofLoadSharded(aofShardFile(path, i, nb[], pure1 ? "" : ".canon"), gShardKs, AOF_ALL_OWNERS, T_PARTS);
         if (r < 0)
         {
             printf("dreads: cannot read AOF (file %u)\n", i);
@@ -708,25 +716,27 @@ private bool setupAofThreads(const(char)[] path) nothrow
     printf("dreads: AOF replayed %lld commands across %u partitions%s\n", total, T_PARTS,
             pure1 ? "".ptr : " (converted)".ptr);
     gAofPath = path;
-    if (storedN > 1)
+    if (!pure1)
     {
+        import core.stdc.stdio : remove;
+
         Aof tmp;
         immutable ok = aofRewrite(tmp, aofShardFile(path, 0, nb[], ".new"), gShardKs);
         tmp.close();
-        if (!ok || !aofSwitch(path, 1, storedN))
+        if (!ok || !aofSwitch(path, 1, storedN) || !aofSetLayout(path, "1 threads"))
         {
             printf("dreads: AOF rewrite failed\n");
             return false;
         }
+        foreach (uint i; 0 .. storedN)
+            cast(void) remove(aofShardFile(path, i, nb[], ".canon").ptr);
     }
-    if (!pure1 && !aofSetLayout(path, "1 threads"))
-        return false;
     if (!gAofLog.open(path))
     {
         printf("dreads: cannot open AOF for append\n");
         return false;
     }
-    if (gAofDamaged && storedN == 1 && !aofRewrite(gAofLog, path, gShardKs))
+    if (gAofDamaged && pure1 && !aofRewrite(gAofLog, path, gShardKs))
     {
         printf("dreads: AOF rewrite failed\n");
         return false;
@@ -767,9 +777,10 @@ private void aofSyncLoop() nothrow @trusted
 // SINTERSTORE names keys that belong to different shards under the new count, a
 // FLUSHALL covers the keys of its own file. Before a re-shard each old file is
 // therefore replayed whole, by a server that is a single instance for the time it
-// takes, and replaced by the commands that rebuild it — one key each, so they can
-// be routed.
-private bool aofCanonical(scope const(char)[] file, bool globals) nothrow @trusted
+// takes, and what rebuilds it — one key per command, so that they can be routed —
+// goes to <file>.canon. The file itself is left alone until the switch. Users and
+// scripts stay in this process: the new shard 0's file gets them from here.
+private bool aofCanonical(scope const(char)[] file) nothrow @trusted
 {
     import core.stdc.stdio : fclose, fopen;
 
@@ -783,7 +794,7 @@ private bool aofCanonical(scope const(char)[] file, bool globals) nothrow @trust
     zb[file.length] = 0;
     auto f = fopen(zb.ptr, "rb");
     if (f is null)
-        return true; // nothing there
+        return true; // nothing there, and no .canon: an empty replay
     fclose(f);
     immutable count = gShardCount;
     gShardCount = 1;
@@ -798,7 +809,8 @@ private bool aofCanonical(scope const(char)[] file, bool globals) nothrow @trust
     Aof tmp;
     scope (exit)
         tmp.close();
-    return aofRewrite(tmp, file, gDbs[], globals);
+    cast(void) aofShardFile(file, 0, zb[], ".canon");
+    return aofRewrite(tmp, zb[0 .. file.length + 6], gDbs[], false);
 }
 
 // THIS thread's AOF (its shard's own file; slot 0 when unsharded). The slot
@@ -3367,6 +3379,14 @@ private void shardDrainLoop() nothrow
                     cast(void) gPubSub.publish(cast(const(char)[]) p[4 .. 4 + cl],
                             cast(const(char)[]) p[4 + cl .. $]);
             }
+        }
+        else if (cast(ShardMsg) kind == ShardMsg.aofGlobal)
+        {
+            // (shard 0) see logGlobal
+            myAof().append(p);
+            myAof().flush();
+            shardEnqueue(cast(uint) meta, null, tag, 0, ShardMsg.reply);
+            shardWake(cast(uint) meta);
         }
         else if (cast(ShardMsg) kind == ShardMsg.nop)
         {
@@ -8523,6 +8543,48 @@ private bool authVerifyJob(string pw, immutable(string)[] hashes) nothrow
     return false;
 }
 
+// Log a change to server-wide state (users, persisted scripts) in shard 0's file,
+// whatever shard the client is on: each file has its own order, and a user
+// deleted through one shard must not come back from another one's. Waits until it
+// is written.
+private void logGlobal(scope const(ubyte)[] raw) nothrow
+{
+    import dreads.shard : tShard, acquireShardPending, releaseShardPending,
+        shardEnqueue, shardWake, ShardMsg;
+
+    if (gAofGroup) // threads policy: one file, appended through a partition's stage
+    {
+        partBegin(0);
+        myAof().append(raw);
+        partEnd(0);
+        return;
+    }
+    if (!myAof().enabled)
+        return;
+    if (tShard == 0)
+    {
+        myAof().append(raw);
+        return;
+    }
+    auto p = acquireShardPending();
+    ByteBuffer hb; // STACK-local (shardEnqueue may yield under backpressure)
+    hb.append(raw);
+    shardEnqueue(0, hb.data, cast(void*) p, tShard, ShardMsg.aofGlobal);
+    shardWake(0);
+    while (!p.ready)
+    {
+        immutable ec = p.done.emitCount;
+        if (p.ready)
+            break;
+        try
+            p.done.wait(ec);
+        catch (Exception)
+        {
+        }
+    }
+    releaseShardPending(p);
+}
+
 // Replicate an ACL mutation. Under raft: propose the log form and block until
 // commit — the commit re-applies it on every node (leader included, idempotent).
 // Standalone: append to the AOF. Returns false (error already written) if a
@@ -8550,14 +8612,8 @@ private bool propagateAclLog(scope const(ubyte)[] logForm, ref ByteBuffer o) not
             return false;
         }
     }
-    else if (gAofGroup)
-    {
-        partBegin(0); // (a log append needs a partition's stage)
-        myAof().append(logForm);
-        partEnd(0);
-    }
-    else if (myAof().enabled)
-        myAof().append(logForm);
+    else
+        logGlobal(logForm);
     return true;
 }
 
@@ -10622,7 +10678,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             // propagateAclLog): a successful LOAD/FLUSH is durable global
             // state — proposed through raft when replicating (a failover
             // must not lose the cache: the client never re-EVALs), else
-            // appended verbatim to this shard's AOF. EVAL never enters the
+            // appended verbatim to shard 0's AOF. EVAL never enters the
             // log (effects replication above).
             {
                 import dreads.scripting : gScriptPersist;
@@ -10658,14 +10714,8 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
                                     }
                                 }
                             }
-                            else if (gAofGroup)
-                            {
-                                partBegin(0); // (as propagateAclLog)
-                                myAof().append(rawCmd);
-                                partEnd(0);
-                            }
-                            else if (myAof().enabled)
-                                myAof().append(rawCmd);
+                            else
+                                logGlobal(rawCmd);
                         }
                     }
                 }
