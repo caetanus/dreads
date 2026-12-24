@@ -298,6 +298,8 @@ public struct ShardPending
     private ByteBuffer buf;
     private ubyte* big;
     private size_t bigLen;
+    private bool special_; // a block, or muted: not the plain append
+    private bool muted_;
     LocalManualEvent done;
     bool ready;
     // Cross-thread CANCEL of a remote BLOCKING hop (phase 2.5b, see server.d
@@ -340,16 +342,30 @@ public struct ShardPending
     pragma(inline, false)
     void adopt(scope const(ubyte)[] r) @nogc nothrow
     {
+        import core.stdc.stdlib : free;
+
         assert(r.length == 16);
-        if (big !is null)
-            dropBig();
+        free(big); // (null, short of a second delivery)
         big = cast(ubyte*) cast(size_t)*cast(const(ulong)*) r.ptr;
         bigLen = cast(size_t)*cast(const(ulong)*)(r.ptr + 8);
+        special_ = true;
     }
 
-    bool isBlock() const @nogc nothrow
+    /// The client does not want this reply (CLIENT REPLY OFF / SKIP).
+    void mute() @nogc nothrow
     {
-        return big !is null;
+        muted_ = special_ = true;
+    }
+
+    bool muted() const @nogc nothrow
+    {
+        return muted_;
+    }
+
+    /// False = `local` holds the reply, to be appended as it is.
+    bool special() const @nogc nothrow
+    {
+        return special_;
     }
 
     pragma(inline, false)
@@ -357,9 +373,10 @@ public struct ShardPending
     {
         import core.stdc.stdlib : free;
 
-        free(big);
+        free(big); // (null when only muted)
         big = null;
         bigLen = 0;
+        muted_ = special_ = false;
     }
 }
 
@@ -413,7 +430,7 @@ public void releaseShardPending(ShardPending* p) nothrow @trusted
 
     if (p.buf.capacity > SLOT_KEEP)
         p.buf.release(); // the pool holds as many slots as were ever in flight
-    if (p.big !is null)
+    if (p.special_)
         p.dropBig();
     p.next = tPendFree;
     tPendFree = p;
