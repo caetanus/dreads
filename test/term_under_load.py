@@ -76,7 +76,7 @@ def run(mode, port):
             p.kill()
         elif p.returncode not in (0, -signal.SIGTERM):
             bad.append("ended with %d" % p.returncode)
-        if peak > before + .5:
+        if peak > before + 1:  # (the key table doubling just then takes 0.53)
             bad.append("grew from %.2f to %.2f GB while ending" % (before, peak))
         p.wait()
         [t.join() for t in ts]

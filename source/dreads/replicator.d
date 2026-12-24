@@ -36,7 +36,7 @@ import core.atomic : atomicLoad, atomicStore;
 import core.sync.mutex : Mutex;
 import core.time : msecs;
 
-import vibe.core.core : runTask, setTimer;
+import vibe.core.core : runTask, setTimer, sleep;
 import vibe.core.sync : createManualEvent, LocalManualEvent, TaskMutex;
 import vibe.core.taskpool : TaskPool;
 
@@ -623,13 +623,21 @@ final class Replicator
 
     /// Forces log compaction now (RAFT COMPACT / ops): dumps the keyspace at the
     /// current applied index and hands it to the raft loop to discard the
-    /// covered entries.
+    /// covered entries. Main thread only.
     void forceCompact()
     {
         if (appliedIndex == 0)
             return;
+        while (applying || compacting)
+            sleep(1.msecs);
         sendCompaction();
     }
+
+    // Main thread. A dump of several shards takes a while, and says it is the state at
+    // appliedIndex: nothing may be applied meanwhile, or a restart would miss those
+    // entries or run them twice.
+    private bool applying;
+    private bool compacting;
 
     // --- main-loop applier ---
 
@@ -656,6 +664,11 @@ final class Replicator
                     // a script reading on a follower: the log waits for its end
                     while (tHoldApply)
                         scriptHoldWait();
+                    while (compacting)
+                        sleep(1.msecs);
+                    applying = true;
+                    scope (exit)
+                        applying = false;
                     final switch (cast(CommitKind) kind)
                     {
                     case CommitKind.apply:
@@ -851,7 +864,7 @@ final class Replicator
     {
         if (!atomicLoad(compactWanted))
             return;
-        if (appliedIndex <= lastCompactApplied)
+        if (appliedIndex <= lastCompactApplied || compacting)
             return;
         try
             sendCompaction();
@@ -866,6 +879,10 @@ final class Replicator
         import dreads.aof : dumpAllKeyspaces;
 
         import dreads.acl : aclDumpUsers;
+
+        compacting = true;
+        scope (exit)
+            compacting = false;
 
         static ByteBuffer dump;
         dump.clear();

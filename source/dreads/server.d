@@ -67,7 +67,7 @@ import dreads.pubsub : PubSub, Subscriber, RcMsg, rcFromBytes, rcData, rcRetain,
     pubsubTapArm, pubsubTapDrain, pubsubTapExpire, pubsubTapPending;
 import dreads.replicator : gReplicator;
 import dreads.resp;
-import dreads.scripting : cachedScript, evalCommand, scriptCommand, scriptSetPendingUser;
+import dreads.scripting : evalCommand, scriptCommand, scriptSetPendingUser;
 
 private enum READ_CHUNK = 16 * 1024;
 
@@ -3313,8 +3313,7 @@ private void shardDrainLoop() nothrow
     {
         if (expect(tDeferHops, false))
         {
-            p = deferForScript(p, tag, meta, cast(ShardMsg) kind);
-            if (p is null)
+            if (deferForScript(p, tag, meta, cast(ShardMsg) kind))
                 return;
         }
         if (cast(ShardMsg) kind == ShardMsg.cmd)
@@ -3400,8 +3399,10 @@ private void shardDrainLoop() nothrow
                         }
                         if (tDeferHops && pos < p.length) // a script came in
                         {
-                            cast(void) deferForScript(p[pos .. $], tag, meta, ShardMsg.cmd);
-                            pos = p.length;
+                            ByteBuffer left; // `p` may be what this returned before
+                            left.append(p[pos .. $]);
+                            p = left.data;
+                            pos = deferForScript(p, tag, meta, ShardMsg.cmd) ? p.length : 0;
                         }
                     }
                     else if (opcode == cmdIx!"config")
@@ -3884,6 +3885,8 @@ private void shardDrainLoop() nothrow
             if (p.length > 2 && gReplicator.proposeServerWrite(p[2 .. $], *cast(const(ushort)*) p.ptr))
                 gReplicator.nudgeProposals();
         }
+        else if (cast(ShardMsg) kind == ShardMsg.raftAdmin)
+            runTask(&raftAdminTask, p.idup, cast(uint) meta, cast(size_t) tag);
         else if (cast(ShardMsg) kind == ShardMsg.aclRun || cast(ShardMsg) kind == ShardMsg.aclSet
                 || cast(ShardMsg) kind == ShardMsg.aclLog)
         {
@@ -8589,9 +8592,9 @@ private bool tDrainFiberUp;
 private bool tApplyBacklog; // tDeferred holds committed raft entries
 private ByteBuffer tDeferred; // [u64 tag][u64 meta][u32 kind][u32 len][payload]...
 
-// Put `p` aside, or return the part of it that runs now (null = none).
-private const(ubyte)[] deferForScript(return scope const(ubyte)[] p, void* tag, ulong meta,
-        ShardMsg kind) nothrow @trusted
+// True: all of the message was put aside. Else `p` becomes the part that runs now.
+// (Many a message is empty, so an empty `p` says nothing.)
+private bool deferForScript(scope ref const(ubyte)[] p, void* tag, ulong meta, ShardMsg kind) nothrow @trusted
 {
     void put(scope const(ubyte)[] b) nothrow
     {
@@ -8608,21 +8611,22 @@ private const(ubyte)[] deferForScript(return scope const(ubyte)[] p, void* tag, 
     case ShardMsg.execWatch:
     case ShardMsg.watch:
         if (!tScriptHold && !backlog)
-            return p;
+            return false;
         break;
     case ShardMsg.raftPropose:
         if ((p.length && p[0] & 0x80) || (!tPropHold && !backlog))
-            return p;
+            return false;
         break;
     case ShardMsg.raftApply:
     case ShardMsg.snapLoad:
+    case ShardMsg.snapDump: // of everything up to its place in the log
         if (!tHoldApply && !tApplyBacklog)
-            return p;
+            return false;
         tApplyBacklog = true; // log order: the next ones queue behind this one
         break;
     case ShardMsg.cmd:
         if (!tScriptHold && !backlog)
-            return p;
+            return false;
         // a batch may mix clients' sections with the script's
         static ByteBuffer own; // drain fiber only, consumed before the next message
         own.clear();
@@ -8637,12 +8641,13 @@ private const(ubyte)[] deferForScript(return scope const(ubyte)[] p, void* tag, 
                 put(p[pos .. pos + n]);
             pos += n;
         }
-        return own.empty ? null : own.data;
+        p = own.data;
+        return own.empty;
     default:
-        return p;
+        return false;
     }
     put(p);
-    return null;
+    return true;
 }
 
 private void replayDeferred(scope void delegate(scope const(ubyte)[], void*, ulong, uint) nothrow handle) nothrow @trusted
@@ -8828,7 +8833,10 @@ private void startShards(ushort port) nothrow
         foreach (i; 1 .. gShardCount)
         {
             auto pool = new shared TaskPool(1, "shard");
-            pool.runTaskH(&shardThreadEntry, cast(uint) i, port);
+            // Not runTaskH: it waits for the task to begin, and lets other fibers run.
+            // One of them applies the raft log: with the lane of a shard yet to be
+            // started full, it spun for room and this loop never went on.
+            pool.runTask(&shardThreadEntry, cast(uint) i, port);
             gShardPools ~= pool;
         }
     catch (Exception)
@@ -11799,7 +11807,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         }
     case "RAFT":
         {
-            raftCmd(args, o);
+            raftCmd(cmd, rawCmd, o);
             return true;
         }
     case "BLPOP", "BRPOP", "BZPOPMIN", "BZPOPMAX", "BLMOVE", "BRPOPLPUSH",
@@ -12424,7 +12432,41 @@ pragma(inline, false) private void trackAfterUpper(ref Conn c, const ref RVal cm
 
 /// RAFT STATUS | LEADER | ADDNODE id@host:port | REMOVENODE id
 /// Dynamic membership over joint consensus (dreads-specific admin command).
-private void raftCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
+private void raftCmd(const ref RVal cmd, scope const(ubyte)[] raw, ref ByteBuffer o) nothrow
+{
+    import dreads.shard : tShard, acquireShardPending, releaseShardPending, shardEnqueue,
+        shardWake;
+
+    // what the main thread applies, it alone may dump; and it alone feeds the raft thread
+    if (gReplicator !is null && sharded() && tShard != 0 && cmd.arr.length > 1
+            && !eqICDebug(cmd.arr[1].str, "STATUS") && !eqICDebug(cmd.arr[1].str, "LEADER"))
+    {
+        auto p = acquireShardPending();
+        shardEnqueue(0, raw, cast(void*) p, tShard, ShardMsg.raftAdmin);
+        shardWake(0);
+        awaitShardPending(p);
+        o.append(p.data);
+        releaseShardPending(p);
+    }
+    else
+        raftCmdHere(cmd.arr[1 .. $], o);
+}
+
+private void raftAdminTask(immutable(ubyte)[] raw, uint to, size_t pend) nothrow
+{
+    import dreads.shard : shardEnqueue, shardWake;
+
+    Arena a;
+    RVal cmd;
+    ByteBuffer o;
+    size_t pos = 0;
+    if (parseValue(raw, pos, a, cmd) == ParseStatus.ok && cmd.arr.length > 1)
+        raftCmdHere(cmd.arr[1 .. $], o);
+    shardEnqueue(to, o.data, cast(void*) pend, 0, ShardMsg.reply);
+    shardWake(to);
+}
+
+private void raftCmdHere(const(RVal)[] args, ref ByteBuffer o) nothrow
 {
     import core.stdc.stdio : snprintf;
     import std.array : split;
