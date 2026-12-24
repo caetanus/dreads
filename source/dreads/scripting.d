@@ -154,13 +154,17 @@ private bool scriptOverMaxmemory() nothrow @nogc
 {
     import dreads.config : gConfig;
     import dreads.alloc : gAllocShard, keyspaceBytesUsedBy, LUA_ALLOC_SLOT;
-    import dreads.shard : memLimit;
+    import dreads.replicator : gReplicator;
+    import dreads.shard : memLimit, shardIsFull;
 
     if (gConfig.maxmemory == 0)
         return false;
     // Asked by the shard that runs a redis.call: its own memory. By the Lua thread,
     // before the script starts: the caller's shard (its own slot holds no keys).
-    return keyspaceBytesUsedBy(gAllocShard == LUA_ALLOC_SLOT ? gPoolShard : gAllocShard) > memLimit();
+    immutable shard = gAllocShard == LUA_ALLOC_SLOT ? gPoolShard : gAllocShard;
+    if (gReplicator !is null)
+        return shardIsFull(cast(uint) shard); // it evicts through the log
+    return keyspaceBytesUsedBy(shard) > memLimit();
 }
 
 /// Number of scripts in the EVAL cache (INFO Memory: number_of_cached_scripts).
