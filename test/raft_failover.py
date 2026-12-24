@@ -19,6 +19,7 @@ CONNS, DEPTH, KEYS = 40, 200, 64
 def client(port, n, turn, acked, bad):
     """Key j gets growing numbers; acked[n][j] = the last one answered with OK."""
     c, i, sent, got = C(port), turn * 10**8, 0, 0
+    c.s.settimeout(45)  # the leader may be frozen for 28 s
     try:
         while True:
             batch = range(i, i + DEPTH)
@@ -40,7 +41,7 @@ def client(port, n, turn, acked, bad):
 
 
 def run(shards, base):
-    ports, ps, bad, total, waits = [base, base + 1, base + 2], [], [], 0, []
+    ports, ps, bad, total, waits, froze = [base, base + 1, base + 2], [], [], 0, [], 0
     acked = [[-1] * KEYS for _ in range(CONNS)]
 
     def up(i):
@@ -56,7 +57,7 @@ def run(shards, base):
     try:
         for turn in range(4):
             lead = leader(ports)
-            ts = [threading.Thread(target=client, args=(lead, n, turn, acked, bad)) for n in range(CONNS)]
+            ts = [threading.Thread(target=client, args=(lead, n, turn, acked, bad), daemon=True) for n in range(CONNS)]
             [t.start() for t in ts]
             time.sleep(1.5)
             old, t0 = ps[ports.index(lead)], time.time()
@@ -81,9 +82,11 @@ def run(shards, base):
                 time.sleep(max(0, 3 - (time.time() - t0)))
             finally:
                 old.send_signal(signal.SIGCONT)
-            [t.join(15) for t in ts]
+                froze = time.time() - t0
+            end = time.time() + 10
+            [t.join(max(0, end - time.time())) for t in ts]
             if any(t.is_alive() for t in ts):
-                bad.append("turn %d: clients still waiting" % turn)
+                bad.append("turn %d: %d clients still waiting 10 s after it went on" % (turn, sum(t.is_alive() for t in ts)))
                 break
             want = ["fo%d:%d" % (n, j) for n in range(CONNS) for j in range(KEYS)]
             flat = [a for x in acked for a in x]
@@ -109,7 +112,7 @@ def run(shards, base):
         bad.append("the clients wrote nothing")
     for b in bad[:6]:
         print("  FAIL %s shards: %s" % (shards, b[:220]))
-    print("%s %s shard(s), new leader after %s s" % ("FAIL" if bad else "ok  ", shards, " ".join("%.1f" % w for w in waits)), flush=True)
+    print("%s %s shard(s), new leader after %s s, frozen at most %.1f s" % ("FAIL" if bad else "ok  ", shards, " ".join("%.1f" % w for w in waits), froze), flush=True)
     return not bad
 
 
