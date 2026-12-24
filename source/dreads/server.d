@@ -519,7 +519,7 @@ private bool setupAof(const(char)[] path) nothrow
     import core.stdc.stdio : fclose, fopen, fprintf, fscanf, remove, snprintf;
 
     import dreads.alloc : gAllocShard;
-    import dreads.aof : aofLoadSharded, aofRewrite;
+    import dreads.aof : aofLoadSharded, aofRewrite, gAofDamaged;
     import dreads.shard : gShardCount, gShardKs, tShard;
 
     immutable uint n = gShardCount > 1 ? gShardCount : 1;
@@ -546,6 +546,7 @@ private bool setupAof(const(char)[] path) nothrow
     gFtLoading = true;
     scope (exit)
         gFtLoading = false;
+    auto damaged = new bool[](n); // files to rewrite before they are appended to
     immutable uint span = storedN > n ? storedN : n; // superset (crash-mid-migration safe)
     char[520] nb = void;
     long total = 0;
@@ -573,7 +574,9 @@ private bool setupAof(const(char)[] path) nothrow
         if (!relayout)
         {
             // layout matches: file i holds exactly shard i's commands
+            gAofDamaged = false;
             immutable r = aofLoadSharded(aofFileFor(path, i, nb[]), slice(i), i, n, true);
+            damaged[i] = gAofDamaged;
             if (r < 0)
             {
                 printf("dreads: cannot read AOF (shard %u)\n", i);
@@ -620,25 +623,26 @@ private bool setupAof(const(char)[] path) nothrow
             printf("dreads: cannot open AOF for append (shard %u)\n", i);
             return false;
         }
-    if (relayout)
+    // compact each shard's file down to exactly its own keys, then drop the
+    // files of the old layout that no shard owns any more
+    foreach (uint i; 0 .. n)
     {
-        // compact each shard's file down to exactly its own keys, then drop the
-        // files of the old layout that no shard owns any more
-        foreach (uint i; 0 .. n)
+        if (!relayout && !damaged[i])
+            continue;
+        gAllocShard = i;
+        tShard = i; // the rewrite re-emits THIS shard's Search definitions
+        scope (exit)
         {
-            gAllocShard = i;
-            tShard = i; // the rewrite re-emits THIS shard's Search definitions
-            scope (exit)
-            {
-                gAllocShard = 0;
-                tShard = 0;
-            }
-            if (!aofRewrite(gAofs[i], aofFileFor(path, i, nb[]), slice(i), i == 0))
-            {
-                printf("dreads: AOF re-shard rewrite failed (shard %u)\n", i);
-                return false;
-            }
+            gAllocShard = 0;
+            tShard = 0;
         }
+        if (!aofRewrite(gAofs[i], aofFileFor(path, i, nb[]), slice(i), i == 0))
+        {
+            printf("dreads: AOF rewrite failed (shard %u)\n", i);
+            return false;
+        }
+    }
+    if (relayout)
         foreach (uint j; n .. span)
         {
             char[520] zb = void;
@@ -646,7 +650,6 @@ private bool setupAof(const(char)[] path) nothrow
                     cast(int) path.length, path.ptr, j);
             cast(void) remove(zb.ptr);
         }
-    }
     if (auto f = fopen(sb.ptr, "wb")) // sb still holds the sidecar path
     {
         fprintf(f, "%u\n", n);
