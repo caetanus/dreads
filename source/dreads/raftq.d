@@ -24,7 +24,7 @@ module dreads.raftq;
 // so a wakeup is never lost. Backpressure (a full ring) is the symmetric case.
 
 import core.atomic : atomicFence, atomicLoad, atomicStore, MemoryOrder;
-import core.stdc.stdlib : calloc, free;
+import core.stdc.stdlib : calloc, free, malloc;
 
 import vibe.core.sync : createSharedManualEvent, ManualEvent;
 
@@ -33,13 +33,59 @@ import dreads.mem : ByteBuffer;
 // One queued item: a copied byte payload plus an opaque tag pointer (the
 // pending reply slot, or null for non-local commits) and a u64 meta (the log
 // index / clock). The payload buffer is owned by the slot and reused as the
-// ring wraps, so steady-state traffic allocates nothing.
+// ring wraps, so steady-state traffic allocates nothing. A payload over
+// `SLOT_KEEP` gets a block of its own instead, which the CONSUMER frees at pop
+// (plain malloc: any thread may): kept in the slot, one 1 MB value read a thousand
+// times left a thousand copies of it in the ring.
+// Small on purpose: a ring that fits the cache is also the faster one (4 shards,
+// 100 KB GETs: 24K -> 35K/s). Batches of small commands stay below it.
+enum size_t SLOT_KEEP = 4096;
+
 private struct Slot
 {
     ByteBuffer buf;
+    ubyte* big; // the oversized payload, or null: it is in buf
+    size_t bigLen;
     void* tag;
     ulong meta;
     uint kind; // consumer-defined discriminator (commitQ: apply/snapshot/fail)
+
+    /// Producer: the message is `hdr ~ payload`.
+    pragma(inline, true)
+    void fill(scope const(ubyte)[] hdr, scope const(ubyte)[] payload) @nogc nothrow
+    {
+        buf.clear();
+        if (hdr.length + payload.length > SLOT_KEEP && fillBig(hdr, payload))
+            return;
+        if (hdr.length)
+            buf.append(hdr);
+        if (payload.length)
+            buf.append(payload);
+    }
+
+    pragma(inline, false)
+    private bool fillBig(scope const(ubyte)[] hdr, scope const(ubyte)[] payload) @nogc nothrow
+    {
+        import core.stdc.string : memcpy;
+
+        immutable n = hdr.length + payload.length;
+        auto m = cast(ubyte*) malloc(n);
+        if (m is null)
+            return false; // the buffer's own out-of-memory path deals with it
+        memcpy(m, hdr.ptr, hdr.length);
+        memcpy(m + hdr.length, payload.ptr, payload.length);
+        big = m;
+        bigLen = n;
+        return true;
+    }
+
+    /// Consumer, at pop.
+    pragma(inline, false)
+    private void dropBig() @nogc nothrow
+    {
+        free(big);
+        big = null;
+    }
 }
 
 /// Lock-free single-producer/single-consumer ring. The producer only writes
@@ -72,7 +118,11 @@ struct RingCore
         if (slots is null)
             return;
         foreach (i; 0 .. mask + 1)
+        {
             slots[i].buf.__dtor();
+            if (slots[i].big !is null) // never popped
+                slots[i].dropBig();
+        }
         free(slots);
         slots = null;
         atomicStore(head_, cast(size_t) 0);
@@ -117,9 +167,7 @@ struct RingCore
         if (t - h > mask)
             return false; // full
         auto s = &slots[t & mask];
-        s.buf.clear();
-        if (payload.length)
-            s.buf.append(payload);
+        s.fill(null, payload);
         s.tag = tag;
         s.meta = meta;
         s.kind = kind;
@@ -140,11 +188,7 @@ struct RingCore
         if (t - h > mask)
             return false; // full
         auto s = &slots[t & mask];
-        s.buf.clear();
-        if (hdr.length)
-            s.buf.append(hdr);
-        if (payload.length)
-            s.buf.append(payload);
+        s.fill(hdr, payload);
         s.tag = tag;
         s.meta = meta;
         s.kind = kind;
@@ -163,7 +207,7 @@ struct RingCore
         if (h == t)
             return false; // empty
         auto s = &slots[h & mask];
-        payload = s.buf.data;
+        payload = s.big is null ? s.buf.data : s.big[0 .. s.bigLen];
         tag = s.tag;
         meta = s.meta;
         kind = s.kind;
@@ -173,6 +217,9 @@ struct RingCore
     void pop() @nogc nothrow
     {
         const h = atomicLoad!(MemoryOrder.raw)(head_);
+        auto s = &slots[h & mask];
+        if (s.big !is null)
+            s.dropBig();
         atomicStore!(MemoryOrder.rel)(head_, h + 1); // free the slot for the producer
     }
 }
@@ -432,4 +479,36 @@ version (unittest)
         }
         r.empty.expect.to.equal(true);
     }
+}
+
+@trusted unittest // an oversized payload travels whole and leaves nothing in the ring
+{
+    RingCore r;
+    r.setup(4);
+    auto big = new ubyte[](SLOT_KEEP + 100);
+    foreach (i, ref b; big)
+        b = cast(ubyte)(i * 7);
+    const(ubyte)[] p;
+    void* tag;
+    ulong meta;
+    uint kind;
+    foreach (lap; 0 .. 6) // every slot serves both kinds in turn
+    {
+        assert(r.push(big, null, lap));
+        assert(r.push2(big[0 .. 3], big[3 .. $ - 1], null, lap));
+        assert(r.push(big[0 .. SLOT_KEEP], null, lap));
+        assert(r.slots[(3 * lap) & 3].big !is null);
+        assert(r.slots[(3 * lap + 2) & 3].big is null); // at the limit: the slot's own buffer
+        assert(r.front(p, tag, meta, kind) && p == big && meta == lap);
+        r.pop();
+        assert(r.front(p, tag, meta, kind) && p == big[0 .. $ - 1]);
+        r.pop();
+        assert(r.front(p, tag, meta, kind) && p == big[0 .. SLOT_KEEP]);
+        r.pop();
+        assert(!r.front(p, tag, meta, kind));
+        foreach (i; 0 .. 4)
+            assert(r.slots[i].big is null && r.slots[i].buf.capacity <= SLOT_KEEP);
+    }
+    assert(r.push(big, null, 0)); // teardown frees one never popped
+    r.teardown();
 }
