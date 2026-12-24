@@ -35,7 +35,7 @@ import dreads.acl : AclUser, aclUser, aclInit, aclCheckPassword, aclGetOrCreate,
 import dreads.aclcat : cmdIx, gCmdCats;
 import dreads.authpw : initAuthPw;
 import dreads.aof : Aof, aofLoad, aofRewrite, aofShardFile;
-import dreads.commands : dispatch, globMatch, globMatchAny, isWriteCommand, isPausedByWrite,
+import dreads.commands : dispatch, dispatchPlain, globMatch, globMatchAny, isWriteCommand, isPausedByWrite,
     cmdWriteByIdx, cmdDenyOomByIdx, raftLogsByIdx, gScriptWritesHook, propagationOverride, parseLong, gWriteNoOp;
 import dreads.shard : sharded, myKeyspace, ShardPending;
 import vibe.core.taskpool : TaskPool;
@@ -3314,7 +3314,8 @@ private void shardDrainLoop() nothrow
                     else
                     {
                         immutable errPrev = gTotalErrorReplies;
-                        cast(void) dispatch(cmd, *myKeyspace(db), reply, arena, 0, opcode);
+                        if (!dispatchPlain(cmd, *myKeyspace(db), reply, opcode))
+                            cast(void) dispatch(cmd, *myKeyspace(db), reply, arena, 0, opcode);
                         // commandstats/errorstats on the OWNER (phase 2.5c): the
                         // requester's executeCommand returns at the hop, before
                         // its stats tail, so a hopped command was counted
@@ -10835,7 +10836,7 @@ private bool runDataCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     immutable errPrev = gTotalErrorReplies; // leaf-vs-propagated guard (see stats.d)
     auto outBefore = o.length;
     gWriteNoOp = false; // a write command may flag itself a no-op (SETBIT/BITFIELD)
-    auto keep = dispatch(cmd, *c.dbp, o, arena, 0, cidx); // integer dispatch: no re-resolution
+    auto keep = dispatchPlain(cmd, *c.dbp, o, cidx) || dispatch(cmd, *c.dbp, o, arena, 0, cidx); // integer dispatch: no re-resolution
     immutable errored = o.length > outBefore && o.data[outBefore] == '-';
     // errorstats/total: only a REAL leaf error (a nested command — e.g. a script's
     // redis.call — that failed already bumped the counter during dispatch, so the
