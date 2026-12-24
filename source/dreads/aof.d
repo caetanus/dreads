@@ -3,7 +3,7 @@ module dreads.aof;
 // Append-only file, phase 1. Write commands are logged as their original RESP
 // bytes (zero-copy from the connection buffer), staged in a malloc'd buffer,
 // fwrite+fflush'd once per network batch and fsync'd at most once per second
-// (Redis's "everysec" policy). On boot the file is replayed through the same
+// (Redis's "everysec" policy) by a thread of its own (syncAside). On boot the file is replayed through the same
 // parser and dispatch that serve sockets.
 
 import core.stdc.stdio : FILE, fclose, fopen, fflush, fread, fwrite, fprintf, snprintf, stderr;
@@ -11,15 +11,19 @@ import core.stdc.stdio : FILE, fclose, fopen, fflush, fread, fwrite, fprintf, sn
 version (Posix)
 {
     import core.sys.posix.stdio : fileno;
-    import core.sys.posix.unistd : fsync;
+    import core.sys.posix.unistd : closeFd = close, dupFd = dup, fsync;
 }
 version (Windows)
 {
     import core.stdc.stdio : fileno; // druntime exposes fileno (not _fileno) here
 
     extern (C) int _commit(int fd) nothrow @nogc;
+    extern (C) int _dup(int fd) nothrow @nogc;
+    extern (C) int _close(int fd) nothrow @nogc;
 
     private alias fsync = _commit;
+    private alias dupFd = _dup;
+    private alias closeFd = _close;
 }
 
 import dreads.commands : dispatch;
@@ -238,14 +242,63 @@ public struct Aof
         atomicStore!(MemoryOrder.rel)(slotLock, 0);
     }
 
-    void close() @nogc nothrow
+    /// `sync` false: the file is about to be replaced, its bytes need no disk.
+    void close(bool sync = true) @nogc nothrow
     {
         if (f is null)
             return;
         flush();
-        fsyncNow();
+        if (sync)
+            fsyncNow();
+        lockFile();
         fclose(f);
         f = null;
+        unlockFile();
+    }
+
+    // The syncer thread looks at `f` while its owner may be closing it.
+    private shared int fileLock;
+
+    private void lockFile() @nogc nothrow @trusted
+    {
+        import core.atomic : cas, pause;
+
+        while (!cas(&fileLock, 0, 1))
+            pause();
+    }
+
+    private void unlockFile() @nogc nothrow @trusted
+    {
+        import core.atomic : atomicStore, MemoryOrder;
+
+        atomicStore!(MemoryOrder.rel)(fileLock, 0);
+    }
+
+    /// fsync from another thread: on a descriptor of its own, so that neither
+    /// the appends nor a rewrite's close ever wait for the disk here.
+    /// `always`: even if nothing seems to need it (somebody else's fsync may
+    /// still be under way); on return everything written so far is on disk.
+    void syncAside(bool always = false) @nogc nothrow
+    {
+        import core.stdc.time : time;
+
+        int fd = -1;
+        lockFile();
+        if (f !is null && (dirty || always))
+        {
+            dirty = false; // before: a write that lands meanwhile needs the next one
+            fd = dupFd(fileno(f));
+            if (fd < 0)
+                dirty = true;
+        }
+        unlockFile();
+        if (fd < 0)
+            return;
+        if (fsync(fd) == 0)
+            lastFsyncUnix = time(null);
+        else
+            dirty = true; // try again
+        cast(void) closeFd(fd);
     }
 
     /// Stages one command's raw RESP bytes; cheap, no I/O. Under the v2
@@ -365,12 +418,13 @@ public struct Aof
         dirty = true;
     }
 
-    /// Called by the 1s timer; the only place paying fsync latency.
+    /// fsync here and now (SAVE, SHUTDOWN, close).
     void fsyncNow() @nogc nothrow
     {
         import core.stdc.time : time;
 
-        if (f is null || !dirty)
+        // (`dirty` may be off because the syncer's own fsync is still under way)
+        if (f is null)
             return;
         dirty = false; // before: a write that lands meanwhile needs the next one
         fsync(fileno(f));
@@ -730,7 +784,7 @@ public bool aofRewrite(ref Aof live, scope const(char)[] path,
     fclose(f);
     if (!ioOk)
         return false;
-    live.close();
+    live.close(false);
     immutable renamed = rename(ztmp.ptr, zpath.ptr) == 0;
     return live.open(path) && renamed; // on a failure the old log goes on
 }
@@ -774,6 +828,140 @@ private bool writeRawRecords(FILE* f, scope const(ubyte)[] d, size_t limit) noth
         }
     }
     return from == d.length || put(d[from .. $], fromDb);
+}
+
+// ---------------------------------------------------------------------------
+// The layout of the log files: `<path>.shards` says how many there are
+// ("4": <path>, <path>.1, .2, .3). A change of layout writes the new files
+// beside the old ones as <file>.new and then replaces the sidecar by
+// "4 switch 1": from that one rename on the new files are the log. Whoever finds
+// that text, now or after a crash, finishes the renames.
+// ---------------------------------------------------------------------------
+
+/// The file of shard `i` (a C string, also returned as a slice).
+public const(char)[] aofShardFile(scope const(char)[] base, uint i, return scope char[] buf,
+        string suffix = "") @nogc nothrow
+{
+    immutable n = i == 0
+        ? snprintf(buf.ptr, buf.length, "%.*s%.*s", cast(int) base.length, base.ptr,
+                cast(int) suffix.length, suffix.ptr)
+        : snprintf(buf.ptr, buf.length, "%.*s.%u%.*s", cast(int) base.length, base.ptr, i,
+                cast(int) suffix.length, suffix.ptr);
+    return n > 0 && n < buf.length ? buf[0 .. n] : null;
+}
+
+/// Replaces the sidecar, atomically and durably.
+public bool aofSetLayout(scope const(char)[] path, scope const(char)[] text) nothrow
+{
+    import core.stdc.stdio : rename;
+
+    char[540] z = void, ztmp = void;
+    cast(void) snprintf(z.ptr, z.length, "%.*s.shards", cast(int) path.length, path.ptr);
+    cast(void) snprintf(ztmp.ptr, ztmp.length, "%.*s.shards.tmp", cast(int) path.length, path.ptr);
+    auto f = fopen(ztmp.ptr, "wb");
+    if (f is null)
+        return false;
+    bool ok = fprintf(f, "%.*s\n", cast(int) text.length, text.ptr) > 0 && fflush(f) == 0
+        && fsync(fileno(f)) == 0;
+    ok = fclose(f) == 0 && ok;
+    if (!ok || rename(ztmp.ptr, z.ptr) != 0)
+        return false;
+    syncDirOf(z.ptr);
+    return true;
+}
+
+// Renames are on disk once their directory is.
+private void syncDirOf(scope const(char)* zfile) nothrow
+{
+    version (Posix)
+    {
+        import core.stdc.string : strrchr;
+        import core.sys.posix.fcntl : open, O_RDONLY;
+
+        char[540] zd = void;
+        cast(void) snprintf(zd.ptr, zd.length, "%s", zfile);
+        auto slash = strrchr(zd.ptr, '/');
+        if (slash is null)
+            zd[0 .. 2] = ".\0";
+        else
+            slash[slash == zd.ptr ? 1 : 0] = 0;
+        immutable fd = open(zd.ptr, O_RDONLY);
+        if (fd < 0)
+            return;
+        cast(void) fsync(fd);
+        cast(void) closeFd(fd);
+    }
+}
+
+/// How the existing files are laid out; finishes a switch that was cut short.
+/// `tag` is the word after the count, if any. False: the files are in a state
+/// that must not be guessed at.
+public bool aofLayout(scope const(char)[] path, out uint count, out char[16] tag) nothrow
+{
+    import core.stdc.stdio : fscanf;
+
+    count = 1; // no sidecar: one file
+    tag[] = 0;
+    char[540] z = void;
+    cast(void) snprintf(z.ptr, z.length, "%.*s.shards", cast(int) path.length, path.ptr);
+    auto f = fopen(z.ptr, "rb");
+    if (f is null)
+        return true;
+    uint v, old;
+    immutable got = fscanf(f, "%u %15s %u", &v, tag.ptr, &old);
+    fclose(f);
+    if (got < 1 || v < 1 || v > 1024)
+    {
+        tag[] = 0;
+        return true; // (unreadable: as if absent, like always)
+    }
+    count = v;
+    if (got == 3 && tag[0 .. 7] == "switch\0")
+    {
+        tag[] = 0;
+        return finishSwitch(path, v, old);
+    }
+    return true;
+}
+
+/// Makes the `n` files written as <file>.new the log, in place of `old` files.
+public bool aofSwitch(scope const(char)[] path, uint n, uint old) nothrow
+{
+    char[64] t = void;
+    immutable len = snprintf(t.ptr, t.length, "%u switch %u", n, old);
+    return aofSetLayout(path, t[0 .. len]) && finishSwitch(path, n, old);
+}
+
+private bool finishSwitch(scope const(char)[] path, uint n, uint old) nothrow
+{
+    import core.stdc.errno : errno, ENOENT;
+    import core.stdc.stdio : remove, rename;
+
+    char[540] from = void, to = void;
+    foreach (i; 0 .. n)
+    {
+        cast(void) aofShardFile(path, i, from[], ".new");
+        cast(void) aofShardFile(path, i, to[]);
+        if (rename(from.ptr, to.ptr) != 0 && errno != ENOENT) // (ENOENT: done before the crash)
+        {
+            fprintf(stderr, "dreads: cannot rename %s\n", from.ptr);
+            return false;
+        }
+    }
+    foreach (j; n .. old)
+    {
+        cast(void) aofShardFile(path, j, to[]);
+        if (remove(to.ptr) != 0 && errno != ENOENT)
+        {
+            fprintf(stderr, "dreads: cannot remove the old %s\n", to.ptr);
+            return false; // left there, a later switch could take it for live data
+        }
+    }
+    char[16] t = void;
+    immutable len = snprintf(t.ptr, t.length, "%u", n);
+    cast(void) aofShardFile(path, 0, to[]);
+    syncDirOf(to.ptr); // the renames, before the note about them goes
+    return aofSetLayout(path, t[0 .. len]);
 }
 
 /// One SADD/HSET per chunk of a dict-backed container.
