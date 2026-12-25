@@ -1,21 +1,25 @@
 /// What the server tests share: a RESP client, server processes, and waiting for the event
-/// itself rather than for a time in which it should have happened.
+/// itself rather than for a time in which it should have happened. All on one thread of
+/// vibe-core: a client is a fiber.
 module lib;
 
-public import core.thread : Thread;
 public import core.time : Duration, dur, msecs, seconds;
 public import std.algorithm, std.array, std.conv : to;
 public import std.format : format;
-public import std.range : iota, walkLength;
-import core.stdc.errno : EINTR, errno;
-import core.sync.mutex : Mutex;
+public import vibe.core.core : sleep;
+public import vibe.core.task : Task;
+public import std.range : iota, repeat, walkLength;
 import core.time : MonoTime;
 import std.exception : enforce;
 import std.file : exists, mkdirRecurse, rmdirRecurse;
 import std.path : buildPath;
-import std.process : Pid, kill, spawnProcess, tryWait, wait;
-import std.socket;
-import std.stdio : File, stderr, stdout, writeln;
+import std.process : spawnProcess;
+import std.stdio : File, stdout;
+import vibe.core.core : runTask, yield;
+import vibe.core.file : DirectoryChange, watchDirectory;
+import vibe.core.net : connectTCP, TCPConnection;
+import vibe.core.process : adoptProcessID, Process;
+import eventcore.driver : IOMode;
 
 /// What a test is given.
 struct Env
@@ -26,16 +30,13 @@ struct Env
     string[] args; /// the rest
 }
 
-/// What went wrong, from any thread.
+/// What went wrong, in any fiber.
 final class Report
 {
     private string[] bad;
-    private Mutex m;
-
-    this() { m = new Mutex; }
 
     /// Note a failure.
-    void fail(string s) { synchronized (m) bad ~= s; }
+    void fail(string s) { bad ~= s; }
 
     /// Note a failure unless `got` is `want`.
     void want(A, B)(string what, A got, B exp)
@@ -45,12 +46,11 @@ final class Report
     }
 
     /// Nothing failed.
-    bool ok() { synchronized (m) return bad.length == 0; }
+    bool ok() { return bad.length == 0; }
 
     /// Print the outcome; the exit code.
     int end(string name)
     {
-        synchronized (m)
         {
             stdout.writeln(bad.length ? "FAIL " : "ok   ", name);
             foreach (b; bad[0 .. min($, 9)])
@@ -64,8 +64,7 @@ final class Report
 /// Say something that is not a failure.
 void note(string s)
 {
-    synchronized
-        stdout.writeln("       ", s);
+    stdout.writeln("       ", s);
 }
 
 /// The first 300 characters.
@@ -110,43 +109,53 @@ string[] q(A...)(A args)
     return r;
 }
 
-/// A RESP connection. One thread at a time.
+/// A RESP connection. One fiber at a time.
 final class Client
 {
-    private Socket sock;
+    private TCPConnection sock;
     private char[] buf;
     private size_t pos;
 
     this(ushort port, Duration timeout = 10.seconds)
     {
-        sock = new TcpSocket(new InternetAddress("127.0.0.1", port));
-        sock.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, timeout);
-        sock.setOption(SocketOptionLevel.TCP, SocketOption.TCP_NODELAY, true);
+        sock = connectTCP("127.0.0.1", port);
+        sock.tcpNoDelay = true;
+        open ~= this;
+        this.timeout = timeout;
     }
 
-    void close() { sock.close(); }
+    private Duration timeout;
+    private static Client[] open;
 
-    void send(const(char)[] b)
+    /// Close what the check left open.
+    static void closeAll() nothrow
     {
-        while (b.length)
-        {
-            immutable n = sock.send(b);
-            if (n < 0 && errno == EINTR)
-                continue;
-            enforce(n > 0, "connection lost while sending");
-            b = b[n .. $];
-        }
+        foreach (c; open)
+            try
+                c.sock.close();
+            catch (Exception)
+            {
+            }
+        open = null;
     }
+
+    void close()
+    {
+        sock.close();
+        open = open.filter!(c => c !is this).array;
+    }
+
+    void send(const(char)[] b) { sock.write(cast(const(ubyte)[]) b); }
 
     private void more()
     {
+        import vibe.core.net : WaitForDataStatus;
+
+        immutable w = sock.waitForDataEx(timeout);
+        enforce(w != WaitForDataStatus.timeout, "no answer in time");
+        enforce(w == WaitForDataStatus.dataAvailable, "connection closed");
         char[65_536] t = void;
-        ptrdiff_t n;
-        do
-            n = sock.receive(t[]);
-        while (n < 0 && errno == EINTR); // (the collector stops threads with a signal)
-        enforce(n != 0, "connection closed");
-        enforce(n > 0, "no answer in time");
+        immutable n = sock.read(cast(ubyte[]) t[], IOMode.once);
         if (pos == buf.length)
         {
             buf.length = 0;
@@ -236,6 +245,14 @@ final class Client
     R atomic(string[][] cmds...) { return many([q("MULTI")] ~ cmds ~ [q("EXEC")])[$ - 1]; }
 }
 
+/// Ask on a connection of its own.
+R[] ask(ushort port, string[][] cmds...)
+{
+    auto c = new Client(port, 5.seconds);
+    scope (exit) c.close();
+    return c.many(cmds);
+}
+
 /// Ask again until it is so. False when it is not within `limit`.
 bool eventually(scope bool delegate() so, Duration limit = 10.seconds, Duration step = 5.msecs)
 {
@@ -250,7 +267,7 @@ bool eventually(scope bool delegate() so, Duration limit = 10.seconds, Duration 
         }
         if (MonoTime.currTime >= end)
             return false;
-        Thread.sleep(step);
+        sleep(step);
     }
 }
 
@@ -266,22 +283,44 @@ double clock()
 /// Run them side by side; what one throws goes to the report.
 void together(Report r, void delegate()[] jobs...)
 {
-    Thread[] ts;
+    Task[] ts;
     foreach (j; jobs.dup)
-        ts ~= guard(r, j).start();
+        ts ~= guard(r, j);
     foreach (t; ts)
         t.join();
 }
 
-/// A thread (not started) whose exceptions go to the report.
-Thread guard(Report r, void delegate() job)
+/// Start a fiber whose exceptions go to the report.
+Task guard(Report r, void delegate() job)
 {
-    return new Thread({
+    return runTask(() nothrow {
         try
             job();
-        catch (Throwable e)
-            r.fail(e.classinfo.name ~ ": " ~ e.msg);
+        catch (Exception e)
+        {
+            try
+                r.fail(e.msg);
+            catch (Exception)
+            {
+            }
+        }
     });
+}
+
+/// Wait until something in `dir` changed and `so` holds. False when it does not within `limit`.
+bool onChange(string dir, scope bool delegate() so, Duration limit = 20.seconds)
+{
+    auto w = watchDirectory(dir, false);
+    DirectoryChange[] seen;
+    for (immutable end = MonoTime.currTime + limit;;)
+    {
+        if (so())
+            return true;
+        immutable left = end - MonoTime.currTime;
+        if (left <= Duration.zero || !w.readChanges(seen, left))
+            return so();
+        seen = null;
+    }
 }
 
 /// A server process in a directory of its own.
@@ -290,7 +329,9 @@ final class Server
     string bin, dir;
     ushort port;
     string[] opts;
-    private Pid pid;
+    string[string] env; /// added to ours
+    private Process pid;
+    private bool started;
 
     this(string bin, string dir, ushort port, string[] opts...)
     {
@@ -307,21 +348,25 @@ final class Server
             dir.rmdirRecurse;
         dir.mkdirRecurse;
         auto log = File(dir.buildPath("log"), "a");
-        pid = spawnProcess([bin, "--port", port.to!string, "--dir", dir] ~ opts, File("/dev/null"), log, log);
+        pid = adoptProcessID(spawnProcess([bin, "--port", port.to!string, "--dir", dir] ~ opts, File("/dev/null"), log, log, env));
+        started = true;
         return this;
     }
 
     /// Wait until it answers.
     Server up(Duration limit = 20.seconds)
     {
-        enforce(eventually(() => new Client(port)("PING") == "PONG" || !running, limit) && running,
+        enforce(eventually(() => ask(port, q("PING"))[0] == "PONG" || !running, limit) && running,
                 format("the server on port %d did not come up, see %s/log", port, dir));
         return this;
     }
 
-    bool running() { return pid !is null && !pid.tryWait.terminated; }
+    bool running() { return started && !pid.exited; }
 
-    int id() { return pid.processID; }
+    int id() { return cast(int) pid.pid; }
+
+    /// SIGSTOP, SIGCONT...
+    void signal(int sig) { pid.kill(sig); }
 
     /// End it with `sig` and wait for that (SIGKILL after `limit`). False if it had to be killed.
     bool stop(int sig = 9, Duration limit = 20.seconds)
@@ -329,15 +374,19 @@ final class Server
         if (!running)
             return true;
         pid.kill(sig);
-        immutable ended = sig == 9 || eventually(() => !running, limit);
-        if (running)
-        {
-            if (!ended)
-                pid.kill(9);
+        if (sig == 9)
             pid.wait;
+        else if (pid.wait(limit).isNull)
+        {
+            pid.forceKill;
+            pid.wait;
+            return false;
         }
-        return ended;
+        return true;
     }
+
+    /// Wait for it to end by itself.
+    bool ends(Duration limit) { return !running || !pid.wait(limit).isNull; }
 }
 
 /// Raft nodes on `port`, `port` + 1, ... (raft on + 100).
@@ -358,19 +407,31 @@ final class Raft
                         (port + i + 100).to!string, "--raft-peers", peers.join(",")] ~ opts);
         }
         foreach (n; nodes)
+        {
+            n.env = env;
             n.start(true);
+        }
     }
 
-    /// The node that takes writes (index).
-    int leader(Duration limit = 20.seconds)
+    /// (`env` for every node)
+    this(Env e, string name, ushort port, string shards, string[string] env)
+    {
+        this.env = env;
+        this(e, name, port, shards);
+    }
+
+    private string[string] env;
+
+    /// The node that takes writes (index), other than `but`.
+    int leader(int but = -1, Duration limit = 20.seconds)
     {
         int found = -1;
         enforce(eventually({
             foreach (i, n; nodes)
-                if (n.running)
+                if (i != but && n.running)
                 {
                     try
-                        if (new Client(n.port, 5.seconds)("SET", "up", 1) == "OK")
+                        if (ask(n.port, q("SET", "up", 1))[0] == "OK")
                         {
                             found = cast(int) i;
                             return true;
@@ -380,7 +441,7 @@ final class Raft
                     }
                 }
             return false;
-        }, limit), "no leader");
+        }, limit, 20.msecs), "no leader");
         return found;
     }
 
@@ -398,11 +459,11 @@ final class Raft
             put ~= q("SET", format("level%d", i), token);
             get ~= q("GET", format("level%d", i));
         }
-        foreach (r; client(leader()).many(put))
+        foreach (r; ask(nodes[leader()].port, put))
             enforce(r == "OK", "mark refused: " ~ r.toString);
         foreach (n; nodes)
             if (n.running)
-                enforce(eventually(() => new Client(n.port).many(get).all!(r => r == token), limit),
+                enforce(eventually(() => ask(n.port, get).all!(r => r == token), limit),
                         format("node on port %d does not catch up", n.port));
     }
 
@@ -414,9 +475,9 @@ final class Raft
 
         immutable snap = nodes[i].dir.buildPath("dreads.aof.raft.raftsnap"), log = nodes[i].dir.buildPath("dreads.aof.raft.raftlog");
         immutable old = snap.exists ? snap.timeLastModified.stdTime : 0, size = log.getSize;
-        auto r = client(i)("RAFT", "COMPACT");
+        auto r = ask(nodes[i].port, q("RAFT", "COMPACT"))[0];
         enforce(r == "OK", "RAFT COMPACT: " ~ r.toString);
-        enforce(eventually(() => snap.exists && snap.timeLastModified.stdTime != old && log.getSize < size),
+        enforce(onChange(nodes[i].dir, () => snap.exists && snap.timeLastModified.stdTime != old && log.exists && log.getSize < size),
                 format("no snapshot on node %d", i));
     }
 

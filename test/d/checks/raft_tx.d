@@ -124,7 +124,7 @@ private void across(Raft r, int lead, Report rep)
             else
                 heard[i]++;
         }
-    }).start();
+    });
     void delegate()[] jobs;
     foreach (n; 0 .. 3)
         (int n) { jobs ~= () => write(n); }(n);
@@ -171,9 +171,9 @@ private int adding(Raft r, int lead, Report rep)
         }
     }
 
-    Thread[] ts;
+    Task[] ts;
     foreach (n; 0 .. 10)
-        (int n) { ts ~= guard(rep, () => work(n)).start(); }(n);
+        (int n) { ts ~= guard(rep, () => work(n)); }(n);
     scope (exit)
     {
         atomicStore(enough, true);
@@ -194,7 +194,7 @@ private int adding(Raft r, int lead, Report rep)
         rep.fail("no progress with a follower gone");
     r.compact(lead);
     f.start(true);
-    if (!eventually(() => !new Client(f.port)("GET", "c0").nil))
+    if (!eventually(() => !ask(f.port, q("GET", "c0"))[0].nil))
         rep.fail("the wiped follower did not come back");
     if (!goOn(20))
         rep.fail("no progress after the follower came back");
