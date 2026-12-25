@@ -1119,7 +1119,7 @@ private int redisCallImpl(lua_State* L, bool raise) nothrow @nogc
     if (st == 1)
         return raiseErr(L, "READONLY You can't write against a read only replica.");
     if (st == 2)
-        return raiseErr(L, "ERR replication error");
+        return raiseErr(L, notLogged());
 
     auto rbytes = cast(const(char)[]) gCtx.replyBuf.data;
     if (rbytes.length == 0)
@@ -1368,6 +1368,18 @@ private void encodeEffect(scope const(RVal)[] arr) nothrow @nogc
     encodeCmd(gCtx.effectBuf, arr);
 }
 
+private bool gRunAhead; // TLS: serveCmdSlot's call goes into the log with the script's others
+
+// (raft) The answer when a script's writes did not make it into the log.
+private string notLogged() nothrow @nogc
+{
+    import dreads.replicator : gReplicator;
+
+    return gReplicator !is null && gReplicator.isLeader
+        ? "NOREPLICAS Not enough good replicas to write."
+        : "READONLY You can't write against a read only replica.";
+}
+
 /// Executes one script bridge command against `ks` at the frozen `clock`:
 /// standalone dispatches and captures the effect (AOF sink); under raft
 /// PROPOSES the effect through consensus so the leader's state only changes
@@ -1375,8 +1387,6 @@ private void encodeEffect(scope const(RVal)[] arr) nothrow @nogc
 /// leader, 2 = replication error. Runs on the MAIN thread (the single
 /// keyspace writer) — inline for tests/standalone, or the cmd-drain in pool
 /// mode. NOT @nogc: the raft path parks the fiber awaiting consensus.
-private bool gRunAhead; // TLS: serveCmdSlot's call goes into the log with the script's others
-
 package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
         scope const(RVal)[] arr, bool isWrite, ulong clock, ulong userId, int respLevel,
         ref Arena arena, ref ByteBuffer reply, ref ByteBuffer effScratch) nothrow
@@ -1720,6 +1730,13 @@ private uint gPoolGen; // numbers the scripts
 private ByteBuffer gUnitCmds; // each one a bulk string
 private uint gUnitCount;
 private ushort gUnitDb, gUnitLastDb;
+// Scripts that queued behind it join its entry (the same holds, the same clock, one
+// commit): these ended and their clients are not told yet. What the first `gBatchSafe` of
+// them wrote is committed already.
+private ReqSlot*[64] gBatch;
+private size_t gBatchLen, gBatchSafe;
+private MonoTime gBatchSince;
+private enum BATCH_TIME = 2.msecs; // the shards are held meanwhile
 private enum UNIT_MAX = 16 << 20; // then what there is goes first: a frame ends at 64 MB
 private bool gPoolFenced; // sharded raft: the node's other proposals are stopped
 
@@ -1869,7 +1886,17 @@ private bool commitUnit() nothrow
     gCmdSlot.entry = entry.data;
     gCmdSlot.db = gUnitDb;
     gCmdSlot.clock = gCtx.clock;
-    return cmdSlotRun(0) && gCmdSlot.status == 0;
+    immutable done = cmdSlotRun(0) && gCmdSlot.status == 0;
+    if (!done)
+    {
+        foreach (slot; gBatch[gBatchSafe .. gBatchLen])
+        {
+            slot.reply.clear();
+            repError(slot.reply, notLogged());
+        }
+    }
+    gBatchSafe = gBatchLen;
+    return done;
 }
 
 // THE MAILBOXES. While a script is short, the thread of the shard it is working on
@@ -2040,19 +2067,13 @@ private bool cmdSlotRun(uint shard) nothrow
     return true;
 }
 
-/// The script ended: every shard it held lets its clients back in. Where there is
+/// The scripts of the batch ended, `gBatch` has them all: every shard they held lets its clients back in. Where there is
 /// something to finish (wakes, AOF), it is done before the caller gets its reply.
 private void poolScriptDone(ReqSlot* req) nothrow
 {
-    import dreads.replicator : gReplicator;
-
-    // before anybody else can see what it wrote
-    if (gUnitCount != 0 && !commitUnit())
-    {
-        req.reply.clear();
-        repError(req.reply, gReplicator.isLeader ? "NOREPLICAS Not enough good replicas to write."
-                : "READONLY You can't write against a read only replica.");
-    }
+    // before anybody else can see what they wrote
+    if (gUnitCount != 0)
+        cast(void) commitUnit();
     foreach (i, ref held; gPoolHeld[0 .. gCmdQs.length])
         if (held)
         {
@@ -2294,6 +2315,28 @@ private bool routeToPool(LuaReqKind kind, scope const(RVal)[] args, ref Keyspace
     return true;
 }
 
+/// End the batch: its writes are committed, the shards let go, the clients answered.
+private void poolBatchDone() nothrow
+{
+    import core.atomic : atomicStore;
+
+    if (gBatchLen == 0)
+        return;
+    poolScriptDone(gBatch[gBatchLen - 1]);
+    atomicStore(gScriptRunning, false); // before the clients can ask
+    foreach (slot; gBatch[0 .. gBatchLen])
+    {
+        immutable attended = slot.attended; // the slot is reused once ready
+        atomicStore(*cast(shared(bool)*)&slot.ready, true);
+        if (attended && mail(Mail.detach) && gAttendedByReq)
+        {
+        } // it reads slot.ready on its way out
+        else // (the box may have passed to the shard's other fiber)
+            slot.done.emit();
+    }
+    gBatchLen = gBatchSafe = 0;
+}
+
 /// The Lua worker thread: drain requests, run each script, reply. One request
 /// at a time — the VM and its lua_State are affine to this thread.
 private static void luaThreadEntry() nothrow
@@ -2310,6 +2353,7 @@ private static void luaThreadEntry() nothrow
             // the next request often comes at once: skip a park and a wake
             for (int i = 0; i < gMailSpin && gReqQ.length == 0; i++)
                 pause();
+            poolBatchDone(); // (left open only by an exception)
             gReqQ.waitData();
             void* tag;
             ulong meta;
@@ -2317,6 +2361,8 @@ private static void luaThreadEntry() nothrow
             while (gReqQ.take(payload, tag, meta, kind))
             {
                 auto slot = cast(ReqSlot*) tag;
+                if (slot.kind != LuaReqKind.eval && slot.kind != LuaReqKind.fcall)
+                    poolBatchDone();
                 arena.reset();
                 import core.atomic : atomicStore;
 
@@ -2340,15 +2386,19 @@ private static void luaThreadEntry() nothrow
                 {
                     gPoolMode = true;
                     gPoolDb = slot.db;
-                    gPoolClock = slot.clock;
+                    if (gUnitCount == 0)
+                        gPoolClock = slot.clock; // else that of the entry it joins
                     gPoolScriptUser = slot.userId;
                     gPoolShard = slot.shard;
                     gPoolCallerCmds = slot.callerCmds;
                     gPoolCallerHolds = slot.attended;
-                    if (++gPoolGen == 0)
-                        gPoolGen = 1;
-                    gAttended = slot.attended ? cast(int) slot.shard : -1;
-                    gAttendedByReq = slot.attended;
+                    if (gBatchLen == 0)
+                    {
+                        if (++gPoolGen == 0)
+                            gPoolGen = 1;
+                        gAttended = slot.attended ? cast(int) slot.shard : -1;
+                        gAttendedByReq = slot.attended;
+                    }
                     gScriptWrote = false;
                     gRespProto = slot.clientResp; // frame the final reply here
                     scope (exit)
@@ -2372,17 +2422,14 @@ private static void luaThreadEntry() nothrow
                         scriptCommand(a, slot.reply);
                         break;
                     }
-                    poolScriptDone(slot);
                 }
                 slot.wrote = gScriptWrote;
-                atomicStore(gScriptRunning, false); // before the client can ask
-                immutable attended = slot.attended; // the slot is reused once ready
-                atomicStore(*cast(shared(bool)*)&slot.ready, true);
-                if (attended && mail(Mail.detach) && gAttendedByReq)
-                {
-                } // it reads slot.ready on its way out
-                else // (the box may have passed to the shard's other fiber)
-                    slot.done.emit();
+                if (gBatchLen == 0 && gUnitCount != 0)
+                    gBatchSince = MonoTime.currTime;
+                gBatch[gBatchLen++] = slot;
+                if (gUnitCount == 0 || gBatchLen == gBatch.length || gReqQ.length == 0
+                        || MonoTime.currTime - gBatchSince > BATCH_TIME)
+                    poolBatchDone();
             }
         }
         catch (Exception)

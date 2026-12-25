@@ -242,6 +242,7 @@ or clearly mark as accepted drift.
 > The writes of a script are one entry too (reads stay on the leader, a script that only
 > reads makes none): it runs on the leader ahead of the log, everybody else waits until the
 > entry is committed, and if it is lost the node goes back to its snapshot and its log.
+> Scripts that queue up behind one another share an entry.
 > Still run one by one: transactions with scripts, vector sets, search commands, blocking
 > commands or commands for all shards (DBSIZE, FLUSHALL...).
 
