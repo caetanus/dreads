@@ -146,6 +146,13 @@ like Redis.)
 For a message to survive a *restart* the queue keyspace must be persisted:
 `appendonly yes`. Without it, queues are in-memory only.
 
+**Declarations** survive too: durable queues that are not exclusive, durable exchanges, and the
+bindings between them, with their arguments. They are written, before the declaration is answered,
+to the hash `amq.topology` in the skin's database (so to the AOF or the Raft log), and every shard
+knows them before the first client is served, after a start or on a new Raft leader. What is not
+durable is gone after a restart, as the protocol has it. A queue that AMQP 1.0 makes by attaching
+to its name is not durable: declare it, or attach again.
+
 **What a consumer got and has not acked** goes back to its queue, in order, when its
 connection drops and on `SIGTERM`. For that to hold after a `kill -9`, a power loss or,
 under Raft, the death of the leader, start with
