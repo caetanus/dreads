@@ -895,8 +895,6 @@ private void keysWritten(alias key, alias all)(scope const(RVal)[] arr) nothrow 
     foreach (i, ch; arr[0].str)
         lc[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
     auto lname = cast(const(char)[]) lc[0 .. arr[0].str.length];
-    if (lname == "xgroup" && arr.length > 2) // (the key follows the subcommand)
-        return key(arr[2].str);
     size_t written, seen;
     forEachCommandKey!((scope const(char)[] k, bool, bool nw) @nogc nothrow @trusted {
         seen++;

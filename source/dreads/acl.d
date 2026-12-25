@@ -1158,6 +1158,11 @@ package bool forEachCommandKey(alias fn)(scope const(char)[] name, scope const(R
                 break;
             }
         return true;
+    // containers: the key follows the subcommand (the tables know subcommands apart)
+    case "xgroup", "xinfo", "object", "memory":
+        if (argc < 3 || name == "memory" && !kwLit(arr[1].str, "usage"))
+            return true;
+        return fn(arr[2].str, name != "xgroup", name == "xgroup");
     default:
         return true;
     }
@@ -1241,7 +1246,12 @@ const(char)[] commandRouteKeyIx(int i, scope const(char)[] lname,
         return null; // unknown command → run locally, let dispatch error it
     immutable pos = gRouteFirstKey[i];
     if (pos == ROUTE_KEYLESS)
-        return null;
+    {
+        import dreads.aclcat : cmdIx;
+
+        // the key follows the subcommand; replaying the log asks here
+        return i == cmdIx!"xgroup" && arr.length > 2 ? arr[2].str : null;
+    }
     if (pos >= 1)
         return pos < arr.length ? arr[pos].str : null;
     // ROUTE_FALLBACK: extract the first key the slow-but-rare way
