@@ -56,6 +56,7 @@ def pair(i, a, b):
             cmd(port, "ACL", "SETUSER", u, "off", "~c*", "+del")
         if n == 12:
             cmd(port, "BGREWRITEAOF")
+            time.sleep(.5)  # (it ends beside us)
     want = users(port)
     for step in (1, 2):
         p.kill()

@@ -746,6 +746,22 @@ public void pinShardThread(uint sid) @trusted nothrow @nogc
     }
 }
 
+/// The calling thread may run on every CPU the process was given (again).
+public void unpinThread() @trusted nothrow @nogc
+{
+    version (linux)
+    {
+        import core.sys.linux.sched : cpu_set_t, sched_setaffinity, CPU_SET;
+
+        if (gShardCpus.length == 0)
+            return;
+        cpu_set_t all;
+        foreach (cpu; gShardCpus)
+            CPU_SET(cast(size_t) cpu, &all);
+        cast(void) sched_setaffinity(0, all.sizeof, &all);
+    }
+}
+
 /// Initialize the shard runtime from config. Called once at boot. When count <= 1 this
 /// is a no-op and the single-thread path stays exactly as it was.
 public void shardInit(uint count) @trusted nothrow
