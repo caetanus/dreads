@@ -5,7 +5,11 @@ did change is all there after kill -9. PORT..PORT+9, +100 (raft)."""
 import os, shutil, socket, subprocess, sys, time
 BIN, BASE, PORT = sys.argv[1], sys.argv[2], int(sys.argv[3])
 raft = lambda p: ["--raft-node-id", "1", "--raft-peers", "1=127.0.0.1:%d" % (p + 100), "--raft-port", str(p + 100)]
-MODES = {"1": lambda p: [], "4": lambda p: ["--shards", "4"], "raft": raft, "raft4": lambda p: ["--shards", "4"] + raft(p)}
+MODES = {"1": lambda p: [], "4": lambda p: ["--shards", "4"], "raft": raft, "raft4": lambda p: ["--shards", "4"] + raft(p),
+         "4to3": lambda p: ["--shards", "4"]}
+if os.path.exists(BIN) and b"dreads threads policy:" in open(BIN, "rb").read():
+    MODES["T4"] = lambda p: ["--threads", "4"]
+AFTER = {"4to3": ["--shards", "3"]}  # it comes back with these
 
 # setup; the command; does it change key k? (as Redis and Valkey have it). '' is an empty argument
 CASES = [l.split(" ; ") for l in """
@@ -189,9 +193,9 @@ def run(mode, port, external=False):
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d)
 
-    def start():
+    def start(how):
         p = None if external else subprocess.Popen(
-            [BIN, "--port", str(port), "--dir", d, "--appendonly", "no" if "raft" in mode else "yes"] + MODES[mode](port),
+            [BIN, "--port", str(port), "--dir", d, "--appendonly", "no" if "raft" in mode else "yes"] + how,
             stdout=open(d + "/out", "a"), stderr=subprocess.STDOUT)
         for _ in range(300):
             try:
@@ -202,7 +206,7 @@ def run(mode, port, external=False):
             time.sleep(.03)
         raise Exception("does not start")
     logs = lambda: sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d) if ".aof" in f)
-    p = start()
+    p = start(external or MODES[mode](port))
     try:
         o, w, t = C(port), C(port), C(port)
         t.many([("HELLO", 3), ("CLIENT", "TRACKING", "ON")])
@@ -216,7 +220,7 @@ def run(mode, port, external=False):
             if isinstance(out, bytes) and out[:2] in (b"-E", b"-W", b"-N"):
                 bad.append("%s: %s" % (cmd, out.decode()))
             w("MULTI"), w("PING")
-            if (w("EXEC") is None) != changes:
+            if (w("EXEC") is None) != changes and not (mode == "T4" and " k k:" in cmd):  # (it watches the partition)
                 bad.append("%s | %s: WATCH %s" % (pre, cmd, "did not notice" if changes else "aborted by nothing"))
             for _ in range(100 if changes else 1):  # (another shard tells it: a moment later)
                 t("PING")
@@ -240,6 +244,16 @@ def run(mode, port, external=False):
                 x = C(port)
                 x.many(([words(pre, key)] if pre != "-" else []) + c)
                 x.s.close()
+        # who may not touch a key may not do it through a container command either
+        o("ACL", "SETUSER", "u", "on", "nopass", "~mine:*", "+@all"), o("XADD", "his:s", "1-1", "f", "v")
+        o("XADD", "mine:s", "1-1", "f", "v")
+        x = C(port)
+        x("AUTH", "u", "x")
+        for cmd in ("XGROUP CREATE %s g 0", "XINFO STREAM %s", "XINFO GROUPS %s", "OBJECT ENCODING %s", "MEMORY USAGE %s", "XGROUP DESTROY %s g"):
+            for whose in ("his:s", "mine:s"):
+                r = x(*(cmd % whose).split())
+                if (isinstance(r, bytes) and r.startswith(b"-NOPERM")) != (whose == "his:s"):
+                    bad.append("ACL, %s: %s" % (cmd % whose, r))
         # a lock refused must not be granted by a restart
         o("SET", "lock", "A", "NX", "PX", 400), o("SET", "lock", "B", "NX", "PX", 90000)
         if not external:
@@ -247,7 +261,7 @@ def run(mode, port, external=False):
             before.pop("lock", None)
             p.kill(), p.wait()
             time.sleep(.5)
-            p = start()
+            p = start(AFTER.get(mode) or MODES[mode](port))
             after = state(C(port))
             if after.pop("lock", None):
                 bad.append("the lock that was refused is granted after a restart")
