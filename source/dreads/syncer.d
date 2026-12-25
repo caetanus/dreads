@@ -12,7 +12,7 @@ module dreads.syncer;
 // entries are durable — awaitDurable() gates the reply. The win is that the
 // wait does not block the loop, and one fsync amortizes many appends.
 
-import core.atomic : atomicLoad, atomicStore;
+import core.atomic : atomicLoad, atomicStore, cas;
 import core.stdc.errno : errno;
 import core.stdc.stdio : stderr, fprintf;
 import core.stdc.stdlib : abort;
@@ -120,9 +120,13 @@ final class Durability
     private bool useIoUring;
     version (linux) private Uring ring;
     private bool ringReady;
+    private void delegate() nothrow syncDir;
+    private shared bool fresh; // the file is new since the last sync
 
-    this(int fd, ulong durableBaseline, bool ioUring = false)
+    /// `syncDir` puts the name of a new file on disk, see retarget.
+    this(int fd, ulong durableBaseline, bool ioUring = false, void delegate() nothrow syncDir = null)
     {
+        this.syncDir = syncDir;
         atomicStore(this.fd, fd);
         // Recovered entries (already on disk) are durable from the first tick.
         st.seed(durableBaseline);
@@ -196,6 +200,7 @@ final class Durability
     /// this never races a close.
     void retarget(int newFd) nothrow
     {
+        atomicStore(fresh, true); // (first: who syncs the new file must see it)
         atomicStore(fd, newFd);
     }
 
@@ -291,6 +296,8 @@ final class Durability
             if (stop_)
                 return;
             doFsync();
+            if (cas(&fresh, true, false) && syncDir !is null)
+                syncDir(); // (a file whose name is lost has nothing)
             mtx.lock_nothrow();
             st.complete();
             mtx.unlock_nothrow();
