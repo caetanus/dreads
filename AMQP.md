@@ -189,13 +189,11 @@ leans on RabbitMQ's exact semantics.
 
 ### Not done yet — gaps we will close
 
-- **Auto-ack is the delivery model — no crash-time redelivery.** ⚠️ The behavioral
-  one to know: a message is **acked on delivery**, so if a consumer dies while
-  processing it, it is **not redelivered** — RabbitMQ, with manual ack, *would*
-  requeue it. Explicit `basic.ack`/`nack`/`reject` are accepted and `nack
-  requeue=true` works, but the per-consumer unacked set (PEL) that powers
-  crash-redelivery is the stream-backed v2. **Do not rely on at-least-once
-  redelivery across a consumer crash today.**
+- **What is delivered and not acked is only in memory.** It goes back to its queue, in
+  order, when the consumer's connection drops and when the server is stopped with
+  `SIGTERM`. A `kill -9`, a power loss or (under Raft) the death of the leader loses it,
+  with up to 64 messages per consumer that the server had taken ahead: RabbitMQ
+  redelivers them.
 - **No heartbeat enforcement.** Heartbeats are negotiated but a dead peer is
   detected by read timeout, not by missed heartbeats.
 - **No `basic.qos` prefetch windows.** Consumers poll; a prefetch cap is accepted

@@ -2075,6 +2075,8 @@ private void a10MapMessage(scope const(ubyte)[] msg, ref ByteBuffer props,
 /// session `fchan` — link detach, session end, connection teardown.
 private void a10RequeueUnsettled(A10Conn c, ushort fchan, uint handle) nothrow
 {
+    import std.algorithm.sorting : sort;
+
     import dreads.amqp : a10Requeue;
 
     auto ps = fchan in c.sessions;
@@ -2086,6 +2088,7 @@ private void a10RequeueUnsettled(A10Conn c, ushort fchan, uint handle) nothrow
         foreach (id, ref o; ps.unsettled)
             if (handle == uint.max || o.handle == handle)
                 drop ~= id;
+        sort!"a > b"(drop); // each goes to the front: the last one first
         foreach (id; drop)
         {
             if (auto po = id in ps.unsettled)
@@ -3949,7 +3952,11 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
 {
     try
         cast(void) runTask((A10Conn cc, ushort ch5, uint h5) nothrow {
-            import dreads.amqp : a10Pop;
+            import dreads.amqp : a10Pop, tAmqpLive;
+
+            tAmqpLive++;
+            scope (exit)
+                tAmqpLive--;
 
             ByteBuffer pay;
             ByteBuffer outd;

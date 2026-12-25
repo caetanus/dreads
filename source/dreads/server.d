@@ -1830,6 +1830,60 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     return rc;
 }
 
+// SIGTERM/SIGINT with AMQP clients: their connections end first, while the event loops
+// still run (see amqpStop); then the signal goes to the handler that stops the loops.
+private shared bool gAmqpStop;
+private shared uint gAmqpStopped; // threads that are done
+private __gshared typeof(imported!"core.sys.posix.signal".sigaction_t.init)[2] gOldStop; // SIGTERM, SIGINT
+
+private extern (C) void onStopSignal(int sig) nothrow @nogc
+{
+    import core.sys.posix.signal : SIGTERM, raise, sigaction;
+
+    if (!atomicLoad(gAmqpStop))
+        return atomicStore(gAmqpStop, true);
+    sigaction(sig, &gOldStop[sig == SIGTERM ? 0 : 1], null); // asked twice: now
+    raise(sig);
+}
+
+private void stopAmqpFirst() nothrow @trusted
+{
+    import core.sys.posix.signal : SA_RESTART, SIGINT, SIGTERM, sigaction, sigaction_t, sigemptyset;
+
+    sigaction_t sa;
+    sa.sa_handler = &onStopSignal;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, &gOldStop[0]);
+    sigaction(SIGINT, &sa, &gOldStop[1]);
+}
+
+/// Every thread, every 50 ms once the signal came.
+private void amqpStopTick() nothrow @trusted
+{
+    import core.atomic : atomicOp;
+    import core.sys.posix.signal : SIGTERM, raise, sigaction;
+
+    import dreads.amqp : amqpStop, amqpStopped;
+    import dreads.shard : gShardCount, tShard;
+
+    static uint ticks;
+    static bool done;
+    if (ticks++ == 0)
+        amqpStop();
+    if (!done && amqpStopped())
+    {
+        done = true;
+        atomicOp!"+="(gAmqpStopped, 1);
+    }
+    // (5 s: without a majority a raft node cannot give anything back)
+    if (tShard == 0 && (atomicLoad(gAmqpStopped) >= (sharded() ? gShardCount : 1) || ticks > 100))
+    {
+        sigaction(SIGTERM, &gOldStop[0], null);
+        raise(SIGTERM);
+    }
+}
+
 // Drain every shard's inbound ring + flush every AOF on SIGTERM, so a confirmed
 // fire-and-forget publish (enqueued but maybe not yet applied) is never lost on a
 // clean shutdown. Standalone (shards==1) has no rings — just flush the last writes.
@@ -4103,6 +4157,7 @@ private void shutdownDrainShard(uint sid) nothrow @trusted
     immutable saveAlloc = gAllocShard;
     tShard = sid;
     setAllocShard(sid);
+    tAof = null; // myAof() keeps the file it found first: this thread's own
     static void applyPush(scope const(ubyte)[] p, void* tag, ulong meta, uint kind) nothrow
     {
         if (cast(ShardMsg) kind != ShardMsg.amqpPush || p.length < 4)
@@ -4118,6 +4173,7 @@ private void shutdownDrainShard(uint sid) nothrow @trusted
     {
     }
     myAof().flush(); // myAof() == gAofs[sid] now (tShard impersonated)
+    tAof = null;
     tShard = saveShard;
     setAllocShard(saveAlloc);
 }
@@ -14180,6 +14236,17 @@ private void maintExpireTick() @trusted nothrow
 // when no TTL queues exist (one pass over this shard's gQueueMeta).
 private void amqpTtlTick() @trusted nothrow
 {
+    if (atomicLoad!(MemoryOrder.raw)(gAmqpStop))
+        return amqpStopTick();
+    static bool ready;
+    if (!ready)
+    {
+        import dreads.shard : tShard;
+
+        ready = true;
+        if (tShard == 0)
+            stopAmqpFirst(); // (here: vibe sets its own handler when the loop starts)
+    }
     import dreads.det : freezeClock;
     import dreads.amqp : amqpTtlSweep;
 
