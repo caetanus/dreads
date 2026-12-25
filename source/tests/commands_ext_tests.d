@@ -259,7 +259,7 @@ version (unittest)
         // small list reports listpack, Valkey tiering (storage is one DList)
         ks.run("OBJECT", "ENCODING", "l").expect.to.equal("$8\r\nlistpack\r\n");
         ks.run("OBJECT", "REFCOUNT", "l").expect.to.equal(":1\r\n");
-        ks.run("OBJECT", "ENCODING", "ghost")[0].expect.to.equal('-');
+        ks.run("OBJECT", "ENCODING", "ghost").expect.to.equal("$-1\r\n"); // nil, as redis 8 and valkey 9
         {
             // list tier follows list-max-listpack-size: count cap when >= 0,
             // size cap (4KB << n) when negative
