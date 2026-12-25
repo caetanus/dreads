@@ -40,6 +40,7 @@ import vibe.core.core : runTask, setTimer, sleep;
 import vibe.core.sync : createManualEvent, LocalManualEvent, TaskMutex;
 import vibe.core.taskpool : TaskPool;
 
+import emplace.vector : Vector;
 import raft.node : Config, NOOP_PAYLOAD, RaftNode;
 import raft.types;
 import raft.vibetransport : FRAME_ROOM, MAX_FRAME, PeerAddress, VibeTransport;
@@ -82,6 +83,8 @@ private immutable VOID_UNIT = cast(immutable(ubyte)[]) "*1\r\n$5\r\nMULTI\r\n";
 /// Sharded snapshot dump / install (server.d): under --shards the keyspace lives
 /// in the per-shard partitions, which only their own threads may touch — gDbs is
 /// not it. Null when shards == 1 (the gDbs path below is then exact).
+/// Around the loading of a snapshot: users it does not have are deleted at the end.
+public __gshared void function(bool ended) nothrow gSnapshotUsers;
 public __gshared void function(ref ByteBuffer outBuf) nothrow gShardedSnapshotDump;
 public __gshared void function(scope const(ubyte)[] data) nothrow gShardedSnapshotLoad;
 
@@ -1019,6 +1022,12 @@ final class Replicator
         }
         if (redone !is null && idx <= redoUpto && notKeys(cmd))
             return; // (nobody waits for it: it was answered the first time)
+        if (forLua(cmd))
+        {
+            if (tag !is null)
+                settled(cast(Pending*) tag);
+            return luaLater(raw, cast(Pending*) tag);
+        }
         import dreads.commands : dispatch;
 
         // Mark the deterministic re-execution window: a lazy expiry fired here
@@ -1067,8 +1076,94 @@ final class Replicator
         wakeSlot(slot, false, false);
     }
 
+    // SCRIPT and FUNCTION are the Lua thread's work, and what runs there may be a script
+    // that waits for the log: the apply loop must not wait for it. A fiber hands them
+    // over in their order, and answers.
+    private static struct ForLua
+    {
+        ubyte[] raw; // malloc
+        Pending* slot;
+    }
+
+    private Vector!ForLua luaWork;
+    private size_t luaNext;
+    private bool luaRuns;
+
+    /// SCRIPT or FUNCTION?
+    static bool forLua(const ref RVal cmd) nothrow
+    {
+        import dreads.commands : eqIC = eqICKeyword;
+
+        return notKeys(cmd) && !eqIC(cmd.arr[0].str, "ACL");
+    }
+
+    /// Have the Lua thread run this, after those before it; `slot` (or null) is answered.
+    void luaLater(scope const(ubyte)[] raw, Pending* slot = null) nothrow
+    {
+        import core.stdc.stdlib : malloc;
+
+        auto m = cast(ubyte*) malloc(raw.length);
+        assert(m !is null, "out of memory");
+        m[0 .. raw.length] = raw[];
+        luaWork.put(ForLua(m[0 .. raw.length], slot));
+        if (luaRuns)
+            return;
+        luaRuns = true;
+        try
+            runTask(&luaLoop);
+        catch (Exception)
+            assert(false, "raft: no fiber for the scripts");
+    }
+
+    private void luaLoop() nothrow
+    {
+        import core.stdc.stdlib : free;
+        import dreads.commands : dispatch;
+        import dreads.shard : shardEnqueue, shardWake, ShardMsg;
+
+        Arena arena;
+        ByteBuffer reply;
+        while (luaNext < luaWork.length)
+        {
+            auto w = luaWork[luaNext++];
+            RVal cmd;
+            size_t pos = 0;
+            arena.reset();
+            reply.clear();
+            gRespProto = w.slot !is null && w.slot.resp3 ? 3 : 2;
+            if (parseValue(w.raw, pos, arena, cmd) == ParseStatus.ok)
+                dispatch(cmd, gDbs[0], reply, arena, 0);
+            free(w.raw.ptr);
+            if (w.slot is null)
+                continue;
+            if (w.slot.clientPend !is null)
+            {
+                immutable to = w.slot.reqShard;
+                shardEnqueue(to, reply.data, w.slot.clientPend, 0, ShardMsg.reply);
+                shardWake(to);
+                releaseSlot(w.slot);
+                continue;
+            }
+            w.slot.reply.clear();
+            w.slot.reply.append(reply.data);
+            wakeSlot(w.slot, false, false);
+        }
+        luaWork.clear();
+        luaNext = 0;
+        luaRuns = false;
+    }
+
     /// Replaces the keyspace with a snapshot (a canonical command dump).
     private void loadSnapshot(scope const(ubyte)[] data, ref Arena arena, ref ByteBuffer sink) nothrow
+    {
+        if (gSnapshotUsers !is null)
+            gSnapshotUsers(false);
+        loadCommands(data, arena, sink);
+        if (gSnapshotUsers !is null)
+            gSnapshotUsers(true);
+    }
+
+    private void loadCommands(scope const(ubyte)[] data, ref Arena arena, ref ByteBuffer sink) nothrow
     {
         if (gShardedSnapshotLoad !is null)
         {
@@ -1091,9 +1186,16 @@ final class Replicator
             size_t pos = 0;
             while (pos < data.length)
             {
+                immutable at = pos;
                 RVal cmd;
                 if (parseValue(data, pos, arena, cmd) != ParseStatus.ok)
                     break;
+                if (forLua(cmd))
+                {
+                    luaLater(data[at .. pos]);
+                    arena.reset();
+                    continue;
+                }
                 int selDb;
                 if (aofIsSelect(cmd, selDb))
                 {
@@ -1117,7 +1219,8 @@ final class Replicator
     {
         if (!atomicLoad(compactWanted))
             return;
-        if (appliedIndex <= lastCompactApplied || compacting || ahead) // (ahead: not the state at appliedIndex)
+        // (ahead: not the state at appliedIndex; luaRuns: nor are the scripts and functions)
+        if (appliedIndex <= lastCompactApplied || compacting || ahead || luaRuns)
             return;
         try
             sendCompaction();
@@ -1152,10 +1255,14 @@ final class Replicator
         {
             // script cache too (persist-scripts): a learner catching up from a
             // snapshot must answer EVALSHA — the failover story end to end
-            import dreads.scripting : gScriptPersist, scriptDumpAll;
+            import dreads.scripting : functionDumpAll, gScriptPersist, scriptDumpAll;
 
             if (gScriptPersist)
                 scriptDumpAll(dump);
+            repArrayHeader(dump, 2); // who loads this may have others
+            repBulk(dump, "FUNCTION");
+            repBulk(dump, "FLUSH");
+            functionDumpAll(dump);
         }
         if (gLogOrderDump !is null)
             gLogOrderDump(dump);

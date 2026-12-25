@@ -406,8 +406,15 @@ version (unittest)
         ks.run("FCALL", "sf", "0").expect.to.equal(":7\r\n");
         // DELETE drops the lib's functions
         ks.run("FUNCTION", "DELETE", "srvlib").expect.to.equal("+OK\r\n");
-        // LOAD/DELETE/FLUSH propagate themselves (registry must replicate)
-        (cast(string) propagationOverride.data).expect.to.contain("FUNCTION");
+        // an AOF rewrite and a raft snapshot have the libraries there are, and no other
+        {
+            import dreads.scripting : functionDumpAll;
+
+            ByteBuffer dump;
+            functionDumpAll(dump);
+            (cast(string) dump.data).expect.to.contain("FUNCTION");
+            (cast(string) dump.data).expect.to.not.contain("srvlib");
+        }
         ks.run("FCALL", "sf", "0").expect.to.equal("-ERR Function not found\r\n");
         ks.run("FUNCTION", "DELETE", "srvlib").expect.to.equal("-ERR Library not found\r\n");
         // effects: FCALL writes replicate as the inner command, never FCALL
