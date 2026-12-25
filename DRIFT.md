@@ -17,7 +17,7 @@ TimeSeries — bundled in the Redis 8 image) are out of scope entirely.
 
 | Family | Missing | Why |
 |---|---|---|
-| **cluster (5)** | cluster clusterscan asking readonly readwrite | Excluded by owner decision — intersects Raft/sharding |
+| **cluster (2)** | clusterscan asking | No slot migration, so there is never an ASK. The rest is there with `--cluster-nodes`: `CLUSTER SLOTS/SHARDS/NODES/INFO/MYID/KEYSLOT`, `MOVED`, `CROSSSLOT` (test/cluster.py) |
 | **replication (6)** | replicaof slaveof failover psync sync replconf | Replication is the Raft roadmap (`vendor/raft`), not the legacy wire protocol |
 | **hll debug (2)** | pfdebug pfselftest | Internal debug commands |
 | **sentinel (1)** | sentinel | Sentinel HA is out of scope (Raft handles failover) |
@@ -112,6 +112,10 @@ These exist but do not match Redis exactly:
   `redis.replicate_commands()` answers **true**. The clock is frozen for
   the whole EVAL (in-script `TIME` is deterministic; relative TTLs resolve
   like their logged effects).
+- **COMMAND**: `COMMAND`, `INFO`, `LIST`, `GETKEYS` and `GETKEYSANDFLAGS` come from our own
+  tables (ACL, arity, forms). `COMMAND DOCS` is an empty map: we do not have the texts.
+- **Scripts in cluster mode**: a script goes by the keys it declares; one that touches an
+  undeclared key of another node runs on the local keyspace instead of failing.
 - **Protocol**: RESP2 **and RESP3** (branch `resp3-oracle`). `HELLO 2`/`HELLO 3`
   negotiate per-connection (`Conn.resp3`); `HELLO 3` replies as a map. RESP3
   types implemented: null (`_`), boolean (`#`), double (`,`), big number (`(`),

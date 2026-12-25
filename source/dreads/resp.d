@@ -528,6 +528,24 @@ public void repModuleList(ref ByteBuffer o) @nogc nothrow
 }
 
 /// Set header: N unordered elements. RESP3 `~N`; RESP2 degrades to array `*N`.
+/// XREAD's reply: a map from stream to entries, which RESP2 shows as pairs.
+public void repStreamsHeader(ref ByteBuffer o, size_t streams) @nogc nothrow
+{
+    if (gRespProto >= 3)
+        repMapHeader(o, streams);
+    else
+        repArrayHeader(o, streams);
+}
+
+/// One stream of it: name and number of entries, which follow.
+public void repStreamHead(ref ByteBuffer o, scope const(char)[] name, size_t entries) @nogc nothrow
+{
+    if (gRespProto < 3)
+        repArrayHeader(o, 2);
+    repBulk(o, name);
+    repArrayHeader(o, entries);
+}
+
 public void repSetHeader(ref ByteBuffer o, size_t n) @nogc nothrow
 {
     o.appendByte(gRespProto >= 3 ? '~' : '*');

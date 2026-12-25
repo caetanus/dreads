@@ -7,10 +7,8 @@ module dreads.cluster;
 // ("lo-hi@host:port,..."). Shards are shared-nothing — each node/thread owns
 // its keyspace, no cross-shard locks — so throughput adds across nodes.
 //
-// Key routing here is the common case: the routed key is the command's first
-// argument (arg[1]). Keyless/admin/connection commands run locally on any node.
-// Multi-key CROSSSLOT enforcement and non-first-arg key specs are a later
-// refinement (tracked in SHARDING.md).
+// A command goes by its keys, found as the shards find them (acl.commandRouteSlot);
+// one without keys runs on the node that gets it.
 
 import dreads.config : gConfig;
 import dreads.mem : ByteBuffer;
@@ -77,40 +75,78 @@ private const(ClusterNode)* ownerOf(ushort slot) @nogc nothrow
     return null;
 }
 
-// Commands that never carry a routable key — connection/admin/pubsub/txn/
-// keyspace-wide — run on whatever node receives them.
-private bool keyless(scope const(char)[] u) @nogc nothrow
+private enum KEYLESS = -1, CROSSSLOT = -2;
+
+/// The slot of the keys of a command, KEYLESS (any node runs it) or CROSSSLOT.
+private int slotOf(int op, scope const(char)[] lname, scope const(RVal)[] arr) nothrow @nogc
 {
-    switch (u)
+    import dreads.acl : commandRouteSlot, ROUTE_CROSSSLOT;
+    import dreads.commands : parseLong;
+
+    static int common(scope const(RVal)[] keys) nothrow @nogc
     {
-    case "PING", "ECHO", "QUIT", "SELECT", "HELLO", "AUTH", "RESET", "COMMAND",
-        "CLUSTER", "CONFIG", "INFO", "CLIENT", "DBSIZE", "FLUSHALL", "FLUSHDB",
-        "KEYS", "SCAN", "RANDOMKEY", "SWAPDB", "TIME", "LOLWUT", "SAVE", "BGSAVE",
-        "LASTSAVE", "BGREWRITEAOF", "SHUTDOWN", "WAIT", "FAILOVER", "ROLE",
-        "REPLICAOF", "SLAVEOF", "RAFT", "SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE",
-        "PUNSUBSCRIBE", "SSUBSCRIBE", "SUNSUBSCRIBE", "PUBLISH", "SPUBLISH",
-        "PUBSUB", "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH", "MONITOR",
-        "SLOWLOG", "MEMORY", "LATENCY", "ACL", "SCRIPT", "FUNCTION", "DEBUG",
-        "OBJECT", "SORT", "SCRIPT_LOAD":
-        return true;
+        int slot = KEYLESS;
+        foreach (ref k; keys)
+        {
+            immutable s = keyToSlot(k.str);
+            if (slot != KEYLESS && s != slot)
+                return CROSSSLOT;
+            slot = s;
+        }
+        return slot;
+    }
+
+    if (op < 0 || arr.length < 2)
+        return KEYLESS;
+    switch (lname)
+    {
+    case "eval", "evalsha", "eval_ro", "evalsha_ro", "fcall", "fcall_ro":
+        long n;
+        if (arr.length < 3 || !parseLong(arr[2].str, n) || n <= 0 || n > arr.length - 3)
+            return KEYLESS; // (malformed: the command itself says so)
+        return common(arr[3 .. 3 + cast(size_t) n]);
+    case "ssubscribe", "sunsubscribe": // a shard channel lives where a key of its name would
+        return common(arr[1 .. $]);
+    case "spublish":
+        return common(arr[1 .. 2]);
     default:
-        return false;
+        if (lname.length > 3 && lname[0 .. 3] == "ft.")
+            return keyToSlot(arr[1].str); // an index lives on ONE node, by its name
+        immutable s = commandRouteSlot(op, lname, arr);
+        return s == ROUTE_CROSSSLOT ? CROSSSLOT : s < 0 ? KEYLESS : s;
     }
 }
 
-/// If this command must be handled elsewhere, append a -MOVED and return true
-/// (the caller stops). Otherwise return false (handle locally). Only meaningful
-/// when clustered; a no-op otherwise.
-bool redirectIfForeign(scope const(char)[] uname, scope const(RVal)[] arr, ref ByteBuffer o) nothrow
+/// Whether the command's keys are another node's.
+bool isForeign(int op, scope const(char)[] lname, scope const(RVal)[] arr) nothrow @nogc
 {
-    if (gSelfIndex < 0 || arr.length < 2 || keyless(uname))
+    if (gSelfIndex < 0)
         return false;
-    auto slot = keyToSlot(arr[1].str);
-    if (ownsSlot(slot))
+    immutable slot = slotOf(op, lname, arr);
+    return slot >= 0 && !ownsSlot(cast(ushort) slot);
+}
+
+/// If the keys of this command are another node's, append -MOVED (or -CROSSSLOT when
+/// they are not all in one slot) and return true: the caller stops. Only meaningful when
+/// clustered; a no-op otherwise.
+bool redirectIfForeign(int op, scope const(char)[] lname, scope const(RVal)[] arr, ref ByteBuffer o) nothrow
+{
+    if (gSelfIndex < 0)
         return false;
-    auto n = ownerOf(slot);
+    immutable slot = slotOf(op, lname, arr);
+    if (slot == CROSSSLOT)
+    {
+        repError(o, "CROSSSLOT Keys in request don't hash to the same slot");
+        return true;
+    }
+    if (slot == KEYLESS || ownsSlot(cast(ushort) slot))
+        return false;
+    auto n = ownerOf(cast(ushort) slot);
     if (n is null)
-        return false;
+    {
+        repError(o, "CLUSTERDOWN Hash slot not served");
+        return true;
+    }
     o.append("-MOVED ");
     appendUint(o, slot);
     o.appendByte(' ');
@@ -167,18 +203,8 @@ bool clusterCommand(scope const(RVal)[] args, ref ByteBuffer o) nothrow
         o.append("\r\n");
         return true;
     case "MYID":
-        // no gossip node ids yet: a stable synthetic id from host:port
-        o.append("$40\r\n");
         auto n = gSelfIndex >= 0 ? gNodes[gSelfIndex] : ClusterNode(0, 0, "127.0.0.1", gConfig.port);
-        char[40] id = '0';
-        auto tag = n.host ~ ":";
-        size_t k;
-        foreach (c; tag)
-            if (k < 40)
-                id[k++] = c;
-        appendPortHex(id[], k, n.port);
-        o.append(cast(const(char)[]) id[]);
-        o.append("\r\n");
+        repBulk(o, nodeId(n)[]);
         return true;
     case "INFO":
         auto sz = gNodes.length ? gNodes.length : 1;
@@ -191,7 +217,6 @@ bool clusterCommand(scope const(RVal)[] args, ref ByteBuffer o) nothrow
         body_.append("\r\ncluster_size:");
         appendUint(body_, sz);
         body_.append("\r\n");
-        o.clear();
         o.appendByte('$');
         appendUint(o, body_.length);
         o.append("\r\n");
@@ -202,8 +227,7 @@ bool clusterCommand(scope const(RVal)[] args, ref ByteBuffer o) nothrow
         appendSlots(o);
         return true;
     case "SHARDS":
-        // minimal: reuse SLOTS shape is not identical; report empty for now
-        o.append("*0\r\n");
+        appendShards(o);
         return true;
     case "NODES":
         appendNodesText(o);
@@ -226,6 +250,52 @@ private void appendPortHex(char[] id, size_t at, ushort port) @nogc nothrow
             id[at + j] = hx[(p >> (4 * (3 - j))) & 0xF];
 }
 
+/// A node's id, the same in MYID, SLOTS, SHARDS and NODES. There is no gossip to give
+/// one: it is made from host and port.
+private char[40] nodeId(ref const ClusterNode n) @nogc nothrow
+{
+    char[40] id = '0';
+    size_t k;
+    foreach (c; n.host)
+        if (k < 36)
+            id[k++] = c;
+    appendPortHex(id[], k, n.port);
+    return id;
+}
+
+// CLUSTER SHARDS: per node, its slots and what there is to know about it.
+private void appendShards(ref ByteBuffer o) nothrow
+{
+    auto nodes = gNodes.length ? gNodes : [ClusterNode(0, cast(ushort)(SLOTS - 1),
+            "127.0.0.1", gConfig.port)];
+    repArrayHeader(o, nodes.length);
+    foreach (ref n; nodes)
+    {
+        repMapHeader(o, 2);
+        repBulk(o, "slots");
+        repArrayHeader(o, 2);
+        repInt(o, n.lo);
+        repInt(o, n.hi);
+        repBulk(o, "nodes");
+        repArrayHeader(o, 1);
+        repMapHeader(o, 7);
+        repBulk(o, "id");
+        repBulk(o, nodeId(n)[]);
+        repBulk(o, "port");
+        repInt(o, n.port);
+        repBulk(o, "ip");
+        repBulk(o, n.host);
+        repBulk(o, "endpoint");
+        repBulk(o, n.host);
+        repBulk(o, "role");
+        repBulk(o, "master");
+        repBulk(o, "replication-offset");
+        repInt(o, 0);
+        repBulk(o, "health");
+        repBulk(o, "online");
+    }
+}
+
 // CLUSTER SLOTS: array of [startSlot, endSlot, [host, port, nodeid]] per shard.
 private void appendSlots(ref ByteBuffer o) nothrow
 {
@@ -246,15 +316,8 @@ private void appendSlots(ref ByteBuffer o) nothrow
         o.append(n.host);
         o.append("\r\n:");
         appendUint(o, n.port);
-        o.append("\r\n$40\r\n");
-        char[40] id = '0';
-        size_t k;
-        foreach (c; n.host)
-            if (k < 36)
-                id[k++] = c;
-        appendPortHex(id[], k, n.port);
-        o.append(cast(const(char)[]) id[]);
         o.append("\r\n");
+        repBulk(o, nodeId(n)[]);
     }
 }
 
@@ -266,13 +329,7 @@ private void appendNodesText(ref ByteBuffer o) nothrow
     foreach (i, ref n; nodes)
     {
         // <id> <ip:port@cport> <flags> - 0 0 <epoch> connected <lo-hi>
-        char[40] id = '0';
-        size_t k;
-        foreach (c; n.host)
-            if (k < 36)
-                id[k++] = c;
-        appendPortHex(id[], k, n.port);
-        t.append(cast(const(char)[]) id[]);
+        t.append(nodeId(n)[]);
         t.appendByte(' ');
         t.append(n.host);
         t.appendByte(':');
@@ -308,12 +365,12 @@ import core.time : seconds;
 /// Which peer node owns this command's key, or -1 if local/keyless (handle
 /// here). The caller flushes staged local hops before forwarding, so the proxy
 /// reply keeps pipeline order.
-int proxyForeignNode(scope const(char)[] uname, scope const(RVal)[] arr) nothrow @trusted
+int proxyForeignNode(int op, scope const(char)[] lname, scope const(RVal)[] arr) nothrow @trusted
 {
-    if (gSelfIndex < 0 || arr.length < 2 || keyless(uname))
-        return -1;
-    immutable slot = keyToSlot(arr[1].str);
-    if (ownsSlot(slot))
+    if (gSelfIndex < 0 || lname == "ssubscribe" || lname == "sunsubscribe")
+        return -1; // (messages would come on the proxy's connection)
+    immutable slot = slotOf(op, lname, arr);
+    if (slot < 0 || ownsSlot(cast(ushort) slot))
         return -1;
     foreach (i, ref n; gNodes)
         if (slot >= n.lo && slot <= n.hi)

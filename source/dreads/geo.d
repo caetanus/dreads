@@ -786,7 +786,14 @@ private void repCoord(ref ByteBuffer o, double v) @nogc nothrow
 {
     char[40] b = void;
     auto n = snprintf(b.ptr, b.length, "%.17g", v);
-    repBulk(o, b[0 .. n]);
+    if (gRespProto >= 3) // a number, in the same digits
+    {
+        o.appendByte(',');
+        o.append(b[0 .. n]);
+        o.append("\r\n");
+    }
+    else
+        repBulk(o, b[0 .. n]);
 }
 
 private void repWrongTypeGeo(ref ByteBuffer o) @nogc nothrow

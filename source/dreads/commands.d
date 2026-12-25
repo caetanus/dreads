@@ -319,6 +319,8 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
         }
     case cmdIx!"command":
         {
+            import dreads.cmdinfo : commandGetKeys, commandInfo, commandList;
+
             if (args.length >= 1 && eqICKeyword(args[0].str, "HELP"))
                 repHelp!"COMMAND"(o);
             else if (args.length >= 1 && eqICKeyword(args[0].str, "COUNT"))
@@ -327,10 +329,18 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
 
                 repInt(o, commandCount);
             }
+            else if (args.length == 0)
+                commandInfo(null, o);
+            else if (eqICKeyword(args[0].str, "INFO"))
+                commandInfo(args[1 .. $], o);
+            else if (eqICKeyword(args[0].str, "LIST"))
+                commandList(args[1 .. $], o);
             else if (args.length >= 2 && eqICKeyword(args[0].str, "GETKEYS"))
-                commandGetKeys(args[1 .. $], o);
+                commandGetKeys!false(args[1 .. $], o);
+            else if (args.length >= 2 && eqICKeyword(args[0].str, "GETKEYSANDFLAGS"))
+                commandGetKeys!true(args[1 .. $], o);
             else
-                repArrayHeader(o, 0); // stub so redis-cli's handshake succeeds
+                repMapHeader(o, 0); // DOCS: we have none (redis-cli brings its own)
             break;
         }
     case cmdIx!"quit":
@@ -4729,6 +4739,8 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                 repInt(o, 0);
             else if (args.length >= 1 && eqICKeyword(args[0].str, "HELP"))
                 repHelp!"LATENCY"(o);
+            else if (args.length >= 1 && eqICKeyword(args[0].str, "HISTOGRAM"))
+                repMapHeader(o, 0);
             else
                 repArrayHeader(o, 0); // LATEST / HISTORY
             break;
@@ -5351,8 +5363,11 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                     if (pat.length == 0 || (gfull ? globMatchFull(pat, m) : globMatch(pat, m)))
                     {
                         repBulk(o, m);
-                        if (!noScores)
-                            repDouble(o, s);
+                        if (!noScores) // text, even where ZSCORE is a number
+                        {
+                            char[40] sb = void;
+                            repBulk(o, fmtDouble(sb, s));
+                        }
                     }
                     return 0;
                 });
@@ -6000,7 +6015,7 @@ private void spop(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
     if (obj is null)
     {
         if (withCount)
-            repArrayHeader(o, 0);
+            repSetHeader(o, 0);
         else
             repNullBulk(o);
         return;
@@ -6022,7 +6037,7 @@ private void spop(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
                 members[got++] = arena.dupString(obj.set.keyAt(i));
         }
     if (withCount)
-        repArrayHeader(o, n);
+        repSetHeader(o, n);
     foreach (m; members[0 .. n])
         repBulk(o, m);
     propagationOverride.clear();
@@ -6733,36 +6748,6 @@ public bool eqICKeyword(scope const(char)[] s, scope const(char)[] upper) @nogc 
     return true;
 }
 
-/// COMMAND GETKEYS <command> [args...] — the keys a command would touch. SORT is
-/// the source key plus the STORE destination (last STORE wins); SORT_RO is just
-/// the source; other commands fall back to the first argument as the key.
-private void commandGetKeys(const(RVal)[] cmd, ref ByteBuffer o) @nogc nothrow
-{
-    import dreads.acl : getCommandKeys, KeyRef;
-
-    // Delegate to the shared key-spec extractor (same source ACL uses). The tables
-    // are lowercase-keyed, so normalise the target command name first.
-    auto raw = cmd[0].str;
-    if (raw.length > 32)
-    {
-        repError(o, "ERR The command has no key arguments");
-        return;
-    }
-    char[32] lc = void;
-    foreach (i, ch; raw)
-        lc[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
-    KeyRef[256] buf = void;
-    immutable nk = getCommandKeys(lc[0 .. raw.length], cmd, buf);
-    if (nk == 0)
-    {
-        repError(o, "ERR The command has no key arguments");
-        return;
-    }
-    repArrayHeader(o, nk);
-    foreach (i; 0 .. nk)
-        repBulk(o, buf[i].key);
-}
-
 /// XREAD [COUNT n] STREAMS key [key ...] id [id ...] — non-blocking only.
 /// Entries strictly greater than the given id; "$" means the stream's lastId.
 private void xread(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc nothrow
@@ -6880,7 +6865,7 @@ private void xread(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         repNullArray(o);
         return;
     }
-    repArrayHeader(o, withData);
+    repStreamsHeader(o, withData);
     foreach (k; 0 .. half)
     {
         StreamID start;
@@ -6893,9 +6878,7 @@ private void xread(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         obj.stream.walkRange(start, StreamID.maxId, effLimit, (id, pairs) { n++; return 0; });
         if (n == 0)
             continue;
-        repArrayHeader(o, 2);
-        repBulk(o, rest[k].str);
-        repArrayHeader(o, n);
+        repStreamHead(o, rest[k].str, n);
         obj.stream.walkRange(start, StreamID.maxId, effLimit, (id, pairs) {
             repEntry(o, id, pairs);
             return 0;
@@ -7001,7 +6984,7 @@ private void memoryCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @n
     }
     if (eqICKeyword(args[0].str, "STATS"))
     {
-        repArrayHeader(o, 2);
+        repMapHeader(o, 1);
         repBulk(o, "keys.count");
         repInt(o, cast(long) ks.length);
         return;
