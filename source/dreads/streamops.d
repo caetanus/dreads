@@ -13,17 +13,13 @@ import dreads.resp;
 import dreads.det : nowMs = now; // (the time of the log entry, in raft)
 import dreads.stream : ConsumerInfo, FieldPair, Group, PelEntry, Stream, StreamID;
 
-/// XINFO lag: how many entries the group hasn't read. Unknown (nil) when a
-/// tombstone sits after the cursor — the logical distance can't be counted;
-/// countAfter while entries-read is still unknown; else entries-added minus read.
 private void repGroupLag(ref ByteBuffer o, ref const Stream st, ref const Group g) @nogc nothrow
 {
-    if (g.entriesRead < 0)
-        repInt(o, cast(long) st.countAfter(g.lastDelivered));
-    else if (st.maxDeletedId > g.lastDelivered)
-        repNullBulk(o); // tombstone after the cursor: distance unknown
+    long lag;
+    if (st.lagOf(g.lastDelivered, g.entriesRead, lag))
+        repInt(o, lag);
     else
-        repInt(o, cast(long) st.entriesAdded - g.entriesRead);
+        repNullBulk(o);
 }
 
 private void repWrongTypeS(ref ByteBuffer o) @nogc nothrow
@@ -86,14 +82,21 @@ public void repGroupCreate(ref ByteBuffer o, scope const(char)[] key, scope cons
 }
 
 public void repGroupConsumer(ref ByteBuffer o, scope const(char)[] key, scope const(char)[] group,
-        scope const(char)[] consumer) @nogc nothrow
+        scope const(char)[] consumer, ulong seen = 0, ulong active = 0) @nogc nothrow
 {
-    repArrayHeader(o, 5);
+    repArrayHeader(o, seen ? 9 : 5);
     repBulk(o, "XGROUP");
     repBulk(o, "CREATECONSUMER");
     repBulk(o, key);
     repBulk(o, group);
     repBulk(o, consumer);
+    if (seen)
+    {
+        repBulk(o, "SEENTIME");
+        repNumber(o, seen);
+        repBulk(o, "ACTIVETIME");
+        repNumber(o, active);
+    }
 }
 
 /// What ends the commands that rebuild a stream: its counters. `bare` is one with neither
@@ -127,6 +130,7 @@ public struct Ghosts
     import emplace.vector : Vector;
 
     Vector!StreamID pending; // of every group; in order after sort()
+    StreamID firstEntry; // the first that did go out
     private Vector!StreamID gone; // the ones that were not among the entries
     private size_t at;
 
@@ -140,6 +144,8 @@ public struct Ghosts
     /// Before the entry `id` goes out.
     void before(ref ByteBuffer o, scope const(char)[] key, StreamID id) @nogc nothrow
     {
+        if (firstEntry == StreamID(0, 0))
+            firstEntry = id;
         for (; at < pending.length && pending[at] <= id; at++)
         {
             if (pending[at] == id || gone.length && gone[gone.length - 1] == pending[at])
@@ -176,8 +182,8 @@ public struct Ghosts
     }
 }
 
-/// The commands that rebuild a stream: entries, groups, consumers and what is pending.
-/// (Of the consumers, when each was last seen is not in any command.)
+/// The commands that rebuild a stream: entries, groups, what is pending and the consumers
+/// (last, since a claim marks them seen now).
 public void streamDumpCmds(ref ByteBuffer o, scope const(char)[] key, ref Stream st) @nogc nothrow
 {
     Ghosts ghosts;
@@ -213,9 +219,6 @@ public void streamDumpCmds(ref ByteBuffer o, scope const(char)[] key, ref Stream
         auto gname = st.groups.keyAt(gi);
         repGroupCreate(o, key, gname, g.lastDelivered, g.entriesRead, make);
         make = false;
-        foreach (ci; 0 .. g.consumers.capacity)
-            if (g.consumers.slotLive(ci))
-                repGroupConsumer(o, key, gname, g.consumers.keyAt(ci));
         auto left = g.pending;
         while (left.length)
         {
@@ -231,6 +234,10 @@ public void streamDumpCmds(ref ByteBuffer o, scope const(char)[] key, ref Stream
             repClaimEnd(o, left[0].deliveryTimeMs, left[0].deliveryCount);
             left = left[n .. $];
         }
+        foreach (ci; 0 .. g.consumers.capacity)
+            if (g.consumers.slotLive(ci))
+                repGroupConsumer(o, key, gname, g.consumers.keyAt(ci),
+                        g.consumers.valAt(ci).seenTime, g.consumers.valAt(ci).activeTime);
     }
     ghosts.remove(o, key);
     repStreamEnd(o, key, make, st.lastId,
@@ -867,6 +874,19 @@ private void repNoGroup(ref ByteBuffer o, scope const(char)[] group,
     o.append("'\r\n");
 }
 
+// The same of the commands that take the two together.
+private void repNoKeyGroup(ref ByteBuffer o, scope const(char)[] key, scope const(char)[] group,
+        string where = "") @nogc nothrow
+{
+    o.append("-NOGROUP No such key '");
+    o.append(key);
+    o.append("' or consumer group '");
+    o.append(group);
+    o.append("'");
+    o.append(where);
+    o.append("\r\n");
+}
+
 private enum XGROUP_NO_KEY = "ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically.";
 
 /// XGROUP CREATE key g id|$ [MKSTREAM] | DESTROY key g |
@@ -992,7 +1012,10 @@ public void xgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         auto g = obj is null ? null : obj.stream.groups.get(gname);
         if (g is null)
         {
-            repNoGroup(o, gname, key);
+            if (obj is null)
+                repError(o, XGROUP_NO_KEY);
+            else
+                repNoGroup(o, gname, key);
             return;
         }
         StreamID at;
@@ -1009,7 +1032,12 @@ public void xgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
     }
     if (eqICKeyword(sub, "CREATECONSUMER") || eqICKeyword(sub, "DELCONSUMER"))
     {
-        if (args.length != 4)
+        // (ours: CREATECONSUMER ... SEENTIME ms ACTIVETIME ms, of the log and RESTORE)
+        long seen, active;
+        immutable timed = args.length == 8 && eqICKeyword(sub, "CREATECONSUMER")
+            && eqICKeyword(args[4].str, "SEENTIME") && eqICKeyword(args[6].str, "ACTIVETIME")
+            && parseLong(args[5].str, seen) && parseLong(args[7].str, active) && seen > 0 && active >= 0;
+        if (args.length != 4 && !timed)
         {
             repError(o, "ERR wrong number of arguments for 'xgroup' command");
             return;
@@ -1017,7 +1045,10 @@ public void xgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         auto g = obj is null ? null : obj.stream.groups.get(gname);
         if (g is null)
         {
-            repNoGroup(o, gname, key);
+            if (obj is null)
+                repError(o, XGROUP_NO_KEY);
+            else
+                repNoGroup(o, gname, key);
             return;
         }
         auto cname = args[3].str;
@@ -1025,7 +1056,9 @@ public void xgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         {
             immutable existed = g.consumers.exists(cname);
             repInt(o, existed ? 0 : 1);
-            g.ensureConsumer(cname, nowMs());
+            g.ensureConsumer(cname, timed ? seen : nowMs());
+            if (timed)
+                g.markActive(cname, active);
             if (!existed)
                 notifyKeyspaceEvent(NClass.stream, "xgroup-createconsumer", key);
             return;
@@ -1126,7 +1159,7 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
         }
         if (obj is null || !obj.stream.groups.exists(gname))
         {
-            repNoGroup(o, gname, rest[k].str);
+            repNoKeyGroup(o, rest[k].str, gname, " in XREADGROUP with GROUP option");
             return;
         }
         StreamID ignored;
@@ -1141,7 +1174,10 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
     // first pass: which streams produce data? XREADGROUP `>` also registers the
     // consumer on the group even when there is nothing to deliver (so XINFO
     // CONSUMERS lists it), bumping its seen-time.
+    import dreads.commands : gWriteNoOp, propagationOverride;
+
     size_t withData = 0;
+    propagationOverride.clear();
     foreach (k; 0 .. half)
     {
         auto obj = ks.lookup(rest[k].str);
@@ -1151,7 +1187,10 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
             bool madeConsumer;
             g.ensureConsumer(cname, now, madeConsumer);
             if (madeConsumer) // XREADGROUP `>` auto-registers a new consumer
+            {
                 notifyKeyspaceEvent(NClass.stream, "xgroup-createconsumer", rest[k].str);
+                repGroupConsumer(propagationOverride, rest[k].str, gname, cname);
+            }
             bool ok;
             obj.stream.nextAfter(g.lastDelivered, ok);
             if (ok)
@@ -1165,9 +1204,11 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
     }
     if (withData == 0)
     {
+        gWriteNoOp = propagationOverride.empty; // the consumers it made are all it did
         repNullArray(o);
         return;
     }
+    propagationOverride.clear();
     repStreamsHeader(o, withData);
     foreach (k; 0 .. half)
     {
@@ -1201,16 +1242,11 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
                 bool more;
                 auto id = obj.stream.nextAfter(g.lastDelivered, more);
                 obj.stream.getEntry(id, (pairs) { repEntry(o, id, pairs); return 0; });
+                g.entriesRead = obj.stream.readNext(g.lastDelivered, g.entriesRead, id);
                 g.lastDelivered = id;
                 if (!noack)
                     g.pelSet(id, consumer, now, 1);
             }
-            // entries-read = logical position of the advanced cursor (exact when
-            // no tombstone sits between first-entry and the cursor; the deeper
-            // tombstone-ambiguity cases — lag with XDEL/XTRIM — are a known debt).
-            if (n > 0)
-                g.entriesRead = cast(long) obj.stream.entriesAdded
-                    - cast(long) obj.stream.countAfter(g.lastDelivered);
         }
         else
         {
@@ -1314,7 +1350,7 @@ public void xpending(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nog
     auto g = obj is null ? null : obj.stream.groups.get(args[1].str);
     if (g is null)
     {
-        repNoGroup(o, args[1].str, args[0].str);
+        repNoKeyGroup(o, args[0].str, args[1].str);
         return;
     }
     if (args.length == 2) // summary form
@@ -1490,7 +1526,7 @@ public void xautoclaim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
     auto g = obj is null ? null : obj.stream.groups.get(args[1].str);
     if (g is null)
     {
-        repNoGroup(o, args[1].str, args[0].str);
+        repNoKeyGroup(o, args[0].str, args[1].str);
         return;
     }
     auto now = nowMs();
@@ -1569,7 +1605,7 @@ public void xclaim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
     auto g = obj is null ? null : obj.stream.groups.get(args[1].str);
     if (g is null)
     {
-        repNoGroup(o, args[1].str, args[0].str);
+        repNoKeyGroup(o, args[0].str, args[1].str);
         return;
     }
     long minIdle;

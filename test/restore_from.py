@@ -74,6 +74,11 @@ class C:
         return s.read(raw)
 
 
+# streams of before Redis 7 (6 added, the 3rd deleted, groups at 0, g1 read 4, 2 left) and of 7.0
+OLD = ("0f011000000000000000010000000000000000c3404a405716570000002300020104010101846461746105000103010020010381610204200a0001400a0062600a0002400a0063600a4022018164200a4039200a0065600a0005400a0066200a00ff02060002026731050004000000000000000100000000000000003ef783437a01000001000000000000000200000000000000003ef783437a01000001000000000000000400000000000000003ef783437a01000001000000000000000500000000000000003ef783437a0100000101036331313ef783437a01000004000000000000000100000000000000000000000000000002000000000000000000000000000000040000000000000000000000000000000500000000000000000267320000000009003d52ef6867521dfa",
+       "130110000000000000000100000000000000011d1d0000000a0001010001010181660200010201000100018176020401ff01010101010000010101670101010100000000000000010000000000000001f55a71c784010000010105416c696365f55a71c78401000001000000000000000100000000000000010b00a7a914a527ff9b9b")
+
+
 def functions(c, bad, kill):
     def eq(what, got, want):
         ok = got.startswith(want) if isinstance(want, str) and want.startswith("-") and isinstance(got, str) else got == want
@@ -145,6 +150,11 @@ def run(mode, port):
                 for _ in range(random.randint(1, 4)):
                     q[random.randrange(1, len(q) - 10)] = random.randrange(256)
                 c("RESTORE", "junk", 0, bytes(q), "REPLACE")
+        groups = lambda: [(g[1], g[9], g[11]) for g in c("XINFO", "GROUPS", "old")]
+        for pay, want in zip(OLD, ([("g1", 1, 1), ("g2", 0, 2)], [("g", 1, 0)])):
+            r = c("RESTORE", "old", 0, bytes.fromhex(pay), "REPLACE")
+            if r != "+OK" or groups() != want:
+                bad.append("an old stream: %s, %r" % (r, groups()))
         if mode != "T4":
             functions(c, bad, kill)
         elif c("PING") != "+PONG":

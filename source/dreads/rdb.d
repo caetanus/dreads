@@ -629,10 +629,24 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
     // consumers and pending entries of all the groups, group after group
     Vector!(const(char)[]) stCName;
     Vector!size_t stCGroup;
+    Vector!long stCSeen, stCActive; // active 0 = never
     Vector!StreamID stPId;
     Vector!ulong stPTime, stPCount;
     Vector!size_t stPCons; // index in stCName
     Vector!size_t stPGroup;
+
+    // the consumer of that name in the last group; a new one if there is none
+    size_t consumerAt(const(char)[] name) @nogc nothrow
+    {
+        for (size_t c = stCName.length; c > 0 && stCGroup[c - 1] == stGName.length - 1; c--)
+            if (stCName[c - 1] == name)
+                return c - 1;
+        stCName.put(name);
+        stCGroup.put(stGName.length - 1);
+        stCSeen.put(detNow());
+        stCActive.put(0);
+        return stCName.length - 1;
+    }
 
     size_t pos = 0;
     RVal cmd;
@@ -773,10 +787,12 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
                 if (kind == Kind.none)
                     kind = Kind.stream;
             }
-            else if (cmd.arr.length == 5 && cmd.arr[1].str == "CREATECONSUMER")
+            else if ((cmd.arr.length == 5 || cmd.arr.length == 9) && cmd.arr[1].str == "CREATECONSUMER")
             {
-                stCName.put(cmd.arr[4].str);
-                stCGroup.put(stGName.length - 1);
+                // ... SEENTIME ms ACTIVETIME ms
+                immutable c = consumerAt(cmd.arr[4].str);
+                if (cmd.arr.length == 9 && (!parseLong(cmd.arr[6].str, stCSeen[c]) || !parseLong(cmd.arr[8].str, stCActive[c])))
+                    return false;
             }
             else if (cmd.arr.length == 4 && cmd.arr[1].str == "DESTROY" && stGName.length)
             {
@@ -795,11 +811,7 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
             if (cmd.arr.length < 12 || !parseLong(cmd.arr[$ - 5].str, time)
                     || !parseLong(cmd.arr[$ - 3].str, count))
                 return false;
-            size_t c = stCName.length;
-            while (c > 0 && !(stCGroup[c - 1] == stGName.length - 1 && stCName[c - 1] == cmd.arr[3].str))
-                c--;
-            if (c == 0)
-                return false;
+            immutable c = consumerAt(cmd.arr[3].str);
             foreach (ref a; cmd.arr[5 .. $ - 6])
             {
                 StreamID id;
@@ -808,7 +820,7 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
                 stPId.put(id);
                 stPTime.put(time);
                 stPCount.put(count);
-                stPCons.put(c - 1);
+                stPCons.put(c);
                 stPGroup.put(stGName.length - 1);
             }
         }
@@ -1018,18 +1030,12 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
                 foreach (c; c0 .. c1)
                 {
                     size_t n = 0;
-                    ulong active = 0;
                     foreach (p; p0 .. p1)
                         if (stPCons[p] == c)
-                        {
                             n++;
-                            if (stPTime[p] > active)
-                                active = stPTime[p];
-                        }
                     w.saveRawString(stCName[c]);
-                    // when it was seen and active is not in the commands: the last delivery
-                    u64(active ? active : detNow());
-                    u64(active ? active : ulong.max);
+                    u64(stCSeen[c]);
+                    u64(stCActive[c] ? stCActive[c] : ulong.max);
                     w.saveLen(n);
                     foreach (p; p0 .. p1)
                         if (stPCons[p] == c)
@@ -1090,11 +1096,11 @@ bool rdbToCommands(scope const(char)[] key, scope const(ubyte)[] body_, ref Byte
         return r.loadString(zlp) && decodeListpackZset(cast(const(ubyte)[]) zlp, key, sink);
     case RDB_TYPE_LIST_QUICKLIST_2:
         return decodeQuicklist2(r, key, sink);
+    case RDB_TYPE_STREAM_LISTPACKS:
     case RDB_TYPE_STREAM_LISTPACKS_2:
     case RDB_TYPE_STREAM_LISTPACKS_3:
     case RDB_TYPE_STREAM_REDIS_8:
-        return decodeStream(r, key, type != RDB_TYPE_STREAM_LISTPACKS_2, sink,
-                type == RDB_TYPE_STREAM_REDIS_8);
+        return decodeStream(r, key, type, sink);
     case RDB_TYPE_DREADS_VSET:
         return decodeVset(r, key, sink);
     case RDB_TYPE_DREADS_SUG:
@@ -1453,17 +1459,6 @@ private bool decodeListpackZset(scope const(ubyte)[] lp, scope const(char)[] key
     return true;
 }
 
-private bool skipBytes(ref RdbReader r, ulong n) @nogc nothrow
-{
-    foreach (_; 0 .. n)
-    {
-        ubyte b;
-        if (!r.u8(b))
-            return false;
-    }
-    return true;
-}
-
 // One stream listpack: master entry (field template) + entries -> XADD commands.
 // Layout is Valkey's t_stream.c wire format: [count, deleted, num-master-fields,
 // field..., 0], then (count+deleted) entries [flags, ms-diff, seq-diff,
@@ -1549,10 +1544,23 @@ private bool decodeStreamListpack(scope const(ubyte)[] lp, scope const(char)[] k
 }
 
 // STREAM_LISTPACKS_3 (21) -> XADD... + XGROUP CREATE/CREATECONSUMER + XCLAIM... + XSETID.
-// When each consumer was last seen is skipped: no command sets it.
-private bool decodeStream(ref RdbReader r, scope const(char)[] key, bool v3,
-    ref ByteBuffer sink, bool redis8 = false) @nogc nothrow
+private bool decodeStream(ref RdbReader r, scope const(char)[] key, ubyte type,
+    ref ByteBuffer sink) @nogc nothrow
 {
+    immutable v1 = type == RDB_TYPE_STREAM_LISTPACKS, redis8 = type == RDB_TYPE_STREAM_REDIS_8;
+    immutable v3 = redis8 || type == RDB_TYPE_STREAM_LISTPACKS_3;
+    static bool u64(ref RdbReader r, out ulong v) @nogc nothrow
+    {
+        foreach (i; 0 .. 8)
+        {
+            ubyte b;
+            if (!r.u8(b))
+                return false;
+            v |= cast(ulong) b << (8 * i);
+        }
+        return v <= long.max || v == ulong.max;
+    }
+
     static bool rawId(ref RdbReader r, out StreamID id) @nogc nothrow
     {
         ubyte b;
@@ -1595,9 +1603,13 @@ private bool decodeStream(ref RdbReader r, scope const(char)[] key, bool v3,
     ulong length, added;
     StreamID last, first, maxDel;
     if (!r.loadLen(length, enc) || !r.loadLen(last.ms, enc) || !r.loadLen(last.seq, enc)
-        || !r.loadLen(first.ms, enc) || !r.loadLen(first.seq, enc)
-        || !r.loadLen(maxDel.ms, enc) || !r.loadLen(maxDel.seq, enc) || !r.loadLen(added, enc))
+        || !v1 && (!r.loadLen(first.ms, enc) || !r.loadLen(first.seq, enc)
+        || !r.loadLen(maxDel.ms, enc) || !r.loadLen(maxDel.seq, enc) || !r.loadLen(added, enc)))
         return false;
+    if (v1) // (before Redis 7 nobody counted: what is there is all there was)
+        added = length;
+    Vector!(const(char)[]) gnames; // of v1, whose groups are to be counted
+    Vector!StreamID gat;
     ulong ng;
     if (!r.loadLen(ng, enc)) return false;
     ByteBuffer groups; // their commands, which go after the entries
@@ -1608,21 +1620,21 @@ private bool decodeStream(ref RdbReader r, scope const(char)[] key, bool v3,
         if (!r.loadString(gname)) return false;
         StreamID at;
         ulong eread, pelN, consN;
-        if (!r.loadLen(at.ms, enc) || !r.loadLen(at.seq, enc) || !r.loadLen(eread, enc)
+        if (!r.loadLen(at.ms, enc) || !r.loadLen(at.seq, enc) || !v1 && !r.loadLen(eread, enc)
                 || !r.loadLen(pelN, enc))
             return false;
+        if (v1)
+        {
+            eread = ulong.max;
+            gnames.put(gname);
+            gat.put(at);
+        }
         repGroupCreate(groups, key, gname, at, cast(long) eread, numLp == 0 && gi == 0);
         Vector!Pending pel; // in order of id
         foreach (_2; 0 .. pelN) // id(16) + delivery-time(8) + count(varint)
         {
             Pending p;
-            if (!rawId(r, p.id)) return false;
-            foreach (i; 0 .. 8)
-            {
-                ubyte b;
-                if (!r.u8(b)) return false;
-                p.time |= cast(ulong) b << (8 * i);
-            }
+            if (!rawId(r, p.id) || !u64(r, p.time)) return false;
             if (!r.loadLen(p.count, enc) || p.time > long.max || p.count > long.max
                     || pel.length && p.id <= pel[pel.length - 1].id)
                 return false;
@@ -1633,11 +1645,12 @@ private bool decodeStream(ref RdbReader r, scope const(char)[] key, bool v3,
         foreach (_2; 0 .. consN) // consumer: name + seen(8) + active(8) + pel ids(16 each)
         {
             const(char)[] cname;
-            ulong left;
-            if (!r.loadString(cname)) return false;
-            if (!skipBytes(r, v3 ? 16 : 8)) return false; // seen (+ active on v3)
-            if (!r.loadLen(left, enc)) return false;
-            repGroupConsumer(groups, key, gname, cname);
+            ulong left, seen, active;
+            if (!r.loadString(cname) || !u64(r, seen) || v3 && !u64(r, active)
+                    || !r.loadLen(left, enc))
+                return false;
+            if (!v3)
+                active = seen;
             StreamID[128] run = void; // of the same time and count
             size_t n = 0;
             Pending of;
@@ -1673,6 +1686,8 @@ private bool decodeStream(ref RdbReader r, scope const(char)[] key, bool v3,
                 run[n++] = id;
             }
             flush();
+            repGroupConsumer(groups, key, gname, cname, seen && seen <= long.max ? seen : 1,
+                    active <= long.max ? active : 0);
         }
         ulong more; // seen as 0 only: what follows another number is not known here
         if (redis8 && (!r.loadLen(more, enc) || more != 0)) return false;
@@ -1684,6 +1699,23 @@ private bool decodeStream(ref RdbReader r, scope const(char)[] key, bool v3,
             return false;
     cast(void) ghosts.rest(sink, key);
     sink.append(groups.data);
+    foreach (i; 0 .. gnames.length)
+    {
+        // read up to the first one there, or to the last: the others are not known
+        immutable at = gat[i];
+        immutable long read = at == last ? length : at < ghosts.firstEntry ? 0 : at == ghosts.firstEntry ? 1 : -1;
+        if (read < 0 || length == 0)
+            continue;
+        char[24] nb = void;
+        repArrayHeader(sink, 7);
+        repBulk(sink, "XGROUP");
+        repBulk(sink, "SETID");
+        repBulk(sink, key);
+        repBulk(sink, gnames[i]);
+        repStreamId(sink, at);
+        repBulk(sink, "ENTRIESREAD");
+        repBulk(sink, fmtLong(read, nb));
+    }
     ghosts.remove(sink, key);
     repStreamEnd(sink, key, numLp == 0 && ng == 0, last, added, maxDel);
     return true;
