@@ -6,7 +6,7 @@ import lib;
 import std.stdio : stderr;
 
 /// (a check is a module here with `int run(Env)`, 0 when all is well)
-enum names = ["raft_powerloss", "raft_spop", "raft_streams", "raft_tx"];
+enum names = ["raft_history", "raft_powerloss", "raft_spop", "raft_streams", "raft_tx"];
 
 int main(string[] a)
 {
