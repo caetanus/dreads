@@ -3211,13 +3211,21 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             ib.append(b[0 .. n]);
             {
                 import dreads.stats : gTotalErrorReplies;
-                import dreads.server : migrateCachedCount;
+                import dreads.server : migrateCachedCount, trackInfo;
 
                 n = snprintf(b.ptr, b.length,
                         "# Stats\r\nexpired_keys:%llu\r\nexpired_fields:%llu\r\nexpired_subkeys:0\r\n"
                         ~ "evicted_keys:%llu\r\ntotal_error_replies:%llu\r\nmigrate_cached_sockets:%zu\r\n",
                         gExpiredKeys, gExpiredFields, gEvictedKeys, gTotalErrorReplies,
                         migrateCachedCount());
+                ib.append(b[0 .. n]);
+                long trackers;
+                size_t keys, readers, prefixes;
+                trackInfo(trackers, keys, readers, prefixes);
+                n = snprintf(b.ptr, b.length,
+                        "tracking_clients:%lld\r\ntracking_total_keys:%zu\r\n"
+                        ~ "tracking_total_items:%zu\r\ntracking_total_prefixes:%zu\r\n",
+                        trackers, keys, readers, prefixes);
                 ib.append(b[0 .. n]);
             }
             {
