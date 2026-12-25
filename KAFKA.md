@@ -124,3 +124,8 @@ golib as the yardsticks. The differences are architectural.
 - [AMQP.md](AMQP.md) — the other queue-shaped skin, same list-is-the-log idea.
 - `source/dreads/kafka.d` + `source/dreads/kafkagroup.d` — the implementation;
   `test/conformance/kafka_golib_conformance.py` — the observable-behavior suite.
+
+## Under Raft
+
+Under Raft the leader alone serves this protocol: what it confirms is committed by a
+majority, and a follower closes the connection, so give clients the address of every node.

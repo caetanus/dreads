@@ -516,6 +516,12 @@ private bool validTopic(scope const(char)[] t) @nogc nothrow pure
 /// path pays one AA probe). Keyspace-backed = AOF-persisted + cross-shard via
 /// the data plane, no new broadcast op.
 private bool[string] tTopicsSeen; // TLS dedupe cache
+
+/// (raft) Another node was the leader meanwhile: it may have deleted some.
+public void kafkaForgetTopics() nothrow
+{
+    tTopicsSeen = null;
+}
 private void registerTopic(scope const(char)[] t) nothrow @trusted
 {
     try
