@@ -131,8 +131,10 @@ differences below are the exceptions.
 
 ### Not done yet — gaps we will close
 
-- **What waits for a client is only in memory**: the messages queued for one that is away,
-  and those it has not acknowledged, are lost if the server stops or dies before it returns.
+- **What waits for a client survives a stop, not a crash**: the QoS 1 and 2 messages queued for
+  one that is away, and those it has not acknowledged, are written with its session on `SIGTERM`
+  (and so are on the next Raft leader), and lost by a `kill -9` or a power loss. QoS 0 ones are
+  never written.
 - **Cross-shard shared subscriptions can double-deliver.** ⚠️ The one real
   correctness gap: a `$share/<group>` whose members are spread across **different
   shards** gets **one delivery per shard-with-members** (a duplicate, never a

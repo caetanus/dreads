@@ -1788,10 +1788,11 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     return rc;
 }
 
-// SIGTERM/SIGINT with AMQP clients: their connections end first, while the event loops
+// SIGTERM/SIGINT with AMQP or MQTT clients: their connections end first, while the event loops
 // still run (see amqpStop); then the signal goes to the handler that stops the loops.
 private shared bool gAmqpStop;
 private shared uint gAmqpStopped; // threads that are done
+private shared uint gMqttOut, gMqttStopped; // and MQTT's: its clients are out, their queues written
 private __gshared typeof(imported!"core.sys.posix.signal".sigaction_t.init)[2] gOldStop; // SIGTERM, SIGINT
 
 private extern (C) void onStopSignal(int sig) nothrow @nogc
@@ -1823,23 +1824,72 @@ private void amqpStopTick() nothrow @trusted
     import core.sys.posix.signal : SIGTERM, raise, sigaction;
 
     import dreads.amqp : amqpStop, amqpStopped;
+    import dreads.mqtt : mqttStop, mqttStopped, mqttStopWrite;
     import dreads.shard : gShardCount, tShard;
 
     static uint ticks;
     static bool done;
+    static ubyte mqtt; // how far: its clients are being sent away, are out, were a tick ago, all written
+    immutable all = sharded() ? gShardCount : 1;
     if (ticks++ == 0)
-        amqpStop();
-    if (!done && amqpStopped())
+    {
+        if (gConfig.amqpPort != 0)
+            amqpStop();
+        if (gConfig.mqttPort != 0)
+            mqttStop();
+    }
+    if (!done && (gConfig.amqpPort == 0 || amqpStopped()))
     {
         done = true;
         atomicOp!"+="(gAmqpStopped, 1);
     }
+    if (gConfig.mqttPort == 0 && mqtt < 3)
+    {
+        mqtt = 3;
+        atomicOp!"+="(gMqttStopped, 1);
+    }
+    else if (mqtt == 0 && mqttStopped())
+    {
+        mqtt = 1;
+        atomicOp!"+="(gMqttOut, 1);
+    }
+    else if (mqtt == 1 && atomicLoad(gMqttOut) >= all)
+        mqtt = 2; // (what they published last is on its way between the shards)
+    else if (mqtt == 2)
+    {
+        mqtt = 3;
+        try
+            runTask(() nothrow { mqttStopWrite(); atomicOp!"+="(gMqttStopped, 1); });
+        catch (Exception)
+        {
+        }
+    }
     // (5 s: without a majority a raft node cannot give anything back)
-    if (tShard == 0 && (atomicLoad(gAmqpStopped) >= (sharded() ? gShardCount : 1) || ticks > 100))
+    if (tShard == 0 && (atomicLoad(gAmqpStopped) >= all && atomicLoad(gMqttStopped) >= all || ticks > 100))
     {
         sigaction(SIGTERM, &gOldStop[0], null);
         raise(SIGTERM);
     }
+}
+
+/// Each tick of the skins begins here. True once the server is stopping.
+private bool skinsStop() nothrow @trusted
+{
+    import dreads.shard : tShard;
+
+    static bool ready;
+    if (atomicLoad!(MemoryOrder.raw)(gAmqpStop))
+    {
+        amqpStopTick();
+        return true;
+    }
+    if (!ready)
+    {
+        ready = true;
+        if (tShard == 0)
+            stopAmqpFirst(); // (here: vibe sets its own handler when the loop starts)
+    }
+    return false;
 }
 
 // Drain every shard's inbound ring + flush every AOF on SIGTERM, so a confirmed
@@ -13581,6 +13631,9 @@ private void mqttLoadTick() nothrow @trusted
     import core.atomic : atomicOp;
     import dreads.shard : tShard;
 
+    if (gConfig.amqpPort == 0 && skinsStop()) // (or AMQP's tick sees to it)
+        return;
+
     immutable leads = gReplicator is null || gReplicator.isLeader;
     if (tShard == 0)
     {
@@ -13668,6 +13721,8 @@ private bool mqttLoadWait() nothrow
 
     foreach (_; 0 .. 5000)
     {
+        if (atomicLoad!(MemoryOrder.raw)(gAmqpStop))
+            return false;
         if (mqttLoaded(atomicLoad(gMqttLoad), sharded() ? gShardCount : 1))
             return true;
         try
@@ -13680,17 +13735,8 @@ private bool mqttLoadWait() nothrow
 
 private void amqpTtlTick() @trusted nothrow
 {
-    if (atomicLoad!(MemoryOrder.raw)(gAmqpStop))
-        return amqpStopTick();
-    static bool ready;
-    if (!ready)
-    {
-        import dreads.shard : tShard;
-
-        ready = true;
-        if (tShard == 0)
-            stopAmqpFirst(); // (here: vibe sets its own handler when the loop starts)
-    }
+    if (skinsStop())
+        return;
     import dreads.det : freezeClock, refreshWall;
     import dreads.amqp : amqpTtlSweep;
 
