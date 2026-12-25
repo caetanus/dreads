@@ -1740,8 +1740,9 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
 
             gMqttSysBytes = gConfig.mqttSysBytes; // opt-in $SYS/broker/bytes/*
         }
-        import dreads.mqtt : gMqttSubTotal, gMqttConnBcast, gMqttExec, gMqttResume;
+        import dreads.mqtt : gMqttSubTotal, gMqttConnBcast, gMqttDurable, gMqttExec, gMqttResume;
 
+        gMqttDurable = gConfig.mqttDurableQueue;
         gMqttExec = (scope const(char)[][] args, ref ByteBuffer reply) nothrow {
             amqpDataExec(args, reply, cast(int) gConfig.mqttDb); // persistent-session state, MQTT's db
         };
