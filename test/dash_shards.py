@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BIN DIR PORT (+1 the dashboard). With 1 and 4 shards the dashboard counts every key and
+"""BIN DIR PORT (+1 the dashboard). With 1 and 4 shards, and 4 threads, the dashboard counts every key and
 command, reads and writes the keys clients see, and what it wrote is there after a restart;
 a raft follower refuses its writes; PUBSUB TAP polled by several clients amid publishes on
 every shard shows the messages and does not crash the server."""
@@ -32,7 +32,8 @@ def metrics(p, sec):
 
 def start(p, shards, d, *x):
     os.makedirs(d, exist_ok=True)
-    return subprocess.Popen([BIN, "--port", str(p), "--shards", shards, "--dir", d, "--dashboard", "yes", "--dashboard-write", "yes",
+    how = ["--threads", shards[1:]] if shards[0] == "T" else ["--shards", shards]
+    return subprocess.Popen([BIN, "--port", str(p), *how, "--dir", d, "--dashboard", "yes", "--dashboard-write", "yes",
                              "--dashboard-interval", "100", *x], stdout=open(d + "/log", "a"), stderr=subprocess.STDOUT)
 
 
@@ -66,7 +67,8 @@ def run(shards, p):
         want("DBSIZE", panel(p, "DBSIZE"), b":430\r\n")
         want("BLPOP of nothing", panel(p, "BLPOP", "nothing", "0"), b"*-1\r\n")
         want("LLEN, TYPE", (panel(p, "LLEN", "l3"), panel(p, "TYPE", "l3")), (b":40\r\n", b"+list\r\n"))
-        want("EVAL", panel(p, "EVAL", "return redis.call('GET',KEYS[1])", "1", "k7"), b"$1\r\n7\r\n")
+        want("EVAL", panel(p, "EVAL", "return redis.call('GET',KEYS[1])", "1", "k7"),
+             b"-ERR this command is not supported with threads > 1\r\n" if shards[0] == "T" else b"$1\r\n7\r\n")
         want("PUBSUB", panel(p, "PUBSUB", "NUMSUB", "c"), b"*2\r\n$1\r\nc\r\n:1\r\n")
         s.close()
         # the tap, with nobody subscribed
@@ -106,6 +108,8 @@ def run(shards, p):
         srv = start(p, shards, d, "--appendonly", "yes")
         time.sleep(1)
         want("after a restart", [panel(p, "GET", "p%d" % i) for i in range(20)], [enc(i)[4:] for i in range(20)])
+        if shards[0] == "T":  # (no raft)
+            return finish(shards, bad)
         # a follower with nobody to follow
         f = start(p + 5, shards, d + "f", "--raft-node-id", "1", "--raft-port", str(p + 105), "--raft-peers", "2@127.0.0.1:%d" % (p + 106))
         time.sleep(1)
@@ -119,6 +123,10 @@ def run(shards, p):
                 x.wait()
         shutil.rmtree(d, ignore_errors=True)
         shutil.rmtree(d + "f", ignore_errors=True)
+    return finish(shards, bad)
+
+
+def finish(shards, bad):
     for b in bad:
         print("  FAIL %s shards: %s" % (shards, b[:250]))
     print("%s %s shards" % ("FAIL" if bad else "ok  ", shards), flush=True)
@@ -127,5 +135,5 @@ def run(shards, p):
 
 if len(sys.argv) > 4:
     sys.exit(not run(sys.argv[4], PORT))
-r = [subprocess.Popen([sys.executable, __file__, BIN, BASE, str(PORT + 20 * i), n]) for i, n in enumerate("14")]
+r = [subprocess.Popen([sys.executable, __file__, BIN, BASE, str(PORT + 20 * i), n]) for i, n in enumerate(("1", "4", "T4"))]
 sys.exit(any([x.wait() for x in r]))

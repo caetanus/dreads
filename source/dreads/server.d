@@ -9200,6 +9200,9 @@ private void policyThreadEntry(uint i, ushort port) nothrow
             cast(void) listenTCP(gConfig.tlsPort, delegate(TCPConnection conn) @trusted nothrow {
                 serveClient(conn, true);
             }, TCPListenOptions.reuseAddress | TCPListenOptions.reusePort);
+        cast(void) setTimer(1.seconds, () nothrow { pubsubTapExpire(nowMs()); }, true);
+        version (DreadsDashboard)
+            dashShardTimer();
     }
     catch (Exception)
     {
@@ -9470,12 +9473,13 @@ version (DreadsDashboard)
     private void dashShardTimer() nothrow
     {
         import dreads.dashboard : snapshotShard;
+        import dreads.shard : tShard;
 
         if (!gConfig.dashboard)
             return;
         try
             cast(void) setTimer(gConfig.dashboardIntervalMs.msecs, () nothrow {
-                snapshotShard(gPubSub.channelCount(), gPubSub.patternCount());
+                snapshotShard(gPubSub.channelCount(), gPubSub.patternCount(), gThreadsPolicy ? tThread : tShard);
             }, true);
         catch (Exception)
         {
@@ -9500,6 +9504,11 @@ version (DreadsDashboard)
             b[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
         auto lname = cast(const(char)[]) b[0 .. name.length];
         immutable op = aclCmdIndex(lname);
+        if (gThreadsPolicy && threadsRefused(op, lname))
+        {
+            repError(reply, "ERR this command is not supported with threads > 1");
+            return true;
+        }
         if (op < 0 || isScriptOp(op) || shardOwnerOf(cmd, op, lname) == -1
                 && broadcastKindOf(op) == BroadcastKind.none && op != cmdIx!"scan"
                 && op != cmdIx!"info" && op != cmdIx!"publish" && op != cmdIx!"spublish"

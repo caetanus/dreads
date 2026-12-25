@@ -93,16 +93,17 @@ private ulong sumCalls(const(string)[] names) @nogc nothrow
 }
 
 /// This thread's part (see dashShardTimer in server.d).
-package void snapshotShard(size_t channels, size_t patterns) @nogc nothrow
+package void snapshotShard(size_t channels, size_t patterns, uint me) @nogc nothrow
 {
     import core.atomic : atomicStore, MemoryOrder;
     import dreads.mem : usedMemory;
     import dreads.obj : gConnectedClients, gEvictedKeys, gExpiredKeys;
     import dreads.pubsub : gPubMessages;
-    import dreads.shard : siblingDb, tShard;
+    import dreads.alloc : gPolicyThreads, gThreadsPolicy;
+    import dreads.shard : gShardCount, partKeyspace, siblingDb;
     import dreads.stats : gCmdStats;
 
-    if (atomicLoad(gDashClients) <= 0 || tShard >= MAX_PARTS)
+    if (atomicLoad(gDashClients) <= 0 || me >= MAX_PARTS)
         return; // no client, no watch
     ShardPart p;
     p.mem = usedMemory();
@@ -118,8 +119,12 @@ package void snapshotShard(size_t channels, size_t patterns) @nogc nothrow
     p.channels = channels;
     p.patterns = patterns;
     foreach (i, ref k; p.keys)
-        k = siblingDb(cast(uint) i).length;
-    foreach (i, ref to; gParts[tShard].tupleof)
+        if (gThreadsPolicy)
+            for (uint q = me; q < gShardCount; q += gPolicyThreads) // the partitions it reports on
+                k += partKeyspace(q, cast(uint) i).length;
+        else
+            k = siblingDb(cast(uint) i).length;
+    foreach (i, ref to; gParts[me].tupleof)
         static if (is(typeof(to) == ulong))
             atomicStore!(MemoryOrder.raw)(*cast(shared)&to, p.tupleof[i]);
         else
@@ -133,10 +138,12 @@ private size_t buildMetricsJson(scope char[] dst) @nogc nothrow
     import core.atomic : atomicLoad, MemoryOrder;
     import core.stdc.stdio : snprintf;
     import dreads.obj : gBlockedClients;
-    import dreads.shard : gShardCount, sharded;
+    import dreads.alloc : gPolicyThreads, gThreadsPolicy;
+    import dreads.shard : gShardCount;
 
+    immutable uint parts = gThreadsPolicy ? gPolicyThreads : gShardCount > 1 ? gShardCount : 1;
     ShardPart all;
-    foreach (ref part; gParts[0 .. sharded() ? (gShardCount < MAX_PARTS ? gShardCount : MAX_PARTS) : 1])
+    foreach (ref part; gParts[0 .. parts < MAX_PARTS ? parts : MAX_PARTS])
         foreach (i, ref from; part.tupleof)
             static if (is(typeof(from) == ulong))
                 all.tupleof[i] += atomicLoad!(MemoryOrder.raw)(*cast(shared)&from);
