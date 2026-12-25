@@ -27,12 +27,13 @@ def cmd(port, *args):
 def boot(n, port, d, rewrite=False):
     p = subprocess.Popen([BIN, "--port", str(port), "--shards", n, "--appendonly", "yes", "--dir", d],
                          stdout=open(d + "/log", "a"), stderr=subprocess.STDOUT, cwd=d)
-    for _ in range(400):
+    for _ in range(1500):  # (a change of layout waits for the disk)
         try:
             cmd(port, "PING")
             return p
         except OSError:
             time.sleep(0.02)
+    p.kill(), p.wait()
     raise RuntimeError("no server")
 
 
