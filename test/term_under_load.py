@@ -8,7 +8,7 @@ MODE: 1, 4 (shards, with an AOF), raft1, raft4 (one voter). Uses PORT..PORT+3 an
 Each client sends SETs in deep pipelines and notes the last one answered.
 """
 import os, sys
-exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_tx.py")).read().split("def leader(")[0])
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_common.py")).read().split("def leader(")[0])
 import signal
 PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 19130
 DEPTH, CONNS = 200, 150

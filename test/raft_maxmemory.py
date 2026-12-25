@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 ARGS = sys.argv[1:]
 BIN, BASE = os.path.abspath(ARGS[0]), os.path.abspath(ARGS[1])
 PORT = int(ARGS[2]) if len(ARGS) > 2 else 19700
-from raft_tx import C, leader
+from raft_common import C, leader
 
 LIMIT = 48 << 20
 

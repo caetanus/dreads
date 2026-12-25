@@ -4,7 +4,7 @@ on the next leader when this one is killed amid the writes; without a majority n
 confirmed; a consumer of an empty queue does not write to the log; a follower serves none.
 PORT..+2 (+100 raft, +10 AMQP, +20 MQTT, +30 Kafka, +40 SQS), 200 apart for 1 and 4 shards."""
 import json, logging, os, signal, sys, threading, time, urllib.request
-exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_tx.py")).read().split("def state(")[0])
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_common.py")).read().split("def state(")[0])
 try:
     import pika
     from kafka import KafkaConsumer, KafkaProducer, TopicPartition
