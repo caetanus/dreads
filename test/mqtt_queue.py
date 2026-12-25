@@ -4,8 +4,9 @@ acknowledged behind our back): QoS 1 and 2 messages not acknowledged go again, m
 order they went, with their topic though they went under an alias; a PUBREL goes again; what was
 published while the client was away comes after, all of it and in order, though it is more than
 the send window, with its subscription identifier and what is left of its expiry. The same when
-the server was stopped (SIGTERM) in between, 1 and 4 shards, or the raft leader was.
-PORT + 20 for each mode (+10 MQTT), raft PORT+100..102 (+10 MQTT, +100 raft)."""
+the server was stopped (SIGTERM) in between, 1 and 4 shards, or the raft leader was; and with
+--mqtt-durable-queue yes when it was killed (SIGKILL).
+PORT + 20 for each mode (+10 MQTT), raft PORT+160..162, PORT+180..182 (+10 MQTT, +100 raft)."""
 import os, shutil, signal, socket, struct, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 BIN, BASE, PORT = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), int(sys.argv[3])
@@ -188,19 +189,21 @@ def server(p, d, *more):
 
 
 def one(mode, p):
-    n, stops = mode[0], mode.endswith("stop")
+    n, stops, kills = mode[0], mode.endswith("stop"), mode.endswith("kill")
+    more = ["--shards", n] + (["--mqtt-durable-queue", "yes"] if kills else [])
     d, bad = os.path.join(BASE, "mqq" + mode), []
     shutil.rmtree(d, True)
-    s = [server(p, d, "--shards", n)]
+    s = [server(p, d, *more)]
 
     def stop():
-        if stops:
+        if stops or kills:
+            time.sleep(.5 if kills else 0)  # (it is written some times a second)
             t = time.time()
-            s[0].send_signal(signal.SIGTERM)
+            s[0].send_signal(signal.SIGKILL if kills else signal.SIGTERM)
             s[0].wait(20)
             if time.time() - t > 3:
                 bad.append("stopping took %.1f s" % (time.time() - t))
-            s[0] = server(p, d, "--shards", n)
+            s[0] = server(p, d, *more)
         return p
     try:
         run(p, stop, bad)
@@ -211,8 +214,9 @@ def one(mode, p):
 
 
 def raft(mode, _):
-    ports, bad, ps = [PORT + 100 + i for i in range(3)], [], {}
-    shutil.rmtree(os.path.join(BASE, "mqqraft"), True)
+    kills = mode.endswith("kill")
+    ports, bad, ps = [PORT + (180 if kills else 160) + i for i in range(3)], [], {}
+    shutil.rmtree(os.path.join(BASE, "mqq" + mode), True)
 
     def leader():
         for _ in range(100):
@@ -231,12 +235,13 @@ def raft(mode, _):
 
     try:
         for i, q in enumerate(ports):
-            ps[q] = server(q, os.path.join(BASE, "mqqraft", str(i)), "--raft-node-id", str(i + 1), "--raft-port", str(q + 100),
-                           "--raft-peers", ",".join("%d@127.0.0.1:%d" % (j + 1, x + 100) for j, x in enumerate(ports) if j != i))
+            ps[q] = server(q, os.path.join(BASE, "mqq" + mode, str(i)), "--raft-node-id", str(i + 1), "--raft-port", str(q + 100),
+                           "--raft-peers", ",".join("%d@127.0.0.1:%d" % (j + 1, x + 100) for j, x in enumerate(ports) if j != i), *(["--mqtt-durable-queue", "yes"] if kills else []))
         a = leader()
 
         def stop():
-            ps[a].send_signal(signal.SIGTERM)
+            time.sleep(.5 if kills else 0)
+            ps[a].send_signal(signal.SIGKILL if kills else signal.SIGTERM)
             ps[a].wait(20)
             return leader()
 
@@ -248,12 +253,12 @@ def raft(mode, _):
 
 def go(x):
     try:
-        return x[1], (raft if x[1] == "raft" else one)(x[1], PORT + 20 * x[0])
+        return x[1], (raft if x[1][:4] == "raft" else one)(x[1], PORT + 20 * x[0])
     except (Exception, SystemExit) as e:
         return x[1], ["%s: %s" % (type(e).__name__, e)]
 
 
-MODES = sys.argv[4].split(",") if len(sys.argv) > 4 else ["1", "4", "1stop", "4stop", "raft"]
+MODES = sys.argv[4].split(",") if len(sys.argv) > 4 else ["1", "4", "1stop", "4stop", "1kill", "4kill", "raft", "raftkill"]
 with ThreadPoolExecutor(8) as ex:
     rc = 0
     for mode, bad in ex.map(go, enumerate(MODES)):

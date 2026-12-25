@@ -327,7 +327,13 @@ public final class MqttConn
     // [MQTT-4.4.0-1]. Cleared on PUBACK/PUBCOMP; empty for clean sessions.
     Flight[ushort] flights;
     ulong flightSeq;
-    bool savedQueue; // its record has the queue of when the server stopped
+    // The session's record (see journalWrite):
+    bool kept; // there may be something there
+    ulong[] gone; // what is there and is over
+    ulong[ushort] was; // by packet id, what it was there before: waiting; or a PUBLISH, now a PUBREL
+    bool inJournal; // there is something to write
+    shared bool writing; // it is being written
+    MqttConn before; // the connection that had the session, while that one may still be writing
 
     this(TCPConnection c) nothrow
     {
@@ -778,7 +784,9 @@ private struct HeldPub // a QoS1/2 delivery that waits: for room in the send win
     ubyte qos;
     bool retain;
     bool expires;
+    bool saved; // in the session's record (see journalWrite)
     MonoTime deadline; // the message-expiry-interval's end
+    ulong seq; // its name there
 
 nothrow @nogc:
     const(char)[] topic() const return
@@ -799,20 +807,64 @@ nothrow @nogc:
 
 private struct Flight // of a persistent session: a QoS1/2 packet sent and not acknowledged
 {
-    ulong seq; // they are sent again in the order they went out (and so are the PUBRELs)
+    ulong at; // they are sent again in the order they went out (and so are the PUBRELs);
+    // the top bit: it is in the session's record (see journalWrite)
     const(char)[] pkt; // the whole topic in it, never an alias: those end with the connection;
     // null = received (PUBREC), the PUBREL is not acknowledged
+
+    enum SAVED = 1UL << 63;
+
+nothrow @nogc:
+    ulong seq() const
+    {
+        return at & ~SAVED;
+    }
+
+    bool saved() const
+    {
+        return (at & SAVED) != 0;
+    }
 }
 
 /// Remember a packet that has just been queued for a persistent session's client.
-private void flew(MqttConn s, ushort pid, scope const(char)[] pkt) nothrow
+private void flew(MqttConn s, ushort pid, scope const(char)[] pkt, ulong was = 0) nothrow
 {
     if (s.sessionExpiry > 0)
         try
+        {
             s.flights[pid] = Flight(++s.flightSeq, pkt.idup);
+            if (was)
+                s.was[pid] = was;
+            if (gMqttDurable)
+                journal(s);
+        }
         catch (Exception)
         {
         }
+}
+
+/// It is acknowledged. What it was called in the session's record, 0 if it is not there.
+private ulong landed(MqttConn s, ushort pid) nothrow
+{
+    ulong name;
+    try
+    {
+        if (s.kept)
+        {
+            if (auto f = pid in s.flights)
+                if (f.saved)
+                {
+                    name = f.seq;
+                    forget(s, name);
+                }
+            s.was.remove(pid);
+        }
+        s.flights.remove(pid);
+    }
+    catch (Exception)
+    {
+    }
+    return name;
 }
 
 /// Let a delivery wait. False when too much does already.
@@ -839,8 +891,11 @@ private bool hold(MqttConn s, scope const(char)[] topic, scope const(char)[] pay
                 h.expires = true;
                 h.deadline = MonoTime.currTime + dur!"seconds"(e);
             }
+        h.seq = ++s.flightSeq;
         s.heldQ ~= h;
         s.heldBytes += n;
+        if (gMqttDurable && s.sessionExpiry > 0)
+            journal(s);
         return true;
     }
     catch (Exception)
@@ -1207,12 +1262,6 @@ pragma(inline, false) private void mqttSessionHold(MqttConn c) nothrow @trusted
     sessKey(c.clientId, kb);
     const(char)[][2] a = ["persist", cast(const(char)[]) kb.data];
     gMqttExec(a[], rb);
-    if (c.savedQueue) // it is this connection's now
-    {
-        c.savedQueue = false;
-        const(char)[][3] q = ["hdel", cast(const(char)[]) kb.data, QUEUE_FIELD];
-        gMqttExec(q[], rb);
-    }
 }
 
 /// Subscribe `c` to what its record says.
@@ -1222,7 +1271,7 @@ private void mqttSessionSubs(MqttConn c, scope const(char)[][] fields) nothrow @
         for (size_t i = 0; i + 1 < fields.length; i += 2)
         {
             auto f = fields[i], v = fields[i + 1];
-            if (f.length < 2 || v.length < 6)
+            if (f.length < 2 || v.length < 6 || isName(f))
                 continue;
             size_t z = 0;
             while (z < f.length && f[z] != '\0')
@@ -2507,7 +2556,7 @@ private void mqttReleaseHeld(MqttConn s) nothrow @trusted
                 catch (Exception)
                 {
                 }
-                flew(s, pid, cast(const(char)[]) q1.data);
+                flew(s, pid, cast(const(char)[]) q1.data, h.saved ? h.seq : 0);
                 if (!s.dirty)
                 {
                     s.dirty = true;
@@ -2520,6 +2569,8 @@ private void mqttReleaseHeld(MqttConn s) nothrow @trusted
             }
         }
         s.heldBytes -= h.data.length;
+        if (h.saved)
+            forget(s, h.seq);
         s.heldQ[s.heldAt++] = HeldPub.init;
     }
     if (s.heldAt == s.heldQ.length)
@@ -2573,14 +2624,96 @@ private void mqttRedeliver(MqttConn c) nothrow @trusted
     mqttReleaseHeld(c);
 }
 
-// The queue in the session's record, its field QUEUE_FIELD, when the server stops: the next
-// packet id and when, then what is not acknowledged ('F', in order) and what waits ('H').
-private enum QUEUE_FIELD = "\1";
+// What a session is owed is in its record too: what is not acknowledged ('F') and what waits
+// ('H'), each in a field "\0\0" and its number of 8 bytes. (No subscription is called so.) It is
+// written when the server stops and, with `mqtt-durable-queue yes`, some times a second, by one
+// fiber for all sessions of the shard: what is acknowledged before that never gets there.
 
-private void num(ref ByteBuffer b, ulong x, int bytes) nothrow
+/// `mqtt-durable-queue`
+public __gshared bool gMqttDurable;
+
+private enum JOURNAL_EVERY = 100.msecs;
+private MqttConn[] tJournal; // sessions with something to write
+private LocalManualEvent tJournalEvt;
+private bool tJournaling; // the fiber runs
+
+private bool isName(scope const(char)[] field) nothrow
 {
-    foreach_reverse (k; 0 .. bytes)
-        b.appendByte(cast(char)(x >> (k * 8)));
+    return field.length == 10 && field[0] == '\0' && field[1] == '\0';
+}
+
+private void journal(MqttConn c) nothrow @trusted
+{
+    if (c.inJournal)
+        return;
+    c.inJournal = true;
+    try
+    {
+        tJournal ~= c;
+        if (!tJournaling)
+        {
+            tJournaling = true;
+            tJournalEvt = createManualEvent();
+            cast(void) runTask(&journalRun);
+        }
+        else if (tJournal.length == 1)
+            tJournalEvt.emit();
+    }
+    catch (Exception)
+    {
+    }
+}
+
+private void journalRun() nothrow
+{
+    import vibe.core.core : sleep;
+
+    for (;;)
+        try
+        {
+            for (;;)
+            {
+                immutable ec = tJournalEvt.emitCount;
+                if (tJournal.length)
+                    break;
+                tJournalEvt.waitUninterruptible(ec);
+            }
+            sleep(JOURNAL_EVERY);
+            auto now = tJournal;
+            tJournal = null;
+            foreach (c; now)
+            {
+                c.inJournal = false;
+                journalWrite(c, gMqttDurable);
+            }
+        }
+        catch (Exception)
+        {
+        }
+}
+
+/// Something in the record is over.
+private void forget(MqttConn c, ulong seq) nothrow
+{
+    try
+        c.gone ~= seq;
+    catch (Exception)
+    {
+    }
+    journal(c);
+}
+
+/// Wait until `c` writes no more.
+private void written(MqttConn c) nothrow
+{
+    import vibe.core.core : sleep;
+
+    while (atomicLoad(c.writing))
+        try
+            sleep(1.msecs);
+        catch (Exception)
+        {
+        }
 }
 
 private ulong num(ref const(char)[] v, int bytes) nothrow
@@ -2597,54 +2730,163 @@ private ulong num(ref const(char)[] v, int bytes) nothrow
     return x;
 }
 
-private const(char)[] part(ref const(char)[] v, ulong n) nothrow
-{
-    if (v.length < n)
-    {
-        v = null;
-        return null;
-    }
-    auto p = v[0 .. cast(size_t) n];
-    v = v[cast(size_t) n .. $];
-    return p;
-}
-
-private void queueWrite(MqttConn c) nothrow @trusted
+/// Bring the record of `c` up to date; with what is new only if `all`.
+private void journalWrite(MqttConn c, bool all) nothrow @trusted
 {
     import dreads.stream : nowMs;
-    import std.algorithm.sorting : sort;
 
-    if (c.flights.length == 0 && c.heldAt >= c.heldQ.length)
+    // (is it still this connection's session?)
+    bool mine() nothrow
+    {
+        return !c.taken && !c.discard && c.sessionExpiry != 0 && !atomicLoad(c.redirect);
+    }
+
+    if (c.before !is null)
+    {
+        written(c.before);
+        c.before = null;
+    }
+    if (gMqttExec is null || c.clientId.length == 0 || !mine)
         return;
-    ByteBuffer b;
-    b.appendByte(1);
-    b.num(c.nextPid, 2);
+    written(c);
+    atomicStore(c.writing, true);
+    scope (exit)
+        atomicStore(c.writing, false);
+    ByteBuffer kb, rb, b;
+    sessKey(c.clientId, kb);
+    enum MOST = 1024; // names and values in one command
+    size_t[] ends; // of each in b
+    const(char)[][] a; // the command
+    size_t n;
+    static void be(char[] to, ulong x) nothrow @nogc
+    {
+        foreach_reverse (ref ch; to)
+        {
+            ch = cast(char) x;
+            x >>= 8;
+        }
+    }
+
+    void name(ulong seq)
+    {
+        if (ends is null)
+        {
+            ends = new size_t[MOST];
+            a = new const(char)[][MOST + 2];
+        }
+        char[10] f = 0;
+        be(f[2 .. 10], seq);
+        b.append(f[]);
+        ends[n++] = b.length;
+    }
+
+    void send(string cmd)
+    {
+        if (n == 0)
+            return;
+        a[0] = cmd;
+        a[1] = cast(const(char)[]) kb.data;
+        size_t at;
+        foreach (i, e; ends[0 .. n])
+        {
+            a[2 + i] = cast(const(char)[]) b.data[at .. e];
+            at = e;
+        }
+        gMqttExec(a[0 .. 2 + n], rb); // (yields)
+        b.clear();
+        n = 0;
+    }
+
+    bool full() nothrow
+    {
+        return n == MOST || b.length >= 1 << 20;
+    }
+
     try
     {
-        auto pids = c.flights.keys;
-        pids.sort!((x, y) => c.flights[x].seq < c.flights[y].seq);
-        foreach (pid; pids)
+        if (all)
         {
-            auto pkt = c.flights[pid].pkt;
-            b.appendByte('F');
-            b.appendByte((pid in c.outQos2) !is null ? 2 : 1);
-            b.num(pid, 2);
-            b.num(pkt.length, 4);
-            b.append(pkt);
+            c.kept = true;
+            foreach (pid; c.flights.keys)
+            {
+                auto x = pid in c.flights;
+                if (x is null || x.saved)
+                    continue;
+                x.at |= Flight.SAVED; // (now: what is acknowledged meanwhile has to be taken out again)
+                name(x.seq);
+                char[12] f = 'F';
+                f[1] = (pid in c.outQos2) !is null ? 2 : 1;
+                be(f[2 .. 4], pid);
+                be(f[4 .. 12], c.was.get(pid, 0));
+                b.append(f[]);
+                b.append(x.pkt);
+                ends[n++] = b.length;
+                if (full)
+                {
+                    send("hset");
+                    if (!mine)
+                        return;
+                }
+            }
+            // those not there yet are the last ones
+            size_t from = c.heldQ.length;
+            while (from > c.heldAt && !c.heldQ[from - 1].saved)
+                from--;
+            for (ulong next = from < c.heldQ.length ? c.heldQ[from].seq : 0; next;)
+            {
+                // (the queue may have moved while it was written)
+                size_t k = c.heldAt, end = c.heldQ.length;
+                while (k < end)
+                {
+                    immutable mid = (k + end) / 2;
+                    if (c.heldQ[mid].seq < next)
+                        k = mid + 1;
+                    else
+                        end = mid;
+                }
+                next = 0;
+                for (; k < c.heldQ.length; k++)
+                {
+                    auto h = &c.heldQ[k];
+                    if (full)
+                    {
+                        next = h.seq;
+                        break;
+                    }
+                    h.saved = true;
+                    name(h.seq);
+                    char[19] f = 'H';
+                    f[1] = h.qos;
+                    f[2] = h.retain;
+                    be(f[3 .. 11], h.expires ? nowMs() + (h.deadline - MonoTime.currTime).total!"msecs" : 0);
+                    be(f[11 .. 15], h.topicLen);
+                    be(f[15 .. 19], h.payloadLen);
+                    b.append(f[]);
+                    b.append(h.data);
+                    ends[n++] = b.length;
+                }
+                if (next)
+                {
+                    send("hset");
+                    if (!mine)
+                        return;
+                }
+            }
+            send("hset");
+            if (!mine)
+                return;
         }
-        foreach (ref h; c.heldQ[c.heldAt .. $])
+        while (c.gone.length)
         {
-            b.appendByte('H');
-            b.appendByte(h.qos);
-            b.appendByte(h.retain);
-            b.num(h.expires ? nowMs() + (h.deadline - MonoTime.currTime).total!"msecs" : 0, 8);
-            b.num(h.topicLen, 4);
-            b.num(h.payloadLen, 4);
-            b.num(h.data.length, 4);
-            b.append(h.data);
+            auto g = c.gone;
+            c.gone = null;
+            foreach (i, seq; g)
+            {
+                name(seq);
+                if (n == MOST || i + 1 == g.length)
+                    send("hdel");
+            }
         }
-        const(char)[][2] f = [QUEUE_FIELD, cast(const(char)[]) b.data];
-        sessionWrite(c, f[]);
     }
     catch (Exception)
     {
@@ -2654,44 +2896,71 @@ private void queueWrite(MqttConn c) nothrow @trusted
 private void queueRead(MqttConn c, scope const(char)[][] fields) nothrow @trusted
 {
     import dreads.stream : nowMs;
+    import std.algorithm.sorting : sort;
 
-    const(char)[] v;
-    for (size_t i = 0; i + 1 < fields.length; i += 2)
-        if (fields[i] == QUEUE_FIELD)
-            v = fields[i + 1];
-    if (v.length < 3 || v[0] != 1)
-        return;
-    c.savedQueue = true;
-    v = v[1 .. $];
-    c.nextPid = cast(ushort) v.num(2);
+    static struct Kept
+    {
+        ulong seq;
+        const(char)[] v;
+    }
+
     try
-        while (v.length)
+    {
+        Kept[] all;
+        bool[ulong] over; // what has become something else, and was not taken out in time
+        for (size_t i = 0; i + 1 < fields.length; i += 2)
+            if (isName(fields[i]) && fields[i + 1].length)
+            {
+                auto n = fields[i][2 .. $];
+                auto k = Kept(n.num(8), fields[i + 1]);
+                all ~= k;
+                if (k.v.length >= 12 && k.v[0] == 'F')
+                {
+                    auto w = k.v[4 .. $];
+                    if (immutable was = w.num(8))
+                        over[was] = true;
+                }
+            }
+        all.sort!((a, b) => a.seq < b.seq);
+        c.kept = all.length != 0;
+        foreach (ref k; all)
         {
-            immutable kind = v.num(1);
-            if (kind == 'F')
+            c.flightSeq = k.seq;
+            if (k.seq in over)
+            {
+                forget(c, k.seq);
+                continue;
+            }
+            auto v = k.v;
+            if (v.num(1) == 'F')
             {
                 immutable qos = v.num(1);
                 immutable pid = cast(ushort) v.num(2);
-                auto pkt = v.part(v.num(4));
+                immutable was = v.num(8);
                 if (pid == 0)
-                    break;
+                    continue;
                 if (qos == 2)
-                    c.outQos2[pid] = pkt.length ? 1 : 2;
+                    c.outQos2[pid] = v.length ? 1 : 2;
                 else
                     c.inflight[pid] = true;
-                c.flights[pid] = Flight(++c.flightSeq, pkt.idup);
+                c.flights[pid] = Flight(k.seq | Flight.SAVED, v.idup);
+                if (was)
+                    c.was[pid] = was;
+                c.nextPid = pid == 0xFFFF ? 1 : cast(ushort)(pid + 1);
             }
-            else if (kind == 'H')
+            else
             {
                 HeldPub h;
+                h.seq = k.seq;
+                h.saved = true;
                 h.qos = cast(ubyte) v.num(1);
                 h.retain = v.num(1) != 0;
                 immutable at = v.num(8);
                 h.topicLen = cast(uint) v.num(4);
                 h.payloadLen = cast(uint) v.num(4);
-                h.data = v.part(v.num(4)).dup;
+                h.data = v.dup;
                 if (h.data.length < cast(size_t) h.topicLen + h.payloadLen || h.topicLen == 0)
-                    break;
+                    continue;
                 if (at)
                 {
                     h.expires = true;
@@ -2700,9 +2969,8 @@ private void queueRead(MqttConn c, scope const(char)[][] fields) nothrow @truste
                 c.heldQ ~= h;
                 c.heldBytes += h.data.length;
             }
-            else
-                break;
         }
+    }
     catch (Exception)
     {
     }
@@ -2742,7 +3010,7 @@ public void mqttStopWrite() nothrow @trusted
     try
         foreach (c; gLocalClients.values)
             if (!c.taken && !atomicLoad(c.redirect))
-                queueWrite(c);
+                journalWrite(c, true);
     catch (Exception)
     {
     }
@@ -3052,7 +3320,12 @@ private void mqttAdoptState(MqttConn parked, MqttConn newc) nothrow @trusted
     newc.flights = parked.flights;
     newc.flightSeq = parked.flightSeq;
     newc.nextPid = parked.nextPid;
-    newc.savedQueue = parked.savedQueue;
+    newc.gone = parked.gone;
+    newc.kept = parked.kept;
+    newc.was = parked.was;
+    newc.before = parked;
+    if (newc.gone.length || gMqttDurable)
+        journal(newc);
     newc.oExprQ = parked.oExprQ;
     newc.heldQ = parked.heldQ;
     newc.heldAt = parked.heldAt;
@@ -4524,7 +4797,10 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                     {
                     } // takeoverLocal sees to it
                     else if (parked !is null && c.cleanStart)
+                    {
+                        c.before = parked;
                         mqttDiscardParked(parked); // fresh session takes over
+                    }
                     else if (parked is null && !c.cleanStart)
                         // NOTE(xshard-double-session): if this returns false after
                         // the owner was asked to freeze but didn't in time, the
@@ -4553,7 +4829,11 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             if (okPair && c.clientId.length != 0 && !resumedOffline)
             {
                 if (c.cleanStart)
+                {
+                    if (c.before !is null)
+                        written(c.before);
                     mqttSessionDel(c.clientId);
+                }
                 else if (mqttSessionExists(c.clientId))
                 {
                     sessPresent = true;
@@ -4740,7 +5020,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             try
             {
                 c.inflight.remove(pid);
-                c.flights.remove(pid);
+                landed(c, pid);
             }
             catch (Exception)
             {
@@ -4760,7 +5040,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                 if ((pid in c.outQos2) !is null)
                     c.outQos2[pid] = 2; // PUBREL sent, awaiting PUBCOMP
                 if (pid in c.flights)
-                    c.flights[pid] = Flight(++c.flightSeq, null); // PUBLISH done; redeliver PUBREL instead
+                    flew(c, pid, null, landed(c, pid)); // PUBLISH done; redeliver PUBREL instead
             }
             catch (Exception)
             {
@@ -4779,7 +5059,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             try
             {
                 c.outQos2.remove(pid);
-                c.flights.remove(pid);
+                landed(c, pid);
             }
             catch (Exception)
             {
