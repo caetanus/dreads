@@ -10,7 +10,7 @@ keys must have heard, and scripts uploaded through any shard must be on all of t
 for each shard count, 10 ports apart.
 """
 import os, sys, threading
-sys.argv[3:3] = [] if len(sys.argv) > 3 else ["18800"]
+sys.argv[3:3] = [] if len(sys.argv) > 3 else ["21700"]
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_tx.py")).read().split("def state(")[0])
 
 

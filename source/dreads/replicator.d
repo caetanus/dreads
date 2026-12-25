@@ -42,7 +42,7 @@ import vibe.core.taskpool : TaskPool;
 
 import raft.node : Config, NOOP_PAYLOAD, RaftNode;
 import raft.types;
-import raft.vibetransport : PeerAddress, VibeTransport;
+import raft.vibetransport : FRAME_ROOM, MAX_FRAME, PeerAddress, VibeTransport;
 import raft.wire;
 
 import dreads.mem : Arena, ByteBuffer;
@@ -430,6 +430,10 @@ final class Replicator
 
     // --- client write: propose [clock][rawCmd], await commit+apply ---
 
+    /// The longest command the log takes: its entry travels to the followers in one frame.
+    enum size_t MAX_COMMAND = MAX_FRAME - FRAME_ROOM;
+    enum TOO_BIG = "ERR command too large for the replication log (64 MB at most)";
+
     /// Fire a write WITHOUT waiting; returns an opaque handle, or null if this
     /// node is not the leader (caller redirects). Lets a connection pipeline its
     /// consecutive writes: proposeAsync them all, then awaitWrite each in order.
@@ -439,6 +443,13 @@ final class Replicator
     {
         if (!atomicLoad(leaderFlag))
             return null;
+        if (rawCmd.length > MAX_COMMAND)
+        {
+            auto refused = acquireSlot();
+            repError(refused.reply, TOO_BIG);
+            refused.ready = true;
+            return cast(void*) refused;
+        }
         // HLC: floor the entry timestamp at the highest we've stamped/applied so
         // the injected clock never regresses in log order (NTP skew / new leader).
         clock = hlcNext(lastClock, clock);

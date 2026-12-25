@@ -3760,7 +3760,7 @@ private void shardDrainLoop() nothrow
 
             immutable rq = cast(uint) meta;
             auto pend = cast(ShardPending*) tag;
-            bool ok = false;
+            bool ok = false, tooBig = false;
             if (p.length >= 2 && gReplicator !is null && gReplicator.isLeader && !unitMayRun(p[2 .. $]))
             {
                 gRespProto = p[0] & HOP_DB_RESP3 ? 3 : 2;
@@ -3775,7 +3775,8 @@ private void shardDrainLoop() nothrow
             if (p.length >= 2)
             {
                 immutable ushort adb = cast(ushort)(((p[0] & 0x3F) << 8) | p[1]);
-                if (gReplicator !is null)
+                tooBig = p.length - 2 > gReplicator.MAX_COMMAND;
+                if (gReplicator !is null && !tooBig)
                     ok = gReplicator.proposeForClient(p[2 .. $], nowMs(), adb, rq,
                             cast(void*) pend, (p[0] & HOP_DB_RESP3) != 0);
             }
@@ -3785,7 +3786,8 @@ private void shardDrainLoop() nothrow
                 // reply, so answer here so its fiber never hangs.
                 static ByteBuffer eb; // TLS, drain fiber only
                 eb.clear();
-                repError(eb, "READONLY You can't write against a read only replica.");
+                repError(eb, tooBig && gReplicator.isLeader ? gReplicator.TOO_BIG
+                        : "READONLY You can't write against a read only replica.");
                 answer(rq, cast(void*) pend, eb.data);
             }
         }
