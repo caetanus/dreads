@@ -8,8 +8,11 @@ share-nothing fabric, a different wire out front.
 MQTT is **publish/subscribe**, not queuing — so unlike [AMQP](AMQP.md) it does not
 map a topic to a keyspace list. A subscription lives in a per-shard topic trie; a
 `PUBLISH` fans out to matching subscribers across shards over the SPSC fabric.
-What *is* persisted lands in the keyspace: retained messages and persistent-session
-state.
+What *is* persisted lands in the keyspace: retained messages (`mqtt.retained.<topic>`)
+and persistent sessions with their subscriptions (`mqtt.sess.<client id>`), written before
+the acknowledgement. With `appendonly yes` they survive a `kill -9` within the everysec
+window; under Raft the next leader has them. Every shard knows them before the first client
+is served, and what is published before a client returns waits for it.
 
 > Stated honestly, like the rest of dreads. This page tells you what works, what
 > is an extension, and where it differs from a classic broker (mosquitto / EMQX /
@@ -120,7 +123,7 @@ differences below are the exceptions.
 
 - **Fan-out is fire-and-forget, share-nothing.** A message is delivered by fanning
   out across shards, not stored in a per-topic log. Only *retained* messages and
-  *persistent-session* unacked windows are persisted; a QoS 0 message to a slow or
+  *persistent sessions* (their subscriptions) are persisted; a QoS 0 message to a slow or
   absent subscriber is dropped (spec-legal), not spooled.
 - **Overlapping subscriptions may deliver duplicates.** A client subscribed to two
   filters that both match a topic can receive the message twice — the 3.1.1 spec
@@ -128,6 +131,8 @@ differences below are the exceptions.
 
 ### Not done yet — gaps we will close
 
+- **What waits for a client is only in memory**: the messages queued for one that is away,
+  and those it has not acknowledged, are lost if the server stops or dies before it returns.
 - **Cross-shard shared subscriptions can double-deliver.** ⚠️ The one real
   correctness gap: a `$share/<group>` whose members are spread across **different
   shards** gets **one delivery per shard-with-members** (a duplicate, never a
