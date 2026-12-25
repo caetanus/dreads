@@ -184,18 +184,39 @@ def order(port):
     check("pipeline order", bad[:1], [])
 
 
+def disk(out, stop):
+    """The longest a small synced append takes meanwhile, with no server involved."""
+    f = os.open(os.path.join(BASE, "probe"), os.O_CREAT | os.O_WRONLY | os.O_APPEND)
+    while not stop:
+        t = time.time()
+        os.write(f, b"x" * 200)
+        os.fdatasync(f)
+        out.append(time.time() - t)
+        time.sleep(0.002)
+    os.close(f)
+
+
 def fairness(port):
     """An endless queue of scripts on a key still lets its other clients through."""
     S = "for i=1,20 do redis.call('GET',KEYS[1]) end return 1"
-    w = Writers(port, [("EVAL", S, 1, "fair")], n=8, depth=16)
-    time.sleep(0.2)
-    cs, worst = [C(port) for _ in range(4)], 0
-    for i in range(60):
-        t = time.time()
-        check("fair set", cs[i % 4]("SET", "fair", i), "OK")
-        worst = max(worst, time.time() - t)
-    w.end("fairness")
-    check("longest wait behind a queue of scripts (s)", round(worst, 2), lambda d: d < 0.25)
+    for _ in range(8):  # a turn in which the disk itself made everybody wait tells nothing
+        w = Writers(port, [("EVAL", S, 1, "fair")], n=8, depth=16)
+        waits, stop = [], []
+        d = threading.Thread(target=disk, args=(waits, stop))
+        d.start()
+        time.sleep(0.2)
+        cs, worst = [C(port) for _ in range(4)], 0
+        for i in range(60):
+            t = time.time()
+            check("fair set", cs[i % 4]("SET", "fair", i), "OK")
+            worst = max(worst, time.time() - t)
+        stop.append(1)
+        d.join()
+        w.end("fairness")
+        if worst < 0.25 or max(waits) < 0.1:
+            break
+        time.sleep(1)
+    check("longest wait behind a queue of scripts (s), disk %.2f" % max(waits), round(worst, 2), lambda d: d < 0.25)
 
 
 def standalone(shards):
