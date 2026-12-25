@@ -138,6 +138,8 @@ def run(mode, port):
                 bad.append("%s of %s: %s, %.90r" % (k, who, r, got))
             if k == "x" and c("XINFO", "GROUPS", "x")[0][7] != "6-1":
                 bad.append("the group of x, of %s: %r" % (who, c("XINFO", "GROUPS", "x")))
+            if k == "x" and [(e[0], e[1], e[3]) for e in c("XPENDING", "x", "g", "-", "+", 9)] != [("5-1", "c", 1), ("6-1", "c", 1)]:
+                bad.append("pending in x, of %s: %r" % (who, c("XPENDING", "x", "g", "-", "+", 9)))
             for _ in range(60):  # no checksum (zeros: not checked), so the decoder meets the damage
                 q = bytearray(pay[:-8] + bytes(8))
                 for _ in range(random.randint(1, 4)):

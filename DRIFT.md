@@ -48,8 +48,10 @@ These exist but do not match Redis exactly:
   EXEC is not wrapped in a MULTI marker in the AOF (each write logs
   individually). Blocking commands inside MULTI degrade to one immediate
   attempt (Redis behaves the same).
-- **Streams**: consumer-group PELs are volatile (not persisted by the AOF
-  rewrite; `XGROUP CREATE` + last-delivered-id are). `XREADGROUP` skips
+- **Streams**: what a group has pending is in the AOF, the rewrite, the raft
+  snapshot and `DUMP`; after a restart from the AOF an entry read since the last
+  rewrite counts its idle time from the restart, and when a consumer was last seen
+  is not kept. `XREADGROUP` skips
   deleted entries on re-delivery instead of returning nil fields; no inline
   `XADD ... MAXLEN`, no `XRANGE` exclusive `(` bounds; `XTRIM` `~` trims
   exactly; no `MINID`/`LIMIT`.
