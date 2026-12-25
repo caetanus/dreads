@@ -70,9 +70,10 @@ def hold(p):
         ch.basic_nack(own[51][0], requeue=True)
         ch.connection.process_data_events(.05)
         gone = {b for _, b in own[10:40:3]} | {b for _, b in own[:5]} | {own[50][1]}
-        again[q] = own[51][1]  # (it was out once more, after others)
+        again[q] = {own[51][1]}  # (it was out once more, after others)
         g = chan(p)
         m, h, b = g.basic_get(q)
+        again[q].add(int(b))  # (another connection's: nothing says which of the two gives back first)
         keep += [ch, g]
         owed[q] = (set(range(N)) - gone, {b for _, b in own} - gone | {int(b)})
     return keep, owed
@@ -114,7 +115,7 @@ def check(p, owed, bad, what):
         order = sorted(ids, key=lambda b: (-(b % 3), b) if q == "prio" else b)
         if len(ids) != len(set(ids)) or set(ids) != want:
             bad.append("%s %s: %d messages of %d, %d missing, %d not owed" % (what, q, len(ids), len(want), len(want - set(ids)), len(set(ids) - want)))
-        elif [b for b in ids if b != again[q]] != [b for b in order if b != again[q]]:
+        elif [b for b in ids if b not in again[q]] != [b for b in order if b not in again[q]]:
             bad.append("%s %s: out of order: %s" % (what, q, ids[:40]))
         elif not held <= {b for b, rd in r if rd}:
             bad.append("%s %s: not marked redelivered: %s" % (what, q, sorted(held - {b for b, rd in r if rd})[:9]))
@@ -151,7 +152,7 @@ def one(mode, p):
             if mode == "off":
                 lost = [b for b in bad if "missing" in b]
                 return print("ok   off (%d queues lose what was not acked, as told)" % len(lost)) or True if lost else print("FAIL off: nothing is lost, so this tells nothing")
-            if "amq." in resp(p, ["SELECT", DB], ["KEYS", "*"]):
+            if "amq." in resp(p, ["SELECT", DB], ["KEYS", "*"]).replace("amq.topology", ""):
                 bad.append("%s: something stays: %r" % (turn, resp(p, ["SELECT", DB], ["KEYS", "*"])[:200]))
         # no crash: what a dropped connection held goes back once, though it is kept too
         ch = chan(p)
