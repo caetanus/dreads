@@ -2284,7 +2284,61 @@ private void snapshotConnIds(ref Vector!ulong outv) nothrow @trusted
 // memory is shared, and no sender waits. The message may overtake the reply that
 // carried the old value: a connection in the middle of a chunk gets it behind the
 // replies of that chunk (pendingInval), so it never keeps a value it was told of.
-private Dict!(Dict!Unit) gInvalTable; // default mode: key -> set of tracker tags
+private Dict!Readers gInvalTable; // default mode: key -> who read it
+private size_t tReadersTotal; // over all its keys
+private size_t tPrefixesTotal; // of the BCAST connections of this shard
+
+/// Who read one key: nearly always one connection, which takes no block of its own.
+private struct Readers
+{
+    import emplace.smartptr : Uniq;
+
+    private ulong first; // a tag, never 0
+    private Uniq!(Dict!Unit) more;
+
+    /// False: it was there.
+    bool add(ulong tag) @nogc nothrow @trusted
+    {
+        if (first == tag)
+            return false;
+        if (first == 0)
+        {
+            first = tag;
+            return true;
+        }
+        if (more.isNull)
+            more = Uniq!(Dict!Unit).make();
+        return more.get.set((cast(const(char)*)&tag)[0 .. ulong.sizeof], Unit());
+    }
+
+    size_t length() @nogc nothrow
+    {
+        return (first != 0) + (more.isNull ? 0 : more.get.length);
+    }
+
+    int opApply(scope int delegate(ulong tag) @nogc nothrow dg) @nogc nothrow @trusted
+    {
+        if (first != 0)
+            if (auto r = dg(first))
+                return r;
+        if (!more.isNull)
+            foreach (t, ref _; more.get)
+                if (auto r = dg(*cast(const(ulong)*) t.ptr))
+                    return r;
+        return 0;
+    }
+}
+
+unittest
+{
+    Readers r;
+    assert(r.length == 0 && r.add(7) && !r.add(7) && r.length == 1);
+    assert(r.add(9) && !r.add(9) && r.add(11) && r.length == 3);
+    ulong sum;
+    foreach (ulong t; r)
+        sum += t;
+    assert(sum == 27);
+}
 private Dict!Unit gBcastConns; // bcast mode: conn-id set of THIS shard
 private bool tTrackOn; // changes are noted here for somebody
 private bool tTrackPend; // something was noted: flushTracking has work
@@ -2354,8 +2408,8 @@ private void trackTick() nothrow
         tBcastAny = false;
     }
     if (atomicLoad(gTrackers) != 0)
-        return;
-    gInvalTable.clearShrink();
+        return trackTrim(100_000); // (a limit that was lowered)
+    trackTableClear();
     tTrackOn = false;
     tKeyWaiters &= ~TRACK_BIT;
 }
@@ -2586,19 +2640,20 @@ private Dict!Unit gBcastPendingKeys;
 // when the client wrote the key in the same command.
 private Dict!Unit gExpireKeys;
 
-/// `key` changed: who is to be told. Only notes it.
-private void trackInvalidateKey(scope const(char)[] key) @nogc nothrow @trusted
+private void trackTableClear() @nogc nothrow
 {
-    if (gThreadsPolicy)
-    {
-        gBcastPendingKeys.set(key, Unit());
-        tTrackPend = true;
-        return;
-    }
+    gInvalTable.clearShrink();
+    tReadersTotal = 0;
+}
+
+/// Its readers' copies are stale now: they are noted for flushTracking, and forgotten.
+private void trackForget(scope const(char)[] key) @nogc nothrow @trusted
+{
     if (auto set = gInvalTable.get(key))
     {
-        foreach (tag, ref _; *set)
+        foreach (ulong t; *set)
         {
+            auto tag = (cast(const(char)*)&t)[0 .. ulong.sizeof];
             auto keys = gPend.get(tag);
             if (keys is null)
             {
@@ -2607,10 +2662,67 @@ private void trackInvalidateKey(scope const(char)[] key) @nogc nothrow @trusted
             }
             keys.set(key, Unit()); // the table owns its copy
         }
-        gInvalTable.remove(key); // one-shot: the copies are stale now
+        tReadersTotal -= set.length;
+        gInvalTable.remove(key);
         tTrackPend = true;
     }
-    if (tBcastAny)
+}
+
+/// How many keys this side's table may hold (tracking-table-max-keys is for all).
+private size_t trackLimit() @nogc nothrow
+{
+    import dreads.shard : gShardCount;
+
+    immutable max = gConfig.trackingTableMaxKeys;
+    if (max <= 0)
+        return size_t.max;
+    immutable n = gThreadsPolicy ? gConfig.threads : sharded() ? gShardCount : 1;
+    return max < n ? 1 : cast(size_t) max / n;
+}
+
+/// The table is over its limit: forget keys at random, at most `most`, telling who read
+/// them as if they had changed. The caller flushes.
+pragma(inline, false)
+private void trackTrim(size_t most) @nogc nothrow @trusted
+{
+    import dreads.rand : randBelow;
+
+    immutable limit = trackLimit();
+    if (gInvalTable.length <= limit)
+        return;
+    for (; most != 0 && gInvalTable.length > limit; --most)
+    {
+        auto i = randBelow(gInvalTable.capacity);
+        while (!gInvalTable.slotLive(i))
+            if (++i == gInvalTable.capacity)
+                i = 0;
+        trackForgetTold(gInvalTable.keyAt(i));
+    }
+    // all but empty after the limit was lowered: the search above would walk forever
+    if (gInvalTable.capacity > 1024 && gInvalTable.length < gInvalTable.capacity / 32)
+    {
+        import core.lifetime : move;
+
+        Dict!Readers small;
+        foreach (k, ref r; gInvalTable)
+            small.set(k, move(r));
+        gInvalTable = move(small);
+    }
+}
+
+/// Forget a key nobody wrote: NOLOOP does not hold this back.
+private void trackForgetTold(scope const(char)[] key) @nogc nothrow
+{
+    gExpireKeys.set(key, Unit());
+    trackForget(key);
+}
+
+/// `key` changed: who is to be told. Only notes it.
+private void trackInvalidateKey(scope const(char)[] key) @nogc nothrow @trusted
+{
+    if (!gThreadsPolicy) // (there any thread's table may have it: see trackKeysHere)
+        trackForget(key);
+    if (gThreadsPolicy || tBcastAny)
     {
         gBcastPendingKeys.set(key, Unit());
         tTrackPend = true;
@@ -2805,37 +2917,27 @@ private void trackAllHere(ulong writer) nothrow
     snapshotConnIds(ids);
     foreach (id; ids[])
         deliverGroup(id, writer, null, false);
-    gInvalTable.clearShrink();
+    trackTableClear();
 }
 
 /// Threads policy: `keys` changed; those of this thread's connections that read them.
-private void trackKeysHere(ulong writer, ref Dict!Unit keys) nothrow @trusted
+private void trackKeysHere(ulong writer, ref Dict!Unit keys) nothrow
 {
-    static Dict!(Dict!Unit) told; // tag -> keys
-    static Vector!(const(char)[]) tags;
     foreach (k, ref _; keys)
-    {
-        auto set = gInvalTable.get(k);
-        if (set is null)
-            continue;
-        foreach (tag, ref _2; *set)
-        {
-            auto t = told.get(tag);
-            if (t is null)
-            {
-                told.set(tag, Dict!Unit.init);
-                t = told.get(tag);
-            }
-            t.set(k, Unit());
-        }
-        gInvalTable.remove(k);
-    }
-    if (told.length == 0)
+        trackForget(k);
+    trackPendHere(writer);
+}
+
+/// Threads policy: what trackForget noted; all of it is for this thread's connections.
+private void trackPendHere(ulong writer) nothrow @trusted
+{
+    static Vector!(const(char)[]) tags;
+    if (gPend.length == 0)
         return;
-    keysOf(told, tags);
+    keysOf(gPend, tags);
     foreach (tag; tags[])
-        deliverGroup(*cast(const(ulong)*) tag.ptr & TRACK_ID, writer, told.get(tag), false);
-    told.clear();
+        deliverGroup(*cast(const(ulong)*) tag.ptr & TRACK_ID, writer, gPend.get(tag), false);
+    gPend.clear();
 }
 
 /// flushTracking with the threads policy: to every thread with connections that track.
@@ -2869,6 +2971,7 @@ private void flushTrackingThreads(ulong writer) nothrow @trusted
             deliverBcast(writer, gBcastPendingKeys);
         }
     }
+    trackPendHere(writer); // forgotten for the table's limit
     gBcastPendingKeys.clear();
     gExpireKeys.clear();
 }
@@ -2896,9 +2999,9 @@ private void flushTrackingSlow(ulong writer) nothrow @trusted
         {
             Dict!Unit far;
             foreach (_, ref set; gInvalTable)
-                foreach (tag, ref _2; set)
-                    if (tag.length == 8 && *cast(const(ulong)*) tag.ptr >> TRACK_SHARD != tShard)
-                        far.set(tag, Unit());
+                foreach (ulong t; set)
+                    if (t >> TRACK_SHARD != tShard)
+                        far.set((cast(const(char)*)&t)[0 .. ulong.sizeof], Unit());
             keysOf(far, tags);
             foreach (tag; tags[])
             {
@@ -2907,7 +3010,7 @@ private void flushTrackingSlow(ulong writer) nothrow @trusted
                 trackSend(cast(uint)(t >> TRACK_SHARD), m.data);
             }
         }
-        gInvalTable.clearShrink();
+        trackTableClear();
     }
     if (gPend.length)
     {
@@ -2959,6 +3062,7 @@ private void trackDisable(ref Conn c) nothrow
     c.trackCachingYes = false;
     c.trackRedir = 0;
     c.trackRedirBroken = false;
+    tPrefixesTotal -= c.trackPrefixes.length;
     c.trackPrefixes.clearShrink(); // the conn lives on (tracking off) — reset, not delete
     // Stale ids may linger in gInvalTable key-sets; they resolve to no/again-non-
     // tracking conns on delivery and are dropped when the key is next written, so
@@ -2980,25 +3084,39 @@ private bool trackShouldRecord(ref Conn c) nothrow
 pragma(inline, false)
 private void trackRead(ulong tag, scope const(RVal)[] arr) nothrow @trusted
 {
+    import core.atomic : atomicLoad, MemoryOrder;
+
     char[32] lc = void;
     if (arr.length == 0 || arr[0].str.length > lc.length)
         return;
     foreach (i, ch; arr[0].str)
         lc[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
     trackStart();
-    auto who = (cast(const(char)*)&tag)[0 .. ulong.sizeof];
     forEachCommandKey!((scope const(char)[] key, bool nr, bool) @nogc nothrow @trusted {
         if (!nr)
             return true;
-        auto set = gInvalTable.get(key);
-        if (set is null)
+        auto readers = gInvalTable.emplace(key);
+        if (readers.add(tag))
         {
-            gInvalTable.set(key, Dict!Unit.init);
-            set = gInvalTable.get(key);
+            ++tReadersTotal;
+            // most of them left since: forget all, who is still here reads it again
+            if (readers.length > 64 && readers.length > 2 * atomicLoad!(MemoryOrder.raw)(gTrackers))
+                trackForgetTold(key);
         }
-        set.set(who, Unit());
         return true;
     })(cast(const(char)[]) lc[0 .. arr[0].str.length], arr);
+    trackTrim(100);
+}
+
+/// INFO: this side's share.
+package void trackInfo(out long clients, out size_t keys, out size_t readers, out size_t prefixes) @nogc nothrow @trusted
+{
+    import core.atomic : atomicLoad;
+
+    clients = atomicLoad(gTrackers);
+    keys = gInvalTable.length;
+    readers = tReadersTotal;
+    prefixes = tPrefixesTotal;
 }
 
 // --- blocked-client FIFO registry (BLPOP family) ----------------------------
@@ -7607,7 +7725,8 @@ private immutable string[] INFO_SUM_FIELDS = [
     "expired_fields", "evicted_keys", "total_error_replies",
     "migrate_cached_sockets", "acl_access_denied_auth", "acl_access_denied_cmd",
     "acl_access_denied_key", "acl_access_denied_channel",
-    "rdb_changes_since_last_save",
+    "rdb_changes_since_last_save", "tracking_total_keys", "tracking_total_items",
+    "tracking_total_prefixes", // (a prefix counts once for each client)
 ];
 
 // Extract the text payload of a bulk ($) or verbatim (=) INFO reply.
@@ -9839,7 +9958,10 @@ private void installScriptHoldHooks() nothrow
 
         gScriptShardRead = (ulong track, const ref RVal cmd) nothrow {
             if (track & TRACK_READS)
+            {
                 trackRead(track & ~TRACK_READS, cmd.arr);
+                flushTracking(track & TRACK_ID);
+            }
         };
     }
     if (!sharded())
@@ -14087,6 +14209,9 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             case "zset-max-listpack-value", "zset-max-ziplist-value":
                 repLong(o, b, gConfig.zsetMaxListpackValue);
                 break;
+            case "tracking-table-max-keys":
+                repLong(o, b, gConfig.trackingTableMaxKeys);
+                break;
             case "stream-node-max-entries":
                 repLong(o, b, gConfig.streamNodeMaxEntries);
                 break;
@@ -14292,6 +14417,7 @@ private static immutable CfgMeta[] gCfgMeta = [
     {"zset-max-listpack-value", "numeric", null, true, 0, long.max},
     {"zset-max-ziplist-entries", "numeric", null, true, 0, long.max},
     {"zset-max-ziplist-value", "numeric", null, true, 0, long.max},
+    {"tracking-table-max-keys", "numeric", null, true, 0, long.max},
     {"stream-node-max-entries", "numeric", null, true, 0, long.max},
     {"stream-node-max-bytes", "numeric", null, true, 0, long.max},
     {"dir", "string"},
@@ -16968,9 +17094,9 @@ private void clientTracking(ref Conn c, const(RVal)[] opts, ref ByteBuffer o) no
     c.trackRedir = haveRedir ? cast(ulong) redir : 0;
     c.trackRedirBroken = false;
     foreach (p; prefixes[])
-        c.trackPrefixes.set(p, Unit());
+        tPrefixesTotal += c.trackPrefixes.set(p, Unit());
     if (bcast && prefixes.length == 0)
-        c.trackPrefixes.set("", Unit());
+        tPrefixesTotal += c.trackPrefixes.set("", Unit());
     trackStart();
     if (bcast)
     {

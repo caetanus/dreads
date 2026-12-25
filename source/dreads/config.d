@@ -152,6 +152,7 @@ public struct Config
     long zsetMaxListpackEntries = 128;
     long zsetMaxListpackValue = 64;
     long streamNodeMaxEntries = 100;
+    long trackingTableMaxKeys = 1_000_000; // CLIENT TRACKING: keys remembered (0: no limit)
     ulong streamNodeMaxBytes = 4096;
     ulong protoMaxBulkLen = 512UL * 1024 * 1024;
     ulong clientQueryBufferLimit = 1024UL * 1024 * 1024;
@@ -779,6 +780,8 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
         return parseLongCfg(value, cfg.zsetMaxListpackEntries);
     case "zset-max-listpack-value", "zset-max-ziplist-value":
         return parseLongCfg(value, cfg.zsetMaxListpackValue);
+    case "tracking-table-max-keys":
+        return parseLongCfg(value, cfg.trackingTableMaxKeys);
     case "stream-node-max-entries":
         return parseLongCfg(value, cfg.streamNodeMaxEntries);
     case "stream-node-max-bytes":
@@ -869,7 +872,7 @@ public bool isRuntimeSettable(string lname) nothrow
         "set-max-intset-entries", "set-max-listpack-entries", "set-max-listpack-value",
         "zset-max-listpack-entries", "zset-max-ziplist-entries",
         "zset-max-listpack-value", "zset-max-ziplist-value",
-        "stream-node-max-entries", "stream-node-max-bytes",
+        "tracking-table-max-keys", "stream-node-max-entries", "stream-node-max-bytes",
         "proto-max-bulk-len", "client-query-buffer-limit",
         "rdb-version-check", "hll-sparse-max-bytes", "aof-use-rdb-preamble":
         return true;
