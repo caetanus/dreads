@@ -12,7 +12,7 @@ gets an error and the old leader undoes what it had written, with and without a 
 Uses PORT..PORT+2 and +100 for each shard count, 10 ports apart.
 """
 import hashlib, os, signal, sys, threading
-exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_tx.py")).read().split("def state(")[0])
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_common.py")).read().split("def state(")[0])
 PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 20950
 
 MIX = """

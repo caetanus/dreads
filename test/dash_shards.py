@@ -4,7 +4,7 @@ command, reads and writes the keys clients see, and what it wrote is there after
 a raft follower refuses its writes; PUBSUB TAP polled by several clients amid publishes on
 every shard shows the messages and does not crash the server."""
 import base64, json, os, shutil, socket, subprocess, sys, threading, time, urllib.request
-exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_tx.py")).read().split("def state(")[0])
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_common.py")).read().split("def state(")[0])
 
 
 def enc(*a):
