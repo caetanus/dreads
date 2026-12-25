@@ -16,7 +16,7 @@ BIN, DIR, PORT = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), int
 MODES = {"1": [], "4": ["--shards", "4"]}
 if b"dreads threads policy:" in open(BIN, "rb").read():
     MODES["T4"] = ["--threads", "4"]
-KEYS = 400000
+KEYS = 500000  # (small ones: a disk that is not up to it would be what is measured)
 
 
 class C:
@@ -77,7 +77,7 @@ def run(mode, port):
     try:
         c = C(port)
         for k in range(0, KEYS, 10000):
-            c.many([("SET", "k%d" % i, "v" * 100) for i in range(k, k + 10000)])
+            c.many([("SET", "k%d" % i, "v" * 8) for i in range(k, k + 10000)])
         size = lambda: sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d) if f.startswith("dreads.aof"))
         stop, n, worst = [False], [0] * 4, [0.0]
 
@@ -94,6 +94,7 @@ def run(mode, port):
                     x.many([("INCR", "w%d" % w), ("RPUSH", "wl%d" % w, i), ("SET", "k%d" % (i * 7 % KEYS), i)] + [("SET", "big%d" % (i % 50), "y" * 2000)] * 40)
                 worst[0] = max(worst[0], time.time() - t)
                 n[w] = i
+                time.sleep(.004)
 
         def guard(w):
             try:
@@ -119,7 +120,7 @@ def run(mode, port):
                 bad.append("rewrite %d failed" % turn)
         rw = worst[0]
         note = "longest wait %.0f ms (%.0f without), reply in %.0f ms" % (rw * 1e3, usual * 1e3, max(took) * 1e3)
-        if max(took) > .15 or rw > usual + .15:
+        if max(took) > .05 or rw > usual + .06:
             bad.append("clients waited: " + note)
 
         # its process killed: the old log goes on
@@ -173,7 +174,7 @@ def run(mode, port):
         if done(c) != "ok" or c("DBSIZE") != want:
             bad.append("the last rewrite")
         p.kill(), p.wait()
-        if size() > 110 * KEYS * 3:
+        if size() > 60 * KEYS * 1.5:
             bad.append("the file did not shrink: %d MB" % (size() >> 20))
         p = boot()
         c = C(port)

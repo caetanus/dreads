@@ -28,6 +28,12 @@ import emplace.vector : Vector;
 // ---------------------------------------------------------------------------
 
 enum ushort RDB_VERSION = 80;
+/// The newest version RESTORE takes: Valkey 9.2 writes 81 (what we know of it is as in 80).
+enum ushort RDB_VERSION_READ = 81;
+/// Of FUNCTION DUMP: what it has is older than this, which every Redis since 7.2 and
+/// every Valkey reads.
+enum ushort RDB_VERSION_FUNCTIONS = 11;
+enum ubyte RDB_OPCODE_FUNCTION = 245;
 
 // value type bytes (the first byte of a payload)
 enum ubyte RDB_TYPE_STRING = 0;
@@ -49,6 +55,7 @@ enum ubyte RDB_TYPE_SET_LISTPACK = 20;
 enum ubyte RDB_TYPE_STREAM_LISTPACKS = 15; // rax(id->listpack) + meta + cgroups
 enum ubyte RDB_TYPE_STREAM_LISTPACKS_2 = 19; // + first_id/max_deleted_id/entries_added
 enum ubyte RDB_TYPE_STREAM_LISTPACKS_3 = 21; // + consumer active_time
+enum ubyte RDB_TYPE_STREAM_REDIS_8 = 27; // + a count per group, and at the end what XADD IDMP remembers
 enum ubyte RDB_TYPE_HASH_2 = 22; // len + N (field, value, expiry-ms 8B); 0 = no TTL
 /// dreads-PRIVATE: a vector set, as its exact-restore command list
 /// (DREADS.VINIT + DREADS.VADDRAW, the aof dumpKey form). Redis keeps vector
@@ -270,11 +277,97 @@ struct LpBuilder
 // "Bad data format" instead of trusting a partial parse.
 // ---------------------------------------------------------------------------
 
+/// LZF: a control byte under 32 is followed by that many literals and one more; any other
+/// has in its top 3 bits a length (7: the next byte is added) and, in the rest and the
+/// byte after, how far back to copy that and two more from. `to` must come out full.
+bool lzfUnpack(scope const(ubyte)[] from, scope ubyte[] to) @nogc nothrow @safe
+{
+    size_t i, o;
+    while (i < from.length)
+    {
+        immutable c = from[i++];
+        if (c < 32)
+        {
+            immutable n = c + 1;
+            if (n > from.length - i || n > to.length - o)
+                return false;
+            to[o .. o + n] = from[i .. i + n];
+            i += n;
+            o += n;
+            continue;
+        }
+        size_t n = c >> 5;
+        if (n == 7)
+        {
+            if (i >= from.length)
+                return false;
+            n += from[i++];
+        }
+        n += 2;
+        if (i >= from.length)
+            return false;
+        immutable back = ((c & 31) << 8 | from[i++]) + 1;
+        if (back > o || n > to.length - o)
+            return false;
+        foreach (_; 0 .. n) // (they may overlap: a run)
+        {
+            to[o] = to[o - back];
+            o++;
+        }
+    }
+    return o == to.length;
+}
+
 struct RdbReader
 {
     const(ubyte)[] data;
     size_t pos;
     private char[24] intScratch; // int-encoded strings materialize here
+    private Unpacked* unpacked; // compressed ones, for as long as the reader lives
+
+    private struct Unpacked
+    {
+        Unpacked* next;
+    }
+
+    @disable this(this);
+
+    ~this() @nogc nothrow @trusted
+    {
+        import core.stdc.stdlib : free;
+
+        while (unpacked !is null)
+        {
+            auto n = unpacked.next;
+            free(unpacked);
+            unpacked = n;
+        }
+    }
+
+    /// A compressed string: its length packed, its length, the bytes.
+    private bool loadPacked(out const(char)[] s) @nogc nothrow @trusted
+    {
+        import core.stdc.stdlib : malloc;
+
+        ulong plen, len;
+        bool enc;
+        if (!loadLen(plen, enc) || enc || !loadLen(len, enc) || enc)
+            return false;
+        // (three bytes give 264 at most: a length that cannot be is not allocated)
+        if (plen > data.length || plen > data.length - pos || len > plen * 88 + 88)
+            return false;
+        auto u = cast(Unpacked*) malloc(Unpacked.sizeof + cast(size_t) len + 1);
+        if (u is null)
+            return false;
+        u.next = unpacked;
+        unpacked = u;
+        auto to = (cast(ubyte*)(u + 1))[0 .. cast(size_t) len];
+        if (!lzfUnpack(data[pos .. pos + cast(size_t) plen], to))
+            return false;
+        pos += cast(size_t) plen;
+        s = cast(const(char)[]) to;
+        return true;
+    }
 
     bool u8(out ubyte b) @nogc nothrow
     {
@@ -333,7 +426,8 @@ struct RdbReader
     }
 
     /// Read a string object. Plain strings return a zero-copy slice into `data`;
-    /// int-encoded ones materialize into the reader's scratch. LZF is phase 2.
+    /// int-encoded ones materialize into the reader's scratch, compressed ones
+    /// in memory of the reader's.
     bool loadString(out const(char)[] s) @nogc nothrow @trusted
     {
         ulong len;
@@ -369,8 +463,9 @@ struct RdbReader
                 s = fmtLong(v, intScratch);
                 return true;
             }
-            else // RDB_ENC_LZF
-                return false; // phase 2
+            else if (len == RDB_ENC_LZF)
+                return loadPacked(s);
+            return false;
         }
         // `len` is an attacker-controlled 64-bit RDB length, so any `pos + len`
         // against the buffer can wrap past the guard (crafted RESTORE -> OOB slice
@@ -422,10 +517,10 @@ struct RdbReader
 // ---------------------------------------------------------------------------
 
 /// Append the version + CRC64 footer over everything already in `o` (the value).
-void appendFooter(ref ByteBuffer o) @nogc nothrow
+void appendFooter(ref ByteBuffer o, ushort ver = RDB_VERSION) @nogc nothrow
 {
-    o.appendByte(RDB_VERSION & 0xFF);
-    o.appendByte((RDB_VERSION >> 8) & 0xFF);
+    o.appendByte(ver & 0xFF);
+    o.appendByte((ver >> 8) & 0xFF);
     immutable crc = crc64(0, cast(const(ubyte)[]) o.data);
     foreach (i; 0 .. 8)
         o.appendByte(cast(ubyte)((crc >> (i * 8)) & 0xFF));
@@ -440,7 +535,7 @@ bool verifyFooter(scope const(ubyte)[] payload, out const(ubyte)[] body_,
         return false;
     immutable n = payload.length - 10;
     immutable ushort ver = cast(ushort)(payload[n] | (payload[n + 1] << 8));
-    if (strictVersion && ver > RDB_VERSION) // relaxed: best-effort decode of a future dump
+    if (strictVersion && ver > RDB_VERSION_READ) // relaxed: best-effort decode of a future dump
         return false;
     // CRC64 covers the value bytes + the 2 version bytes; 0 means "not checked".
     ulong stored = 0;
@@ -838,8 +933,7 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
 
 // ---------------------------------------------------------------------------
 // Decoder: RDB value  ->  the RESP commands that rebuild `key`. Dispatch applies
-// them (and logs them — the "vice-versa"). Plain encodings only for now; compact
-// encodings (listpack/ziplist/intset/quicklist) + LZF + stream are phase 2. On
+// them (and logs them — the "vice-versa"). On
 // `false` the caller must discard `sink` (it may hold a partial command).
 // ---------------------------------------------------------------------------
 
@@ -885,7 +979,9 @@ bool rdbToCommands(scope const(char)[] key, scope const(ubyte)[] body_, ref Byte
         return decodeQuicklist2(r, key, sink);
     case RDB_TYPE_STREAM_LISTPACKS_2:
     case RDB_TYPE_STREAM_LISTPACKS_3:
-        return decodeStream(r, key, type == RDB_TYPE_STREAM_LISTPACKS_3, sink);
+    case RDB_TYPE_STREAM_REDIS_8:
+        return decodeStream(r, key, type != RDB_TYPE_STREAM_LISTPACKS_2, sink,
+                type == RDB_TYPE_STREAM_REDIS_8);
     case RDB_TYPE_DREADS_VSET:
         return decodeVset(r, key, sink);
     case RDB_TYPE_DREADS_SUG:
@@ -1342,7 +1438,7 @@ private bool decodeStreamListpack(scope const(ubyte)[] lp, scope const(char)[] k
 // and consumer records are read+skipped (groups are rebuilt via XGROUP CREATE;
 // per-consumer pending is not modelled — DRIFT, like the compactor which drops it).
 private bool decodeStream(ref RdbReader r, scope const(char)[] key, bool v3,
-    ref ByteBuffer sink) @nogc nothrow
+    ref ByteBuffer sink, bool redis8 = false) @nogc nothrow
 {
     import core.stdc.stdio : snprintf;
 
@@ -1402,6 +1498,8 @@ private bool decodeStream(ref RdbReader r, scope const(char)[] key, bool v3,
             if (!r.loadLen(cpelN, enc)) return false;
             if (!skipBytes(r, cpelN * 16)) return false;
         }
+        ulong more; // seen as 0 only: what follows another number is not known here
+        if (redis8 && (!r.loadLen(more, enc) || more != 0)) return false;
         repArrayHeader(sink, 5);
         repBulk(sink, "XGROUP");
         repBulk(sink, "CREATE");
@@ -1411,7 +1509,7 @@ private bool decodeStream(ref RdbReader r, scope const(char)[] key, bool v3,
         immutable gl = snprintf(gb.ptr, gb.length, "%llu-%llu", gMs, gSeq);
         repBulk(sink, gb[0 .. gl]);
     }
-    return true;
+    return true; // (the rest, of XADD IDMP, has no place here)
 }
 
 // SET_INTSET (11): <enc u32 LE><len u32 LE><len ints, `enc` bytes each, LE>.
