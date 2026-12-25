@@ -41,7 +41,7 @@ version (linux)
 import vibe.core.sync : createSharedManualEvent, ManualEvent;
 
 /// Pure group-commit bookkeeping — no threads, no I/O, fully testable.
-/// Sequences are monotonic (the raft log index works directly).
+/// Sequences are monotonic (a raft log index is not: a new leader writes some again).
 struct SyncState
 {
     private ulong requested_; // highest seq a writer needs durable
@@ -216,6 +216,14 @@ final class Durability
         st.request(seq);
         notify();
         mtx.unlock_nothrow();
+    }
+
+    bool isDurable(ulong seq) nothrow
+    {
+        mtx.lock_nothrow();
+        scope (exit)
+            mtx.unlock_nothrow();
+        return st.isDurable(seq);
     }
 
     /// Fiber: yield until `seq` is durable (does not block the event loop).
