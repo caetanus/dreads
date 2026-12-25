@@ -80,6 +80,9 @@ CASES = [  # name, before WATCH, by another client after it, must EXEC abort?
     ("blocking pop", [("RPUSH", "K", 1, 2)], [("BLPOP", "K", 1)], True),
     ("flushall", [S], [("FLUSHALL",)], True), ("flushdb", [S], [("FLUSHDB",)], True),
     ("ran out", [("SET", "K", "a", "PX", 40)], [("sleep", .06)], True),
+    ("ran out: a field", [("HSET", "K", "f", 1, "g", 2), ("HPEXPIRE", "K", 40, "FIELDS", 1, "f")], [("sleep", .06)], True),
+    ("ran out: a field, read", [("HSET", "K", "f", 1, "g", 2), ("HPEXPIRE", "K", 40, "FIELDS", 1, "f")], [("sleep", .06), ("HGET", "K", "f")], True),
+    ("ran out: the last field", [("HSET", "K", "f", 1), ("HPEXPIRE", "K", 40, "FIELDS", 1, "f")], [("sleep", .06)], True),
 ]
 
 
@@ -114,7 +117,7 @@ def one(mode, port, bad):
                     r = b(*script(x, k))
                     if isinstance(r, bytes) and r[:1] == b"-":
                         wrong.append("%s -> %r" % (x[0], r))
-            if name == "ran out" and i >= 8:
+            if name.startswith("ran out") and i >= 8:
                 a("UNWATCH")
                 continue
             r = a.many(("MULTI",), ("SET", k, "mine"), ("STRLEN", k), ("EXEC",))[-1]
