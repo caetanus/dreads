@@ -84,7 +84,7 @@ These exist but do not match Redis exactly:
   `redis.sha1hex`, `bit`, `redis.log` (accepted, dropped), `redis.setresp`,
   `redis.set_repl` and a **Lua 5.1 compat layer** (`unpack`, `table.getn`,
   `math.pow`, `math.log10`, `math.ldexp` — Redis embeds 5.1, we run 5.4).
-  Redis **Functions** (FUNCTION LOAD/DELETE/FLUSH/LIST/STATS, FCALL/FCALL_RO)
+  Redis **Functions** (FUNCTION LOAD/DELETE/FLUSH/LIST/STATS/DUMP/RESTORE/KILL, FCALL/FCALL_RO)
   are implemented. Still missing: `struct`. **Threading model diverges on
   purpose**: scripts run on a dedicated Lua thread (one, off the event loop),
   every `redis.call` round-trips to the main thread (the single keyspace
