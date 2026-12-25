@@ -1,0 +1,13 @@
+{
+	"name": "dtest",
+	"description": "the server tests of dreads",
+	"targetType": "executable",
+	"targetPath": "../../bin",
+	"preBuildCommands": ["mkdir -p ../../bin && ldc2 -betterC -shared -O1 powerloss.d -od=.dub -of=../../bin/powerloss.so"],
+	"sourceFiles": ["main.d", "lib.d"],
+	"sourcePaths": ["checks"],
+	"importPaths": ["."],
+	"mainSourceFile": "main.d",
+	"dependencies": { "vibe-core": "~>2.14.0" },
+	"buildTypes": { "tests": { "buildOptions": ["optimize", "debugInfo"] } }
+}

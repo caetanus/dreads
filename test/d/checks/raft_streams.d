@@ -20,7 +20,7 @@ private void work(Client c, int lo)
         c("XGROUP", "CREATE", s, "g", "0");
         c("XREADGROUP", "GROUP", "g", "a", "COUNT", 15, "STREAMS", s, ">");
     }
-    Thread.sleep(120.msecs); // (what is tested: some are old enough below, some are not)
+    sleep(120.msecs); // (what is tested: some are old enough below, some are not)
     foreach (k; 0 .. K)
     {
         immutable s = format("s%d", k), how = ["KEEPREF", "DELREF", "ACKED"][k % 3];
