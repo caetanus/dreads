@@ -761,11 +761,12 @@ public bool aofRewrite(ref Aof live, scope const(char)[] path,
     if (emitGlobals)
     {
         import dreads.acl : aclDumpUsers;
-        import dreads.scripting : gScriptPersist, scriptDumpAll;
+        import dreads.scripting : functionDumpAll, gScriptPersist, scriptDumpAll;
 
         aclDumpUsers(buf);
         if (gScriptPersist)
             scriptDumpAll(buf); // upload persistence: EVALSHA survives restart
+        functionDumpAll(buf);
     }
     // the rewrite is the format-upgrade point: always v2 — header + the
     // SELECT-framed dump as RAW records

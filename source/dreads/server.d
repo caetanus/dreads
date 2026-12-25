@@ -1432,6 +1432,11 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
                 import dreads.replicator : gApplyHook, gLogOrderHook, gLogOrderDump, gLogOrderReset;
                 import dreads.commands : gWatchLoadHook;
 
+                {
+                    import dreads.replicator : gSnapshotUsers;
+
+                    gSnapshotUsers = &snapshotUsers;
+                }
                 gApplyHook = &raftDispatch;
                 gLogOrderHook = &logOrder;
                 gLogOrderDump = &logOrderDump;
@@ -5668,6 +5673,53 @@ private bool raftExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) nothr
     return true;
 }
 
+private shared bool gFunctionBusy;
+
+/// FUNCTION LOAD, DELETE, FLUSH: into the AOF or the raft log, in the order they ran.
+private bool functionChange(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd,
+        ref ByteBuffer o, ref Arena arena) nothrow
+{
+    import core.atomic : atomicStore, cas;
+    import core.time : msecs;
+    import dreads.aclcat : cmdIx;
+    import dreads.stream : nowMs;
+    import vibe.core.core : sleep;
+
+    if (gReplicator !is null)
+    {
+        bool ok = false;
+        if (gReplicator.isLeader)
+        {
+            if (sharded())
+            {
+                raftWriteViaHop(rawCmd, 0, o);
+                return true;
+            }
+            try
+                ok = gReplicator.proposeWrite(rawCmd, nowMs(), 0, o);
+            catch (Exception)
+            {
+            }
+        }
+        if (!ok)
+            repError(o, "READONLY You can't write against a read only replica.");
+        return true;
+    }
+    while (!cas(&gFunctionBusy, false, true))
+        try
+            sleep(1.msecs);
+        catch (Exception)
+        {
+        }
+    scope (exit)
+        atomicStore(gFunctionBusy, false);
+    immutable before = o.length;
+    immutable keep = runDataCommand(c, cmd, rawCmd, o, arena, cmdIx!"function");
+    if (o.length > before && o.data[before] != '-')
+        logGlobal(rawCmd);
+    return keep;
+}
+
 private void raftRunUnit(ref Conn c, scope const(ubyte)[] unit, ref ByteBuffer o) nothrow
 {
     import dreads.stream : nowMs;
@@ -6014,11 +6066,15 @@ private void shardedSnapshotLoad(scope const(ubyte)[] data) nothrow
     ByteBuffer sink;
     while (pos < globals.data.length)
     {
+        immutable at = pos;
         RVal cmd;
         if (parseValue(globals.data, pos, ar, cmd) != ParseStatus.ok)
             break;
         sink.clear();
-        cast(void) dispatch(cmd, *myKeyspace(0), sink, ar);
+        if (gReplicator.forLua(cmd))
+            gReplicator.luaLater(globals.data[at .. pos]);
+        else
+            cast(void) dispatch(cmd, *myKeyspace(0), sink, ar);
         ar.reset();
     }
 }
@@ -10152,6 +10208,40 @@ private bool aclNextState(scope const(RVal)[] arr, ref ByteBuffer canon, ref Byt
     return true;
 }
 
+private bool gUsersOfSnapshot; // (main thread) while one is loaded: the users it has
+private Dict!bool gSnapshotHas;
+
+/// A raft snapshot has all the users: one that is not in it was deleted.
+private void snapshotUsers(bool ended) nothrow
+{
+    import dreads.acl : aclEachUser, AclUser;
+
+    gUsersOfSnapshot = !ended;
+    if (!ended)
+        return gSnapshotHas.clear();
+    if (gSnapshotHas.length == 0) // (it came without users)
+        return;
+    ByteBuffer gone;
+    size_t n = 0;
+    cast(void) aclEachUser((AclUser* u) @nogc nothrow {
+        if (u.name != "default" && gSnapshotHas.get(u.name) is null)
+        {
+            repBulk(gone, u.name);
+            n++;
+        }
+        return 0;
+    });
+    gSnapshotHas.clear();
+    if (n == 0)
+        return;
+    ByteBuffer b;
+    repArrayHeader(b, n + 2);
+    repBulk(b, "ACL");
+    repBulk(b, "DELUSER");
+    b.append(gone.data);
+    aclInstall(b.data);
+}
+
 // From the log: a replay at boot, a raft commit, a snapshot.
 private void aclApplyLogged(const(RVal)[] args) nothrow
 {
@@ -10159,6 +10249,8 @@ private void aclApplyLogged(const(RVal)[] args) nothrow
 
     if (!tAclHome)
         return;
+    if (gUsersOfSnapshot && args.length > 1)
+        gSnapshotHas.set(args[1].str, true);
     ByteBuffer b;
     repArrayHeader(b, args.length + 1);
     repBulk(b, "ACL");
@@ -12559,6 +12651,14 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
                 }
             }
             return true;
+        }
+    case "FUNCTION":
+        {
+            import dreads.scripting : functionChanges;
+
+            if (!functionChanges(args))
+                break;
+            return functionChange(c, cmd, rawCmd, o, arena);
         }
     case "MIGRATE":
         {

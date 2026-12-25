@@ -230,6 +230,26 @@ public void scriptDumpAll(ref ByteBuffer buf) nothrow @nogc
     }
 }
 
+/// Every library as a FUNCTION LOAD, for a rewrite of the AOF and for a raft snapshot.
+public void functionDumpAll(ref ByteBuffer buf) nothrow @nogc
+{
+    import dreads.resp : repArrayHeader, repBulk;
+
+    gTablesLock.lock_nothrow();
+    scope (exit)
+        gTablesLock.unlock_nothrow();
+    foreach (i; 0 .. gLibCode.capacity)
+    {
+        if (!gLibCode.slotLive(i))
+            continue;
+        repArrayHeader(buf, 4);
+        repBulk(buf, "FUNCTION");
+        repBulk(buf, "LOAD");
+        repBulk(buf, "REPLACE");
+        repBulk(buf, cast(const(char)[]) gLibCode.valAt(i).rawView());
+    }
+}
+
 /// Append every cached script as a RESP array of [sha1, source] pairs — for the
 /// dashboard's "list all scripts" (any thread).
 public void appendScriptsResp(ref ByteBuffer o) nothrow @nogc
@@ -3268,10 +3288,9 @@ public void scriptCommand(const(RVal)[] args, ref ByteBuffer o) nothrow
 // Named callbacks registered by a library script, sharing the EVAL sandbox,
 // bridge and effects replication. D side owns the durable state (function ->
 // library + flags, library -> source); the Lua-side callback table is a
-// cache rebuilt lazily from the source after a state recycle. FUNCTION
-// LOAD/DELETE/FLUSH set propagationOverride = themselves, so they reach the
-// AOF and (via the server's raft gate) the followers; FCALL replicates by
-// its effects like EVAL.
+// cache rebuilt lazily from the source after a state recycle. The server logs
+// LOAD/DELETE/FLUSH in the AOF or through raft (functionChange in server.d);
+// FCALL replicates by its effects like EVAL.
 // ---------------------------------------------------------------------------
 
 private __gshared Dict!StrVal gFns; // fname -> "<lib>\0" ~ ('W'|'R')
@@ -3597,17 +3616,13 @@ private size_t dropLibFunctions(scope const(char)[] lib) nothrow
     return n;
 }
 
-/// Leaves the raw FUNCTION subcommand in propagationOverride: registry
-/// mutations must reach the AOF and the raft log like any write.
-private void propagateFunctionCmd(const(RVal)[] args) nothrow @nogc
+/// Which of FUNCTION's subcommands change something (the caller logs those).
+public bool functionChanges(const(RVal)[] args) nothrow @nogc
 {
-    import dreads.commands : propagationOverride;
+    import dreads.commands : eqIC = eqICKeyword;
 
-    propagationOverride.clear();
-    repArrayHeader(propagationOverride, 1 + args.length);
-    repBulk(propagationOverride, "FUNCTION");
-    foreach (ref a; args)
-        repBulk(propagationOverride, a.str);
+    return args.length > 0 && (eqIC(args[0].str, "LOAD") || eqIC(args[0].str, "DELETE")
+            || eqIC(args[0].str, "FLUSH"));
 }
 
 /// FUNCTION LOAD [REPLACE] code | DELETE lib | FLUSH | LIST | STATS | HELP
@@ -3668,12 +3683,11 @@ public void functionCommand(const(RVal)[] args, ref Keyspace ks, ref ByteBuffer 
             return;
         if (gLoadNames.empty)
         {
-            gLibCode.del(lib);
+            withTables!(() { gLibCode.del(lib); });
             repError(o, "ERR No functions registered");
             return;
         }
-        gLibCode.set(lib, StrVal.ofRaw(code));
-        propagateFunctionCmd(args);
+        withTables!(() { gLibCode.set(lib, StrVal.ofRaw(code)); });
         repBulk(o, lib);
         return;
     }
@@ -3690,21 +3704,18 @@ public void functionCommand(const(RVal)[] args, ref Keyspace ks, ref ByteBuffer 
             return;
         }
         dropLibFunctions(args[1].str);
-        gLibCode.del(args[1].str);
-        propagateFunctionCmd(args);
+        withTables!(() { gLibCode.del(args[1].str); });
         repSimple(o, "OK");
         return;
     }
     if (eqICKeyword(sub, "FLUSH"))
     {
-        withTables!(() { gFns.clear(); });
-        gLibCode.clear();
+        withTables!(() { gFns.clear(); gLibCode.clear(); });
         if (gL !is null)
         {
             lua_createtable(gL, 0, 8);
             lua_setfield(gL, LUA_REGISTRYINDEX, "dreads_functions");
         }
-        propagateFunctionCmd(args);
         repSimple(o, "OK");
         return;
     }
