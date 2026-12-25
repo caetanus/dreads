@@ -327,6 +327,56 @@ public struct Stream
         return entries[i].id;
     }
 
+    /// May an entry have been deleted from the middle of what there is to read from
+    /// `cur` on? (What the trims take is not in the middle.)
+    private bool holesFrom(StreamID cur) const @nogc nothrow
+    {
+        immutable none = StreamID(0, 0);
+        if (len == 0 || maxDeletedId == none)
+            return false;
+        if (cur == none)
+            return maxDeletedId > entries[0].id;
+        return maxDeletedId > cur || maxDeletedId == cur && cur >= entries[0].id;
+    }
+
+    /// How many entries had been added when `id` was, -1 = there is no saying.
+    long addedUpTo(StreamID id) const @nogc nothrow
+    {
+        if (entriesAdded == 0 || id > lastId)
+            return -1;
+        if (len == 0 || id == lastId)
+            return entriesAdded;
+        if (id < entries[0].id)
+            return holesFrom(id) ? -1 : entriesAdded - len;
+        return id == entries[0].id && maxDeletedId < id ? entriesAdded - len + 1 : -1;
+    }
+
+    /// The entries-read of a group that stood at `cur` with `had`, once it reads `id`.
+    long readNext(StreamID cur, long had, StreamID id) const @nogc nothrow
+    {
+        return had >= 0 && len && cur >= entries[0].id && !holesFrom(cur) ? had + 1 : addedUpTo(id);
+    }
+
+    /// XINFO lag of a group: how many entries it has not read; false = there is no saying.
+    /// (Which cases have an answer is as in Valkey, tried against it.)
+    bool lagOf(StreamID cur, long read, out long lag) const @nogc nothrow
+    {
+        if (entriesAdded == 0)
+            return true;
+        if (len == 0)
+            return read >= 0 || cur <= lastId;
+        if (read >= 0 && cur >= entries[0].id)
+        {
+            if (holesFrom(cur))
+                return cur == lastId;
+            lag = entriesAdded - read;
+            return true;
+        }
+        immutable n = addedUpTo(cur);
+        lag = entriesAdded - n;
+        return n >= 0;
+    }
+
     /// Count of live entries with id strictly greater than `after` — a consumer
     /// group's lag (how many entries it has not yet been delivered). Sorted array
     /// ⇒ one binary search.
