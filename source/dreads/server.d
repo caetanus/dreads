@@ -1449,9 +1449,8 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             }
             if (gConfig.dashboard)
             {
-                setTimer(gConfig.dashboardIntervalMs.msecs, () nothrow {
-                    snapshotMetrics(gPubSub.channelCount(), gPubSub.patternCount());
-                }, true);
+                dashShardTimer();
+                setTimer(gConfig.dashboardIntervalMs.msecs, () nothrow { snapshotMetrics(); }, true);
                 if (auto dp = dashboardPort())
                     printf("dreads dashboard on http://%.*s:%u\n",
                         cast(int) gConfig.dashboardBind.length, gConfig.dashboardBind.ptr,
@@ -1497,7 +1496,6 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         cast(void) setTimer(1.seconds, delegate() @trusted nothrow {
             maintEvictionTick(); // clock pin + LRU clock + eviction + AOF fsync
             releaseIdleMigrateConns(); // close MIGRATE sockets idle > 10s
-            pubsubTapExpire(nowMs()); // disarm the dashboard message tap if polling stopped
         }, true);
         if (gConfig.amqpPort != 0)
             cast(void) setTimer(50.msecs, () @trusted nothrow { amqpTtlTick(); }, true);
@@ -7961,6 +7959,8 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
         {
         }
     }
+    version (DreadsDashboard)
+        dashShardTimer();
     // per-shard maintenance (phase 2.5c): each shard reaps its OWN expired keys
     // and evicts from its OWN partition, on its own event loop
     try
@@ -8222,6 +8222,63 @@ private void installScriptHoldHooks() nothrow
             tDeferHops = true;
             return raftSettle();
         };
+}
+
+version (DreadsDashboard)
+{
+    /// This thread's part of the dashboard's numbers, at its interval.
+    private void dashShardTimer() nothrow
+    {
+        import dreads.dashboard : snapshotShard;
+
+        if (!gConfig.dashboard)
+            return;
+        try
+            cast(void) setTimer(gConfig.dashboardIntervalMs.msecs, () nothrow {
+                snapshotShard(gPubSub.channelCount(), gPubSub.patternCount());
+            }, true);
+        catch (Exception)
+        {
+        }
+    }
+
+    /// A command of the dashboard (or the management API) about keys, with shards: it takes
+    /// a client's way to their owner, the AOF or the raft log. False: it is not about keys.
+    package bool dashShardCommand(const ref RVal cmd, scope const(ubyte)[] raw, ushort db,
+            ref ByteBuffer reply, ref Arena arena) nothrow
+    {
+        import dreads.aclcat : cmdIx;
+        import dreads.shard : myKeyspace;
+
+        if (!sharded())
+            return false;
+        char[32] b = void;
+        auto name = cmd.arr[0].str;
+        if (name.length > 16) // (as in executeCommand)
+            return false;
+        foreach (i, ch; name)
+            b[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
+        auto lname = cast(const(char)[]) b[0 .. name.length];
+        immutable op = aclCmdIndex(lname);
+        if (op < 0 || isScriptOp(op) || shardOwnerOf(cmd, op, lname) == -1
+                && broadcastKindOf(op) == BroadcastKind.none && op != cmdIx!"scan"
+                && op != cmdIx!"info" && op != cmdIx!"publish" && op != cmdIx!"spublish"
+                && !(op == cmdIx!"pubsub" && cmd.arr.length > 1 && !eqICDebug(cmd.arr[1].str, "TAP")))
+            return false;
+        Conn cx; // synthetic: as in a transaction, nothing blocks
+        cx.authed = true;
+        cx.inExec = true;
+        cx.dbp = myKeyspace(db);
+        if (tScriptHold)
+            scriptHoldWait();
+        gRespProto = 2;
+        cast(void) executeCommand(cx, cmd, raw, reply, arena, op, lname);
+        if (cx.shardPendCount > 0)
+            flushShardPending(cx, reply);
+        if (gNotifyGate)
+            flushPendingNotify();
+        return true;
+    }
 }
 
 // Scripts under sharding (see dreads.scripting): route each redis.call like the
@@ -10819,8 +10876,9 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
                 && cmd.arr.length == 3 && !(c.totalSubs > 0 && !c.resp3))
         {
             import core.atomic : atomicLoad, MemoryOrder;
-            import dreads.pubsub : gSubTotal;
+            import dreads.pubsub : gPubMessages, gSubTotal;
 
+            gPubMessages++;
             if (atomicLoad!(MemoryOrder.raw)(gSubTotal) == 0)
                 repInt(o, 0);
             else
@@ -12730,6 +12788,7 @@ private void amqpTtlTick() @trusted nothrow
 // Eviction tick for the databases THIS thread owns (see maintExpireTick).
 private void maintEvictionTick() @trusted nothrow
 {
+    pubsubTapExpire(nowMs()); // disarm the message tap if polling stopped
     if (tSkinConns.length && !gReplicator.isLeader)
         skinsDrop();
     watchTick();
