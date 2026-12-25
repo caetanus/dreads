@@ -33,6 +33,7 @@ import dreads.acl : AclUser, aclUser, aclInit, aclCheckPassword, aclGetOrCreate,
     aclLogReset, gAclLogSend, aclNewUser, aclFreeUser, aclLogCount, aclLogAt, gAclLogMaxLen, gAclActive, aclDeniedDb,
     aclCanAccessDb, aclCanAccessKey, forEachCommandKey;
 import dreads.aclcat : cmdIx, gCmdCats;
+import dreads.cmdform : gFormChecked, refusedForm;
 import dreads.authpw : initAuthPw;
 import dreads.aof : Aof, aofLoad, aofRewrite, aofShardFile;
 import dreads.commands : dispatch, dispatchPlain, globMatch, globMatchAny, isWriteCommand, isPausedByWrite,
@@ -11709,6 +11710,8 @@ private bool multiQueueable(int opcode, scope const(char)[] uname, scope const(c
         unknownCmd(o, name);
         return false;
     }
+    if (gFormChecked[opcode] && refusedForm(opcode, lname, cmd.arr, gConfig.clusterEnabled, true, o))
+        return false;
     immutable a = gCmdArity[opcode];
     if (a == UNIMPL)
     {
@@ -12859,6 +12862,16 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
         repSimple(o, "QUEUED");
         return true;
     }
+    if (opcode >= 0 && gFormChecked[opcode])
+    {
+        immutable at = o.length;
+        if (refusedForm(opcode, lname, cmd.arr, gConfig.clusterEnabled, false, o))
+        {
+            if (c.shardPendCount > 0)
+                behindPending(c, o, at);
+            return true;
+        }
+    }
     return executeCommand(c, cmd, rawCmd, o, arena, opcode, lname);
 }
 
@@ -12893,6 +12906,9 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             lnbuf[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
         lname = cast(const(char)[]) lnbuf[0 .. name.length];
         opcode = aclCmdIndex(lname);
+        if (opcode >= 0 && gFormChecked[opcode]
+                && refusedForm(opcode, lname, cmd.arr, gConfig.clusterEnabled, false, o))
+            return true; // (EXEC's)
     }
     // The uppercase name, built on first use: a pure data command (the hot
     // path) never asks for it, so it no longer pays the copy per command.
@@ -13285,7 +13301,10 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
                 }
                 else
                 {
-                    repError(o, "ERR Syntax error in HELLO");
+                    o.append("-ERR Syntax error in HELLO option '");
+                    foreach (ch; args[i].str)
+                        o.appendByte(ch == '\r' || ch == '\n' ? ' ' : ch);
+                    o.append("'\r\n");
                     return true;
                 }
             }
@@ -14342,7 +14361,10 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             immutable rc = applyOne(lname, value);
             if (rc == 1)
             {
-                repError(o, "ERR Unsupported CONFIG parameter");
+                o.append("-ERR Unknown option or number of arguments for CONFIG SET - '");
+                foreach (ch; lname)
+                    o.appendByte(ch == '\r' || ch == '\n' ? ' ' : ch);
+                o.append("'\r\n");
                 return;
             }
             else if (rc == 2)

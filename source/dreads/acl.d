@@ -1246,12 +1246,7 @@ const(char)[] commandRouteKeyIx(int i, scope const(char)[] lname,
         return null; // unknown command → run locally, let dispatch error it
     immutable pos = gRouteFirstKey[i];
     if (pos == ROUTE_KEYLESS)
-    {
-        import dreads.aclcat : cmdIx;
-
-        // the key follows the subcommand; replaying the log asks here
-        return i == cmdIx!"xgroup" && arr.length > 2 ? arr[2].str : null;
-    }
+        return null;
     if (pos >= 1)
         return pos < arr.length ? arr[pos].str : null;
     // ROUTE_FALLBACK: extract the first key the slow-but-rare way
