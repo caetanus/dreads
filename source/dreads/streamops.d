@@ -593,6 +593,8 @@ private void repNoGroup(ref ByteBuffer o, scope const(char)[] group,
     o.append("'\r\n");
 }
 
+private enum XGROUP_NO_KEY = "ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically.";
+
 /// XGROUP CREATE key g id|$ [MKSTREAM] | DESTROY key g |
 /// CREATECONSUMER key g c | DELCONSUMER key g c
 public void xgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc nothrow
@@ -659,7 +661,7 @@ public void xgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         if (obj is null && !mkstream)
         {
             repError(o,
-                    "ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically.");
+                    XGROUP_NO_KEY);
             return;
         }
         if (obj is null)
@@ -687,7 +689,12 @@ public void xgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
     }
     if (eqICKeyword(sub, "DESTROY"))
     {
-        immutable destroyed = obj !is null && obj.stream.groups.del(gname);
+        if (obj is null)
+        {
+            repError(o, XGROUP_NO_KEY);
+            return;
+        }
+        immutable destroyed = obj.stream.groups.del(gname);
         gWriteNoOp = !destroyed;
         repInt(o, destroyed ? 1 : 0);
         if (destroyed)

@@ -20,6 +20,7 @@ import dreads.notify : notifyKeyspaceEvent, notifyKeyspaceEventDb, NClass, gNoti
 import dreads.obj : Keyspace, ObjType, RObj, gDbs, NUM_DBS, RESP_DBS, gExpiredFields, gImportMode,
     gImportSourceActive;
 import dreads.resp;
+import dreads.cmdform : flushArgsOk;
 import dreads.stream : FieldPair, Stream, StreamID;
 import dreads.det : detNow = now;
 import emplace.vector : Vector;
@@ -320,6 +321,12 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
         {
             if (args.length >= 1 && eqICKeyword(args[0].str, "HELP"))
                 repHelp!"COMMAND"(o);
+            else if (args.length >= 1 && eqICKeyword(args[0].str, "COUNT"))
+            {
+                import dreads.cmdarity : commandCount;
+
+                repInt(o, commandCount);
+            }
             else if (args.length >= 2 && eqICKeyword(args[0].str, "GETKEYS"))
                 commandGetKeys(args[1 .. $], o);
             else
@@ -403,6 +410,11 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
         }
     case cmdIx!"flushdb":
         {
+            if (!flushArgsOk(args)) // (from a script; a client's is refused before)
+            {
+                repError(o, "ERR syntax error");
+                break;
+            }
             ks.clear(); // current database only
             ftFlushDrop();
             repSimple(o, "OK");
@@ -410,6 +422,11 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
         }
     case cmdIx!"flushall":
         {
+            if (!flushArgsOk(args))
+            {
+                repError(o, "ERR syntax error");
+                break;
+            }
             import dreads.shard : sharded, siblingDb;
             import dreads.obj : RESP_DBS;
 
@@ -4710,6 +4727,8 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
         {
             if (args.length >= 1 && eqICKeyword(args[0].str, "RESET"))
                 repInt(o, 0);
+            else if (args.length >= 1 && eqICKeyword(args[0].str, "HELP"))
+                repHelp!"LATENCY"(o);
             else
                 repArrayHeader(o, 0); // LATEST / HISTORY
             break;
@@ -7175,7 +7194,7 @@ private void objectCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @n
     auto obj = ks.lookup(args[1].str, false); // introspection: don't count as access
     if (obj is null)
     {
-        repError(o, "ERR no such key");
+        repNullBulk(o);
         return;
     }
     import dreads.config : gConfig;

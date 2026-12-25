@@ -361,6 +361,14 @@ private immutable CmdArity[] gAritySrc = [
     {"dreads.ftaggpart", -3},
 ];
 
+/// COMMAND COUNT: what a client may call.
+enum int commandCount = () {
+    int n;
+    foreach (ref s; gAritySrc)
+        n += s.arity != UNIMPL && !(s.name.length > 7 && s.name[0 .. 7] == "dreads.");
+    return n;
+}();
+
 /// gCmdArity[i] is the arity of gCmdCats[i] (built at compile time; a command
 /// missing from gAritySrc is a compile error).
 immutable short[gCmdCats.length] gCmdArity = () {
