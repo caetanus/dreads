@@ -14609,6 +14609,13 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
     ulong seen = 0; // XREADGROUP: what was there when the log last said "nothing new"
     ByteBuffer send, rep; // per call: other fibers run while this one waits
     int ec = isStream ? gKeyActivity.emitCount : 0;
+    // one who waits from here on, not from waitForActivity on: this fiber also yields between
+    // looking and parking (the log, the flush), and what is added then must be told
+    if (isStream)
+        tKeyWaiters++;
+    scope (exit)
+        if (isStream)
+            tKeyWaiters--;
     scope (exit)
         if (registered)
         {
