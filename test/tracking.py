@@ -244,7 +244,7 @@ def limit(port, mode, bad):
     a = C(port, True)
     a("CLIENT", "TRACKING", "ON", *(["NOLOOP"] if mode in MODES else []))  # (Valkey does not tell then)
     for lowered in (False, True):
-        b("CONFIG", "SET", "tracking-table-max-keys", 1000 if lowered else 40)
+        b("CONFIG", "SET", "tracking-table-max-keys", 4000 if lowered else 40)  # (each thread or shard has its part)
         a.many(*[("GET", k) for k in keys])
         if lowered:
             if info(b"tracking_total_keys") != 400:

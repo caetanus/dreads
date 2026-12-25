@@ -1401,6 +1401,7 @@ private void encodeEffect(scope const(RVal)[] arr) nothrow @nogc
     encodeCmd(gCtx.effectBuf, arr);
 }
 
+private bool tCallWrote; // TLS: the last script command of this thread changed data, not under raft
 private bool gRunAhead; // TLS: serveCmdSlot's call goes into the log with the script's others
 
 // (raft) The answer when a script's writes did not make it into the log.
@@ -1424,6 +1425,7 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
         scope const(RVal)[] arr, bool isWrite, ulong clock, ulong userId, int respLevel,
         ref Arena arena, ref ByteBuffer reply, ref ByteBuffer effScratch) nothrow
 {
+    tCallWrote = false;
     import dreads.resp : gRespProto;
 
     // ACL: a redis.call must obey the CALLER's permissions, not the fact that
@@ -1571,7 +1573,7 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
     import dreads.commands : raftLogsByIdx;
     import dreads.replicator : gReplicator;
 
-    if (!isWrite && !(gReplicator !is null && raftLogsByIdx(cidx)))
+    if (!isWrite && !raftLogsByIdx(cidx)) // (GETEX: a read that may write)
     {
         if (gScriptEveryShard !is null)
         {
@@ -1633,15 +1635,19 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
         if (gScriptEveryShard(cmd, effScratch.data, cast(ushort) ks.db, respLevel, reply, arena))
         {
             if (reply.length > 0 && reply.data[0] != '-')
-                gScriptWrote = true;
+                gScriptWrote = tCallWrote = true;
             return 0;
         }
     }
     // standalone: dispatch with the frozen clock, then log the effect
-    dispatch(cmd, ks, reply, arena, clock);
+    import dreads.commands : dispatchWrite, gWriteNoOp;
+
+    dispatchWrite(cmd, ks, reply, arena, clock, cidx);
     auto rd = reply.data;
-    if (rd.length > 0 && rd[0] != '-')
+    if (rd.length > 0 && rd[0] != '-' && (isWrite || !propagationOverride.empty)
+            && !gWriteNoOp)
     {
+        tCallWrote = true;
         if (gScriptEffectSink !is null)
         {
             if (!propagationOverride.empty)
@@ -1652,8 +1658,10 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
                 gScriptEffectSink(effScratch.data);
             }
         }
-        gScriptWrote = true;
     }
+    if (tCallWrote || isWrite && rd.length > 0 && rd[0] != '-')
+        gScriptWrote = true; // (from here on it is not refused for memory, changed or not)
+    gWriteNoOp = false; // (the EVAL's own from here on)
     propagationOverride.clear();
     return 0;
 }
@@ -2586,7 +2594,7 @@ private void serveCmdSlot() nothrow
     scope (exit)
         slot.reply = reply.data;
     slot.status = 0;
-    slot.needDone = false;
+    slot.needDone = tCallWrote = false;
     tServedCall = true;
     if (slot.begin || (gReplicator is null && !tScriptHold))
     {
@@ -2618,7 +2626,7 @@ private void serveCmdSlot() nothrow
     if (slot.callerTrack && !slot.isWrite && slot.status == 0 && reply.length && reply.data[0] != '-'
             && gScriptShardRead !is null)
         gScriptShardRead(slot.callerTrack, cmd);
-    slot.needDone = slot.logs || slot.isWrite && gScriptShardWrote !is null && gScriptShardWrote(cmd);
+    slot.needDone = slot.logs || tCallWrote && gScriptShardWrote !is null && gScriptShardWrote(cmd);
 }
 
 /// Redis reply -> Lua value conversion rules.

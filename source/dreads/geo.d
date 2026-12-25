@@ -9,7 +9,7 @@ import core.stdc.math : asin, cos, sin, sqrt;
 import core.stdc.stdio : snprintf;
 import core.stdc.stdlib : qsort;
 
-import dreads.commands : eqICKeyword, parseDouble, parseLong;
+import dreads.commands : gWriteNoOp, eqICKeyword, parseDouble, parseLong;
 import dreads.mem : Arena, ByteBuffer;
 import dreads.obj : Keyspace, ObjType, RObj;
 import dreads.resp;
@@ -173,6 +173,7 @@ public void geoadd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         if (!exists || cur != score)
             changed++;
     }
+    gWriteNoOp = changed == 0;
     repInt(o, ch ? changed : added);
 }
 
@@ -557,7 +558,7 @@ private void storeHits(ref Keyspace ks, scope const(char)[] dest,
 
     if (hits.length == 0)
     {
-        ks.del(dest);
+        gWriteNoOp = !ks.del(dest);
         repInt(o, 0);
         return;
     }
@@ -761,7 +762,10 @@ public void georadius(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
     else if (sp.storeDistKey.length)
         storeHits(ks, sp.storeDistKey, hits, true, sp.unit, o);
     else
+    {
+        gWriteNoOp = true; // GEORADIUS without STORE only reads
         emitHits(o, hits, sp);
+    }
 }
 
 // ---------------------------------------------------------------------------
