@@ -60,6 +60,29 @@ def beat():
             BEAT.append((was, t - was))
 
 
+DISK = []  # (when, until) a small append of our own, to a file of our own, waited
+
+
+def disk():
+    with open("%s/aofrw-disk" % DIR, "ab", 0) as f:
+        while True:
+            t = time.monotonic()
+            f.write(b"x" * 200)
+            if time.monotonic() - t > .02:
+                DISK.append((t, time.monotonic()))
+            LAST[0] = t
+            time.sleep(.004)
+
+
+LAST = [0.0]  # when the last append that is over began
+
+
+def disk_waited(a, b):
+    while LAST[0] < b:  # (one that began before is still to end)
+        time.sleep(.004)
+    return any(x < b and y > a for x, y in DISK)
+
+
 def children(pid):
     r = []
     for t in os.listdir("/proc/%d/task" % pid):
@@ -118,11 +141,13 @@ def run(mode, port):
         [t.start() for t in ts]
         time.sleep(.7)
         usual, worst[0] = worst[0], 0.0
-        took = []
-        for turn in range(3):
-            t = time.monotonic()
+        # When the disk makes everybody wait, nothing is learned about the server: that turn does
+        # not count, and another is made. Three have to count; a wait in one of them is ours.
+        took, rw, turn, counted, until = [0.0], 0.0, 0, 0, time.monotonic() + 45
+        while counted < 3 and time.monotonic() < until:
+            worst[0], t = 0.0, time.monotonic()
             r = c("BGREWRITEAOF")
-            took.append(time.monotonic() - t)
+            reply = time.monotonic() - t
             if not r.startswith("+"):
                 bad.append("rewrite: " + r)
             if turn == 0:
@@ -131,8 +156,19 @@ def run(mode, port):
                     bad.append("a second one meanwhile: " + r)
             if done(c) != "ok":
                 bad.append("rewrite %d failed" % turn)
-        rw = worst[0]
+            time.sleep(.05)  # (who waits has its answer)
+            turn += 1
+            if disk_waited(t - .05, time.monotonic()):
+                time.sleep(1)
+                continue
+            counted += 1
+            took.append(reply)
+            rw = max(rw, worst[0])
+        if counted < 3:
+            bad.append("the disk made us wait in %d of %d rewrites: nothing measured" % (turn - counted, turn))
         note = "longest wait %.0f ms (%.0f without), reply in %.0f ms" % (rw * 1e3, usual * 1e3, max(took) * 1e3)
+        if turn > counted:
+            note += "; %d rewrites not counted, the disk waited up to %.0f ms" % (turn - counted, max(b - a for a, b in DISK) * 1e3)
         if BEAT:
             note += "; the test itself stood still %d times, up to %.0f ms" % (len(BEAT), max(g for _, g in BEAT) * 1e3)
         if max(took) > .05 or rw > usual + .06:
@@ -215,5 +251,6 @@ def run(mode, port):
 
 want = sys.argv[4].split(",") if len(sys.argv) > 4 else list(MODES)
 threading.Thread(target=beat, daemon=True).start()
+threading.Thread(target=disk, daemon=True).start()
 with ThreadPoolExecutor() as ex:
     sys.exit(not all(list(ex.map(lambda x: run(x[1], PORT + x[0]), enumerate(want)))))

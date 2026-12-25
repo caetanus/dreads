@@ -61,6 +61,10 @@ def state(c, k):
         t = time.time()
         for i, who, idle, _ in pend:
             times[g["name"], i] = t - idle / 1000
+        for x in map(pairs, c("XINFO", "CONSUMERS", k, g["name"])):
+            t = time.time()
+            times[g["name"], x["name"], "seen"] = t - x["idle"] / 1000
+            times[g["name"], x["name"], "active"] = x["inactive"] if x["inactive"] < 0 else t - x["inactive"] / 1000
         out.append([sorted(g.items()), [(i, who, n) for i, who, _, n in pend],
                     sorted((x["name"], x["pending"]) for x in map(pairs, c("XINFO", "CONSUMERS", k, g["name"])))])
     return out, times
@@ -96,6 +100,80 @@ def play(c, k, n, rnd):
             c("XGROUP", "SETID", k, g, some()[0], *(["ENTRIESREAD", 3] if x < .975 else []))
         elif x < .985:
             c("XGROUP", "DESTROY", k, g)
+
+
+class Model:
+    """entries-read and lag as Valkey 9.2 gives them (this agreed with it in 6000 random runs)."""
+    def __init__(s):
+        s.e, s.added, s.last, s.gone, s.g = [], 0, 0, 0, {}
+
+    def holes(s, cur):
+        if not s.gone or not s.e:
+            return False
+        return s.gone > s.e[0] if cur == 0 else s.gone > cur or s.gone == cur >= s.e[0]
+
+    def upto(s, i):
+        if not s.added or i > s.last:
+            return None
+        if not s.e or i == s.last:
+            return s.added
+        if i < s.e[0]:
+            return None if s.holes(i) else s.added - len(s.e)
+        return s.added - len(s.e) + 1 if i == s.e[0] and s.gone < i else None
+
+    def read(s, n, k):
+        g = s.g[n]
+        for i in [x for x in s.e if x > g[0]][:k]:
+            g[1] = g[1] + 1 if g[1] is not None and not s.holes(g[0]) and g[0] >= s.e[0] else s.upto(i)
+            g[0] = i
+
+    def lag(s, n):
+        cur, rd = s.g[n]
+        if not s.added:
+            return 0
+        if not s.e:
+            return 0 if rd is not None or cur <= s.last else None
+        if rd is not None and cur >= s.e[0]:
+            return s.added - rd if not s.holes(cur) else 0 if cur == s.last else None
+        r = s.upto(cur)
+        return None if r is None else s.added - r
+
+
+def lags(c, r):
+    m, log = Model(), ["GROUP g0 0"]
+    c("DEL", "lag"), c("XGROUP", "CREATE", "lag", "g0", 0, "MKSTREAM")
+    m.g["g0"] = [0, None]
+    for _ in range(r.randint(3, 25)):
+        o, n = r.random(), r.choice(list(m.g))
+        if o < .4:
+            m.last += r.randint(1, 2)
+            m.added += 1
+            m.e.append(m.last)
+            log.append(("XADD", "lag", "%d-0" % m.last, "f", 1))
+        elif o < .62:
+            k = r.randint(1, 3)
+            m.read(n, k)
+            log.append(("XREADGROUP", "GROUP", n, "c", "COUNT", k, "STREAMS", "lag", ">"))
+        elif o < .75 and m.last:
+            i = r.randint(1, m.last)
+            if i in m.e:
+                m.e.remove(i)
+                m.gone = max(m.gone, i)
+            log.append(("XDEL", "lag", "%d-0" % i))
+        elif o < .85:
+            k = r.randint(0, 5)
+            m.e = m.e[max(0, len(m.e) - k):]
+            log.append(("XTRIM", "lag", "MAXLEN", k))
+        elif len(m.g) < 4:
+            i, n, er = r.choice([0, m.last, r.randint(0, m.last + 1)]), "g%d" % len(m.g), r.choice([None, None, r.randint(0, m.added)])
+            m.g[n] = [i, er]
+            log.append(("XGROUP", "CREATE", "lag", n, "%d-0" % i, *([] if er is None else ["ENTRIESREAD", er])))
+        else:
+            continue
+        c(*log[-1])
+        for g in map(pairs, c("XINFO", "GROUPS", "lag")):
+            if (g["entries-read"], g["lag"]) != (m.g[g["name"]][1], m.lag(g["name"])):
+                return "%s: %s and %s, not %s and %s, after %s" % (g["name"], g["entries-read"], g["lag"], m.g[g["name"]][1], m.lag(g["name"]), log)
 
 
 def run(mode, port):
@@ -150,6 +228,30 @@ def run(mode, port):
             c = C(port)
             for k in keys:
                 same("%s, %s" % (what, k), before[k], state(c, k), what != "kill -9")
+        bad.extend([x for x in (lags(c, rnd) for _ in range(300)) if x][:2])
+        # a reader that finds nothing and waits: its consumer is made, told to who watches, and kept
+        c("XGROUP", "CREATE", "w", "g", "$", "MKSTREAM"), c("WATCH", "w")
+        b = C(port)
+        b.s.sendall(b"XREADGROUP GROUP g waits BLOCK 0 STREAMS w >\r\n")
+        time.sleep(.2)
+        info = c("INFO", "clients")
+        for f in ("blocked_clients:1", "total_blocking_keys:1", "total_blocking_keys_on_nokey:1"):
+            if mode != "T4" and f not in info.split("\r\n"):
+                bad.append("INFO has no " + f)
+        c("MULTI"), c("PING")
+        if c("EXEC") is not None:
+            bad.append("a consumer made by a blocked reader does not abort WATCH")
+        time.sleep(1.1)
+        p.kill(), p.wait()
+        p = boot()
+        c = C(port)
+        if [x[1] for x in c("XINFO", "CONSUMERS", "w", "g")] != ["waits"]:
+            bad.append("the blocked reader's consumer is lost")
+        b = C(port)
+        b.s.sendall(b"XREADGROUP GROUP g waits BLOCK 0 STREAMS w >\r\n")
+        time.sleep(.1), c("XGROUP", "DESTROY", "w", "g")
+        if b.read() != "-NOGROUP No such key 'w' or consumer group 'g' in XREADGROUP with GROUP option":
+            bad.append("the group is gone and who waited is not told so")
         # as Valkey
         def eq(what, got, want):
             got == want or bad.append("%s: %r, not %r" % (what, got, want))

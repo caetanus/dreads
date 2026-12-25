@@ -162,6 +162,9 @@ public __gshared ScriptApplyHook gScriptApplyHook;
 public alias ScriptCountHook = size_t function() nothrow @nogc;
 public __gshared ScriptCountHook gScriptCountHook;
 
+/// How many keys the blocked clients wait for (the server knows).
+public __gshared void function(out long total, out long onNoKey) nothrow @nogc gBlockingKeysHook;
+
 /// Redis's proto-max-bulk-len default: 512MB per string value.
 private enum MAX_STRING_LEN = 512UL * 1024 * 1024;
 
@@ -3327,11 +3330,17 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             immutable reason = paused ? "client_pause" : "none";
             immutable actions = !paused ? "none" : (gPauseAll ? "all" : "write");
             immutable long premain = paused ? cast(long)(gPauseUntilMs - now) : 0;
+            long bkeys, bnokey;
+            if (gBlockingKeysHook !is null)
+                gBlockingKeysHook(bkeys, bnokey);
             auto n = snprintf(b.ptr, b.length,
                     "# Clients\r\nconnected_clients:%lld\r\nblocked_clients:%lld\r\npaused_reason:%s\r\n"
                     ~ "paused_actions:%s\r\npaused_timeout_milliseconds:%lld\r\n",
                     gConnectedClients, atomicLoad!(MemoryOrder.raw)(gBlockedClients),
                     reason.ptr, actions.ptr, premain);
+            ib.append(b[0 .. n]);
+            n = snprintf(b.ptr, b.length,
+                    "total_blocking_keys:%lld\r\ntotal_blocking_keys_on_nokey:%lld\r\n", bkeys, bnokey);
             ib.append(b[0 .. n]);
             n = snprintf(b.ptr, b.length,
                     "# Memory\r\nused_memory:%llu\r\nmem_clients_normal:%llu\r\n"

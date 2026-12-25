@@ -1412,9 +1412,10 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     initAuthPw(); // libsodium (Argon2 builds); no-op otherwise
     aclInit(); // seed the default ACL user (on nopass +@all ~* &*)
     {
-        import dreads.commands : gAclApplyHook, gScriptApplyHook;
+        import dreads.commands : gAclApplyHook, gBlockingKeysHook, gScriptApplyHook;
         import dreads.scripting : gScriptPersist;
 
+        gBlockingKeysHook = &blockingKeys;
         gAclApplyHook = &aclApplyLogged; // apply-path (replay/commit) ACL
         gAclLogSend = &aclLogSend;
         tAclHome = true;
@@ -3344,6 +3345,56 @@ private bool peerGone(Conn* c) nothrow
     }
     catch (Exception)
         return true;
+}
+
+/// One who waits for a stream, on its own stack: INFO counts the keys.
+private struct StreamWait
+{
+    StreamWait* prev, next;
+    const(RVal)[] keys;
+    int db;
+    bool group; // told when the key goes too
+}
+
+private StreamWait* tStreamWaits;
+
+/// How many keys the blocked clients of this thread wait for, and how many of them
+/// would wake somebody by going away.
+private void blockingKeys(out long total, out long onNoKey) nothrow @nogc @trusted
+{
+    import emplace.hashmap : HashSet;
+
+    HashSet all, groups;
+    ByteBuffer k;
+    const(char)[] named(int db, scope const(char)[] key) nothrow @nogc
+    {
+        k.clear();
+        k.appendByte(cast(ubyte) db);
+        k.append(key);
+        return cast(const(char)[]) k.data;
+    }
+
+    foreach (db; 0 .. NUM_DBS)
+        foreach (i; 0 .. gWaiters[db].capacity)
+            if (gWaiters[db].slotLive(i))
+                foreach (j; 0 .. gWaiters[db].valAt(i).q.length)
+                {
+                    auto e = gWaiters[db].valAt(i).q[j];
+                    if (e.c !is null && e.c.bwGen == e.gen)
+                    {
+                        all.add(named(db, gWaiters[db].keyAt(i)));
+                        break;
+                    }
+                }
+    for (auto w = tStreamWaits; w !is null; w = w.next)
+        foreach (ref a; w.keys)
+        {
+            all.add(named(w.db, a.str));
+            if (w.group)
+                groups.add(named(w.db, a.str));
+        }
+    total = all.length;
+    onNoKey = groups.length;
 }
 
 private WaiterQ* waitQ(int db, scope const(char)[] key, bool create) nothrow @trusted
@@ -7806,6 +7857,7 @@ private immutable string[] INFO_SUM_FIELDS = [
     "acl_access_denied_key", "acl_access_denied_channel",
     "rdb_changes_since_last_save", "tracking_total_keys", "tracking_total_items",
     "tracking_total_prefixes", // (a prefix counts once for each client)
+    "total_blocking_keys", "total_blocking_keys_on_nokey",
 ];
 
 // Extract the text payload of a bulk ($) or verbatim (=) INFO reply.
@@ -15426,7 +15478,8 @@ private const(char)[] parseTimeout(scope const(char)[] s, out ulong ms) nothrow
 /// True while the caller should keep waiting (updates the emit count).
 // XREAD BLOCK is fan-out (all readers wake and read the same new entries — no
 // hand-off), so it stays on the global broadcast event, not the per-key FIFO.
-private bool waitForActivity(Conn* c, ref int ec, ref long remainingMs, ulong timeoutMs) nothrow
+private bool waitForActivity(Conn* c, ref int ec, ref long remainingMs, ulong timeoutMs,
+        const(RVal)[] keys, bool group) nothrow
 {
     import core.time : MonoTime, msecs;
 
@@ -15456,8 +15509,17 @@ private bool waitForActivity(Conn* c, ref int ec, ref long remainingMs, ulong ti
     // through ShardMsg.blockKick (the owner's drain emits gKeyActivity).
     auto slice = timeoutMs == 0 ? 3_600_000 : remainingMs;
     tKeyWaiters++; // gates the write-tail emit (see wakeKeyActivity)
+    auto me = StreamWait(null, tStreamWaits, keys, c is null ? 0 : c.dbp.db, group);
+    if (tStreamWaits !is null)
+        tStreamWaits.prev = &me;
+    tStreamWaits = &me;
     scope (exit)
+    {
+        (me.prev is null ? tStreamWaits : me.prev.next) = me.next;
+        if (me.next !is null)
+            me.next.prev = me.prev;
         tKeyWaiters--;
+    }
     auto before = MonoTime.currTime;
     immutable parked = partPark(); // threads policy: never wait with the partition held
     ec = gKeyActivity.waitUninterruptible(msecs(slice), ec);
@@ -15919,7 +15981,7 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
                 bool wrong;
                 auto obj = c.dbp.lookupTyped(k.str, type, wrong);
                 auto g = obj is null ? null : obj.stream.groups.get(group);
-                if (g is null)
+                if (g is null || firstPass && !g.consumers.exists(args[2].str)) // (it makes the consumer)
                 {
                     take = true; // an error, and the apply words it
                     break;
@@ -16001,7 +16063,7 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
         flushBeforeBlock(c, o);
         if (isStream)
         {
-            if (!waitForActivity(&c, ec, remaining, timeoutMs))
+            if (!waitForActivity(&c, ec, remaining, timeoutMs, keys, true))
             {
                 o.append(gone);
                 return true;
@@ -16492,7 +16554,8 @@ private void xreadBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
             return;
         }
         firstPass = false;
-        if (c.inMulti || c.inExec || !waitForActivity(&c, ec, remaining, timeoutMs))
+        if (c.inMulti || c.inExec || !waitForActivity(&c, ec, remaining, timeoutMs,
+                args[streamsAt + 1 .. $][0 .. half], false))
         {
             o.append(nil);
             return;
@@ -16563,6 +16626,8 @@ private void xreadgroupBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
         repBulk(synth, a.str);
     }
 
+    const(RVal)[] keys;
+    cast(void) xreadgroupWaits(c, args, null, &keys);
     ByteBuffer attempt;
     auto ec = gKeyActivity.emitCount;
     long remaining = cast(long) timeoutMs;
@@ -16583,9 +16648,16 @@ private void xreadgroupBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
         // re-check ACL every pass — perms may have been revoked while blocked
         if (gAclActive && c.user !is null && aclDenies(c, cmd2, "xreadgroup", o))
             return;
+        gWriteNoOp = false;
         dispatch(cmd2, *c.dbp, attempt, arena);
-        propagationOverride.clear();
         auto rep = cast(const(char)[]) attempt.data;
+        if (rep == nil && !gWriteNoOp) // nothing to read, but its consumer is new
+        {
+            if (myAof().enabled)
+                myAof().append(propagationOverride.data);
+            noteWriteInside(cmd2); // (it gives the ones who wait nothing to read)
+        }
+        propagationOverride.clear();
         // a real error (NOGROUP, WRONGTYPE, bad id) surfaces immediately
         if (rep.length > 0 && rep[0] == '-')
         {
@@ -16601,7 +16673,7 @@ private void xreadgroupBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
             noteWrite(cmd2);
             return;
         }
-        if (!waitForActivity(&c, ec, remaining, timeoutMs))
+        if (!waitForActivity(&c, ec, remaining, timeoutMs, keys, true))
         {
             o.append(nil);
             return;
