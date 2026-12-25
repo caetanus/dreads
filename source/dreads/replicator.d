@@ -87,6 +87,8 @@ private immutable VOID_UNIT = cast(immutable(ubyte)[]) "*1\r\n$5\r\nMULTI\r\n";
 public __gshared void function(bool ended) nothrow gSnapshotUsers;
 public __gshared void function(ref ByteBuffer outBuf) nothrow gShardedSnapshotDump;
 public __gshared void function(scope const(ubyte)[] data) nothrow gShardedSnapshotLoad;
+/// Unsharded: a snapshot has replaced every key.
+public __gshared void function() nothrow gKeysReplaced;
 
 /// Who waits for each entry of the log (raft thread only). As big as what is under
 /// way needs: clients decide that, and an entry whose place were taken by a later one
@@ -213,6 +215,10 @@ private enum CtlKind : uint
     replay = 2, // send the snapshot (CommitKind.replay) and the entries once more
 }
 
+/// While a write is applied: the connection it came from, if that one tracks (CLIENT
+/// TRACKING), else 0.
+public ulong gApplyWriter;
+
 // A pending client write. Lives entirely on the main loop: proposeWrite fills
 // reqBuf and blocks on `done`; applyLoop fills reply and emits. The raft loop
 // only carries the opaque pointer, never dereferencing it.
@@ -232,6 +238,7 @@ private struct Pending
     // a sharded write never parks a spawned fiber on a raft slot (the crash).
     uint reqShard;
     void* clientPend;
+    ulong writer; // see gApplyWriter
     bool resp3; // the client's protocol: the apply frames the reply in it
     bool write; // a client write not applied (or failed) yet, see unapplied
     bool here; // a script's writes, applied here before they were proposed
@@ -420,6 +427,7 @@ final class Replicator
         p.orphan = false;
         p.idx = 0; // set when proposed; a reused slot must not carry a stale index
         p.reqShard = 0;
+        p.writer = 0;
         p.resp3 = false;
         p.clientPend = null; // default: an awaited slot (proposeAsync), not fire-and-forget
         p.reply.clear();
@@ -442,7 +450,7 @@ final class Replicator
     /// consecutive writes: proposeAsync them all, then awaitWrite each in order.
     /// The handle MUST be passed to awaitWrite exactly once (to reap the reply
     /// and release the slot).
-    void* proposeAsync(scope const(ubyte)[] rawCmd, ulong clock, ushort db) nothrow
+    void* proposeAsync(scope const(ubyte)[] rawCmd, ulong clock, ushort db, ulong writer = 0) nothrow
     {
         if (!atomicLoad(leaderFlag))
             return null;
@@ -462,6 +470,7 @@ final class Replicator
         // bytes, built into the slot's own buffer so it stays valid across a
         // backpressure wait. The db index routes the apply to gDbs[db] (multi-db).
         slot.resp3 = gRespProto >= 3;
+        slot.writer = writer;
         slot.reqBuf.clear();
         ubyte[10] hdr = void;
         foreach (i; 0 .. 8)
@@ -501,9 +510,9 @@ final class Replicator
     /// Synchronous write (used inside MULTI/EXEC and by non-pipelined callers).
     /// Returns false when this node is not the leader or the proposal is rejected
     /// because leadership was lost in flight.
-    bool proposeWrite(scope const(ubyte)[] rawCmd, ulong clock, ushort db, ref ByteBuffer o)
+    bool proposeWrite(scope const(ubyte)[] rawCmd, ulong clock, ushort db, ref ByteBuffer o, ulong writer = 0)
     {
-        auto h = proposeAsync(rawCmd, clock, db);
+        auto h = proposeAsync(rawCmd, clock, db, writer);
         if (h is null)
             return false;
         return awaitWrite(h, o);
@@ -517,7 +526,7 @@ final class Replicator
     /// reply READONLY itself (this returns false without proposing). `clientPend` is
     /// carried opaquely to the apply and back to the client's drain.
     bool proposeForClient(scope const(ubyte)[] rawCmd, ulong clock, ushort db,
-            uint reqShard, void* clientPend, bool resp3) nothrow
+            uint reqShard, void* clientPend, bool resp3, ulong writer = 0) nothrow
     {
         if (!atomicLoad(leaderFlag))
             return false;
@@ -527,6 +536,7 @@ final class Replicator
         slot.reqShard = reqShard;
         slot.clientPend = clientPend;
         slot.resp3 = resp3;
+        slot.writer = writer;
         slot.reqBuf.clear();
         ubyte[10] hdr = void;
         foreach (i; 0 .. 8)
@@ -1042,8 +1052,12 @@ final class Replicator
         // the reply goes to the client that sent this, not to the last one served
         immutable savedProto = gRespProto;
         gRespProto = slot !is null && slot.resp3 ? 3 : 2;
+        gApplyWriter = slot !is null ? slot.writer : 0;
         scope (exit)
+        {
             gRespProto = savedProto;
+            gApplyWriter = 0;
+        }
 
         // Sharded: route the committed command to the shard owning its key and
         // apply it THERE with this injected clock (the AOF's per-shard routing).
@@ -1170,6 +1184,9 @@ final class Replicator
             gShardedSnapshotLoad(data);
             return;
         }
+        scope (exit)
+            if (gKeysReplaced !is null)
+                gKeysReplaced();
         try
         {
             foreach (ref d; gDbs) // a snapshot is authoritative for EVERY db

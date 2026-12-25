@@ -132,3 +132,21 @@ both accept writes for *s* (unlike gossip races).
 - **Client hop cost:** measure the router→shard hop under pipelining; if it
   dominates for single-shard-heavy workloads, add a same-thread fast path when
   the connection's traffic is slot-affine.
+
+## Client-side caching (`CLIENT TRACKING`)
+
+The shard that owns a key keeps who read it. A hopped command of a tracking connection
+carries the connection's id (`HOP_TRACK`), so the owner records its reads and knows its
+writes (`NOLOOP`). Every change passes through the functions that serve `WATCH`
+(`noteWrite` and its kin), and those connections are told by a message
+(`ShardMsg.track`) which nobody waits to send. `BCAST` connections are announced to every
+shard before the `OK`; prefixes are matched where the connection is.
+
+A message may overtake the reply that carried the old value. So a connection in the middle
+of a chunk gets it behind the replies of that chunk: it never keeps a value it was already
+told to drop.
+
+Known differences: a `FLUSHALL` may be told once per shard; a transaction over several
+shards is told once per shard and command; after `XREADGROUP`, or a write that did
+nothing (`SETNX` on an existing key), a client may be told although nothing it read
+changed.
