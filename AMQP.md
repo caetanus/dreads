@@ -213,3 +213,8 @@ client, Bunny, amqplib) speaks to dreads.
 - [SHARDING.md](SHARDING.md) — the slot model and the SPSC hop fabric.
 - [AMQP 1.0](AMQP10.md) — the separate, newer protocol (not a superset of 0-9-1).
 - `source/dreads/amqp.d` — the implementation and the authoritative scope line.
+
+## Under Raft
+
+Under Raft the leader alone serves this protocol: what it confirms is committed by a
+majority, and a follower closes the connection, so give clients the address of every node.

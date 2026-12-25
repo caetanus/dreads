@@ -41,7 +41,8 @@ private struct SqsErr
     bool set;
 }
 
-public void startSqs() nothrow
+/// `serve` runs each connection (or ends it at once: see skinServe in server.d).
+public void startSqs(void function(TCPConnection, scope void delegate() nothrow) nothrow serve) nothrow
 {
     import core.stdc.stdio : printf;
 
@@ -50,7 +51,9 @@ public void startSqs() nothrow
     try
     {
         listenTCP(gConfig.sqsPort,
-            delegate(TCPConnection conn) @trusted nothrow { onConn(conn); },
+            delegate(TCPConnection conn) @trusted nothrow {
+                serve(conn, () nothrow { onConn(conn); });
+            },
             gConfig.sqsBind);
         printf("dreads SQS skin on port %u\n", cast(uint) gConfig.sqsPort);
     }
