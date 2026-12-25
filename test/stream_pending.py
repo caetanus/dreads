@@ -90,6 +90,9 @@ def play(c, k, n, rnd):
             c("XAUTOCLAIM", k, g, who, rnd.choice([0, 3, 60000]), "0", "COUNT", rnd.randint(1, 5), *(["JUSTID"] if x < .78 else []))
         elif x < .88:
             c("XACK", k, g, *some())
+        elif x < .905:
+            i = some()
+            c(*rnd.choice([("XACKDEL", k, g), ("XDELEX", k)]), rnd.choice(["KEEPREF", "DELREF", "ACKED"]), "IDS", len(i), *i)
         elif x < .94:
             c("XDEL", k, *some())
         elif x < .95:
@@ -229,6 +232,20 @@ def run(mode, port):
             for k in keys:
                 same("%s, %s" % (what, k), before[k], state(c, k), what != "kill -9")
         bad.extend([x for x in (lags(c, rnd) for _ in range(300)) if x][:2])
+        # (6 entries: "a" has 1 to 4 pending, "b" has 1 and 2, "n" is at the end)
+        for cmd, want, live, a, b_ in (
+                ("XACKDEL x a IDS 3 1 1 5", [1, -1, -1], "23456", "234", "12"), ("XACKDEL x n IDS 1 1", [-1], "123456", "1234", "12"),
+                ("XACKDEL x a DELREF IDS 2 2 3", [1, 1], "1456", "14", "1"), ("XACKDEL x a ACKED IDS 2 1 3", [2, 2], "123456", "24", "12"),
+                ("XDELEX x IDS 3 1 5 99", [1, 1, -1], "2346", "1234", "12"), ("XDELEX x DELREF IDS 2 1 99", [1, -1], "23456", "234", "2"),
+                ("XDELEX x ACKED IDS 3 1 5 99", [2, 2, -1], "123456", "1234", "12"), ("XDELEX no IDS 2 1 2", [-1, -1], "123456", "1234", "12"),
+                ("XACKDEL x a FOO IDS 1 1", "-ERR syntax error", "123456", "1234", "12"), ("XDELEX x IDS 2 1", "-ERR syntax error", "123456", "1234", "12")):
+            c("DEL", "x"), [c("XADD", "x", "%d-0" % i, "f", "v") for i in range(1, 7)]
+            [c("XGROUP", "CREATE", "x", g, at) for g, at in (("a", 0), ("b", 0), ("n", "$"))]
+            [c("XREADGROUP", "GROUP", g, "c", "COUNT", n, "STREAMS", "x", ">") for g, n in (("a", 4), ("b", 2))]
+            r = c(*cmd.split())
+            now = ["".join(e[0][0] for e in c("XRANGE", "x", "-", "+"))] + ["".join(e[0][0] for e in c("XPENDING", "x", g, "-", "+", 99)) for g in "ab"]
+            if [r] + now != [want, live, a, b_]:
+                bad.append("%s: %r, then %s" % (cmd, r, now))
         # a reader that finds nothing and waits: its consumer is made, told to who watches, and kept
         c("XGROUP", "CREATE", "w", "g", "$", "MKSTREAM"), c("WATCH", "w")
         b = C(port)

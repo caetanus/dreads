@@ -25,7 +25,7 @@ def work(c,lo):
     for k in K:  # some of these find entries old enough, some do not
         s="s%d"%k
         c("XREADGROUP","GROUP","g","b","COUNT",3,"STREAMS",s,">"); c("XCLAIM",s,"g","c",100,*["%d-1"%i for i in range(lo,lo+20,2)])
-        c("XAUTOCLAIM",s,"g","d",100+k,0,"COUNT",4); c("XACK",s,"g","%d-1"%(lo+3)); c("XDEL",s,"%d-1"%(lo+5),"%d-1"%(lo+6))
+        c("XAUTOCLAIM",s,"g","d",100+k,0,"COUNT",4); c("XACK",s,"g","%d-1"%(lo+3)); c("XDEL",s,"%d-1"%(lo+5),"%d-1"%(lo+6)); c("XACKDEL",s,"g",("KEEPREF","DELREF","ACKED")[k%3],"IDS",2,"%d-1"%(lo+4),"%d-1"%(lo+5)); c("XDELEX",s,("KEEPREF","DELREF","ACKED")[k%3],"IDS",2,"%d-1"%(lo+7),"%d-1"%(lo+3))
 def state(p):
     c=C(p); out=[]
     for k in K:

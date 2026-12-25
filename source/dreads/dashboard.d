@@ -64,7 +64,7 @@ private immutable string[] STR_CMDS = ["set", "get", "setex", "psetex", "getset"
 private immutable string[] LIST_CMDS = ["lpush", "rpush", "lpop", "rpop", "lset", "lrem",
         "linsert", "ltrim", "lpushx", "rpushx", "rpoplpush", "lmove", "blpop", "brpop"];
 private immutable string[] STREAM_CMDS = ["xadd", "xdel", "xread", "xrange", "xrevrange",
-        "xlen", "xtrim", "xreadgroup", "xack", "xclaim", "xautoclaim"];
+        "xlen", "xtrim", "xreadgroup", "xack", "xackdel", "xdelex", "xclaim", "xautoclaim"];
 
 // What each thread counts by itself. A thread writes its own part at every interval, the
 // main one adds them up: numbers for a chart, each of them whole, not a consistent cut.
