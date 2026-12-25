@@ -646,6 +646,21 @@ final class Replicator
         return true;
     }
 
+    // A script gave up waiting for the log, which stood here (0: none did). As long as it
+    // does not move there is no majority, and those behind it need not wait as long, one
+    // after the other.
+    private ulong stuckAt;
+
+    long scriptPatience(long maxMs) const nothrow @nogc
+    {
+        return stuckAt != 0 && stuckAt == appliedIndex && maxMs > 100 ? 100 : maxMs;
+    }
+
+    void scriptGaveUp() nothrow @nogc
+    {
+        stuckAt = appliedIndex;
+    }
+
     void scriptEnd() nothrow
     {
         endAsked = settling;
@@ -675,6 +690,7 @@ final class Replicator
     /// still be committed later, like any write whose client gave up.)
     bool scriptCommit(scope const(ubyte)[] rawCmd, ulong clock, ushort db, long maxMs) nothrow
     {
+        bool gaveUp;
         settling = true;
         scope (exit)
         {
@@ -719,6 +735,7 @@ final class Replicator
                 }
                 else
                 {
+                    gaveUp = true;
                     slot.here = false; // should it still come, it is a write like others
                     slot.orphan = true;
                 }
@@ -730,6 +747,8 @@ final class Replicator
             ctlQ.put(null, null, 0, CtlKind.replay);
             static ByteBuffer none;
             cast(void) awaitWrite(cast(void*) slot, none);
+            if (gaveUp)
+                scriptGaveUp();
         }
         catch (Exception)
             assert(false, "raft: a script's writes can neither be logged nor undone");

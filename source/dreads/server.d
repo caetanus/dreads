@@ -8992,12 +8992,15 @@ private bool raftSettle() nothrow
     import core.time : MonoTime, usecs;
     import vibe.core.core : sleep;
 
-    immutable lim = gConfig.luaTimeLimitMs > 0 ? gConfig.luaTimeLimitMs : 5000;
+    immutable lim = gReplicator.scriptPatience(gConfig.luaTimeLimitMs > 0 ? gConfig.luaTimeLimitMs : 5000);
     immutable t0 = MonoTime.currTime;
     while (!gReplicator.scriptBegin())
     {
         if ((MonoTime.currTime - t0).total!"msecs" > lim)
+        {
+            gReplicator.scriptGaveUp();
             return false;
+        }
         try
             sleep(100.usecs);
         catch (Exception)
