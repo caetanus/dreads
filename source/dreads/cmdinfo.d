@@ -236,7 +236,9 @@ private void repEntry(ref ByteBuffer o, size_t i) nothrow @nogc
     repArrayHeader(o, 10);
     repBulk(o, n);
     repInt(o, gCmdArity[i] ? gCmdArity[i] : subs.length ? -2 : -1); // (0: not checked)
-    repFlags(o, subs.length ? gCmdCats[i].cats & ~(AclCat.write | AclCat.read) : gCmdCats[i].cats,
+    // (the _RO scripts read, but +@read does not allow them)
+    immutable ro = among(n, "eval_ro", "evalsha_ro", "fcall_ro") ? AclCat.read : 0;
+    repFlags(o, subs.length ? gCmdCats[i].cats & ~(AclCat.write | AclCat.read) : gCmdCats[i].cats | ro,
             cmdDenyOomByIdx(cast(int) i) && !subs.length, noScript(n) && !subs.length, movable(n));
     foreach (x; r)
         repInt(o, x);

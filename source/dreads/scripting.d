@@ -3164,6 +3164,16 @@ private bool startsWithCode(scope const(char)[] m) nothrow @nogc
     return i > 0 && i < m.length && m[i] == ' ';
 }
 
+private void repKill(ref ByteBuffer o) nothrow @nogc
+{
+    import core.atomic : atomicLoad, atomicStore;
+
+    if (!atomicLoad(gScriptRunning))
+        return repError(o, "NOTBUSY No scripts in execution right now.");
+    atomicStore(gScriptKillRequested, true);
+    repSimple(o, "OK");
+}
+
 /// SCRIPT LOAD/EXISTS/FLUSH
 public void scriptCommand(const(RVal)[] args, ref ByteBuffer o) nothrow
 {
@@ -3180,18 +3190,7 @@ public void scriptCommand(const(RVal)[] args, ref ByteBuffer o) nothrow
         foreach (i, c; args[0].str)
             k[i] = c >= 'a' && c <= 'z' ? cast(char)(c - 32) : c;
         if (k == "KILL")
-        {
-            import core.atomic : atomicLoad, atomicStore;
-
-            if (!atomicLoad(gScriptRunning))
-            {
-                repError(o, "NOTBUSY No scripts in execution right now.");
-                return;
-            }
-            atomicStore(gScriptKillRequested, true);
-            repSimple(o, "OK");
-            return;
-        }
+            return repKill(o);
     }
     // everything else runs on the Lua thread when the pool is up
     if (gLuaPoolUp && !gPoolMode)
@@ -3329,6 +3328,7 @@ private __gshared Dict!StrVal gLibCode; // libname -> full library source
 private __gshared bool gLoadingLib; // register_function allowed; redis.call not
 private __gshared const(char)[] gLoadingLibName; // valid during one LOAD
 private __gshared ByteBuffer gLoadNames; // "\0"-joined fnames this LOAD added
+private __gshared ByteBuffer gLoadClash; // the function another library has
 
 /// redis.register_function('name', callback) or
 /// redis.register_function{function_name=, callback=, flags={...}}
@@ -3403,7 +3403,9 @@ extern (C) private int luaRegisterFunction(lua_State* L) nothrow @nogc
         auto lib = raw[0 .. $ - 2];
         if (lib != gLoadingLibName)
         {
-            enum m4 = "Function already exists in another library";
+            gLoadClash.clear(); // (the caller says it: not an error of the script)
+            gLoadClash.append(fname);
+            enum m4 = "Function already exists";
             lua_pushlstring(L, m4.ptr, m4.length);
             return lua_error(L);
         }
@@ -3433,6 +3435,7 @@ private bool runLibraryBody(scope const(char)[] lib, scope const(char)[] body_,
     gLoadingLib = true;
     gLoadingLibName = lib;
     gLoadNames.clear();
+    gLoadClash.clear();
     scope (exit)
     {
         gLoadingLib = false;
@@ -3476,7 +3479,13 @@ private bool runLibraryBody(scope const(char)[] lib, scope const(char)[] body_,
                 start = i + 1;
             }
         }
-        if (emitError)
+        if (emitError && !gLoadClash.empty)
+        {
+            o.append("-ERR Function ");
+            o.append(gLoadClash.data);
+            o.append(" already exists\r\n");
+        }
+        else if (emitError)
             luaErrToResp(o, "ERR Error registering functions: ");
         lua_settop(gL, 0);
         return false;
@@ -3653,22 +3662,156 @@ public bool functionChanges(const(RVal)[] args) nothrow @nogc
     import dreads.commands : eqIC = eqICKeyword;
 
     return args.length > 0 && (eqIC(args[0].str, "LOAD") || eqIC(args[0].str, "DELETE")
-            || eqIC(args[0].str, "FLUSH"));
+            || eqIC(args[0].str, "FLUSH") || eqIC(args[0].str, "RESTORE"));
+}
+
+private void dropAllLibraries() nothrow
+{
+    withTables!(() { gFns.clear(); gLibCode.clear(); });
+    if (gL !is null)
+    {
+        lua_createtable(gL, 0, 8);
+        lua_setfield(gL, LUA_REGISTRYINDEX, "dreads_functions");
+    }
+}
+
+// Loads a library, in the place of the one of that name; if it cannot, says why and
+// leaves that one as it was. Under gLuaLock.
+private bool loadLibrary(scope const(char)[] lib, scope const(char)[] code, ref ByteBuffer o) nothrow
+{
+    if (!ensureState())
+    {
+        repError(o, "ERR failed to initialize Lua");
+        return false;
+    }
+    dropLibFunctions(lib);
+    bool ok = runLibraryBody(lib, code, o, true);
+    if (ok && gLoadNames.empty)
+    {
+        repError(o, "ERR No functions registered");
+        ok = false;
+    }
+    if (ok)
+        withTables!(() { gLibCode.set(lib, StrVal.ofRaw(code)); });
+    else if (auto was = gLibCode.get(lib))
+    {
+        ByteBuffer sink;
+        cast(void) runLibraryBody(lib, was.rawView(), sink, false);
+    }
+    return ok;
+}
+
+// FUNCTION RESTORE payload [FLUSH|APPEND|REPLACE]: all of it or nothing.
+private void functionRestore(const(RVal)[] args, ref ByteBuffer o) nothrow
+{
+    import dreads.commands : eqICKeyword;
+    import dreads.rdb : RDB_OPCODE_FUNCTION, RdbReader, verifyFooter;
+
+    if (args.length < 1 || args.length > 2)
+        return repError(o, "ERR wrong number of arguments for 'function|restore' command");
+    immutable flush = args.length == 2 && eqICKeyword(args[1].str, "FLUSH");
+    immutable replace = args.length == 2 && eqICKeyword(args[1].str, "REPLACE");
+    if (args.length == 2 && !flush && !replace && !eqICKeyword(args[1].str, "APPEND"))
+        return repError(o, "ERR Wrong restore policy given, value should be either FLUSH, APPEND or REPLACE.");
+    const(ubyte)[] libs;
+    if (!verifyFooter(cast(const(ubyte)[]) args[0].str, libs, false))
+        return repError(o, "ERR DUMP payload version or checksum are wrong");
+    // what may be refused before anything changes
+    for (auto r = RdbReader(libs, 0); r.pos < libs.length;)
+    {
+        ubyte op;
+        const(char)[] code;
+        if (!r.u8(op) || op != RDB_OPCODE_FUNCTION)
+            return repError(o, "ERR given type is not a function");
+        if (!r.loadString(code))
+            return repError(o, "ERR Failed loading library data");
+        auto lib = parseShebang(code);
+        if (lib is null)
+            return repError(o, "ERR Missing library metadata");
+        if (!flush && !replace && gLibCode.get(lib) !is null)
+        {
+            o.append("-ERR Library ");
+            o.append(lib);
+            o.append(" already exists\r\n");
+            return;
+        }
+    }
+    ByteBuffer was; // the ones of now, to go back to: name, code, name, code..., each after its length
+    void keep(scope const(char)[] s) nothrow @nogc
+    {
+        ulong n = s.length;
+        was.append((cast(const(ubyte)*)&n)[0 .. 8]);
+        was.append(s);
+    }
+
+    foreach (i; 0 .. gLibCode.capacity)
+        if (gLibCode.slotLive(i))
+        {
+            keep(gLibCode.keyAt(i));
+            keep(cast(const(char)[]) gLibCode.valAt(i).rawView());
+        }
+    if (flush)
+        dropAllLibraries();
+    else // together: a function may move from one of them to another
+        for (auto r = RdbReader(libs, 0); r.pos < libs.length;)
+        {
+            ubyte op;
+            const(char)[] code;
+            cast(void) r.u8(op);
+            cast(void) r.loadString(code);
+            auto lib = parseShebang(code);
+            dropLibFunctions(lib);
+            withTables!(() { gLibCode.del(lib); });
+        }
+    for (auto r = RdbReader(libs, 0); r.pos < libs.length;)
+    {
+        ubyte op;
+        const(char)[] code;
+        cast(void) r.u8(op);
+        cast(void) r.loadString(code);
+        if (loadLibrary(parseShebang(code), code, o))
+            continue;
+        // (the reply has the reason)
+        dropAllLibraries();
+        ByteBuffer sink;
+        auto d = cast(const(char)[]) was.data;
+        const(char)[] next() nothrow @nogc
+        {
+            ulong n;
+            (cast(ubyte*)&n)[0 .. 8] = cast(const(ubyte)[]) d[0 .. 8];
+            auto s = d[8 .. 8 + cast(size_t) n];
+            d = d[8 + cast(size_t) n .. $];
+            return s;
+        }
+
+        while (d.length)
+        {
+            auto name = next();
+            cast(void) loadLibrary(name, next(), sink);
+        }
+        return;
+    }
+    repSimple(o, "OK");
 }
 
 /// FUNCTION LOAD [REPLACE] code | DELETE lib | FLUSH | LIST | STATS | HELP
 public void functionCommand(const(RVal)[] args, ref Keyspace ks, ref ByteBuffer o,
         ref Arena arena) nothrow
 {
-    if (routeToPool(LuaReqKind.function_, args, ks, o, false, false))
-        return;
     import dreads.commands : eqICKeyword;
+
+    // (FUNCTION KILL never goes to the Lua thread, which is busy with what it is for)
+    if ((args.length == 0 || !eqICKeyword(args[0].str, "KILL"))
+            && routeToPool(LuaReqKind.function_, args, ks, o, false, false))
+        return;
 
     if (args.length == 0)
     {
         repError(o, "ERR wrong number of arguments for 'function' command");
         return;
     }
+    if (eqICKeyword(args[0].str, "KILL"))
+        return repKill(o);
     gLuaLock.lock_nothrow();
     scope (exit)
         gLuaLock.unlock_nothrow();
@@ -3703,25 +3846,32 @@ public void functionCommand(const(RVal)[] args, ref Keyspace ks, ref ByteBuffer 
                 o.append("' already exists\r\n");
                 return;
             }
-            dropLibFunctions(lib);
         }
-        if (!ensureState())
-        {
-            repError(o, "ERR failed to initialize Lua");
-            return;
-        }
-        if (!runLibraryBody(lib, code, o, true))
-            return;
-        if (gLoadNames.empty)
-        {
-            withTables!(() { gLibCode.del(lib); });
-            repError(o, "ERR No functions registered");
-            return;
-        }
-        withTables!(() { gLibCode.set(lib, StrVal.ofRaw(code)); });
-        repBulk(o, lib);
+        if (loadLibrary(lib, code, o))
+            repBulk(o, lib);
         return;
     }
+    if (eqICKeyword(sub, "DUMP"))
+    {
+        import dreads.rdb : appendFooter, RDB_OPCODE_FUNCTION, RDB_VERSION_FUNCTIONS, RdbWriter;
+
+        ByteBuffer d;
+        {
+            auto w = RdbWriter(&d);
+            foreach (i; 0 .. gLibCode.capacity)
+                if (gLibCode.slotLive(i))
+                {
+                    w.u8(RDB_OPCODE_FUNCTION);
+                    w.saveLen(gLibCode.valAt(i).rawView().length);
+                    w.raw(gLibCode.valAt(i).rawView());
+                }
+        }
+        appendFooter(d, RDB_VERSION_FUNCTIONS);
+        repBulk(o, cast(const(char)[]) d.data);
+        return;
+    }
+    if (eqICKeyword(sub, "RESTORE"))
+        return functionRestore(args[1 .. $], o);
     if (eqICKeyword(sub, "DELETE"))
     {
         if (args.length != 2)
@@ -3741,29 +3891,53 @@ public void functionCommand(const(RVal)[] args, ref Keyspace ks, ref ByteBuffer 
     }
     if (eqICKeyword(sub, "FLUSH"))
     {
-        withTables!(() { gFns.clear(); gLibCode.clear(); });
-        if (gL !is null)
-        {
-            lua_createtable(gL, 0, 8);
-            lua_setfield(gL, LUA_REGISTRYINDEX, "dreads_functions");
-        }
+        dropAllLibraries();
         repSimple(o, "OK");
         return;
     }
     if (eqICKeyword(sub, "LIST"))
     {
         // array of {library_name, engine, functions:[{name, description, flags}]}
+        import dreads.commands : globMatchFull;
+
+        const(char)[] pat;
+        bool withCode, hasPat;
+        for (size_t i = 1; i < args.length; i++)
+        {
+            if (!withCode && eqICKeyword(args[i].str, "WITHCODE"))
+                withCode = true;
+            else if (!hasPat && eqICKeyword(args[i].str, "LIBRARYNAME"))
+            {
+                if (++i == args.length)
+                    return repError(o, "ERR library name argument was not given");
+                hasPat = true;
+                pat = args[i].str;
+            }
+            else
+            {
+                o.append("-ERR Unknown argument ");
+                foreach (ch; args[i].str[0 .. args[i].str.length > 128 ? 128 : $])
+                    o.appendByte(ch < ' ' ? ' ' : ch);
+                o.append("\r\n");
+                return;
+            }
+        }
+        bool listed(size_t i) nothrow @nogc
+        {
+            return gLibCode.slotLive(i) && (!hasPat || globMatchFull(pat, gLibCode.keyAt(i)));
+        }
+
         size_t nlibs = 0;
         foreach (i; 0 .. gLibCode.capacity)
-            if (gLibCode.slotLive(i))
+            if (listed(i))
                 nlibs++;
         repArrayHeader(o, nlibs);
         foreach (i; 0 .. gLibCode.capacity)
         {
-            if (!gLibCode.slotLive(i))
+            if (!listed(i))
                 continue;
             auto lib = gLibCode.keyAt(i);
-            repMapHeader(o, 3);
+            repMapHeader(o, withCode ? 4 : 3);
             repBulk(o, "library_name");
             repBulk(o, lib);
             repBulk(o, "engine");
@@ -3790,6 +3964,11 @@ public void functionCommand(const(RVal)[] args, ref Keyspace ks, ref ByteBuffer 
                 repSetHeader(o, raw[$ - 1] == 'R' ? 1 : 0);
                 if (raw[$ - 1] == 'R')
                     repBulk(o, "no-writes");
+            }
+            if (withCode)
+            {
+                repBulk(o, "library_code");
+                repBulk(o, cast(const(char)[]) gLibCode.valAt(i).rawView());
             }
         }
         return;
