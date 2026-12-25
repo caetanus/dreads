@@ -1516,6 +1516,7 @@ private final class RaftWorker
     // queue in propQ on the main loop, so group-commit batching is unaffected).
     private void processReadyLocked(ref Ready rd) nothrow
     {
+        log.syncMeta(); // the vote and the term, before anybody hears of them
         // A conflicting append just truncated our uncommitted tail: those entries
         // will never commit, so redirect their waiting clients (and clear the
         // ring slots before the replacement entries reuse them).

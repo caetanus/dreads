@@ -2,8 +2,9 @@ module dreads.raftlog;
 
 // Durable raft.storage.Storage: a framed log file plus a small meta file.
 // The in-memory copy is the working set (entriesFrom returns slices into
-// it); the files exist for recovery. Every mutation fsyncs before returning
-// — Raft's correctness depends on persistence preceding the RPC reply.
+// it); the files exist for recovery. The term and the vote are
+// synced (syncMeta) before a message that follows from them leaves, and the entries
+// before their reply (awaitDurable) — Raft's correctness depends on persistence preceding the RPC reply.
 //
 // Log frame:  [u64 term][u64 index][u32 len][payload]
 // Meta file:  [u64 currentTerm][u32 votedFor]
@@ -242,7 +243,10 @@ final class RaftLog : Storage
         if (logF !is null)
             fclose(logF);
         if (metaF !is null)
+        {
+            syncMeta();
             fclose(metaF);
+        }
         logF = metaF = null;
     }
 
@@ -383,7 +387,7 @@ nothrow:
     void setCurrentTerm(Term t)
     {
         term_ = t;
-        persistMeta();
+        metaDirty = true;
     }
 
     NodeId votedFor()
@@ -394,7 +398,7 @@ nothrow:
     void setVotedFor(NodeId id)
     {
         voted_ = id;
-        persistMeta();
+        metaDirty = true;
     }
 
     Index lastIndex()
@@ -678,19 +682,30 @@ nothrow:
         }
     }
 
-    private void persistMeta()
+    private bool metaDirty; // the term or the vote changed since they were written
+
+    /// The term and the vote, on disk: to be called before any message that follows from
+    /// them leaves (Ready cycle). Once for all the changes of a step: a vote changes them
+    /// three times, and a disk that takes long to sync each made the elections time out.
+    void syncMeta()
     {
         import dreads.config : gConfig;
 
+        if (!metaDirty)
+            return;
         ubyte[12] meta;
         writeLE64(meta[0 .. 8], term_);
         writeLE32(meta[8 .. 12], voted_);
         fseek(metaF, 0, SEEK_SET);
-        fwrite(meta.ptr, 1, 12, metaF);
-        fflush(metaF);
-        // votedFor/term are vote-safety critical: fsync unless explicitly off
+        // lost, it could vote for two in one term: no way to go on
+        if (fwrite(meta.ptr, 1, 12, metaF) != 12 || fflush(metaF) != 0)
+        {
+            fprintf(stderr, "dreads: FATAL: cannot write the raft vote (errno=%d)\n", errno);
+            abort();
+        }
         if (gConfig.synchronous != "off")
-            fsync(fileno(metaF));
+            fsyncOrDie(fileno(metaF)); // (the data only: the file keeps its size)
+        metaDirty = false;
     }
 
     /// SQLite-style: full = fsync now, normal = periodic timer, off = never.
