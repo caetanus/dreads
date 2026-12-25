@@ -846,6 +846,8 @@ public struct Keyspace
                         reaped += n;
                         gExpiredFields += n;
                         notifyKeyspaceEvent(NClass.hash, "hexpired", ent.key);
+                        if (gTrackInvalidateHook !is null)
+                            gTrackInvalidateHook(ent.key); // the key changed: WATCH, client-side caches
                     }
                     if (o.hash.length == 0)
                     {
@@ -945,6 +947,8 @@ public struct Keyspace
             {
                 gExpiredFields += reaped;
                 notifyKeyspaceEvent(NClass.hash, "hexpired", k);
+                if (gTrackInvalidateHook !is null)
+                    gTrackInvalidateHook(k); // the key changed: WATCH, client-side caches
                 if (o.hash.length == 0)
                 {
                     disarmExpire(k, o.expireAtMs);
