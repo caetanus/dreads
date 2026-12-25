@@ -98,3 +98,8 @@ would expect from swapping a managed cloud service for one process.
 - [AMQP.md](AMQP.md) — the other queue-shaped skin over the same list model.
 - [SHARDING.md](SHARDING.md) — how a queue's list is placed on a shard.
 - `source/dreads/sqs.d` — the implementation; `SQS-PLAN.md` — the design notes.
+
+## Under Raft
+
+Under Raft the leader alone serves this protocol: what it confirms is committed by a
+majority, and a follower closes the connection, so give clients the address of every node.

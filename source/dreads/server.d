@@ -1662,19 +1662,19 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             amqpDataExec(args, reply, cast(int) gConfig.mqttDb); // persistent-session state, MQTT's db
         };
         cast(void) listenTCP(gConfig.mqttPort, delegate(TCPConnection conn) @trusted nothrow {
-            serveMqttClient(conn);
+            skinServe(conn, () nothrow { serveMqttClient(conn); });
         }, listenOpts);
         if (gConfig.mqttTlsPort != 0)
             cast(void) listenTCP(gConfig.mqttTlsPort, delegate(TCPConnection conn) @trusted nothrow {
-                serveMqttClient(conn, true);
+                skinServe(conn, () nothrow { serveMqttClient(conn, true); });
             }, listenOpts);
         if (gConfig.mqttWsPort != 0)
             cast(void) listenTCP(gConfig.mqttWsPort, delegate(TCPConnection conn) @trusted nothrow {
-                serveMqttClient(conn, false, true); // MQTT over WebSocket
+                skinServe(conn, () nothrow { serveMqttClient(conn, false, true); }); // MQTT over WebSocket
             }, listenOpts);
         if (gConfig.mqttWssPort != 0)
             cast(void) listenTCP(gConfig.mqttWssPort, delegate(TCPConnection conn) @trusted nothrow {
-                serveMqttClient(conn, true, true); // MQTT over WebSocket over TLS
+                skinServe(conn, () nothrow { serveMqttClient(conn, true, true); }); // MQTT over WebSocket over TLS
             }, listenOpts);
         gMqttFanout = (scope const(char)[] topic, scope const(char)[] payload,
                 bool retain, ulong seq, ubyte pubQos, scope const(char)[] props) nothrow {
@@ -1694,11 +1694,11 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
 
         amqpInstallHooks();
         cast(void) listenTCP(gConfig.amqpPort, delegate(TCPConnection conn) @trusted nothrow {
-            serveAmqpClient(conn);
+            skinServe(conn, () nothrow { serveAmqpClient(conn); });
         }, listenOpts);
         if (gConfig.amqpTlsPort != 0)
             cast(void) listenTCP(gConfig.amqpTlsPort, delegate(TCPConnection conn) @trusted nothrow {
-                serveAmqpClient(conn, true);
+                skinServe(conn, () nothrow { serveAmqpClient(conn, true); });
             }, listenOpts);
         printf("dreads AMQP skin on port %u\n", cast(uint) gConfig.amqpPort);
     }
@@ -1709,8 +1709,13 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         gSqsExec = (scope const(char)[][] args, ref ByteBuffer reply) nothrow {
             amqpDataExec(args, reply, cast(int) gConfig.sqsDb); // SQS's db
         };
-        startSqs();
-        setTimer(1.seconds, () nothrow { sqsVisibilitySweep(); }, true);
+        startSqs((TCPConnection conn, scope void delegate() nothrow serve) nothrow {
+            skinServe(conn, serve);
+        });
+        setTimer(1.seconds, () nothrow {
+            if (gReplicator is null || gReplicator.isLeader)
+                sqsVisibilitySweep();
+        }, true);
     }
     if (gConfig.kafkaPort != 0)
     {
@@ -1757,11 +1762,11 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
                 gKafkaAutoCreate = false; // registry mode (Inspector: sees missing topics)
         }
         cast(void) listenTCP(gConfig.kafkaPort, delegate(TCPConnection conn) @trusted nothrow {
-            serveKafkaClient(conn);
+            skinServe(conn, () nothrow { serveKafkaClient(conn); }, true);
         }, listenOpts);
         if (gConfig.kafkaTlsPort != 0)
             cast(void) listenTCP(gConfig.kafkaTlsPort, delegate(TCPConnection conn) @trusted nothrow {
-                serveKafkaClient(conn, true);
+                skinServe(conn, () nothrow { serveKafkaClient(conn, true); }, true);
             }, listenOpts);
         printf("dreads Kafka skin on port %u\n", cast(uint) gConfig.kafkaPort);
         {
@@ -1777,7 +1782,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             {
                 immutable ushort p0 = cast(ushort)(gConfig.kafkaPort + 1);
                 cast(void) listenTCP(p0, delegate(TCPConnection conn) @trusted nothrow {
-                    serveKafkaClient(conn);
+                    skinServe(conn, () nothrow { serveKafkaClient(conn); }, true);
                 }, TCPListenOptions.reuseAddress);
                 printf("dreads Kafka shard 0 on port %u\n", cast(uint) p0);
             }
@@ -4250,6 +4255,197 @@ private void shardPubFanout(scope const(char)[] chan, scope const(char)[] msg) n
 // synthesized RESP command through the SAME data plane every client write uses
 // — self-shard direct dispatch (with the full write tail: epoch, wakes, AOF)
 // or a synchronous cross-shard hop. Runs on AMQP connection fibers.
+// UNDER RAFT the other protocols are served by the leader alone, like a RESP write: what
+// they write goes through the log, and what they confirm is committed.
+
+private struct SkinConn
+{
+    TCPConnection tcp;
+    ulong id;
+}
+
+private SkinConn[] tSkinConns; // (raft) this thread's connections of the other protocols
+private ulong tSkinConnSeq;
+
+/// Every connection of another protocol runs in here.
+private void skinServe(TCPConnection conn, scope void delegate() nothrow serve, bool kafka = false) nothrow @trusted
+{
+    if (gReplicator is null)
+        return serve();
+    if (!gReplicator.isLeader)
+    {
+        conn.close(); // clients try the next node of their list
+        return;
+    }
+    if (kafka)
+    {
+        import dreads.kafka : kafkaAclPrime;
+
+        kafkaAclPrime(); // the bindings may have come through the log
+    }
+    immutable id = ++tSkinConnSeq;
+    tSkinConns ~= SkinConn(conn, id);
+    scope (exit)
+        foreach (i, ref k; tSkinConns)
+            if (k.id == id)
+            {
+                k = tSkinConns[$ - 1];
+                tSkinConns[$ - 1] = SkinConn.init;
+                tSkinConns = tSkinConns[0 .. $ - 1];
+                (() @trusted => tSkinConns.assumeSafeAppend())();
+                break;
+            }
+    serve();
+}
+
+/// No longer the leader: end them before one confirms what was not written.
+private void skinsDrop() nothrow @trusted
+{
+    import dreads.kafka : kafkaForgetTopics;
+
+    foreach (ref k; tSkinConns)
+    {
+        auto tcp = k.tcp;
+        k.tcp = TCPConnection.init;
+        tcp.close(); // (shuts the socket down: who serves it reads its end)
+    }
+    kafkaForgetTopics();
+}
+
+private bool isLost(scope const(ubyte)[] reply) nothrow @nogc
+{
+    return reply.length > 9 && cast(const(char)[]) reply[0 .. 9] == "-READONLY";
+}
+
+/// A write of another protocol through the log. False: not written, connections closed.
+private bool skinWrite(scope const(ubyte)[] raw, uint db, ref ByteBuffer reply) nothrow
+{
+    import dreads.stream : nowMs;
+
+    ByteBuffer got; // (`reply` may be a static that others use while this one waits)
+    if (sharded())
+        raftWriteViaHop(raw, cast(ushort) db, got);
+    else
+    {
+        bool ok = false;
+        if (tScriptHold) // its writes come first in the log
+        {
+            ByteBuffer own;
+            own.append(raw);
+            scriptHoldWait();
+            return skinWrite(own.data, db, reply);
+        }
+        try
+            ok = gReplicator.proposeWrite(raw, nowMs(), cast(ushort) db, got);
+        catch (Exception)
+        {
+        }
+        if (!ok)
+            repError(got, "READONLY You can't write against a read only replica.");
+    }
+    immutable lost = isLost(got.data);
+    if (lost)
+        skinsDrop();
+    reply.clear();
+    reply.append(got.data);
+    return !lost;
+}
+
+// Writes on their way to the log, in order; whoever has something to confirm waits for
+// those there were (skinFlush).
+private void*[] tSkinOut;
+private size_t tSkinNext;
+private ulong tSkinSent, tSkinDone;
+private bool tSkinReaps;
+private enum SKIN_OUT_MAX = 1024;
+
+private void skinStage(scope const(ubyte)[] raw, uint db) nothrow @trusted
+{
+    import dreads.stream : nowMs;
+
+    if (tSkinSent - tSkinDone >= SKIN_OUT_MAX)
+    {
+        ByteBuffer own;
+        own.append(raw);
+        skinFlush();
+        return skinStage(own.data, db);
+    }
+    void* h;
+    if (sharded())
+    {
+        h = raftWriteSend(raw, cast(ushort) db, false);
+    }
+    else
+    {
+        if (tScriptHold)
+        {
+            ByteBuffer own;
+            own.append(raw);
+            scriptHoldWait();
+            return skinStage(own.data, db);
+        }
+        h = gReplicator.proposeAsync(raw, nowMs(), cast(ushort) db);
+        if (h is null)
+            return skinsDrop();
+    }
+    tSkinOut ~= h;
+    tSkinSent++;
+}
+
+/// Wait until what this thread's connections wrote is committed and applied.
+private void skinFlush() nothrow @trusted
+{
+    import dreads.shard : releaseShardPending, ShardPending, shardWake;
+    import core.time : usecs;
+    import vibe.core.core : sleep;
+
+    immutable upTo = tSkinSent;
+    if (tSkinDone >= upTo)
+        return;
+    if (sharded())
+        shardWake(0);
+    while (tSkinDone < upTo)
+    {
+        if (tSkinReaps) // another fiber does it
+        {
+            try
+                sleep(50.usecs);
+            catch (Exception)
+            {
+            }
+            continue;
+        }
+        tSkinReaps = true;
+        auto h = tSkinOut[tSkinNext++];
+        bool lost;
+        if (sharded())
+        {
+            auto p = cast(ShardPending*) h;
+            awaitShardPending(p);
+            lost = isLost(p.data);
+            releaseShardPending(p);
+        }
+        else
+        {
+            ByteBuffer got;
+            try
+                lost = !gReplicator.awaitWrite(h, got);
+            catch (Exception)
+                lost = true;
+        }
+        if (lost)
+            skinsDrop();
+        if (tSkinNext == tSkinOut.length)
+        {
+            tSkinOut = tSkinOut[0 .. 0];
+            tSkinOut.assumeSafeAppend();
+            tSkinNext = 0;
+        }
+        tSkinDone++;
+        tSkinReaps = false;
+    }
+}
+
 private void amqpDataExec(scope const(char)[][] args, ref ByteBuffer reply,
         int db = -1) nothrow @trusted
 {
@@ -4273,7 +4469,49 @@ private void amqpDataExec(scope const(char)[][] args, ref ByteBuffer reply,
     if (parseValue(raw.data, pp, arena, cmd) != ParseStatus.ok)
         return;
     immutable opcode = aclCmdIndex(args[0]);
-    immutable owner = sharded() ? cast(int) shardOfSlot(keyToSlot(args[1])) : cast(int) tShard;
+    if (gReplicator !is null)
+    {
+        import dreads.aclcat : cmdIx;
+
+        if (!gReplicator.isLeader)
+            skinsDrop();
+        if (raftLogsByIdx(opcode))
+        {
+            if (opcode == cmdIx!"lpop")
+            {
+                // consumers ask an empty queue all the time: that is not for the log
+                ByteBuffer len;
+                const(char)[][2] q = ["llen", args[1]];
+                const(char)[] key = args[1];
+                immutable counted = args.length > 2;
+                ByteBuffer own;
+                own.append(raw.data);
+                amqpDataExec(q[], len, db);
+                if (len.length < 2 || len.data[1] == '0')
+                {
+                    reply.clear();
+                    reply.append(counted ? "*-1\r\n" : "$-1\r\n");
+                    return;
+                }
+                cast(void) skinWrite(own.data, cast(uint) db, reply);
+                return;
+            }
+            cast(void) skinWrite(raw.data, cast(uint) db, reply);
+            return;
+        }
+        if (tSkinDone < tSkinSent) // a read sees what was written before it
+        {
+            ByteBuffer own;
+            own.append(raw.data);
+            skinFlush();
+            raw.clear();
+            raw.append(own.data);
+            arena.reset();
+            pp = 0;
+            cast(void) parseValue(raw.data, pp, arena, cmd);
+        }
+    }
+    immutable owner = sharded() ? cast(int) shardOfSlot(keyToSlot(cmd.arr[1].str)) : cast(int) tShard;
     reply.clear();
     if (!sharded() || cast(uint) owner == tShard)
     {
@@ -4443,6 +4681,16 @@ private void amqpPushStage(scope const(char)[][] args, int db = -1) nothrow @tru
     // args = ["rpush", key, record] (installed by amqpInstallHooks).
     auto key = args[1];
     auto record = args[2];
+    if (gReplicator !is null)
+    {
+        static ByteBuffer cmd; // (copied before anything waits)
+        cmd.clear();
+        repArrayHeader(cmd, args.length);
+        foreach (a; args)
+            repBulk(cmd, a);
+        gRespProto = 2;
+        return skinStage(cmd.data, cast(uint) db);
+    }
     immutable owner = sharded() ? cast(int) shardOfSlot(keyToSlot(key)) : cast(int) tShard;
     if (!sharded() || cast(uint) owner == tShard)
     {
@@ -4716,7 +4964,12 @@ private void amqpInstallHooks() nothrow
         const(char)[][2] a = ["del", key];
         amqpDataExec(a[], rbd);
     };
-    gAmqpAofFlush = () nothrow { myAof().flush(); };
+    gAmqpAofFlush = () nothrow {
+        if (gReplicator !is null)
+            skinFlush();
+        else
+            myAof().flush();
+    };
     gAmqpPeekHead = (scope const(char)[] key, ref ByteBuffer outHead) nothrow {
         static ByteBuffer rbk; // TLS
         const(char)[][3] a = ["lindex", key, "0"];
@@ -7791,19 +8044,19 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
         try
         {
             cast(void) listenTCP(gConfig.mqttPort, delegate(TCPConnection conn) @trusted nothrow {
-                serveMqttClient(conn);
+                skinServe(conn, () nothrow { serveMqttClient(conn); });
             }, sopts);
             if (gConfig.mqttTlsPort != 0)
                 cast(void) listenTCP(gConfig.mqttTlsPort, delegate(TCPConnection conn) @trusted nothrow {
-                    serveMqttClient(conn, true);
+                    skinServe(conn, () nothrow { serveMqttClient(conn, true); });
                 }, sopts);
             if (gConfig.mqttWsPort != 0)
                 cast(void) listenTCP(gConfig.mqttWsPort, delegate(TCPConnection conn) @trusted nothrow {
-                    serveMqttClient(conn, false, true);
+                    skinServe(conn, () nothrow { serveMqttClient(conn, false, true); });
                 }, sopts);
             if (gConfig.mqttWssPort != 0)
                 cast(void) listenTCP(gConfig.mqttWssPort, delegate(TCPConnection conn) @trusted nothrow {
-                    serveMqttClient(conn, true, true);
+                    skinServe(conn, () nothrow { serveMqttClient(conn, true, true); });
                 }, sopts);
         }
         catch (Exception)
@@ -7817,11 +8070,11 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
         try
         {
             cast(void) listenTCP(gConfig.amqpPort, delegate(TCPConnection conn) @trusted nothrow {
-                serveAmqpClient(conn);
+                skinServe(conn, () nothrow { serveAmqpClient(conn); });
             }, sopts);
             if (gConfig.amqpTlsPort != 0)
                 cast(void) listenTCP(gConfig.amqpTlsPort, delegate(TCPConnection conn) @trusted nothrow {
-                    serveAmqpClient(conn, true);
+                    skinServe(conn, () nothrow { serveAmqpClient(conn, true); });
                 }, sopts);
         }
         catch (Exception)
@@ -7835,11 +8088,11 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
         try
         {
             cast(void) listenTCP(gConfig.kafkaPort, delegate(TCPConnection conn) @trusted nothrow {
-                serveKafkaClient(conn);
+                skinServe(conn, () nothrow { serveKafkaClient(conn); }, true);
             }, sopts);
             if (gConfig.kafkaTlsPort != 0)
                 cast(void) listenTCP(gConfig.kafkaTlsPort, delegate(TCPConnection conn) @trusted nothrow {
-                    serveKafkaClient(conn, true);
+                    skinServe(conn, () nothrow { serveKafkaClient(conn, true); }, true);
                 }, sopts);
             // THIS shard's dedicated port, advertised as node `sid`. The shared
             // base port above still round-robins for clients that cannot route;
@@ -7849,7 +8102,7 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
             {
                 immutable ushort ps = cast(ushort)(gConfig.kafkaPort + 1 + sid);
                 cast(void) listenTCP(ps, delegate(TCPConnection conn) @trusted nothrow {
-                    serveKafkaClient(conn);
+                    skinServe(conn, () nothrow { serveKafkaClient(conn); }, true);
                 }, TCPListenOptions.reuseAddress);
             }
         }
@@ -13938,6 +14191,8 @@ private void amqpTtlTick() @trusted nothrow
 // Eviction tick for the databases THIS thread owns (see maintExpireTick).
 private void maintEvictionTick() @trusted nothrow
 {
+    if (tSkinConns.length && !gReplicator.isLeader)
+        skinsDrop();
     watchTick();
     // Pin THIS cycle's clock to wall time. detNow() otherwise returns the
     // last command's frozen gClock (never reset to 0 after dispatch), which
