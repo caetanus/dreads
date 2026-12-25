@@ -146,6 +146,23 @@ like Redis.)
 For a message to survive a *restart* the queue keyspace must be persisted:
 `appendonly yes`. Without it, queues are in-memory only.
 
+**What a consumer got and has not acked** goes back to its queue, in order, when its
+connection drops and on `SIGTERM`. For that to hold after a `kill -9`, a power loss or,
+under Raft, the death of the leader, start with
+
+```
+--amqp-durable-unacked yes
+```
+
+Deliveries then move to a hash beside their queue (same shard, so in the AOF, its rewrite and
+the Raft log and snapshot) instead of leaving the keyspace, and go back at the next start, marked
+redelivered: at least once, within the everysec window above. The log gets a short line per batch
+delivered or acked, never the body again. It is **off by default** for what it costs: with an ack
+per message (100-byte bodies, 8 consumers, AOF on, 2026-12-25) one shard goes from 3.1M to 1.8M
+messages/s, four from about 4.6M to 3.4M, and what is unacked is in memory twice. Off, a hard crash
+loses those messages, with up to 64 per consumer that the server had taken ahead. The same option
+covers [AMQP 1.0](AMQP10.md). Consumers that ask for no acks are not affected.
+
 ## Sharding and performance
 
 Because a queue lives at its slot, publishers served by other shards hop the
@@ -189,11 +206,6 @@ leans on RabbitMQ's exact semantics.
 
 ### Not done yet — gaps we will close
 
-- **What is delivered and not acked is only in memory.** It goes back to its queue, in
-  order, when the consumer's connection drops and when the server is stopped with
-  `SIGTERM`. A `kill -9`, a power loss or (under Raft) the death of the leader loses it,
-  with up to 64 messages per consumer that the server had taken ahead: RabbitMQ
-  redelivers them.
 - **No heartbeat enforcement.** Heartbeats are negotiated but a dead peer is
   detected by read timeout, not by missed heartbeats.
 - **No `basic.qos` prefetch windows.** Consumers poll; a prefetch cap is accepted

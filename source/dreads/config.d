@@ -45,6 +45,10 @@ public struct Config
     // per-skin TLS listeners (same cert set): 8883/5671/SSL:// equivalents
     ushort mqttTlsPort = 0;
     ushort amqpTlsPort = 0;
+    /// What a consumer got and has not acknowledged is kept with the queue too, not only
+    /// with the connection: it goes back to the queue after a kill -9, a power cut or, in
+    /// raft, a change of leader. Off by default: each delivery and ack writes to the log.
+    bool amqpDurableUnacked = false;
     ushort kafkaTlsPort = 0;
     /// Advertise ONE KAFKA BROKER PER SHARD instead of one for the whole
     /// process. Shard i additionally listens on kafka-port + i, Metadata lists
@@ -419,6 +423,11 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
         }
         catch (Exception)
             return false;
+        return true;
+    case "amqp-durable-unacked":
+        if (value != "yes" && value != "no")
+            return false;
+        cfg.amqpDurableUnacked = value == "yes";
         return true;
     case "appendonly":
         if (value == "yes")

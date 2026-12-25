@@ -268,6 +268,12 @@ immutable CmdKeySpec[] gCmdKeySpecs = [
     {"dreads.vinit", 1, 0, 1, false, true},
     {"dreads.vaddraw", 1, 0, 1, true, true},
     {"dreads.vinit2", 1, 0, 1, false, true},
+    {"dreads.amqptake", 1, 0, 1, true, true},
+    {"dreads.amqptake", 2, 0, 1, true, true},
+    {"dreads.amqpdone", 1, 0, 1, true, true},
+    {"dreads.amqpdone", 2, 0, 1, true, true},
+    {"dreads.amqpback", 1, 0, 1, true, true},
+    {"dreads.amqpback", 2, 0, 1, true, true},
     {"dreads.vnode", 1, 0, 1, true, true},
     {"dreads.vgraph", 1, 0, 1, true, true},
 ];

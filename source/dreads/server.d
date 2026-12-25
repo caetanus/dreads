@@ -1776,11 +1776,11 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
 
         amqpInstallHooks();
         cast(void) listenTCP(gConfig.amqpPort, delegate(TCPConnection conn) @trusted nothrow {
-            skinServe(conn, () nothrow { serveAmqpClient(conn); });
+            skinServe(conn, () nothrow { if (amqpBackWait()) serveAmqpClient(conn); });
         }, listenOpts);
         if (gConfig.amqpTlsPort != 0)
             cast(void) listenTCP(gConfig.amqpTlsPort, delegate(TCPConnection conn) @trusted nothrow {
-                skinServe(conn, () nothrow { serveAmqpClient(conn, true); });
+                skinServe(conn, () nothrow { if (amqpBackWait()) serveAmqpClient(conn, true); });
             }, listenOpts);
         printf("dreads AMQP skin on port %u\n", cast(uint) gConfig.amqpPort);
     }
@@ -5571,6 +5571,56 @@ private void amqpInstallHooks() nothrow
         outPayload.append(d[i .. i + n]);
         return true;
     };
+    {
+        import dreads.amqp : gAmqpBack, gAmqpDone, gAmqpForget, gAmqpKeep, gAmqpTake;
+        import dreads.amqpkept : keptKey;
+        import dreads.dict : fmtLong;
+
+        gAmqpKeep = gConfig.amqpDurableUnacked;
+        gAmqpTake = (scope const(char)[] key, uint count, ref ByteBuffer outRaw, out ulong first) nothrow {
+            static ByteBuffer rt, kk; // TLS: consumed before any yield
+            char[24] nb = void;
+            keptKey(key, kk);
+            const(char)[][4] a = ["dreads.amqptake", key, cast(const(char)[]) kk.data, fmtLong(count, nb)];
+            amqpDataExec(a[], rt);
+            outRaw.clear();
+            auto d = rt.data; // *N :first $record...
+            size_t at = 0;
+            const(char)[] h;
+            if (!respLine(d, at, h) || h.length < 2 || h[0] != '*' || h[1] == '-')
+                return 0;
+            long n, id;
+            if (!parseLong(h[1 .. $], n) || !respLine(d, at, h) || !parseLong(h[1 .. $], id))
+                return 0;
+            first = id;
+            outRaw.append(d[at .. $]);
+            return cast(int) n - 1;
+        };
+        gAmqpDone = (scope const(char)[] key, scope const(ulong[2])[] ids) nothrow {
+            static ByteBuffer rd, kk; // TLS
+            const(char)[][3 + 128] a = void;
+            char[24][128] nb = void;
+            keptKey(key, kk);
+            a[0 .. 3] = ["dreads.amqpdone", key, cast(const(char)[]) kk.data];
+            foreach (i, ref p; ids)
+                foreach (j; 0 .. 2)
+                    a[3 + 2 * i + j] = fmtLong(p[j], nb[2 * i + j]);
+            amqpDataExec(a[0 .. 3 + 2 * ids.length], rd);
+        };
+        gAmqpBack = (scope const(char)[] key, ulong id, scope const(char)[] record) nothrow {
+            static ByteBuffer rk, kk; // TLS
+            char[24] nb = void;
+            keptKey(key, kk);
+            const(char)[][5] a = ["dreads.amqpback", key, cast(const(char)[]) kk.data, fmtLong(id, nb), record];
+            amqpDataExec(a[], rk);
+        };
+        gAmqpForget = (scope const(char)[] key) nothrow {
+            static ByteBuffer rf, kk; // TLS
+            keptKey(key, kk);
+            const(char)[][2] a = ["del", cast(const(char)[]) kk.data];
+            amqpDataExec(a[], rf);
+        };
+    }
     gAmqpBytes = (scope const(char)[] key) nothrow {
         static ByteBuffer rbB; // TLS
         const(char)[][2] a = ["qbytes", key];
@@ -8776,11 +8826,11 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
         try
         {
             cast(void) listenTCP(gConfig.amqpPort, delegate(TCPConnection conn) @trusted nothrow {
-                skinServe(conn, () nothrow { serveAmqpClient(conn); });
+                skinServe(conn, () nothrow { if (amqpBackWait()) serveAmqpClient(conn); });
             }, sopts);
             if (gConfig.amqpTlsPort != 0)
                 cast(void) listenTCP(gConfig.amqpTlsPort, delegate(TCPConnection conn) @trusted nothrow {
-                    skinServe(conn, () nothrow { serveAmqpClient(conn, true); });
+                    skinServe(conn, () nothrow { if (amqpBackWait()) serveAmqpClient(conn, true); });
                 }, sopts);
         }
         catch (Exception)
@@ -15057,6 +15107,107 @@ private void maintExpireTick() @trusted nothrow
 // fires a per-queue timer, so expiry latency is ~TTL + tens of ms — riding the
 // 1s eviction tick left 1ms-TTL messages sitting for up to a second. Cheap
 // when no TTL queues exist (one pass over this shard's gQueueMeta).
+// What consumers had not acknowledged when the server died, or lost the lead, goes back
+// to its queues (amqpkept.d): each shard sees to its own, and no AMQP client is served
+// before all have, or it would be taken for one of those.
+private shared uint gAmqpBackShards;
+private bool tAmqpBack, tAmqpBackRuns;
+
+private void amqpBackTick() nothrow @trusted
+{
+    import core.atomic : atomicOp;
+
+    immutable leads = gReplicator is null || gReplicator.isLeader;
+    if (!leads && tAmqpBack)
+    {
+        tAmqpBack = false;
+        atomicOp!"-="(gAmqpBackShards, 1);
+    }
+    if (!leads || tAmqpBack || tAmqpBackRuns)
+        return;
+    tAmqpBackRuns = true;
+    try
+        runTask(() nothrow {
+            if (amqpPutBack())
+            {
+                tAmqpBack = true;
+                atomicOp!"+="(gAmqpBackShards, 1);
+            }
+            tAmqpBackRuns = false;
+        });
+    catch (Exception)
+        tAmqpBackRuns = false;
+}
+
+private bool amqpPutBack() nothrow @trusted
+{
+    import dreads.amqp : amqpSawKey;
+    import dreads.amqpkept : keptQueue;
+    import dreads.shard : myKeyspace, shardOfSlot, tShard;
+    import dreads.slots : keyToSlot;
+    import std.conv : to;
+
+    ByteBuffer got;
+    try
+    {
+        if (gReplicator !is null) // what the last leader logged for this shard is applied by then
+        {
+            int i;
+            while (sharded() && shardOfSlot(keyToSlot(i.to!string)) != tShard)
+                i++;
+            const(char)[][5] mark = ["dreads.amqpdone", i.to!string, "{" ~ i.to!string ~ "}", "0", "0"];
+            amqpDataExec(mark[], got);
+            if (got.length == 0 || got.data[0] != ':')
+                return false;
+        }
+        ByteBuffer names; // each after its length
+        foreach (k, ref v; *(sharded() ? myKeyspace(gConfig.amqpDb) : &gDbs[gConfig.amqpDb]))
+        {
+            if (keptQueue(k) is null && (k.length < 4 || k[$ - 4] != '\x1f'))
+                continue;
+            uint n = cast(uint) k.length;
+            names.append((cast(const(char)*)&n)[0 .. 4]);
+            names.append(k);
+        }
+        for (size_t at = 0; at < names.length;)
+        {
+            immutable n = *cast(const(uint)*) names.data[at .. at + 4].ptr;
+            auto k = cast(const(char)[]) names.data[at + 4 .. at + 4 + n];
+            at += 4 + n;
+            if (keptQueue(k) is null)
+            {
+                amqpSawKey(k);
+                continue;
+            }
+            amqpSawKey(keptQueue(k));
+            const(char)[][3] b = ["dreads.amqpback", keptQueue(k), k];
+            amqpDataExec(b[], got);
+            if (got.length == 0 || got.data[0] == '-')
+                return false;
+        }
+    }
+    catch (Exception)
+        return false;
+    return true;
+}
+
+private bool amqpBackWait() nothrow
+{
+    import dreads.shard : gShardCount;
+    import vibe.core.core : sleep;
+
+    foreach (_; 0 .. 5000)
+    {
+        if (atomicLoad!(MemoryOrder.raw)(gAmqpBackShards) >= (sharded() ? gShardCount : 1))
+            return true;
+        try
+            sleep(2.msecs);
+        catch (Exception)
+            return false;
+    }
+    return false;
+}
+
 private void amqpTtlTick() @trusted nothrow
 {
     if (atomicLoad!(MemoryOrder.raw)(gAmqpStop))
@@ -15073,6 +15224,7 @@ private void amqpTtlTick() @trusted nothrow
     import dreads.det : freezeClock, refreshWall;
     import dreads.amqp : amqpTtlSweep;
 
+    amqpBackTick();
     freezeClock(refreshWall()); // this cycle's clock (the cached one stands still while no command comes)
     amqpTtlSweep();
     flushPendingNotify(); // deliver any events the sweep queued

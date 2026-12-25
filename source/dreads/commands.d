@@ -3179,6 +3179,27 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             vaddRaw(ks, args, o);
             break;
         }
+    case cmdIx!"dreads.amqptake":
+        {
+            import dreads.amqpkept : amqpTake;
+
+            amqpTake(ks, args, o);
+            break;
+        }
+    case cmdIx!"dreads.amqpdone":
+        {
+            import dreads.amqpkept : amqpDone;
+
+            amqpDone(ks, args, o);
+            break;
+        }
+    case cmdIx!"dreads.amqpback":
+        {
+            import dreads.amqpkept : amqpBack;
+
+            amqpBack(ks, args, o);
+            break;
+        }
     case cmdIx!"dreads.vinit2":
         {
             import dreads.vectorsetops : vinit2Raw;
@@ -7602,6 +7623,7 @@ public bool isWriteCommand(scope const(char)[] uname) @nogc nothrow
     case "SETBIT", "BITOP", "BITFIELD":
     case "LMPOP", "SORT", "PFADD", "PFMERGE":
     case "VADD", "VREM", "VSETATTR", "DREADS.VINIT", "DREADS.VADDRAW":
+    case "DREADS.AMQPTAKE", "DREADS.AMQPDONE", "DREADS.AMQPBACK":
     case "DREADS.VINIT2", "DREADS.VNODE", "DREADS.VGRAPH":
     case "FT.CREATE", "FT.DROPINDEX": // index definitions are logged state
     case "FT.ALTER", "FT.ALIASADD", "FT.ALIASUPDATE", "FT.ALIASDEL", "FT.DICTADD", "FT.DICTDEL",
@@ -7635,6 +7657,7 @@ public bool isDenyOomCommand(scope const(char)[] uname) @nogc nothrow
         "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZREMRANGEBYLEX":
     case "XDEL", "XTRIM", "XSETID", "XGROUP", "XREADGROUP", "XACK", "XACKDEL", "XDELEX",
         "XCLAIM", "XAUTOCLAIM":
+    case "DREADS.AMQPTAKE", "DREADS.AMQPDONE", "DREADS.AMQPBACK":
     case "VREM", "VSETATTR": // redis:8 flags neither denyoom (VSETATTR: Redis's call)
     case "JSON.DEL", "JSON.FORGET", "JSON.CLEAR", "JSON.ARRPOP", "JSON.ARRTRIM", "FT.ALIASDEL", "FT.DICTDEL",
         "FT.SUGDEL", "FT.DEL", "FT.DROP":
