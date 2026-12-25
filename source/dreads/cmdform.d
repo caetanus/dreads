@@ -7,20 +7,20 @@ import dreads.aclcat : cmdIx, gCmdCats;
 import dreads.mem : ByteBuffer;
 import dreads.resp : RVal, repError;
 
-private struct Sub
+package struct Sub
 {
     string name;
     short arity; // as in cmdarity: >0 exact, <0 minimum, both names counted
 }
 
-private struct Container
+package struct Container
 {
     string name;
     Sub[] subs;
 }
 
 // From `COMMAND` of redis 8 and valkey 9 (where they differ, the looser one).
-private immutable Container[] gContainers = [
+package immutable Container[] gContainers = [
     Container("acl", [Sub("cat", -2), Sub("deluser", -3), Sub("dryrun", -4), Sub("genpass", -2),
             Sub("getuser", 3), Sub("help", 2), Sub("list", 2), Sub("load", 2), Sub("log", -2),
             Sub("save", 2), Sub("setuser", -3), Sub("users", 2), Sub("whoami", 2)]),
@@ -76,7 +76,7 @@ public immutable bool[gCmdCats.length] gFormChecked = () {
     return t;
 }();
 
-private bool isWord(scope const(char)[] s, scope string lower) @safe pure nothrow @nogc
+package bool isWord(scope const(char)[] s, scope string lower) @safe pure nothrow @nogc
 {
     if (s.length != lower.length)
         return false;

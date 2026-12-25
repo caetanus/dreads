@@ -33,6 +33,7 @@ import dreads.acl : AclUser, aclUser, aclInit, aclCheckPassword, aclGetOrCreate,
     aclLogReset, gAclLogSend, aclNewUser, aclFreeUser, aclLogCount, aclLogAt, gAclLogMaxLen, gAclActive, aclDeniedDb,
     aclCanAccessDb, aclCanAccessKey, forEachCommandKey;
 import dreads.aclcat : cmdIx, gCmdCats;
+import dreads.cluster : isForeign;
 import dreads.cmdform : gFormChecked, refusedForm;
 import dreads.authpw : initAuthPw;
 import dreads.aof : Aof, aofLoad, aofRewrite, aofShardFile;
@@ -10143,6 +10144,16 @@ private bool multiQueueable(int opcode, scope const(char)[] uname, scope const(c
     return true;
 }
 
+/// Cluster mode: the command's keys are another node's; the client is told which.
+private bool clusterMoved(int opcode, scope const(char)[] lname, const ref RVal cmd,
+        ref ByteBuffer o) nothrow
+{
+    import dreads.cluster : redirectIfForeign;
+
+    return gConfig.clusterEnabled && !gConfig.clusterProxy
+        && redirectIfForeign(opcode, lname, cmd.arr, o);
+}
+
 /// MULTI, DISCARD and WATCH: a wrong number of arguments is an error like any other,
 /// and dooms the transaction it is in.
 private bool txArgsWrong(ref Conn c, int opcode, scope const(char)[] lname, size_t argc,
@@ -11034,7 +11045,7 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             c.multiDirty = true; // queue-time rejection dirties the transaction
             repError(o, "ERR Command 'watch' not allowed inside a transaction");
         }
-        else
+        else if (!clusterMoved(opcode, lname, cmd, o))
         {
             if (c.pendingCount > 0) // its own writes on their way through the raft log
                 flushPending(c, o);
@@ -11191,6 +11202,11 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             c.multiDirty = true;
             return true;
         }
+        if (clusterMoved(opcode, lname, cmd, o)) // another node's keys: none of it runs
+        {
+            c.multiDirty = true;
+            return true;
+        }
         if (opcode == cmdIx!"quit") // leaves now
             return executeCommand(c, cmd, rawCmd, o, arena, opcode, lname);
         c.multiQueue.append(rawCmd);
@@ -11340,7 +11356,8 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         // hop (the gSubTotal gate). RESP2 subscribe-mode conns fall through to
         // the switch's restriction error, malformed arity to the local error.
         if ((shardOpcode == cmdIx!"publish" || shardOpcode == cmdIx!"spublish")
-                && cmd.arr.length == 3 && !(c.totalSubs > 0 && !c.resp3))
+                && cmd.arr.length == 3 && !(c.totalSubs > 0 && !c.resp3)
+                && !(gConfig.clusterEnabled && isForeign(opcode, lname, cmd.arr))) // (see below)
         {
             import core.atomic : atomicLoad, MemoryOrder;
             import dreads.pubsub : gPubMessages, gSubTotal;
@@ -11421,7 +11438,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         // (transparent — works for the skins); else MOVED (cluster-aware client).
         if (gConfig.clusterProxy)
         {
-            immutable pnode = proxyForeignNode(uname, cmd.arr);
+            immutable pnode = proxyForeignNode(opcode, lname, cmd.arr);
             if (pnode >= 0)
             {
                 import dreads.cluster : ClientProxy;
@@ -11437,7 +11454,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
                 return true;
             }
         }
-        else if (redirectIfForeign(uname, cmd.arr, o))
+        else if (redirectIfForeign(opcode, lname, cmd.arr, o))
             return true;
     }
 
@@ -14110,6 +14127,8 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
     }
     immutable type = isStream ? ObjType.stream : uname[0 .. 2] == "BZ" ? ObjType.zset : ObjType.list;
     immutable nil = gRespProto >= 3 ? "_\r\n" : !isStream && !anyKey && !leading ? "$-1\r\n" : "*-1\r\n";
+    // the client's, when nothing came: BLMOVE has a null array too, but in a transaction
+    immutable gone = oneShot ? nil : gRespProto >= 3 ? nil : "*-1\r\n";
     immutable db = c.dbp.db;
     long remaining = cast(long) timeoutMs;
     bool firstPass = true, registered = false;
@@ -14125,7 +14144,7 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
     for (;;)
     {
         servePass(c);
-        if (isStream && c.remoteBlock && remoteBlockCancelled(c, o, nil))
+        if (isStream && c.remoteBlock && remoteBlockCancelled(c, o, gone))
             return true;
         if (gAclActive && c.user !is null && aclDenies(c, cmd, uname, o))
             return true;
@@ -14228,7 +14247,7 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
         firstPass = false;
         if (oneShot)
         {
-            o.append(nil);
+            o.append(gone);
             return true;
         }
         flushBeforeBlock(c, o);
@@ -14236,7 +14255,7 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
         {
             if (!waitForActivity(&c, ec, remaining, timeoutMs))
             {
-                o.append(nil);
+                o.append(gone);
                 return true;
             }
             continue;
@@ -14244,14 +14263,14 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
         final switch (blockWait(&c, ec, remaining, timeoutMs))
         {
         case BlockWake.timedOut:
-            o.append(nil);
+            o.append(gone);
             return true;
         case BlockWake.disconnected:
             return true;
         case BlockWake.ready:
             break;
         }
-        if (handleUnblock(c, o, nil))
+        if (handleUnblock(c, o, gone))
             return true;
     }
 }
@@ -14545,6 +14564,10 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
     // the rewritten command replies through the connection's protocol, so the
     // "nothing to serve" sentinel is `_` under RESP3
     auto nil = gRespProto >= 3 ? "_\r\n" : nilReply;
+    // nothing came: BLMOVE and BRPOPLPUSH say so with a null array, though what they move is
+    // a string
+    // (in a transaction, where nobody waits, a null string)
+    auto gone = gRespProto >= 3 ? nil : c.inMulti || c.inExec ? "$-1\r\n" : "*-1\r\n";
     for (;;)
     {
         servePass(c);
@@ -14603,7 +14626,7 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
         firstPass = false;
         if (c.inMulti || c.inExec)
         {
-            o.append(nil);
+            o.append(gone);
             return;
         }
         if (!registered)
@@ -14618,14 +14641,14 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
         final switch (blockWait(&c, ec, remaining, timeoutMs))
         {
         case BlockWake.timedOut:
-            o.append(nil);
+            o.append(gone);
             return;
         case BlockWake.disconnected:
             return; // peer gone; scope(exit) unregisters + drops the blocked count
         case BlockWake.ready:
             break;
         }
-        if (handleUnblock(c, o, nil))
+        if (handleUnblock(c, o, gone))
             return;
     }
 }
@@ -15067,7 +15090,12 @@ private bool clientCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
     if (eqICDebug(sub, "ID"))
         repInt(o, cast(long) c.id);
     else if (eqICDebug(sub, "GETNAME"))
-        repBulk(o, c.clientName[]);
+    {
+        if (c.clientName.length)
+            repBulk(o, c.clientName[]);
+        else
+            repNullBulk(o);
+    }
     else if (eqICDebug(sub, "SETNAME") && args.length == 2)
     {
         foreach (ch; args[1].str)
@@ -15087,7 +15115,7 @@ private bool clientCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
         static ByteBuffer lb; // TLS
         lb.clear();
         appendConnInfo(&c, lb);
-        repBulk(o, cast(const(char)[]) lb.data);
+        repVerbatim(o, "txt", cast(const(char)[]) lb.data);
     }
     else if (eqICDebug(sub, "LIST"))
         return clientList(c, args[1 .. $], o);
@@ -16034,7 +16062,7 @@ private bool clientList(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothro
         if (matchesFilter(fl, p, &c, now))
             appendConnInfo(p, lb);
     }
-    repBulk(o, cast(const(char)[]) lb.data);
+    repVerbatim(o, "txt", cast(const(char)[]) lb.data);
     return true;
 }
 

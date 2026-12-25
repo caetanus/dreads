@@ -28,6 +28,18 @@ else
                 return 0;
             }
 
+        foreach (a; args[1 .. $])
+            if (a == "--help" || a == "-h")
+            {
+                writeln("usage: dreads [conf-file] [port] [--<directive> <value> ...] [--lockfile=path]\n",
+                        "       dreads -v | --version\n       dreads -h | --help\n\n",
+                        "Directives are those of the configuration file, and also come from the\n",
+                        "environment as DREADS_<DIRECTIVE>. Some of them:\n",
+                        "  --port 6379            --dir /var/lib/dreads   --appendonly yes\n",
+                        "  --shards 4             --maxmemory 1gb         --requirepass secret");
+                return 0;
+            }
+
         // redis/valkey-compatible CLI: a positional non-flag arg is either the
         // config file (an existing path) or the port (numeric); every config
         // directive is also settable as `--<directive> <value>` (dashes kept,
