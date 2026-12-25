@@ -764,6 +764,69 @@ private void startAofSyncer() nothrow
     cast(void) createLowLevelThread(() nothrow { aofSyncLoop(); }, 64 * 1024);
 }
 
+// BGREWRITEAOF of the log of this shard: returns once a child process has the picture;
+// a fiber then waits for the new file, to put it in the old one's place.
+private bool startRewrite() nothrow
+{
+    import dreads.shard : gShardKs, tShard;
+
+    bool ok;
+    char[520] nb = void;
+    if (gAofGroup) // (the one log of the threads policy, with everybody out)
+        aofExclusive(() nothrow { ok = gAofLog.rewriteStart(gAofPath, gShardKs, true); });
+    else
+        ok = myAof().rewriteStart(aofFileFor(gAofPath, tShard, nb[]), myDbSlice(), tShard == 0);
+    if (ok && rewriteLog().rewriting)
+        runTask(() nothrow {
+            import core.time : msecs;
+            import vibe.core.core : sleep;
+
+            while (!rewriteLog().rewriteDone)
+                try
+                    sleep(5.msecs);
+                catch (Exception)
+                {
+                }
+            char[520] b = void;
+            if (gAofGroup)
+                aofExclusive(() nothrow { cast(void) gAofLog.rewriteFinish(gAofPath); });
+            else
+                cast(void) myAof().rewriteFinish(aofFileFor(gAofPath, tShard, b[]));
+        });
+    return ok;
+}
+
+private ref Aof rewriteLog() nothrow @nogc @trusted
+{
+    return gAofGroup ? gAofLog : myAof();
+}
+
+private bool aofOn() nothrow @nogc @trusted
+{
+    return gAofGroup || myAof().enabled;
+}
+
+private bool aofRewriting() nothrow @nogc @trusted
+{
+    if (gAofGroup)
+        return gAofLog.rewriting;
+    foreach (ref a; gAofs)
+        if (a.rewriting)
+            return true;
+    return false;
+}
+
+/// INFO persistence.
+public void aofInfo(out bool enabled, out bool rewriting, out bool lastOk) nothrow @nogc @trusted
+{
+    enabled = gAofGroup || (gAofs.length && gAofs[0].enabled);
+    rewriting = aofRewriting();
+    lastOk = !gAofGroup || gAofLog.lastRewriteOk || rewriting;
+    foreach (ref a; gAofs)
+        if (!a.lastRewriteOk && !a.rewriting)
+            lastOk = false;
+}
+
 private void aofSyncLoop() nothrow @trusted
 {
     import core.thread : Thread;
@@ -3930,12 +3993,7 @@ private void shardDrainLoop() nothrow
                     else if (opcode == cmdIx!"bgrewriteaof")
                     {
                         // rewrite THIS shard's file from THIS shard's keyspaces
-                        import dreads.shard : tShard;
-
-                        char[520] rb = void;
-                        if (!myAof().enabled || aofRewrite(myAof(),
-                                aofFileFor(gAofPath, tShard, rb[]), myDbSlice(),
-                                tShard == 0))
+                        if (!myAof().enabled || startRewrite())
                             repSimple(reply, "OK");
                         else
                             repError(reply, "ERR AOF rewrite failed");
@@ -8982,18 +9040,6 @@ private void aofExclusive(scope void delegate() nothrow fn) nothrow @trusted
         partDeferred();
 }
 
-private bool aofRewriteThreads() nothrow
-{
-    import dreads.aof : aofRewrite;
-    import dreads.shard : gShardKs;
-
-    bool ok;
-    aofExclusive(() nothrow {
-        ok = aofRewrite(gAofLog, gAofPath, gShardKs);
-    });
-    return ok;
-}
-
 // FLUSHALL / FLUSHDB with a log: ONE record, in a place where everything staged
 // before it is ahead and everything after it behind, whatever the partition.
 private void partFlush(ref Conn c, const ref RVal cmd, int op, scope const(ubyte)[] raw,
@@ -13075,6 +13121,11 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         // (the threads policy has one file for all: the switch below rewrites it)
         if (shardOpcode == cmdIx!"bgrewriteaof" && !gThreadsPolicy)
         {
+            if (aofRewriting())
+            {
+                repError(o, "ERR Background append only file rewriting already in progress");
+                return true;
+            }
             broadcastCommand(c, shardOpcode, cast(uint) c.dbp.db, cmd, rawCmd,
                     BroadcastKind.gateOk, o);
             return true;
@@ -13475,8 +13526,9 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             // AOF is enabled, and is a success NO-OP otherwise — never an error
             // (Redis itself allows BGREWRITEAOF regardless of `appendonly`, and the
             // durable state here is the Raft log, not a client-triggered AOF dump).
-            if (gAofGroup ? !aofRewriteThreads()
-                    : myAof().enabled && !aofRewrite(myAof(), gAofPath))
+            if (aofRewriting())
+                repError(o, "ERR Background append only file rewriting already in progress");
+            else if (aofOn() && !startRewrite())
                 repError(o, "ERR AOF rewrite failed");
             else
                 repSimple(o, "Background append only file rewriting started");

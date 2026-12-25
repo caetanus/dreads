@@ -3383,9 +3383,17 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                         cast(ulong) gWriteEpoch);
                 ib.append(b[0 .. n]);
                 ib.append("rdb_bgsave_in_progress:0\r\nrdb_last_save_time:0\r\n"
-                        ~ "rdb_last_bgsave_status:ok\r\naof_enabled:0\r\n"
-                        ~ "aof_rewrite_in_progress:0\r\naof_last_bgrewrite_status:ok\r\n"
-                        ~ "aof_last_write_status:ok\r\n");
+                        ~ "rdb_last_bgsave_status:ok\r\n");
+                {
+                    import dreads.server : aofInfo;
+
+                    bool on, busy, lastOk;
+                    aofInfo(on, busy, lastOk);
+                    n = snprintf(b.ptr, b.length, "aof_enabled:%d\r\naof_rewrite_in_progress:%d\r\n"
+                            ~ "aof_last_bgrewrite_status:%s\r\naof_last_write_status:ok\r\n",
+                            on ? 1 : 0, busy ? 1 : 0, lastOk ? "ok".ptr : "err".ptr);
+                    ib.append(b[0 .. n]);
+                }
             }
             // Per-command stats. Counters are real (calls/rejected/failed); usec
             // is not tracked (no per-command clock — see BLACKBOX-TODO.md), so it

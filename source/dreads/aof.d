@@ -179,6 +179,15 @@ public struct Aof
             cast(void) setvbuf(f, null, _IONBF, 0);
         }
         lastDb = -1; // fresh handle: the first append re-emits its SELECT
+        if (f !is null)
+        {
+            import core.stdc.stdio : remove;
+
+            char[520] ztmp = void; // what a rewrite cut short left
+            ztmp[0 .. path.length] = path;
+            ztmp[path.length .. path.length + 9] = ".rewrite\0";
+            cast(void) remove(ztmp.ptr);
+        }
         return f !is null;
     }
 
@@ -432,6 +441,187 @@ public struct Aof
     }
 
     long lastFsyncUnix; // LASTSAVE
+
+    // --- BGREWRITEAOF ---
+    // A child process writes the compact copy, of the keyspace as it is at the fork; the
+    // log goes on meanwhile as if nothing happened. What was logged since then is copied
+    // behind it by a thread, and the owner puts the new file in the old one's place when
+    // only a little is left. A record says which db it is for, so the two parts join.
+
+    private enum Rw : int
+    {
+        idle,
+        running, // the child writes, or the thread copies
+        ready, // the owner's turn: rewriteFinish
+        failed, // the same, to give up
+        closing // the thread's turn: the last of the old file
+    }
+
+    private shared int rwState;
+    private int rwPid, rwOld = -1, rwNew = -1;
+    private long rwOff; // the old log is in the new file up to here
+    private char[520] rwDir; // some file in the directory
+    bool lastRewriteOk = true;
+
+    @property bool rewriting() const @nogc nothrow
+    {
+        import core.atomic : atomicLoad;
+
+        return atomicLoad(rwState) != Rw.idle;
+    }
+
+    /// Whether `rewriteFinish` is due.
+    @property bool rewriteDone() const @nogc nothrow
+    {
+        import core.atomic : atomicLoad;
+
+        immutable s = atomicLoad(rwState);
+        return s == Rw.ready || s == Rw.failed;
+    }
+
+    /// Starts one. The caller polls `rewriteDone` afterwards, if `rewriting`: a log in
+    /// the old format is rewritten here and now.
+    bool rewriteStart(scope const(char)[] path, Keyspace[] dbs, bool emitGlobals) nothrow
+    {
+        if (f is null || rewriting)
+            return false;
+        lastRewriteOk = false;
+        version (Posix)
+        {
+            import core.atomic : atomicStore;
+            import core.stdc.stdio : SEEK_END;
+            import core.sys.posix.fcntl : open, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY;
+            import core.sys.posix.unistd : fork, getpid, lseek;
+            import core.thread : createLowLevelThread;
+
+            char[512] zpath = void;
+            char[520] ztmp = void;
+            if (!irMode)
+                return lastRewriteOk = aofRewrite(this, path, dbs, emitGlobals);
+            flush();
+            if (!pending.empty || !rewriteNames(path, zpath, ztmp))
+                return false;
+            ByteBuffer defs; // (here: other threads may be changing them at the fork)
+            dumpDefinitions(defs, emitGlobals);
+            rwOld = open(zpath.ptr, O_RDONLY | O_CLOEXEC);
+            rwNew = open(ztmp.ptr, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 438 /* 0666 */ );
+            rwOff = rwOld < 0 ? -1 : lseek(rwOld, 0, SEEK_END);
+            rwDir[0 .. zpath.length] = zpath[];
+            immutable me = getpid();
+            rwPid = rwOff < 0 || rwNew < 0 ? -1 : fork();
+            if (rwPid == 0)
+                rewriteChild(rwNew, dbs, defs.data, me);
+            if (rwPid > 0)
+            {
+                atomicStore(rwState, Rw.running);
+                cast(void) createLowLevelThread(&rewriteThread, 64 * 1024);
+                return true;
+            }
+            if (rwOld >= 0)
+                cast(void) closeFd(rwOld);
+            if (rwNew >= 0)
+                cast(void) closeFd(rwNew);
+            rwOld = rwNew = -1;
+            return false;
+        }
+        else
+            return lastRewriteOk = aofRewrite(this, path, dbs, emitGlobals);
+    }
+
+    version (Posix) private void rewriteThread() nothrow
+    {
+        import core.atomic : atomicLoad, atomicStore;
+        import core.stdc.errno : EINTR, errno;
+        import core.stdc.stdio : SEEK_END;
+        import core.sys.posix.sys.wait : waitpid, WEXITSTATUS, WIFEXITED;
+        import core.sys.posix.unistd : lseek, usleep;
+
+        int st = 1;
+        int r;
+        do
+            r = waitpid(rwPid, &st, 0);
+        while (r < 0 && errno == EINTR);
+        bool ok = r == rwPid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        // what was logged since the fork, on disk too, until little comes in the meantime
+        foreach (_; 0 .. 50)
+        {
+            ok = ok && copyTail() && fsync(rwNew) == 0;
+            if (!ok || lseek(rwOld, 0, SEEK_END) - rwOff < 1 << 20)
+                break;
+        }
+        atomicStore(rwState, ok ? Rw.ready : Rw.failed);
+        while (atomicLoad(rwState) != Rw.closing)
+            usleep(2000);
+        // (the last reference to the old file: freeing a big one takes its time)
+        syncDirOf(rwDir.ptr);
+        cast(void) closeFd(rwOld);
+        rwOld = -1;
+        atomicStore(rwState, Rw.idle);
+    }
+
+    version (Posix) private bool copyTail() @nogc nothrow
+    {
+        import core.sys.posix.unistd : pread, write;
+
+        ubyte[32 * 1024] b = void;
+        for (;;)
+        {
+            immutable n = pread(rwOld, b.ptr, b.length, rwOff);
+            if (n <= 0)
+                return n == 0;
+            for (long at = 0; at < n;)
+            {
+                immutable w = write(rwNew, b.ptr + at, cast(size_t)(n - at));
+                if (w <= 0)
+                    return false;
+                at += w;
+            }
+            rwOff += n;
+        }
+    }
+
+    /// The owner, once `rewriteDone`, between two commands.
+    bool rewriteFinish(scope const(char)[] path) nothrow
+    {
+        version (Posix)
+        {
+            import core.atomic : atomicLoad, atomicStore;
+            import core.stdc.stdio : remove, rename, setvbuf, _IONBF;
+            import core.sys.posix.stdio : fdopen;
+
+            char[512] zpath = void;
+            char[520] ztmp = void;
+            if (!rewriteDone || !rewriteNames(path, zpath, ztmp))
+                return false;
+            flush();
+            bool ok = atomicLoad(rwState) == Rw.ready && f !is null && pending.empty && copyTail();
+            FILE* n = ok ? fdopen(rwNew, "ab") : null;
+            ok = n !is null && rename(ztmp.ptr, zpath.ptr) == 0;
+            if (ok)
+            {
+                cast(void) setvbuf(n, null, _IONBF, 0); // as open() has it
+                lockFile();
+                fclose(f);
+                f = n;
+                dirty = true;
+                unlockFile();
+            }
+            else
+            {
+                if (n !is null)
+                    fclose(n);
+                else
+                    cast(void) closeFd(rwNew);
+                cast(void) remove(ztmp.ptr);
+            }
+            rwNew = -1;
+            lastRewriteOk = ok;
+            atomicStore(rwState, Rw.closing);
+            return ok;
+        }
+        else
+            return false;
+    }
 }
 
 /// Serializes the whole keyspace as the minimal canonical command set that
@@ -723,9 +913,8 @@ private void emitHashFieldTTLs(ref ByteBuffer buf, scope const(char)[] key, RObj
     }
 }
 
-/// BGREWRITEAOF: rewrites the log as the canonical rebuild command set.
-/// Runs synchronously — the event loop is single-threaded, so the keyspace
-/// cannot change under us. Reopens the live handle on success.
+/// Rewrites the log as the canonical rebuild command set, here and now (boot, a
+/// change of layout, a log in the old format). Reopens the live handle on success.
 public bool aofRewrite(ref Aof live, scope const(char)[] path,
         Keyspace[] dbs = null, bool emitGlobals = true) nothrow
 {
@@ -733,22 +922,38 @@ public bool aofRewrite(ref Aof live, scope const(char)[] path,
 
     char[512] zpath = void;
     char[520] ztmp = void;
+    if (live.rewriting || !rewriteNames(path, zpath, ztmp))
+        return false;
+    auto f = fopen(ztmp.ptr, "wb");
+    if (f is null)
+        return false;
+    ByteBuffer defs;
+    dumpDefinitions(defs, emitGlobals);
+    bool ioOk = writeCompact(f, dbs is null ? gDbs[] : dbs, defs.data) && fflush(f) == 0;
+    version (Posix)
+        ioOk = fsync(fileno(f)) == 0 && ioOk;
+    fclose(f);
+    if (!ioOk)
+        return false;
+    live.close(false);
+    immutable renamed = rename(ztmp.ptr, zpath.ptr) == 0;
+    return live.open(path) && renamed; // on a failure the old log goes on
+}
+
+private bool rewriteNames(scope const(char)[] path, ref char[512] zpath, ref char[520] ztmp) @nogc nothrow
+{
     if (path.length == 0 || path.length >= zpath.length)
         return false;
     zpath[0 .. path.length] = path;
     zpath[path.length] = 0;
     ztmp[0 .. path.length] = path;
     ztmp[path.length .. path.length + 9] = ".rewrite\0";
+    return true;
+}
 
-    auto f = fopen(ztmp.ptr, "wb");
-    if (f is null)
-        return false;
-
-    ByteBuffer buf;
-    if (dbs is null)
-        dumpAllKeyspaces(buf); // every non-empty db, SELECT-framed
-    else
-        dumpKeyspaces(buf, dbs); // this shard's partition only (AOF-per-shard)
+// What is not in the keyspaces.
+private void dumpDefinitions(ref ByteBuffer buf, bool emitGlobals) nothrow
+{
     {
         // Search index definitions (per shard; the content is rebuilt on load)
         import dreads.ftindex : ftDumpDefs;
@@ -768,32 +973,104 @@ public bool aofRewrite(ref Aof live, scope const(char)[] path,
             scriptDumpAll(buf); // upload persistence: EVALSHA survives restart
         functionDumpAll(buf);
     }
-    // the rewrite is the format-upgrade point: always v2 — header + the
-    // SELECT-framed dump as RAW records
-    bool ioOk;
-    {
-        ubyte[16] hdr = void;
-        hdr[0 .. 8] = AOF_IR_MAGIC[];
-        foreach (k; 0 .. 8)
-            hdr[8 + k] = cast(ubyte)(aofCmdTableHash >> ((7 - k) * 8));
-        ioOk = fwrite(hdr.ptr, 1, 16, f) == 16;
-        ioOk = ioOk && writeRawRecords(f, buf.data, 1UL << 30);
-    }
-    fflush(f);
-    version (Posix)
-        fsync(fileno(f));
-    fclose(f);
-    if (!ioOk)
+}
+
+// The rewrite is the format-upgrade point: always v2 — header + RAW records, a
+// megabyte or a key each, so that it takes no memory to speak of.
+private bool writeCompact(FILE* f, Keyspace[] dbs, scope const(ubyte)[] defs) nothrow
+{
+    import dreads.stream : nowMs;
+
+    ubyte[16] hdr = void;
+    hdr[0 .. 8] = AOF_IR_MAGIC[];
+    foreach (k; 0 .. 8)
+        hdr[8 + k] = cast(ubyte)(aofCmdTableHash >> ((7 - k) * 8));
+    if (fwrite(hdr.ptr, 1, 16, f) != 16)
         return false;
-    live.close(false);
-    immutable renamed = rename(ztmp.ptr, zpath.ptr) == 0;
-    return live.open(path) && renamed; // on a failure the old log goes on
+    immutable now = nowMs();
+    ByteBuffer buf;
+    foreach (ref ks; dbs)
+    {
+        foreach (i; 0 .. ks.d.capacity)
+        {
+            if (!ks.d.slotLive(i))
+                continue;
+            auto obj = ks.d.valAt(i);
+            if (obj.expireAtMs != 0 && now >= obj.expireAtMs)
+                continue; // expired keys stay dead
+            dumpKey(buf, ks.d.keyAt(i), obj, false);
+            if (buf.length < 1 << 20)
+                continue;
+            if (!writeRawRecords(f, buf.data, 1UL << 30, ks.db))
+                return false;
+            buf.clear();
+        }
+        if (!writeRawRecords(f, buf.data, 1UL << 30, ks.db))
+            return false;
+        buf.clear();
+    }
+    return writeRawRecords(f, defs, 1UL << 30, 0);
+}
+
+version (Posix)
+{
+    // The process that writes the copy: it has the keyspace as it was at the fork, and
+    // nothing else of the server's. Never returns.
+    private void rewriteChild(int fd, Keyspace[] dbs, scope const(ubyte)[] defs, int parent) nothrow
+    {
+        import core.stdc.signal : signal, SIG_DFL, SIGINT, SIGTERM;
+        import core.sys.posix.stdio : fdopen;
+        import core.sys.posix.unistd : _exit, getppid, nice;
+
+        cast(void) signal(SIGTERM, SIG_DFL);
+        cast(void) signal(SIGINT, SIG_DFL);
+        version (linux)
+        {
+            import core.sys.linux.sys.prctl : prctl, PR_SET_PDEATHSIG;
+            import core.sys.posix.signal : SIGKILL;
+
+            cast(void) prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+            if (getppid() != parent)
+                _exit(1); // too late to be told
+        }
+        // the ports and the clients' connections must not outlive the server in here
+        foreach (int other; 3 .. highestFd() + 1)
+            if (other != fd)
+                cast(void) closeFd(other);
+        import dreads.shard : unpinThread;
+
+        unpinThread(); // not on the core of the shard it copies
+        cast(void) nice(10);
+        auto f = fdopen(fd, "ab");
+        immutable ok = f !is null && writeCompact(f, dbs, defs) && fflush(f) == 0 && fsync(fd) == 0;
+        _exit(ok ? 0 : 1);
+    }
+
+    private int highestFd() @nogc nothrow
+    {
+        import core.sys.posix.dirent : closedir, opendir, readdir;
+        import core.stdc.stdlib : atoi;
+
+        int top = 1023;
+        if (auto d = opendir("/proc/self/fd"))
+        {
+            top = 2;
+            while (auto e = readdir(d))
+            {
+                immutable n = atoi(e.d_name.ptr);
+                if (n > top)
+                    top = n;
+            }
+            closedir(d);
+        }
+        return top;
+    }
 }
 
 /// Writes a SELECT-framed command stream as RAW records of about `limit` bytes
 /// (a record's length is 32 bits). A record ends on a command boundary and is
 /// stamped with the db the stream is on there.
-private bool writeRawRecords(FILE* f, scope const(ubyte)[] d, size_t limit) nothrow
+private bool writeRawRecords(FILE* f, scope const(ubyte)[] d, size_t limit, int db = 0) nothrow
 {
     bool put(scope const(ubyte)[] part, int db) nothrow
     {
@@ -807,10 +1084,10 @@ private bool writeRawRecords(FILE* f, scope const(ubyte)[] d, size_t limit) noth
     }
 
     if (d.length <= limit)
-        return d.length == 0 || put(d, 0);
+        return d.length == 0 || put(d, db);
     Arena arena;
     size_t from = 0, pos = 0;
-    int fromDb = 0, db = 0;
+    int fromDb = db;
     while (pos < d.length)
     {
         RVal cmd;
@@ -872,7 +1149,7 @@ public bool aofSetLayout(scope const(char)[] path, scope const(char)[] text) not
 }
 
 // Renames are on disk once their directory is.
-private void syncDirOf(scope const(char)* zfile) nothrow
+private void syncDirOf(scope const(char)* zfile) @nogc nothrow
 {
     version (Posix)
     {
