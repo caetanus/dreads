@@ -4173,6 +4173,20 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             xack(ks, args, o);
             break;
         }
+    case cmdIx!"xackdel":
+        {
+            import dreads.streamops : xdelRefs;
+
+            xdelRefs(ks, args, true, o);
+            break;
+        }
+    case cmdIx!"xdelex":
+        {
+            import dreads.streamops : xdelRefs;
+
+            xdelRefs(ks, args, false, o);
+            break;
+        }
     case cmdIx!"xpending":
         {
             import dreads.streamops : xpending;
@@ -7582,7 +7596,8 @@ public bool isWriteCommand(scope const(char)[] uname) @nogc nothrow
     case "ZADD", "ZREM", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZMPOP":
     case "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZREMRANGEBYLEX", "ZRANGESTORE":
     case "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE":
-    case "XADD", "XDEL", "XTRIM", "XSETID", "XGROUP", "XREADGROUP", "XACK", "XCLAIM", "XAUTOCLAIM":
+    case "XADD", "XDEL", "XTRIM", "XSETID", "XGROUP", "XREADGROUP", "XACK", "XACKDEL", "XDELEX",
+        "XCLAIM", "XAUTOCLAIM":
     case "GEOADD", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER":
     case "SETBIT", "BITOP", "BITFIELD":
     case "LMPOP", "SORT", "PFADD", "PFMERGE":
@@ -7618,7 +7633,8 @@ public bool isDenyOomCommand(scope const(char)[] uname) @nogc nothrow
     case "SREM", "SPOP", "SMOVE":
     case "ZREM", "ZPOPMIN", "ZPOPMAX", "ZMPOP",
         "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZREMRANGEBYLEX":
-    case "XDEL", "XTRIM", "XSETID", "XGROUP", "XREADGROUP", "XACK", "XCLAIM", "XAUTOCLAIM":
+    case "XDEL", "XTRIM", "XSETID", "XGROUP", "XREADGROUP", "XACK", "XACKDEL", "XDELEX",
+        "XCLAIM", "XAUTOCLAIM":
     case "VREM", "VSETATTR": // redis:8 flags neither denyoom (VSETATTR: Redis's call)
     case "JSON.DEL", "JSON.FORGET", "JSON.CLEAR", "JSON.ARRPOP", "JSON.ARRTRIM", "FT.ALIASDEL", "FT.DICTDEL",
         "FT.SUGDEL", "FT.DEL", "FT.DROP":

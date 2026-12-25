@@ -1332,6 +1332,109 @@ public void xack(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc no
     repInt(o, n);
 }
 
+/// XACKDEL key group [KEEPREF|DELREF|ACKED] IDS n id [id ...], XDELEX the same with no group.
+///
+/// Deletes entries minding what the groups have pending: it stays (KEEPREF), goes too
+/// (DELREF), or keeps the entry until nobody has it pending or to be read (ACKED). For each id:
+/// 1 = deleted, 2 = it stays for some group, -1 = no such entry (XACKDEL: not pending in its).
+public void xdelRefs(ref Keyspace ks, const(RVal)[] args, bool acks, ref ByteBuffer o) @nogc nothrow
+{
+    import dreads.commands : gWriteNoOp;
+
+    enum Refs { keep, drop, acked }
+
+    immutable size_t at = acks ? 2 : 1;
+    if (args.length < at + 3)
+    {
+        repError(o, acks ? "ERR wrong number of arguments for 'xackdel' command"
+                : "ERR wrong number of arguments for 'xdelex' command");
+        return;
+    }
+    auto rest = args[at .. $];
+    auto refs = Refs.keep;
+    if (!eqICKeyword(rest[0].str, "IDS"))
+    {
+        if (eqICKeyword(rest[0].str, "DELREF"))
+            refs = Refs.drop;
+        else if (eqICKeyword(rest[0].str, "ACKED"))
+            refs = Refs.acked;
+        else if (!eqICKeyword(rest[0].str, "KEEPREF"))
+            return repError(o, "ERR syntax error");
+        rest = rest[1 .. $];
+    }
+    if (rest.length < 3 || !eqICKeyword(rest[0].str, "IDS"))
+        return repError(o, "ERR syntax error");
+    long n;
+    if (!parseLong(rest[1].str, n) || n <= 0)
+        return repError(o, "ERR Number of IDs must be a positive integer");
+    auto ids = rest[2 .. $];
+    if (n != ids.length)
+        return repError(o, "ERR syntax error");
+    bool wrong;
+    auto obj = ks.lookupTyped(args[0].str, ObjType.stream, wrong);
+    if (wrong)
+        return repWrongTypeS(o);
+    gWriteNoOp = true; // until something changes
+    auto g = obj is null || !acks ? null : obj.stream.groups.get(args[1].str);
+    if (obj is null || acks && g is null)
+    {
+        repArrayHeader(o, ids.length);
+        foreach (_; ids)
+            repInt(o, -1);
+        return;
+    }
+    StreamID id;
+    foreach (ref a; ids) // all, before the first is removed
+        if (!parseId(a.str, 0, id))
+            return repError(o, "ERR Invalid stream ID specified as stream command argument");
+    auto st = &obj.stream();
+    bool deleted;
+    repArrayHeader(o, ids.length);
+    foreach (ref a; ids)
+    {
+        cast(void) parseId(a.str, 0, id);
+        if (acks)
+        {
+            if (!g.pelRemove(id))
+            {
+                repInt(o, -1);
+                continue;
+            }
+            gWriteNoOp = false;
+        }
+        if (refs != Refs.keep)
+        {
+            immutable there = refs == Refs.acked && st.getEntry(id, (_) => 0) == 0;
+            bool held;
+            foreach (i; 0 .. st.groups.capacity)
+            {
+                if (!st.groups.slotLive(i))
+                    continue;
+                auto other = st.groups.valAt(i);
+                if (other is g) // (it has just acknowledged it)
+                    continue;
+                if (refs == Refs.acked)
+                    held |= other.pelFind(id) >= 0 || there && other.lastDelivered < id;
+                else if (other.pelRemove(id))
+                    gWriteNoOp = false;
+            }
+            if (held)
+            {
+                repInt(o, 2);
+                continue;
+            }
+        }
+        immutable gone = st.removeId(id);
+        deleted |= gone;
+        repInt(o, gone || acks ? 1 : -1);
+    }
+    if (deleted)
+    {
+        gWriteNoOp = false;
+        notifyKeyspaceEvent(NClass.stream, "xdel", args[0].str);
+    }
+}
+
 /// XPENDING key group  (summary)  |  XPENDING key group start end count [consumer]
 public void xpending(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc nothrow
 {

@@ -48,13 +48,13 @@ These exist but do not match Redis exactly:
   EXEC is not wrapped in a MULTI marker in the AOF (each write logs
   individually). Blocking commands inside MULTI degrade to one immediate
   attempt (Redis behaves the same).
-- **Streams**: what a group has pending is in the AOF, the rewrite, the raft
-  snapshot and `DUMP`; after a restart from the AOF an entry read since the last
-  rewrite counts its idle time from the restart, and when a consumer was last seen
-  is not kept. `XREADGROUP` skips
-  deleted entries on re-delivery instead of returning nil fields; no inline
-  `XADD ... MAXLEN`, no `XRANGE` exclusive `(` bounds; `XTRIM` `~` trims
-  exactly; no `MINID`/`LIMIT`.
+- **Streams**: what a group has pending, and when its consumers were last seen,
+  is in the AOF rewrite, the raft snapshot and `DUMP`; after a restart from the
+  AOF, what was read since the last rewrite counts its idle time from the restart.
+  `MAXLEN ~` and `MINID ~` trim exactly (there are no nodes to round to), so `LIMIT`
+  drops up to that many entries instead of whole nodes. `XACKDEL`/`XDELEX` answer
+  as Valkey 9.2 where Redis 8 differs: `XDELEX ... ACKED` of an id that never was
+  is -1, and an option after the ids is a syntax error.
 - **Expiration**: lazy expiry is always enforced on access; active expiry is
   available as an opt-in `active-expire yes` drop-soon index swept by the 1s
   timer. Expired keys do not propagate explicit `DEL`s to the AOF (absolute
