@@ -351,6 +351,10 @@ public enum ShardMsg : uint
     /// RAFT COMPACT / ADDNODE / REMOVENODE for the main thread: the raw command. An
     /// ordinary reply.
     raftAdmin = 24,
+
+    /// CLIENT TRACKING: to the shard of a connection that is to be told of a change
+    /// (see TrackMsg in server.d). Answered when it carries a tag.
+    track = 25,
 }
 
 // A reply slot owned by the REQUESTER thread. Passed by pointer to the owner (which
