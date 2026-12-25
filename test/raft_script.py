@@ -154,6 +154,7 @@ def run(shards, base):
             bs = [threading.Thread(target=guard, args=(busy, n)) for n in range(len(pairs))]
             [t.start() for t in bs], time.sleep(.3)
             [p.send_signal(signal.SIGSTOP) for p in others]
+            frozen = time.time()
             said = []
 
             def cut_off():
@@ -166,6 +167,10 @@ def run(shards, base):
             if turn:  # nobody comes for long: the leader itself gives up, and serves reads
                 if not t.join(12) and not str(said).startswith("[b'-NOREPLICAS"):
                     bad.append("alone: %r" % said)
+                [b.join(max(0, frozen + 9 - time.time())) for b in bs]
+                late = sum(b.is_alive() for b in bs)
+                if late:  # each in its turn, but not each for as long as the first
+                    bad.append("alone: %d scripts not answered after 9 s" % late)
                 got = [C(lead)("GET", k) for k in ks + ["gone", "only here"]]
                 if got != [b"10"] * 8 + [b"1", None]:
                     bad.append("alone: a script's writes seen: %r" % got)
