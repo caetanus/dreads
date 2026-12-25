@@ -2742,6 +2742,33 @@ unittest // UnackedMap: AA-compatible surface over the dense sliding window
     assert(c.length == 1 && (9UL in c) !is null);
 }
 
+// A CLEAN STOP. What was delivered and not acked, and what a consumer took from its queue
+// ahead of the client, is only in memory: each connection is closed, and gives it back,
+// before the event loops end.
+private bool tStopping;
+package uint tAmqpLive; // connections and consumers of this thread
+
+/// Close this thread's connections; none is accepted from here on.
+public void amqpStop() nothrow @trusted
+{
+    tStopping = true;
+    AmqpConn[] all;
+    try
+        foreach (c; gConnsById)
+            all ~= c;
+    catch (Exception)
+    {
+    }
+    foreach (c; all)
+        c.tcp.close(); // same thread as the serve loop, which reads its end
+}
+
+/// Everything was given back.
+public bool amqpStopped() nothrow @nogc
+{
+    return tStopping && tAmqpLive == 0;
+}
+
 private final class AmqpConn
 {
     TlsLeg* tlsLeg; // null = plaintext
@@ -2880,6 +2907,11 @@ private void channelClose(ref ByteBuffer o, ushort chan, ushort code,
 
 public void serveAmqpClient(TCPConnection tcp, bool tls = false) nothrow
 {
+    if (tStopping)
+        return tcp.close();
+    tAmqpLive++;
+    scope (exit)
+        tAmqpLive--;
     TlsLeg* leg;
     if (tls)
     {
@@ -2968,6 +3000,13 @@ public void serveAmqpClient(TCPConnection tcp, bool tls = false) nothrow
         gConnsById.remove(c.connId);
         amqpRegRemove(c.connId);
         c.closing = true;
+        if (c.consumerCount)
+        {
+            // Its consumers first: what they hold came after what was delivered, and
+            // each push goes to the front. (Closed, so that none is stuck in a write.)
+            closeQuiet(c);
+            consumersEnd(c);
+        }
         requeueAllUnacked(c);
         // exclusive queues die with their owning connection (RabbitMQ):
         // tombstone the existence set (live consumers elsewhere get their
@@ -5884,6 +5923,15 @@ private void releaseChannels(AmqpConn c) nothrow @trusted
     }
 }
 
+private void consumersEnd(AmqpConn c) nothrow
+{
+    for (int i = 0; i < 2000 && c.consumerCount; i++)
+        try
+            sleep(1.msecs);
+        catch (Exception)
+            return;
+}
+
 private void requeueAllUnacked(AmqpConn c) nothrow @trusted
 {
     try
@@ -7509,6 +7557,8 @@ private void qConsumerDec(string q) nothrow @trusted
     }
     if (!last)
         return;
+    if (tStopping)
+        return; // the server leaves, not the consumer
     // auto-delete: the queue dies when its LAST consumer goes away (it had
     // at least one — this decrement proves it). Runs on the consumer fiber,
     // where the tombstone broadcast + backing DEL may yield freely.
@@ -7559,6 +7609,9 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
     }
     try
         cast(void) runTask((AmqpConn cc, ushort chn, string qq, string tt, bool na, uint mg, int myPrio) nothrow {
+            tAmqpLive++;
+            scope (exit)
+                tAmqpLive--;
             auto cu = cuNew(); // this consumer's unacked counter, by pointer
             scope (exit)
             {
