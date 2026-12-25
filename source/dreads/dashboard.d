@@ -35,7 +35,7 @@ import std.conv : to; // CTFE only (Content-Length of the embedded bundle)
 import dreads.config : gConfig;
 import dreads.stream : nowMs;
 import dreads.resp : RVal;
-import dreads.obj : Keyspace;
+import dreads.obj : Keyspace, NUM_DBS;
 import dreads.mem : Arena;
 
 private shared TaskPool gDashPool;
@@ -66,6 +66,17 @@ private immutable string[] LIST_CMDS = ["lpush", "rpush", "lpop", "rpop", "lset"
 private immutable string[] STREAM_CMDS = ["xadd", "xdel", "xread", "xrange", "xrevrange",
         "xlen", "xtrim", "xreadgroup", "xack", "xclaim", "xautoclaim"];
 
+// What each thread counts by itself. A thread writes its own part at every interval, the
+// main one adds them up: numbers for a chart, each of them whole, not a consistent cut.
+private struct ShardPart
+{
+    align(64) ulong mem, clients, expired, evicted, cmds, str, list, stream, pub, channels, patterns;
+    ulong[NUM_DBS] keys;
+}
+
+private __gshared ShardPart[MAX_PARTS] gParts;
+private enum MAX_PARTS = 64;
+
 private ulong sumCalls(const(string)[] names) @nogc nothrow
 {
     import dreads.stats : gCmdStats;
@@ -81,23 +92,60 @@ private ulong sumCalls(const(string)[] names) @nogc nothrow
     return t;
 }
 
+/// This thread's part (see dashShardTimer in server.d).
+package void snapshotShard(size_t channels, size_t patterns) @nogc nothrow
+{
+    import core.atomic : atomicStore, MemoryOrder;
+    import dreads.mem : usedMemory;
+    import dreads.obj : gConnectedClients, gEvictedKeys, gExpiredKeys;
+    import dreads.pubsub : gPubMessages;
+    import dreads.shard : siblingDb, tShard;
+    import dreads.stats : gCmdStats;
+
+    if (atomicLoad(gDashClients) <= 0 || tShard >= MAX_PARTS)
+        return; // no client, no watch
+    ShardPart p;
+    p.mem = usedMemory();
+    p.clients = gConnectedClients;
+    p.expired = gExpiredKeys;
+    p.evicted = gEvictedKeys;
+    p.cmds = p.pub = gPubMessages; // publishes bypass gCmdStats; count them too
+    foreach (ref s; gCmdStats)
+        p.cmds += s.calls;
+    p.str = sumCalls(STR_CMDS);
+    p.list = sumCalls(LIST_CMDS);
+    p.stream = sumCalls(STREAM_CMDS);
+    p.channels = channels;
+    p.patterns = patterns;
+    foreach (i, ref k; p.keys)
+        k = siblingDb(cast(uint) i).length;
+    foreach (i, ref to; gParts[tShard].tupleof)
+        static if (is(typeof(to) == ulong))
+            atomicStore!(MemoryOrder.raw)(*cast(shared)&to, p.tupleof[i]);
+        else
+            foreach (j, ref k; to)
+                atomicStore!(MemoryOrder.raw)(*cast(shared)&k, p.keys[j]);
+}
+
 // Build the compact metrics JSON into `dst`; returns bytes written (0 on error).
-private size_t buildMetricsJson(scope char[] dst, size_t channels, size_t patterns) @nogc nothrow
+private size_t buildMetricsJson(scope char[] dst) @nogc nothrow
 {
     import core.atomic : atomicLoad, MemoryOrder;
     import core.stdc.stdio : snprintf;
-    import dreads.stats : gCmdStats;
-    import dreads.obj : gDbs, NUM_DBS, gExpiredKeys, gEvictedKeys, gConnectedClients,
-        gBlockedClients;
-    import dreads.mem : usedMemory;
-    import dreads.pubsub : gPubMessages;
+    import dreads.obj : gBlockedClients;
+    import dreads.shard : gShardCount, sharded;
 
-    ulong total = gPubMessages; // publishes bypass gCmdStats; count them too
-    foreach (ref s; gCmdStats)
-        total += s.calls;
+    ShardPart all;
+    foreach (ref part; gParts[0 .. sharded() ? (gShardCount < MAX_PARTS ? gShardCount : MAX_PARTS) : 1])
+        foreach (i, ref from; part.tupleof)
+            static if (is(typeof(from) == ulong))
+                all.tupleof[i] += atomicLoad!(MemoryOrder.raw)(*cast(shared)&from);
+            else
+                foreach (j, ref k; from)
+                    all.keys[j] += atomicLoad!(MemoryOrder.raw)(*cast(shared)&k);
     ulong keys = 0;
-    foreach (ref db; gDbs)
-        keys += db.length;
+    foreach (k; all.keys)
+        keys += k;
 
     // multi-protocol skin counters (MQTT/AMQP/Kafka share the same core; the
     // dashboard charts each face's throughput alongside RESP)
@@ -112,11 +160,10 @@ private size_t buildMetricsJson(scope char[] dst, size_t channels, size_t patter
         ~ `"mqtt":{"msgs":%llu,"subs":%lld,"drop":%llu},`
         ~ `"amqp":{"msgs":%llu,"consumers":%lld,"returned":%llu},`
         ~ `"kafka":{"produced":%llu,"fetched":%llu},"db":[`,
-        cast(ulong) nowMs(), cast(ulong) usedMemory(), cast(ulong) gConfig.maxmemory,
-        cast(long) gConnectedClients,
-        cast(long) atomicLoad!(MemoryOrder.raw)(gBlockedClients), cast(ulong) gExpiredKeys,
-        cast(ulong) gEvictedKeys, total, keys, sumCalls(STR_CMDS), sumCalls(LIST_CMDS),
-        sumCalls(STREAM_CMDS), cast(ulong) gPubMessages, channels, patterns,
+        cast(ulong) nowMs(), all.mem, cast(ulong) gConfig.maxmemory, cast(long) all.clients,
+        cast(long) atomicLoad!(MemoryOrder.raw)(gBlockedClients), all.expired,
+        all.evicted, all.cmds, keys, all.str, all.list,
+        all.stream, all.pub, cast(size_t) all.channels, cast(size_t) all.patterns,
         cast(ulong) atomicLoad!(MemoryOrder.raw)(gMqttMessages),
         cast(long) atomicLoad!(MemoryOrder.raw)(gMqttSubTotal),
         cast(ulong) atomicLoad!(MemoryOrder.raw)(gMqttDropped),
@@ -134,7 +181,7 @@ private size_t buildMetricsJson(scope char[] dst, size_t channels, size_t patter
     size_t p = n;
     foreach (i; 0 .. NUM_DBS)
     {
-        int m = snprintf(dst.ptr + p, dst.length - p, i == 0 ? "%zu" : ",%zu", gDbs[i].length);
+        int m = snprintf(dst.ptr + p, dst.length - p, i == 0 ? "%llu" : ",%llu", all.keys[i]);
         if (m < 0 || p + m >= dst.length)
             break;
         p += m;
@@ -335,7 +382,8 @@ private void dashCmdDrainLoop() nothrow
 {
     import dreads.raftq : CrossQueue;
     import dreads.resp : RVal, RType, parseValue, ParseStatus, repError, gRespProto;
-    import dreads.obj : gDbs, NUM_DBS;
+    import dreads.server : dashShardCommand;
+    import dreads.shard : siblingDb;
     import dreads.scripting : executeScriptCommand, appendScriptsResp, scriptRemove, scriptCommand;
 
     auto q = cast(CrossQueue) gDashCmdQ;
@@ -358,6 +406,7 @@ private void dashCmdDrainLoop() nothrow
                 slot.status = 0;
                 RVal cmd;
                 size_t pos = 0;
+                immutable ushort dbi = slot.db < NUM_DBS ? slot.db : 0;
                 if (parseValue(slot.bytes.data, pos, arena, cmd) == ParseStatus.ok
                         && cmd.type == RType.Array && cmd.arr.length > 0)
                 {
@@ -402,11 +451,15 @@ private void dashCmdDrainLoop() nothrow
                     {
                         // handled in-place (maxmemory bump)
                     }
+                    else if (dashShardCommand(cmd, slot.bytes.data, dbi, slot.reply, arena))
+                    {
+                        // about keys, with shards: went to their owner
+                    }
                     else if (dashPubsub(cmd.arr, slot.reply))
                     {
                         // PUBSUB introspection (server-layer command, served in-place)
                     }
-                    else if (dashEval(cmd.arr, gDbs[slot.db < NUM_DBS ? slot.db : 0], slot.reply, arena))
+                    else if (dashEval(cmd.arr, *siblingDb(dbi), slot.reply, arena))
                     {
                         // EVAL/EVALSHA (server-layer scripting command, run in-place)
                     }
@@ -416,9 +469,12 @@ private void dashCmdDrainLoop() nothrow
                     }
                     else
                     {
-                        auto dbi = slot.db < NUM_DBS ? slot.db : 0;
-                        slot.status = executeScriptCommand(gDbs[dbi], cmd, cmd.arr, true,
+                        slot.status = executeScriptCommand(*siblingDb(dbi), cmd, cmd.arr, true,
                             cast(ulong) nowMs(), 0 /*userId: admin*/, gRespProto, arena, slot.reply, eff);
+                        if (slot.status != 0 && slot.reply.length == 0)
+                            repError(slot.reply, slot.status == 1
+                                ? "READONLY You can't write against a read only replica."
+                                : "ERR replication error");
                     }
                 }
                 else
@@ -479,12 +535,12 @@ private bool runCommandImpl(scope const(ubyte)[] respCmd, ushort db,
 /// Publish a metrics snapshot (called by the main-loop timer, so gConnectedClients
 /// and the keyspace are read on the writer thread). Skips entirely when nobody is
 /// watching. Pub/sub counts are passed in (gPubSub is private to the server module).
-package void snapshotMetrics(size_t channels, size_t patterns) @nogc nothrow
+package void snapshotMetrics() @nogc nothrow
 {
     if (atomicLoad(gDashClients) <= 0)
         return; // no client, no watch
     char[8192] tmp = void;
-    immutable n = buildMetricsJson(tmp[], channels, patterns);
+    immutable n = buildMetricsJson(tmp[]);
     if (n == 0 || n > gMBuf.length)
         return;
     atomicOp!"+="(gMSeq, 1); // -> odd: writing

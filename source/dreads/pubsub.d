@@ -18,6 +18,7 @@ module dreads.pubsub;
 // keyed by that header. A publish probes only the channel's own prefixes, so the
 // header is the discriminator: cost is O(len(channel)), independent of P.
 
+import core.atomic : atomicOp;
 import core.stdc.string : memcpy;
 import std.experimental.allocator : reallocate;
 import dreads.alloc : ConnAllocator;
@@ -26,6 +27,7 @@ import dreads.commands : globMatch, globMatchFull;
 import dreads.dict : Dict, Unit;
 import dreads.mem : ByteBuffer;
 import dreads.resp : repArrayHeader, repBulk;
+import dreads.shard : sharded;
 import dreads.zset : ZSet;
 
 /// Refcounted message frame: encode once, share across every matched subscriber
@@ -369,7 +371,7 @@ private struct PtrBucket
 /// Total messages published across all channels (every publish path), for the
 /// dashboard — PUBLISH is dispatched outside the command pipeline, so it never
 /// reaches gCmdStats; this counter is the reliable source.
-public __gshared ulong gPubMessages;
+public ulong gPubMessages; // of this thread (with shards: of its own clients)
 
 // TOTAL live subscriptions (channels + patterns + shard channels) across ALL
 // threads' PubSub instances (phase 2.5c). A cross-shard PUBLISH or keyspace-
@@ -396,13 +398,17 @@ private struct TapMsg
 }
 
 private enum size_t TAP_CAP = 1024; // ring capacity; oldest dropped past this
-public __gshared bool gTapArmed;
-private __gshared long gTapDeadlineMs;
-private __gshared Deque!(TapMsg, KeyspaceAllocator) gTapRing;
+// Each thread has its own (a publish reaches them all). While one is armed it counts as a
+// subscriber: without any, a publish stays where it was sent.
+public bool gTapArmed;
+private long gTapDeadlineMs;
+private Deque!(TapMsg, KeyspaceAllocator) gTapRing;
 
 /// Arm/refresh the tap for `windowMs` from `nowMs` (called by each PUBSUB TAP poll).
 void pubsubTapArm(long nowMs, long windowMs = 12_000) @nogc nothrow @trusted
 {
+    if (!gTapArmed)
+        atomicOp!"+="(gSubTotal, 1);
     gTapArmed = true;
     gTapDeadlineMs = nowMs + windowMs;
 }
@@ -431,6 +437,7 @@ void pubsubTapExpire(long nowMs) @nogc nothrow @trusted
 {
     if (gTapArmed && nowMs >= gTapDeadlineMs)
     {
+        atomicOp!"-="(gSubTotal, 1);
         gTapArmed = false;
         gTapRing.clearShrink();
     }
@@ -785,7 +792,8 @@ public struct PubSub
     long publish(scope const(char)[] channel, scope const(char)[] payload,
             scope const(char)[] verb = "message") nothrow
     {
-        gPubMessages++; // dashboard: total messages published (every publish path)
+        if (!sharded()) // (else counted once, where it was sent)
+            gPubMessages++; // dashboard: total messages published (every publish path)
         if (gTapArmed) // dashboard message tap: one bool load when nobody is tailing
             pubsubTapNote(channel, payload);
         long receivers = 0;
