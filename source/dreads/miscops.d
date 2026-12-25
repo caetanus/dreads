@@ -665,7 +665,7 @@ public void lcs(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Arena
     if (runLen >= 1 && runLen >= cast(size_t) minMatch)
         matches[nm++] = Match(ai, runEndA, bi, runEndB);
 
-    repArrayHeader(o, 4);
+    repMapHeader(o, 2);
     repBulk(o, "matches");
     repArrayHeader(o, nm);
     foreach (ref m; matches[0 .. nm])

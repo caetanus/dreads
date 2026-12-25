@@ -354,7 +354,7 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
             long count = 10; // default; 0 = all
             if (args.length >= 5 && eqICKeyword(args[3].str, "COUNT"))
                 parseLong(args[4].str, count);
-            repArrayHeader(o, 18);
+            repMapHeader(o, 9);
             repBulk(o, "length");
             repInt(o, cast(long) len);
             repBulk(o, "radix-tree-keys");
@@ -386,7 +386,7 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
             foreach (i; sortSlotsInto(obj.stream.groups, arena.allocArray!size_t(obj.stream.groups.length)))
             {
                 auto g = obj.stream.groups.valAt(i);
-                repArrayHeader(o, 14); // 7 pairs
+                repMapHeader(o, 7);
                 repBulk(o, "name");
                 repBulk(o, obj.stream.groups.keyAt(i));
                 repBulk(o, "last-delivered-id");
@@ -415,7 +415,7 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
                     foreach (ref pe; g.pending)
                         if (pe.consumer == cn)
                             cpel++;
-                    repArrayHeader(o, 10); // 5 pairs
+                    repMapHeader(o, 5);
                     repBulk(o, "name");
                     repBulk(o, cn);
                     repBulk(o, "seen-time");
@@ -446,7 +446,7 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
             }
             return;
         }
-        repArrayHeader(o, 20);
+        repMapHeader(o, 10);
         repBulk(o, "length");
         repInt(o, cast(long) len);
         repBulk(o, "radix-tree-keys");
@@ -483,7 +483,7 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
         foreach (i; sortSlotsInto(obj.stream.groups, arena.allocArray!size_t(obj.stream.groups.length)))
         {
             auto g = obj.stream.groups.valAt(i);
-            repArrayHeader(o, 12);
+            repMapHeader(o, 6);
             repBulk(o, "name");
             repBulk(o, obj.stream.groups.keyAt(i));
             repBulk(o, "consumers");
@@ -527,7 +527,7 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
             foreach (ref pe; g.pending)
                 if (pe.consumer == cn)
                     cpel++;
-            repArrayHeader(o, 8); // name, pending, idle, inactive
+            repMapHeader(o, 4); // name, pending, idle, inactive
             repBulk(o, "name");
             repBulk(o, cn);
             repBulk(o, "pending");
@@ -887,7 +887,7 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
         repNullArray(o);
         return;
     }
-    repArrayHeader(o, withData);
+    repStreamsHeader(o, withData);
     foreach (k; 0 .. half)
     {
         auto obj = ks.lookup(rest[k].str);
@@ -914,9 +914,7 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
             }
             if (n > 0)
                 g.markActive(cname, now); // read real data
-            repArrayHeader(o, 2);
-            repBulk(o, rest[k].str);
-            repArrayHeader(o, n);
+            repStreamHead(o, rest[k].str, n);
             foreach (_; 0 .. n)
             {
                 bool more;
@@ -950,9 +948,7 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
                         break;
                 }
             }
-            repArrayHeader(o, 2);
-            repBulk(o, rest[k].str);
-            repArrayHeader(o, n);
+            repStreamHead(o, rest[k].str, n);
             size_t emitted = 0;
             foreach (ref pe; g.pending)
             {
