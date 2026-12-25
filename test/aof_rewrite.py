@@ -48,6 +48,18 @@ class C:
         return s.many([c])[0]
 
 
+BEAT = []  # (when, how long) this process itself stood still: that is not the servers' wait
+
+
+def beat():
+    t = time.monotonic()
+    while True:
+        time.sleep(.004)
+        t, was = time.monotonic(), t
+        if t - was > .03:
+            BEAT.append((was, t - was))
+
+
 def children(pid):
     r = []
     for t in os.listdir("/proc/%d/task" % pid):
@@ -66,9 +78,9 @@ def run(mode, port):
         return [l.split(":")[1] for l in c("INFO", "persistence").split("\r\n") if l.startswith(field + ":")][0]
 
     def done(c):
-        end = time.time() + 40
+        end = time.monotonic() + 40
         while info(c, "aof_rewrite_in_progress") == "1":
-            if time.time() > end:
+            if time.monotonic() > end:
                 raise SystemExit("the rewrite does not end")
             time.sleep(.01)
         return info(c, "aof_last_bgrewrite_status")
@@ -87,12 +99,13 @@ def run(mode, port):
                 x("SELECT", 5)
             while not stop[0]:
                 i += 1
-                t = time.time()
+                t = time.monotonic()
                 if w == 3:
                     x.many([("MULTI",), ("INCR", "{w3}a"), ("RPUSH", "{w3}l", i), ("EXEC",)])
                 else:
                     x.many([("INCR", "w%d" % w), ("RPUSH", "wl%d" % w, i), ("SET", "k%d" % (i * 7 % KEYS), i)] + [("SET", "big%d" % (i % 50), "y" * 2000)] * 40)
-                worst[0] = max(worst[0], time.time() - t)
+                end = time.monotonic()
+                worst[0] = max(worst[0], end - t - sum(g for at, g in BEAT if at < end and at + g > t))
                 n[w] = i
                 time.sleep(.004)
 
@@ -107,9 +120,9 @@ def run(mode, port):
         usual, worst[0] = worst[0], 0.0
         took = []
         for turn in range(3):
-            t = time.time()
+            t = time.monotonic()
             r = c("BGREWRITEAOF")
-            took.append(time.time() - t)
+            took.append(time.monotonic() - t)
             if not r.startswith("+"):
                 bad.append("rewrite: " + r)
             if turn == 0:
@@ -120,14 +133,23 @@ def run(mode, port):
                 bad.append("rewrite %d failed" % turn)
         rw = worst[0]
         note = "longest wait %.0f ms (%.0f without), reply in %.0f ms" % (rw * 1e3, usual * 1e3, max(took) * 1e3)
+        if BEAT:
+            note += "; the test itself stood still %d times, up to %.0f ms" % (len(BEAT), max(g for _, g in BEAT) * 1e3)
         if max(took) > .05 or rw > usual + .06:
             bad.append("clients waited: " + note)
 
         # its process killed: the old log goes on
         was = size()
-        c("BGREWRITEAOF")
-        kids = children(p.pid)
-        [os.kill(k, signal.SIGKILL) for k in kids]
+        for _ in range(5):  # (it may be over before it is killed)
+            c("BGREWRITEAOF")
+            try:
+                kids = children(p.pid)
+                [os.kill(k, signal.SIGKILL) for k in kids]
+                if kids:
+                    break
+            except (ProcessLookupError, FileNotFoundError):
+                kids = []
+            done(c)
         if not kids or done(c) != "err":
             bad.append("the copy was killed (%d processes) and the status is %s" % (len(kids), info(c, "aof_last_bgrewrite_status")))
         if any(".rewrite" in f for f in os.listdir(d)):
@@ -192,5 +214,6 @@ def run(mode, port):
 
 
 want = sys.argv[4].split(",") if len(sys.argv) > 4 else list(MODES)
+threading.Thread(target=beat, daemon=True).start()
 with ThreadPoolExecutor() as ex:
     sys.exit(not all(list(ex.map(lambda x: run(x[1], PORT + x[0]), enumerate(want)))))
