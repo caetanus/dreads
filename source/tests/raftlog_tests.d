@@ -89,6 +89,16 @@ version (unittest)
         // The whole recovered prefix is durable from the first tick — so
         // awaitDurable(3) returns immediately instead of blocking forever.
         back.testDurableBaseline().expect.to.equal(3UL);
+
+        // An entry in the place of a durable one is not durable before it is synced.
+        back.truncateFrom(3);
+        LogEntry[1] other = [LogEntry(3, 3, pay("d"))];
+        back.append(other[]);
+        (back.writeSeq > 3).expect.to.equal(true);
+        back.truncations.expect.to.equal(1UL);
+        back.awaitDurable(3);
+        back.testDurableBaseline().expect.to.equal(back.writeSeq);
+        back.allDurable.expect.to.equal(true);
         back.close();
     }
 

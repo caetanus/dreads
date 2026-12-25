@@ -72,6 +72,10 @@ final class RaftLog : Storage
     private FILE* metaF;
     // async group-commit durability; null in tests / synchronous mode
     private Durability durability_;
+    // Counts the entries written, and is what durability_ goes by. (By their index an
+    // entry that replaced another passed for durable, because the first one was.)
+    private ulong writeSeq_;
+    private ulong truncations_;
     private Term term_;
     private NodeId voted_;
     // in-memory working copy (payloads malloc'd)
@@ -145,11 +149,13 @@ final class RaftLog : Storage
             // entries were just read off disk, so they are already durable. Else
             // the first awaitDurable(recoveredLastIndex) blocks forever (durable_
             // starts at 0) and deadlocks the raft loop on restart.
-            durability_ = new Durability(fileno(logF), snapIdx_ + len,
-                    gConfig.fsyncBackend == "io_uring");
+        {
+            writeSeq_ = snapIdx_ + len;
+            durability_ = new Durability(fileno(logF), writeSeq_, gConfig.fsyncBackend == "io_uring");
+        }
     }
 
-    /// Fiber-side: yield until `index` is on disk (no-op when synchronous).
+    /// Fiber-side: yield until `index`, the last one, is on disk (no-op when synchronous).
     void awaitDurable(Index index) nothrow
     {
         // Anything the snapshot covers is already on disk via the snapshot file,
@@ -161,7 +167,31 @@ final class RaftLog : Storage
         if (index <= snapIdx_)
             return;
         if (durability_ !is null)
-            durability_.awaitDurable(index);
+            durability_.awaitDurable(writeSeq_);
+    }
+
+    /// The same in steps, for a wait during which the log may go on: all that was written
+    /// up to now is `writeSeq`, and is still in the log while `truncations` is the same.
+    ulong writeSeq() const nothrow @nogc
+    {
+        return writeSeq_;
+    }
+
+    ulong truncations() const nothrow @nogc /// ditto
+    {
+        return truncations_;
+    }
+
+    void awaitWritten(ulong seq) nothrow /// ditto
+    {
+        if (durability_ !is null)
+            durability_.awaitDurable(seq);
+    }
+
+    /// Is everything written so far on disk?
+    bool allDurable() nothrow
+    {
+        return durability_ is null || durability_.isDurable(writeSeq_);
     }
 
     /// Test hook: the durable baseline the async layer was seeded with (0 if
@@ -464,7 +494,8 @@ nothrow:
         if (durability_ !is null)
         {
             fflush(logF); // ensure the batch is in the OS before the fsync
-            durability_.requestSync(snapIdx_ + len); // async: caller awaits before reply
+            writeSeq_ += batch.length;
+            durability_.requestSync(writeSeq_); // async: caller awaits before reply
         }
         // else (off/normal): leave the batch in the stdio buffer — it flushes in
         // ~BUFSIZ chunks or via the periodic fsync (normal) / clean close. This
@@ -477,6 +508,7 @@ nothrow:
     {
         if (from <= snapIdx_ || from > snapIdx_ + len)
             return;
+        truncations_++;
         auto keep = cast(size_t)(from - snapIdx_ - 1);
         foreach (i; keep .. len)
             (cast(const(char)[]) entries[i].payload).freeSlice;
