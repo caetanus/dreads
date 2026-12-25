@@ -330,6 +330,19 @@ public void scriptSetCallerCmds(ulong* p) nothrow @nogc
     gScriptCallerCmds = p;
 }
 
+/// CLIENT TRACKING of the connection whose script is about to run (0: it does not
+/// track), in the server's own form. Taken by the script that starts next.
+public ulong gScriptCallerTrack;
+
+/// The same for the redis.call being served on this thread.
+public ulong scriptCallerTrack() nothrow @nogc @trusted
+{
+    return gCmdSlot.callerTrack;
+}
+
+/// A read of such a script ran on this shard.
+public __gshared void function(ulong track, const ref RVal cmd) nothrow gScriptShardRead;
+
 // Bridge context lives wherever the VM runs: __gshared for inline (main), and
 // the same variable on the single Lua thread in pool mode (only one thread
 // touches the VM either way, so no sharing hazard).
@@ -1687,6 +1700,7 @@ private struct ReqSlot
     int clientResp; // the client's RESP level (final reply framing on worker)
     uint shard; // the requester's shard: keyless commands run there
     ulong* callerCmds; // the caller's tot-cmds counter (may be null)
+    ulong callerTrack; // see gScriptCallerTrack
     uint releaseGen; // outcome: the requester ends this script's hold on its shard
     bool attended; // the requester's thread is serving the mailbox (see gMail)
     bool wrote; // outcome: the script wrote something
@@ -1727,6 +1741,7 @@ private struct CmdSlot
     const(ubyte)[] entry; // commit: the entry
     ulong doneDbs; // release: databases written here (see gScriptShardDone)
     ulong* callerCmds;
+    ulong callerTrack;
     shared(ManualEvent) done;
     bool ready;
 }
@@ -1747,6 +1762,7 @@ private ushort gPoolDb;
 private ulong gPoolClock;
 private uint gPoolShard; // the requester's shard
 private ulong* gPoolCallerCmds;
+private ulong gPoolCallerTrack;
 private bool gPoolCallerHolds; // unsharded: the requester took the hold itself
 private ulong[MAX_SHARDS] gPoolWrote; // per shard, the written databases it must finish
 private bool[MAX_SHARDS] gPoolHeld; // the shards this script holds
@@ -1850,6 +1866,7 @@ private int poolRoundTrip(scope const(RVal)[] arr, bool isWrite, ref ByteBuffer 
     gCmdSlot.isWrite = isWrite;
     gCmdSlot.resp = gScriptResp;
     gCmdSlot.callerCmds = gPoolCallerCmds;
+    gCmdSlot.callerTrack = gPoolCallerTrack;
     reply.clear();
     if (gScriptFence !is null && !gPoolFenced)
     {
@@ -2224,6 +2241,8 @@ public void luaExecOnPool(LuaReqKind kind, scope const(RVal)[] args, bool bySha,
     slot.clientResp = gRespProto; // this thread's TLS: this connection's level
     slot.shard = tShard;
     slot.callerCmds = gScriptCallerCmds;
+    slot.callerTrack = gScriptCallerTrack;
+    gScriptCallerTrack = 0;
     encodeCmd(slot.args, args);
     slot.ready = false;
     slot.releaseGen = 0;
@@ -2416,6 +2435,7 @@ private static void luaThreadEntry() nothrow
                     gPoolScriptUser = slot.userId;
                     gPoolShard = slot.shard;
                     gPoolCallerCmds = slot.callerCmds;
+                    gPoolCallerTrack = slot.callerTrack;
                     gPoolCallerHolds = slot.attended;
                     if (gBatchLen == 0)
                     {
@@ -2595,6 +2615,9 @@ private void serveCmdSlot() nothrow
     }
     else
         repError(reply, "ERR internal script command error");
+    if (slot.callerTrack && !slot.isWrite && slot.status == 0 && reply.length && reply.data[0] != '-'
+            && gScriptShardRead !is null)
+        gScriptShardRead(slot.callerTrack, cmd);
     slot.needDone = slot.logs || slot.isWrite && gScriptShardWrote !is null && gScriptShardWrote(cmd);
 }
 

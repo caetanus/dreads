@@ -121,7 +121,7 @@ These exist but do not match Redis exactly:
   (map), SMEMBERS/SINTER/SDIFF/SUNION (set), ZSCORE/ZINCRBY (double),
   INFO/LOLWUT (verbatim), all nils (`_`). RESP2 clients are byte-unchanged.
   Still to migrate: WITHSCORES array-of-pairs restructuring (ZRANGE family),
-  XPENDING/XINFO maps, client-side tracking (not supported).
+  XPENDING/XINFO maps.
 - **AUTH + ACL**: implemented and enforced. `AUTH`/`HELLO AUTH`, `ACL
   SETUSER|DELUSER|GETUSER|LIST|USERS|CAT|WHOAMI|GENPASS`. Passwords are Argon2id
   (libsodium) hashed off the event loop; SHA-256 hex accepted for interop.

@@ -65,7 +65,8 @@ import dreads.obj : Keyspace, gDbs, NUM_DBS, RESP_DBS,
 import dreads.dict : Dict, Unit;
 import dreads.pubsub : PubSub, Subscriber, RcMsg, rcFromBytes, rcData, rcRetain, rcRelease, rcAsPush,
     pubsubTapArm, pubsubTapDrain, pubsubTapExpire, pubsubTapPending;
-import dreads.replicator : gReplicator;
+import dreads.replicator : gApplyWriter, gReplicator;
+import dreads.alloc : MAX_SHARDS;
 import dreads.resp;
 import dreads.scripting : evalCommand, scriptCommand, scriptSetPendingUser;
 
@@ -808,6 +809,8 @@ private void noteWriteInside(const ref RVal cmd) nothrow
     gWriteEpoch++;
     if (tWatchOn)
         watchTouchCmd(cmd.arr);
+    if (tTrackOn)
+        trackTouchCmd(cmd.arr);
 }
 
 pragma(inline, false)
@@ -815,6 +818,8 @@ private void noteWriteSlow(const ref RVal cmd) nothrow
 {
     if (tWatchOn)
         watchTouchCmd(cmd.arr);
+    if (tTrackOn)
+        trackTouchCmd(cmd.arr);
     wakeKeyActivity();
 }
 
@@ -823,12 +828,16 @@ private void noteWriteKey(scope const(char)[] key) @nogc nothrow
     gWriteEpoch++;
     if (tWatchOn)
         watchTouch(key);
+    if (tTrackOn)
+        trackInvalidateKey(key);
 }
 
 private void noteWriteAll() @nogc nothrow
 {
     gWriteEpoch++;
     tWatchAll++;
+    if (tTrackOn)
+        tTrackAll = tTrackPend = true;
 }
 
 private void noteExpired(scope const(char)[] key) @nogc nothrow
@@ -837,6 +846,8 @@ private void noteExpired(scope const(char)[] key) @nogc nothrow
         watchTouch(key);
     else
         tWatchMissed = true;
+    if (tTrackOn)
+        trackServerChange(key);
 }
 
 private size_t watchBucket(scope const(char)[] key) @nogc nothrow pure @safe
@@ -1332,8 +1343,10 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         // thread-per-shard: no-op when shards<=1 (single-thread path untouched).
         shardInit(gConfig.shards);
         {
-            import dreads.replicator : gShardedApply;
+            import dreads.replicator : gShardedApply, gKeysReplaced;
             import dreads.shard : gShardCount;
+
+            gKeysReplaced = &keysReplaced;
 
             if (gShardCount > 1)
                 gShardedApply = &raftShardedApply; // raft apply routes to shards
@@ -1458,14 +1471,9 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             }
         }
         // Wire the expiry->tracking-invalidation hook (a key removed by expiry
-        // queues a CLIENT TRACKING invalidation, gated by gTrackCount).
+        // queues a CLIENT TRACKING invalidation, gated by tTrackOn).
         gTrackInvalidateHook = (scope const(char)[] key) @nogc nothrow {
             noteExpired(key);
-            if (gTrackCount)
-            {
-                trackInvalidateKey(key);
-                gExpireKeys.set(key, Unit()); // server-caused: exempt from NOLOOP
-            }
         };
         // Master-authoritative expiry: the data layer asks this hook how a
         // key's DELETE side effect propagates (see expireReap / obj.gExpireReapHook).
@@ -2044,8 +2052,8 @@ bool replyOff, replySkipNext, replyCmdExempt;
     bool remoteBlock;
     ShardPending* remotePend;
     // CLIENT TRACKING (client-side caching invalidation). `tracking` gates it all
-    // (mirrored by gTrackCount, the `unlikely` fast-path gate). Default mode: keys
-    // the client READS are recorded in gInvalTable (key -> conn-id set); a later
+    // Default mode: keys the client READS are recorded in the gInvalTable of the
+    // key's shard; a later
     // write to such a key sends an `invalidate` message. BCAST mode: no per-key
     // table — any write whose key matches one of `trackPrefixes` is invalidated.
     // Delivery is a RESP3 push on this conn (redir==0) or a pub/sub message to
@@ -2058,7 +2066,9 @@ bool replyOff, replySkipNext, replyCmdExempt;
     bool trackCachingYes; // one-shot: OPTIN armed / OPTOUT disarmed for next cmd
     bool trackRedirBroken; // redirect target gone -> one tracking-redir-broken push
     ulong trackRedir; // REDIRECT target conn id (0 = RESP3 push to self)
-    Dict!Unit trackPrefixes; // BCAST prefixes (owned keys); empty = whole keyspace
+    uint trackRedirShard; // where it is
+    bool inChunk; // commands are being served: invalidations go behind their replies
+    Dict!Unit trackPrefixes; // BCAST prefixes (owned keys); "" = whole keyspace
     // Self-invalidations (this conn wrote a key IT cached, RESP3 no-redirect) are
     // staged here and flushed AFTER the command reply, so the push trails the
     // reply. Cross-conn and redirect invalidations go straight out (other fiber).
@@ -2128,190 +2138,330 @@ private void snapshotConnIds(ref Vector!ulong outv) nothrow @trusted
 }
 
 // --- CLIENT TRACKING (client-side caching invalidation) ---------------------
-// Two server-global registries, both gated by `gTrackCount` (the unlikely
-// fast-path check on the command path): when it is 0 nothing here runs.
-//   * gInvalTable — DEFAULT mode: a read records `key -> {conn ids that cached
-//     it}`; a later write to that key sends each an `invalidate` and drops the
-//     entry (one-shot, like Redis's invalidation table).
-//   * gBcastConns — BCAST mode: the id set of BCAST clients; a write whose key
-//     matches one of the client's prefixes is invalidated (no per-key table).
-// Delivery resolves the target through the Weak!Conn registry (connById -> a
-// strong lock) so the target Conn stays alive across the push — the Phase-C
-// guarantee is what makes this safe from another fiber's write path.
-// THREAD-LOCAL (share-nothing rule, whole tracking group): tracking is v1
-// SHARD-LOCAL — a shard invalidates its own tracking clients for writes IT
-// executes (hopped writes run on the key's owner thread, so a same-shard tracker
-// sees them; a tracker on another shard does NOT — SHARDING.md gap, 2b hop fix).
-// As __gshared these Dicts were rehash double-frees across listener threads, and
-// delivery resolves through tConnById (thread-local) anyway.
-private Dict!(Dict!Unit) gInvalTable; // default mode: key -> conn-id set
-private Dict!Unit gBcastConns; // bcast mode: conn-id set
-private size_t gTrackCount; // # tracking conns (the unlikely gate)
+// Whoever OWNS a key knows who read it, and tells them when it changes:
+//   * gInvalTable, on the key's shard: key -> {connections that read it}. A read
+//     records there (a hopped one brings the connection's id, see HOP_TRACK); a
+//     change tells each of them and drops the entry, as in Redis.
+//   * BCAST connections read nothing first: the shards that have some are known to
+//     every shard (tBcastShards), which sends them the keys it changes. Prefixes
+//     are matched there.
+// Every change goes through noteWrite and its kin, the same as for WATCH, and while
+// nobody tracks it costs nothing: tTrackOn shares their one test (TRACK_BIT).
+// A connection of another shard is told by a message (ShardMsg.track, TrackMsg); no
+// memory is shared, and no sender waits. The message may overtake the reply that
+// carried the old value: a connection in the middle of a chunk gets it behind the
+// replies of that chunk (pendingInval), so it never keeps a value it was told of.
+private Dict!(Dict!Unit) gInvalTable; // default mode: key -> set of tracker tags
+private Dict!Unit gBcastConns; // bcast mode: conn-id set of THIS shard
+private bool tTrackOn; // changes are noted here for somebody
+private bool tTrackPend; // something was noted: flushTracking has work
+private bool tTrackAll; // ... every key (FLUSHALL)
+private bool tBcastAny; // some shard (or this one) has BCAST connections
+private bool[MAX_SHARDS] tBcastShards; // which
+private shared int gTrackers, gBcasters; // of the whole server: when to stop
 
-// Append a single-key (or null = FLUSHALL/FLUSHDB "everything") invalidation
-// frame to `o`, framed by the TARGET's protocol: a RESP3 client gets an
-// `invalidate` PUSH, a RESP2 redirection connection a pub/sub `message` on
-// __redis__:invalidate.
-private void buildInvalFrame(ref ByteBuffer o, bool resp3, scope const(char)[] key) nothrow
+/// A connection as the shards know it: its id and its shard (the top byte).
+private enum TRACK_SHARD = 56;
+private enum ulong TRACK_ID = (1UL << TRACK_SHARD) - 1;
+private enum ulong TRACK_READS = 1UL << 63; // in a hop only: record what it reads
+static assert(MAX_SHARDS <= 128);
+
+private enum TrackMsg : ubyte // [u8 this][u64 a][u64 writer]{[u32 length | EXPIRED][key]}
 {
-    if (resp3)
-    {
-        o.append(">2\r\n");
-        repBulk(o, "invalidate");
-    }
-    else
-    {
-        o.append("*3\r\n");
-        repBulk(o, "message");
-        repBulk(o, "__redis__:invalidate");
-    }
-    if (key is null)
-        o.append("*-1\r\n");
-    else
-    {
-        o.append("*1\r\n");
-        repBulk(o, key);
-    }
+    keys, // to connection `a`: these changed
+    all, // to connection `a`: everything did
+    bcast, // to the BCAST connections of the shard
+    relay, // from a tracker (tag `writer`) to its REDIRECT target `a`
+    relayAll,
+    lost, // tracker `a`: the REDIRECT target is gone
+    find, // is connection `a` here? (answered)
+    listen, // the sender has BCAST connections (answered)
 }
 
-// Enqueue an invalidation on `target`'s async output. The target must be in
-// subMode (a redirect target is — it subscribed to __redis__:invalidate; a
-// RESP3 self-tracking conn is put in subMode when tracking is enabled).
-private void sendInvalToConn(ref Conn target, scope const(char)[] key) nothrow
+private enum uint EXPIRED = 1u << 31;
+
+private void trackStart() @nogc nothrow
 {
-    if (!target.subMode)
-        return;
-    static ByteBuffer fb; // TLS scratch
-    fb.clear();
-    buildInvalFrame(fb, target.resp3, key);
-    auto m = rcFromBytes(fb.data);
-    if (target.oq.push(m))
-        target.oqEvt.emit();
-    rcRelease(m);
+    tTrackOn = true;
+    tKeyWaiters |= TRACK_BIT;
 }
 
-// Route one invalidation to the tracking conn `trackedId` (key null = all).
-// `writerId` is the conn that modified the key (for NOLOOP). Redirect => deliver
-// to the redirect target as a message; self (no redirect) writer => defer to the
-// conn's pendingInval so the push trails its own reply; otherwise push now.
-private void deliverInvalidateTo(ulong trackedId, ulong writerId, scope const(char)[] key) nothrow
+/// Once a second: nobody tracks any more, on any shard.
+private void trackTick() nothrow
 {
-    auto s = connById(trackedId);
-    if (s.isNull)
+    import core.atomic : atomicLoad;
+
+    if (!tTrackOn)
         return;
-    auto tc = &s.get();
-    if (!tc.tracking)
-        return;
-    if (tc.trackNoloop && trackedId == writerId)
-        return; // NOLOOP: don't tell a client about keys it changed itself
-    if (tc.trackRedir != 0)
+    if (tBcastAny && atomicLoad(gBcasters) == 0)
     {
-        auto rs = connById(tc.trackRedir);
-        if (rs.isNull)
+        tBcastShards[] = false;
+        tBcastAny = false;
+    }
+    if (atomicLoad(gTrackers) != 0)
+        return;
+    gInvalTable.clearShrink();
+    tTrackOn = false;
+    tKeyWaiters &= ~TRACK_BIT;
+}
+
+/// What a hop of this connection carries (0: nothing). Spends a CLIENT CACHING.
+pragma(inline, false)
+private ulong trackTag(ref Conn c) nothrow
+{
+    immutable t = c.id | (!c.trackBcast && trackShouldRecord(c) ? TRACK_READS : 0);
+    c.trackCachingYes = false;
+    return t;
+}
+
+/// Puts it behind the last section of `b`.
+pragma(inline, false)
+private void hopTrack(ref ByteBuffer b, ulong track, const ref RVal cmd, size_t raw) nothrow @trusted
+{
+    immutable size = 20 + cmd.arr.length * 8 + raw; // of the section, see appendHopCmd
+    if (b.length < size || *cast(const(uint)*)(b.data.ptr + b.length - size) != size - 4)
+        return; // (no memory for the section: it is not there)
+    immutable at = b.length - size;
+    b.append((cast(const(ubyte)*)&track)[0 .. 8]);
+    auto sec = cast(uint*)(b.data.ptr + at);
+    sec[0] += 8;
+    sec[4] |= HOP_TRACK; // the packed word, see appendHopCmd
+}
+
+private ulong tHopTrack; // of the hopped command being served, if it carried one
+
+private ulong takeHopTrack() @nogc nothrow
+{
+    immutable t = tHopTrack;
+    tHopTrack = 0;
+    return t;
+}
+
+/// The script `c` is about to run reads for it, and writes for it.
+private void trackScript(ref Conn c) nothrow
+{
+    import dreads.scripting : gScriptCallerTrack;
+    import dreads.shard : tShard;
+
+    gScriptCallerTrack = c.tracking ? trackTag(c) | cast(ulong) tShard << TRACK_SHARD : 0;
+}
+
+private ByteBuffer tTrackLater; // {[u32 length][u32 shard][message]} a full lane refused
+private bool tTrackLaterRuns;
+
+/// Never waits: the caller may be the one fiber that makes room for the others.
+private void trackSend(uint dst, scope const(ubyte)[] m) nothrow @trusted
+{
+    import dreads.shard : shardTryEnqueue, shardWake, ShardMsg, tShard;
+
+    if (tTrackLater.empty && !tTrackLaterRuns && shardTryEnqueue(dst, m, null, tShard, ShardMsg.track))
+        return shardWake(dst);
+    uint[2] h = [cast(uint) m.length, dst];
+    tTrackLater.append((cast(const(ubyte)*) h.ptr)[0 .. 8]);
+    tTrackLater.append(m);
+    if (tTrackLaterRuns)
+        return;
+    tTrackLaterRuns = true;
+    try
+        runTask(&trackSendLater);
+    catch (Exception)
+        assert(false, "tracking: no fiber for the backlog");
+}
+
+private void trackSendLater() nothrow @trusted
+{
+    import dreads.shard : shardEnqueue, shardWake, ShardMsg, tShard;
+
+    while (!tTrackLater.empty)
+    {
+        ByteBuffer now;
+        now.append(tTrackLater.data);
+        tTrackLater.clear();
+        auto d = now.data;
+        while (d.length)
         {
-            tc.trackRedirBroken = true; // target gone: flagged for a redir-broken push
-            return;
+            auto h = cast(const(uint)*) d.ptr;
+            shardEnqueue(h[1], d[8 .. 8 + h[0]], null, tShard, ShardMsg.track);
+            shardWake(h[1]);
+            d = d[8 + h[0] .. $];
         }
-        sendInvalToConn(rs.get(), key);
     }
-    else if (trackedId == writerId)
-    {
-        if (tc.subMode) // deferred self-push (RESP3 self-tracking has async output)
-            buildInvalFrame(tc.pendingInval, tc.resp3, key);
-    }
-    else
-        sendInvalToConn(*tc, key);
+    tTrackLaterRuns = false;
 }
 
-// Does a BCAST client's prefixes cover `key`? On a match, `group` is the matching
-// prefix (or "" for whole-keyspace), which is how invalidations are grouped into
-// one message per prefix. No prefixes => whole keyspace, group "".
-private bool bcastMatch(ref Conn tc, scope const(char)[] key, out const(char)[] group) @nogc nothrow @trusted
+private void trackHead(ref ByteBuffer m, TrackMsg kind, ulong a, ulong b) nothrow @trusted
 {
-    if (tc.trackPrefixes.length == 0)
+    m.clear();
+    m.appendByte(cast(char) kind);
+    m.append((cast(const(ubyte)*)&a)[0 .. 8]);
+    m.append((cast(const(ubyte)*)&b)[0 .. 8]);
+}
+
+private void trackKeys(ref ByteBuffer m, ref Dict!Unit keys) nothrow @trusted
+{
+    foreach (k, ref _; keys)
     {
-        group = "";
+        immutable uint n = cast(uint) k.length | (gExpireKeys.exists(k) ? EXPIRED : 0);
+        m.append((cast(const(ubyte)*)&n)[0 .. 4]);
+        m.append(k);
+    }
+}
+
+/// A message from the tracking of another shard (`from`). Does not wait. True: `yes`
+/// answers it.
+private bool trackReceive(scope const(ubyte)[] p, uint from, out bool yes) nothrow @trusted
+{
+    if (p.length < 17)
+        return false;
+    immutable kind = cast(TrackMsg) p[0];
+    immutable a = *cast(const(ulong)*)(p.ptr + 1), b = *cast(const(ulong)*)(p.ptr + 9);
+    static Dict!Unit keys;
+    keys.clear();
+    for (auto d = p[17 .. $]; d.length >= 4;)
+    {
+        immutable n = *cast(const(uint)*) d.ptr;
+        immutable size_t len = n & ~EXPIRED;
+        if (len > d.length - 4)
+            break;
+        auto k = cast(const(char)[]) d[4 .. 4 + len];
+        keys.set(k, Unit());
+        if (n & EXPIRED)
+            gExpireKeys.set(k, Unit());
+        d = d[4 + len .. $];
+    }
+    scope (exit)
+        gExpireKeys.clear();
+    final switch (kind)
+    {
+    case TrackMsg.keys:
+        deliverGroup(a, b, &keys, false);
+        break;
+    case TrackMsg.all:
+        deliverGroup(a, b, null, false);
+        break;
+    case TrackMsg.bcast:
+        deliverBcast(b, keys);
+        break;
+    case TrackMsg.relay:
+    case TrackMsg.relayAll:
+        if (!trackPush(a, kind == TrackMsg.relay ? &keys : null))
+        {
+            ByteBuffer m;
+            trackHead(m, TrackMsg.lost, b, 0);
+            trackSend(from, m.data);
+        }
+        break;
+    case TrackMsg.lost:
+        {
+            auto s = connById(a);
+            if (!s.isNull)
+                s.get().trackRedirBroken = true;
+            break;
+        }
+    case TrackMsg.find:
+        yes = !connById(a).isNull;
+        return true;
+    case TrackMsg.listen:
+        tBcastShards[from] = tBcastAny = yes = true;
+        trackStart();
         return true;
     }
-    foreach (pfx, ref _; tc.trackPrefixes)
-        if (key.length >= pfx.length && key[0 .. pfx.length] == pfx)
-        {
-            group = pfx;
-            return true;
-        }
     return false;
 }
 
-// Record that conn `c` cached read-key `key` (DEFAULT mode invalidation table).
-private void trackRecordKey(ref Conn c, scope const(char)[] key) nothrow
+/// Asks every other shard, and waits. The shard that said yes (-1: none).
+private int trackAsk(TrackMsg kind, ulong a) nothrow
 {
-    auto set = gInvalTable.get(key);
-    if (set is null)
+    import dreads.shard : gShardCount, tShard, ShardPending, acquireShardPending,
+        releaseShardPending, shardEnqueue, shardWake, ShardMsg;
+
+    if (!sharded())
+        return -1;
+    int found = -1;
+    ByteBuffer m;
+    trackHead(m, kind, a, 0);
+    ShardPending*[MAX_SHARDS] pend;
+    foreach (uint s; 0 .. gShardCount)
     {
-        gInvalTable.set(key, Dict!Unit.init);
-        set = gInvalTable.get(key);
+        if (s == tShard)
+            continue;
+        pend[s] = acquireShardPending();
+        shardEnqueue(s, m.data, cast(void*) pend[s], tShard, ShardMsg.track);
+        shardWake(s);
     }
-    set.set(connIdKey(c.id), Unit());
+    foreach (uint s; 0 .. gShardCount)
+    {
+        if (pend[s] is null)
+            continue;
+        awaitShardPending(pend[s]);
+        if (pend[s].data.length && pend[s].data[0])
+            found = cast(int) s;
+        releaseShardPending(pend[s]);
+    }
+    return found;
 }
 
-// Pending invalidations accumulated during ONE top-level command (grouped so a
-// client gets ONE message per group): key = idBytes(8) ++ group, value = key set.
-// Default mode uses group ""; BCAST uses the matching prefix. Flushed (delivered)
-// at the top-level command boundary — after the command's own reply is staged so
-// a self-push trails it.
-private Dict!(Dict!Unit) gPend; // TLS: tracking group (see gInvalTable — shard-local v1)
-// BCAST keys written this command (raw). Which bcast client/prefix each belongs to
-// is resolved at flush (connById is not @nogc, but the expiry accumulation path is).
-private Dict!Unit gBcastPendingKeys; // TLS: tracking group (shard-local v1)
-// Keys invalidated by a SERVER-caused event (expiry) this cycle. NOLOOP suppresses
-// keys the CLIENT modified, but not these — so an expiry of a key the client also
-// wrote in the same command still reaches it. Cleared at flush.
-private Dict!Unit gExpireKeys; // TLS: tracking group (shard-local v1)
+// Pending invalidations of ONE command (so a client gets one message for it, one per
+// prefix with BCAST), delivered by flushTracking at its end.
+// NOBODY may wait between a change and its flushTracking: another connection's flush
+// would take the change for its own (NOLOOP).
+private Dict!(Dict!Unit) gPend; // tracker tag -> keys
+private Dict!Unit gBcastPendingKeys;
+// Keys changed by the SERVER (expiry, eviction): NOLOOP does not hold these back, even
+// when the client wrote the key in the same command.
+private Dict!Unit gExpireKeys;
 
-private void pendAdd(ulong id, scope const(char)[] group, scope const(char)[] key) @nogc nothrow @trusted
-{
-    static ByteBuffer ck; // TLS composite-key scratch
-    ck.clear();
-    ck.append((cast(const(char)*)&id)[0 .. ulong.sizeof]);
-    ck.append(group);
-    auto comp = cast(const(char)[]) ck.data;
-    auto set = gPend.get(comp);
-    if (set is null)
-    {
-        gPend.set(comp, Dict!Unit.init);
-        set = gPend.get(comp);
-    }
-    set.set(key, Unit()); // HashMap.set dups the key -> owned past the command
-}
-
-// A write (or an expiry/eviction) touched `key`: queue invalidations (default
-// table + bcast prefixes) into gPend, grouped. NOLOOP is applied at flush, so no
-// writer identity is needed here. @nogc-safe (pure accumulation), so the expiry
-// path can call it. Conn-id sets are collected in a @nogc pass first.
+/// `key` changed: who is to be told. Only notes it.
 private void trackInvalidateKey(scope const(char)[] key) @nogc nothrow @trusted
 {
-    static Vector!ulong ids; // TLS
     if (auto set = gInvalTable.get(key))
     {
-        ids.clear();
-        foreach (idk, ref _; *set)
-            if (idk.length == ulong.sizeof)
-                ids.put(*cast(const(ulong)*) idk.ptr);
-        gInvalTable.remove(key); // one-shot: the cached copies are now stale
-        foreach (id; ids[])
-            pendAdd(id, "", key); // default mode: one message per client
+        foreach (tag, ref _; *set)
+        {
+            auto keys = gPend.get(tag);
+            if (keys is null)
+            {
+                gPend.set(tag, Dict!Unit.init);
+                keys = gPend.get(tag);
+            }
+            keys.set(key, Unit()); // the table owns its copy
+        }
+        gInvalTable.remove(key); // one-shot: the copies are stale now
+        tTrackPend = true;
     }
-    // BCAST: just stash the key; flush resolves which client/prefix it hits.
-    if (gBcastConns.length)
+    if (tBcastAny)
+    {
         gBcastPendingKeys.set(key, Unit());
+        tTrackPend = true;
+    }
 }
 
-// Build a grouped invalidation frame (multiple keys) into `o`. The framing keys
-// off the TARGET's protocol, not self-vs-redirect: a RESP3 client (whether it is
-// the tracker itself or a RESP3 redirection connection) receives an `invalidate`
-// PUSH; a RESP2 redirection connection receives a pub/sub `message` on
-// __redis__:invalidate. The key payload is a RESP array of the set's keys.
-private void buildGroupedFrame(ref ByteBuffer o, bool resp3, ref Dict!Unit keys) nothrow @trusted
+private void trackServerChange(scope const(char)[] key) @nogc nothrow
+{
+    trackInvalidateKey(key);
+    if (tTrackPend)
+        gExpireKeys.set(key, Unit());
+}
+
+/// The keys a command that ran may have changed.
+pragma(inline, false)
+private void trackTouchCmd(scope const(RVal)[] arr) nothrow @trusted
+{
+    if (arr.length == 0)
+        return;
+    auto op = arr[0].str;
+    if (op.length >= 4 && (eqICDebug(op[0 .. 4], "EVAL") || eqICDebug(op[0 .. 4], "FCAL")))
+        return; // each write of a script was noted by itself
+    immutable every = eqICDebug(op, "FLUSHALL") || eqICDebug(op, "FLUSHDB") || eqICDebug(op, "SWAPDB");
+    keysWritten!(trackInvalidateKey, () {
+        if (every)
+            tTrackAll = tTrackPend = true;
+    })(arr);
+}
+
+/// The invalidation of `keys` (null: of everything), as the target's protocol has it: a
+/// push, or for a RESP2 redirection connection a message on __redis__:invalidate.
+private void buildInvalFrame(ref ByteBuffer o, bool resp3, Dict!Unit* keys) nothrow @trusted
 {
     if (resp3)
     {
@@ -2324,170 +2474,222 @@ private void buildGroupedFrame(ref ByteBuffer o, bool resp3, ref Dict!Unit keys)
         repBulk(o, "message");
         repBulk(o, "__redis__:invalidate");
     }
+    if (keys is null)
+    {
+        o.append(resp3 ? "_\r\n" : "*-1\r\n");
+        return;
+    }
     repArrayHeader(o, keys.length);
-    foreach (k, ref _; keys)
+    foreach (k, ref _; *keys)
         repBulk(o, k);
 }
 
-// Enqueue a grouped invalidation frame on `target`'s async output (subMode only).
-private void sendGrouped(ref Conn target, ref Dict!Unit keys) nothrow @trusted
+/// To connection `id` of this shard, behind the replies it waits for. False: gone.
+private bool trackPush(ulong id, Dict!Unit* keys, bool own = false) nothrow @trusted
 {
-    if (!target.subMode)
-        return;
+    auto s = connById(id);
+    if (s.isNull)
+        return false;
+    auto t = &s.get();
+    if (!t.subMode) // (a redirect target that has not subscribed; RESP2 without one)
+        return true;
+    // (a blocked one has only the reply of its own command to come)
+    if (t.inChunk && (own || !t.blocked))
+    {
+        buildInvalFrame(t.pendingInval, t.resp3, keys);
+        return true;
+    }
     static ByteBuffer fb;
     fb.clear();
-    buildGroupedFrame(fb, target.resp3, keys);
+    buildInvalFrame(fb, t.resp3, keys);
     auto m = rcFromBytes(fb.data);
-    if (target.oq.push(m))
-        target.oqEvt.emit();
+    if (t.oq.push(m))
+        t.oqEvt.emit();
     rcRelease(m);
+    return true;
 }
 
-// Route one grouped keyset to a tracking conn `id` (NOLOOP-aware, redirect/self).
-// `bcastMode` must match the conn's current mode: a default-table entry left over
-// from before the client switched to BCAST (or vice-versa) is dropped, not sent.
-private void deliverGroup(ulong id, ulong writerId, ref Dict!Unit keys, bool bcastMode) nothrow @trusted
+/// Tell tracker `id` of this shard about `keys` (null: everything), changed by `writer`.
+/// `bcast`: how they were found; a connection that changed its mode since is not told.
+private void deliverGroup(ulong id, ulong writer, Dict!Unit* keys, bool bcast) nothrow @trusted
 {
+    import dreads.shard : tShard;
+
     auto s = connById(id);
     if (s.isNull)
         return;
     auto tc = &s.get();
-    if (!tc.tracking || tc.trackBcast != bcastMode)
+    if (!tc.tracking || (keys !is null && tc.trackBcast != bcast))
         return;
-    // NOLOOP suppresses keys THIS client changed — but not server-caused expiries
-    // (in gExpireKeys), even when the client also wrote the key this command.
-    static Dict!Unit kept; // TLS: the NOLOOP-surviving subset
-    if (tc.trackNoloop && id == writerId)
+    if (tc.trackNoloop && id == writer)
     {
+        if (keys is null)
+            return;
+        static Dict!Unit kept;
         kept.clear();
-        foreach (k, ref _; keys)
+        foreach (k, ref _; *keys)
             if (gExpireKeys.exists(k))
                 kept.set(k, Unit());
         if (kept.length == 0)
             return;
+        keys = &kept;
     }
-    auto eff = (tc.trackNoloop && id == writerId) ? &kept : &keys;
-    if (tc.trackRedir != 0)
+    if (tc.trackRedir == 0)
     {
-        auto rs = connById(tc.trackRedir);
-        if (rs.isNull)
-        {
+        cast(void) trackPush(id, keys, id == writer);
+        return;
+    }
+    if (tc.trackRedirShard == tShard)
+    {
+        if (!trackPush(tc.trackRedir, keys))
             tc.trackRedirBroken = true;
-            return;
-        }
-        sendGrouped(rs.get(), *eff);
+        return;
     }
-    else if (tc.subMode)
-    {
-        if (id == writerId) // self-push trails the reply (via pendingInval)
-            buildGroupedFrame(tc.pendingInval, tc.resp3, *eff);
-        else
-            sendGrouped(*tc, *eff);
-    }
+    ByteBuffer m;
+    trackHead(m, keys is null ? TrackMsg.relayAll : TrackMsg.relay, tc.trackRedir, id);
+    if (keys !is null)
+        trackKeys(m, *keys);
+    trackSend(tc.trackRedirShard, m.data);
 }
 
-// Deliver every accumulated group at the top-level command boundary. `writerId`
-// is the conn that ran the command (for NOLOOP; 0 for server-side expiry).
-private void flushTrackingInval(ulong writerId) nothrow @trusted
+/// The keys of `d`, good until it changes. (Its own walk takes @nogc code only.)
+private void keysOf(D)(ref D d, ref Vector!(const(char)[]) o) @nogc nothrow @trusted
 {
-    // DEFAULT mode: gPend is already grouped as idBytes ++ "" -> key set.
-    if (gPend.length)
+    o.clear();
+    foreach (k, ref _; d)
+        o.put(k);
+}
+
+/// The BCAST connections of this shard: one message for each prefix that matched.
+private void deliverBcast(ulong writer, ref Dict!Unit keys) nothrow @trusted
+{
+    if (gBcastConns.length == 0)
+        return;
+    static Dict!(Dict!Unit) groups;
+    static Vector!(const(char)[]) conns, names;
+    keysOf(gBcastConns, conns);
+    foreach (idk; conns[])
     {
-        static Vector!(const(char)[]) comps; // slices into gPend keys, valid until free
-        comps.clear();
-        foreach (ck, ref _; gPend)
-            comps.put(ck);
-        foreach (ck; comps[])
-        {
-            if (ck.length < ulong.sizeof)
-                continue;
-            if (auto set = gPend.get(ck))
-                deliverGroup(*cast(const(ulong)*) ck.ptr, writerId, *set, false);
-        }
-        gPend.clear();
-    }
-    // BCAST mode: for each bcast client, split the written keys by matching prefix
-    // and deliver one message per prefix (group).
-    if (gBcastPendingKeys.length && gBcastConns.length)
-    {
-        static Vector!ulong bids;
-        bids.clear();
-        foreach (idk, ref _; gBcastConns)
-            if (idk.length == ulong.sizeof)
-                bids.put(*cast(const(ulong)*) idk.ptr);
-        static Vector!(const(char)[]) bkeys;
-        bkeys.clear();
-        foreach (k, ref _; gBcastPendingKeys)
-            bkeys.put(k);
-        static Dict!(Dict!Unit) groups; // group -> key set (owned); reused per conn
-        foreach (id; bids[])
-        {
-            auto s = connById(id);
-            if (s.isNull)
-                continue;
-            auto tc = &s.get();
-            if (!tc.tracking || !tc.trackBcast)
-                continue;
-            // group keys by matching prefix (only the prefixes this key hits)
-            groups.clear();
-            foreach (k; bkeys[])
+        if (idk.length != ulong.sizeof)
+            continue;
+        immutable id = *cast(const(ulong)*) idk.ptr;
+        auto s = connById(id);
+        if (s.isNull || !s.get().tracking || !s.get().trackBcast)
+            continue;
+        groups.clear();
+        foreach (pfx, ref _; s.get().trackPrefixes)
+            foreach (k, ref _2; keys)
             {
-                const(char)[] grp;
-                if (!bcastMatch(*tc, k, grp))
+                if (k.length < pfx.length || k[0 .. pfx.length] != pfx)
                     continue;
-                auto g = groups.get(grp);
+                auto g = groups.get(pfx);
                 if (g is null)
                 {
-                    groups.set(grp, Dict!Unit.init);
-                    g = groups.get(grp);
+                    groups.set(pfx, Dict!Unit.init);
+                    g = groups.get(pfx);
                 }
                 g.set(k, Unit());
             }
-            static Vector!(const(char)[]) gnames;
-            gnames.clear();
-            foreach (gn, ref _; groups)
-                gnames.put(gn);
-            foreach (gn; gnames[])
-                if (auto g = groups.get(gn))
-                    deliverGroup(id, writerId, *g, true);
-        }
-        groups.clear();
+        keysOf(groups, names);
+        foreach (gn; names[])
+            deliverGroup(id, writer, groups.get(gn), true);
     }
-    gBcastPendingKeys.clear();
-    gExpireKeys.clear(); // consumed: this cycle's server-caused keys are delivered
+    groups.clear();
 }
 
-// FLUSHALL / FLUSHDB: tell every tracking client "everything is invalid" and
-// drop the whole default table.
-private void trackInvalidateAll(ulong writerId) nothrow
+/// Tell whoever is to be told of the changes noted, made by connection `writer` (0: by
+/// none that tracks). Where a command that changed something ends. Never waits.
+pragma(inline, true)
+private void flushTracking(ulong writer) nothrow
 {
-    if (gTrackCount == 0)
-        return;
-    Vector!ulong ids;
-    snapshotConnIds(ids);
-    foreach (id; ids[])
+    if (expect(tTrackPend, false))
+        flushTrackingSlow(writer);
+}
+
+pragma(inline, false)
+private void flushTrackingSlow(ulong writer) nothrow @trusted
+{
+    import dreads.shard : gShardCount, tShard;
+
+    static ByteBuffer m;
+    static Vector!(const(char)[]) tags;
+    tTrackPend = false;
+    if (tTrackAll)
     {
-        auto s = connById(id);
-        if (!s.isNull && s.get().tracking)
-            deliverInvalidateTo(id, writerId, null);
+        // each shard does this: its own connections, and those that read here
+        tTrackAll = false;
+        Vector!ulong ids;
+        snapshotConnIds(ids);
+        foreach (id; ids[])
+            deliverGroup(id, writer, null, false);
+        if (sharded())
+        {
+            Dict!Unit far;
+            foreach (_, ref set; gInvalTable)
+                foreach (tag, ref _2; set)
+                    if (tag.length == 8 && *cast(const(ulong)*) tag.ptr >> TRACK_SHARD != tShard)
+                        far.set(tag, Unit());
+            keysOf(far, tags);
+            foreach (tag; tags[])
+            {
+                immutable t = *cast(const(ulong)*) tag.ptr;
+                trackHead(m, TrackMsg.all, t & TRACK_ID, writer);
+                trackSend(cast(uint)(t >> TRACK_SHARD), m.data);
+            }
+        }
+        gInvalTable.clearShrink();
     }
-    gInvalTable.clearShrink(); // every cached key is gone: reset and reclaim the table
+    if (gPend.length)
+    {
+        keysOf(gPend, tags);
+        foreach (tag; tags[])
+        {
+            immutable t = *cast(const(ulong)*) tag.ptr;
+            auto keys = gPend.get(tag);
+            if (t >> TRACK_SHARD == tShard)
+            {
+                deliverGroup(t & TRACK_ID, writer, keys, false);
+                continue;
+            }
+            trackHead(m, TrackMsg.keys, t & TRACK_ID, writer);
+            trackKeys(m, *keys);
+            trackSend(cast(uint)(t >> TRACK_SHARD), m.data);
+        }
+        gPend.clear();
+    }
+    if (gBcastPendingKeys.length)
+    {
+        deliverBcast(writer, gBcastPendingKeys);
+        if (sharded())
+        {
+            trackHead(m, TrackMsg.bcast, 0, writer);
+            trackKeys(m, gBcastPendingKeys);
+            foreach (uint d; 0 .. gShardCount)
+                if (d != tShard && tBcastShards[d])
+                    trackSend(d, m.data);
+        }
+        gBcastPendingKeys.clear();
+    }
+    gExpireKeys.clear();
 }
 
 // Turn tracking OFF for `c`, releasing its registry membership and prefixes.
 private void trackDisable(ref Conn c) nothrow
 {
+    import core.atomic : atomicOp;
+
     if (!c.tracking)
         return;
     c.tracking = false;
+    atomicOp!"-="(gTrackers, 1);
+    if (c.trackBcast)
+        atomicOp!"-="(gBcasters, 1);
     gBcastConns.remove(connIdKey(c.id));
     c.trackBcast = c.trackOptin = c.trackOptout = c.trackNoloop = false;
     c.trackCachingYes = false;
     c.trackRedir = 0;
     c.trackRedirBroken = false;
     c.trackPrefixes.clearShrink(); // the conn lives on (tracking off) — reset, not delete
-    if (gTrackCount)
-        gTrackCount--;
     // Stale ids may linger in gInvalTable key-sets; they resolve to no/again-non-
     // tracking conns on delivery and are dropped when the key is next written, so
     // a full O(table) sweep here is unnecessary (delivery re-checks .tracking).
@@ -2503,49 +2705,30 @@ private bool trackShouldRecord(ref Conn c) nothrow
     return true; // default mode records every read
 }
 
-// Post-command tracking hook (only reached when gTrackCount > 0). A write fans
-// out invalidations for its written keys; a read by a tracking client records
-// its read keys (default mode only — BCAST needs no per-key table). Keys are
-// collected in a @nogc pass (forEachCommandKey is @nogc), then acted on.
-private void trackAfterCommand(ref Conn c, scope const(char)[] uname,
-        scope const(RVal)[] arr, bool isWrite) nothrow @trusted
+/// This shard's keys a read of the connection `tag` (its shard on top) was about:
+/// told when they change.
+pragma(inline, false)
+private void trackRead(ulong tag, scope const(RVal)[] arr) nothrow @trusted
 {
-    char[16] lc = void;
-    if (uname.length > lc.length)
+    char[32] lc = void;
+    if (arr.length == 0 || arr[0].str.length > lc.length)
         return;
-    foreach (i, ch; uname)
+    foreach (i, ch; arr[0].str)
         lc[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
-    auto lname = cast(const(char)[]) lc[0 .. uname.length];
-    if (isWrite)
-    {
-        // FLUSHALL/FLUSHDB touch no named key — they invalidate EVERYTHING.
-        if (lname == "flushall" || lname == "flushdb")
+    trackStart();
+    auto who = (cast(const(char)*)&tag)[0 .. ulong.sizeof];
+    forEachCommandKey!((scope const(char)[] key, bool nr, bool) @nogc nothrow @trusted {
+        if (!nr)
+            return true;
+        auto set = gInvalTable.get(key);
+        if (set is null)
         {
-            trackInvalidateAll(c.id);
-            return;
+            gInvalTable.set(key, Dict!Unit.init);
+            set = gInvalTable.get(key);
         }
-        static Vector!(const(char)[]) wk; // TLS: slices into `arr`, used within call
-        wk.clear();
-        forEachCommandKey!((scope const(char)[] key, bool, bool nw) @nogc nothrow @trusted {
-            if (nw)
-                wk.put(key);
-            return true;
-        })(lname, arr);
-        foreach (key; wk[])
-            trackInvalidateKey(key);
-    }
-    else if (c.tracking && !c.trackBcast && trackShouldRecord(c))
-    {
-        static Vector!(const(char)[]) rk;
-        rk.clear();
-        forEachCommandKey!((scope const(char)[] key, bool nr, bool) @nogc nothrow @trusted {
-            if (nr)
-                rk.put(key);
-            return true;
-        })(lname, arr);
-        foreach (key; rk[])
-            trackRecordKey(c, key);
-    }
+        set.set(who, Unit());
+        return true;
+    })(cast(const(char)[]) lc[0 .. arr[0].str.length], arr);
 }
 
 // --- blocked-client FIFO registry (BLPOP family) ----------------------------
@@ -2632,13 +2815,14 @@ private Dict!WaiterQ[NUM_DBS] gWaiters;
 // free and this runs per WRITE (event-driven rule: only wake live waiters).
 // Safe on the cooperative loop: a waiter increments BEFORE its wait with no
 // yield in between, so a same-thread write can never miss a registered waiter.
-private int tKeyWaiters; // | WATCH_BIT while changes are counted for WATCH
+private int tKeyWaiters; // | WATCH_BIT, TRACK_BIT while changes are noted for WATCH, CLIENT TRACKING
 private enum int WATCH_BIT = 1 << 30;
+private enum int TRACK_BIT = 1 << 29;
 
 // The gated XREAD fan-out wake (see tKeyWaiters).
 private void wakeKeyActivity() nothrow
 {
-    if (tKeyWaiters & ~WATCH_BIT)
+    if (tKeyWaiters & ~(WATCH_BIT | TRACK_BIT))
         cast(void) gKeyActivity.emit();
 }
 
@@ -3297,7 +3481,7 @@ private void shardDrainLoop() nothrow
                         // BLOCKING serve (phase 2.5b): never park the drain —
                         // a fiber parks instead and replies on its own later.
                         spawnRemoteBlock(cmd, cast(uint) meta,
-                                cast(ShardPending*) pend, db, resp3, noblock);
+                                cast(ShardPending*) pend, db, resp3, noblock, takeHopTrack());
                         continue;
                     }
                     import dreads.aclcat : cmdIx;
@@ -3309,6 +3493,7 @@ private void shardDrainLoop() nothrow
                     {
                         // server-layer hop: only CLIENT UNBLOCK is broadcast
                         // (see executeCommand); serve it on THIS shard's registry.
+                        tHopTrack = 0;
                         auto wp = drainClientUnblock(cmd, reply);
                         if (wp !is null)
                         {
@@ -3425,6 +3610,14 @@ private void shardDrainLoop() nothrow
                     // local command flushes a stale backlog (phase 2.5c).
                     if (gNotifyGate)
                         flushPendingNotify();
+                    if (expect(tTrackOn, false))
+                    {
+                        immutable track = takeHopTrack();
+                        if (track & TRACK_READS && !cmdWriteByIdx(opcode)
+                                && reply.length && reply.data[0] != '-')
+                            trackRead(track & TRACK_ID | meta << TRACK_SHARD, cmd.arr);
+                        flushTracking(track & TRACK_ID);
+                    }
                 }
                 else
                 {
@@ -3440,6 +3633,15 @@ private void shardDrainLoop() nothrow
                 }
                 else
                     answerHere(meta, pend, reply.data);
+            }
+        }
+        else if (cast(ShardMsg) kind == ShardMsg.track)
+        {
+            bool yes;
+            if (trackReceive(p, cast(uint) meta, yes) && tag !is null)
+            {
+                immutable ubyte[1] r = [yes];
+                answer(meta, tag, r[]);
             }
         }
         else if (cast(ShardMsg) kind == ShardMsg.blockKick)
@@ -3479,6 +3681,7 @@ private void shardDrainLoop() nothrow
             }
             if (gNotifyGate) // a key that ran out
                 flushPendingNotify();
+            flushTracking(0);
             answer(meta, tag, reply.data);
         }
         else if (cast(ShardMsg) kind == ShardMsg.execBatch || cast(ShardMsg) kind == ShardMsg.execWatch)
@@ -3497,6 +3700,7 @@ private void shardDrainLoop() nothrow
             uint db0 = 0;
             size_t pos = 0;
             bool aborted = false;
+            ulong track;
             if (cast(ShardMsg) kind == ShardMsg.execWatch)
             {
                 immutable n = *cast(const(uint)*) p.ptr;
@@ -3524,6 +3728,7 @@ private void shardDrainLoop() nothrow
                 }
                 if (pend0 is null)
                     pend0 = pend;
+                track = takeHopTrack();
                 if (aborted)
                     break; // the empty reply says so
                 db0 = db;
@@ -3578,6 +3783,9 @@ private void shardDrainLoop() nothrow
                             myAof().appendIR(cmd, opcode, rawSect);
                     }
                 }
+                else if (track & TRACK_READS && !cmdWriteByIdx(opcode)
+                        && !(reply.length > ob && reply.data[ob] == '-'))
+                    trackRead(track & TRACK_ID | meta << TRACK_SHARD, cmd.arr);
                 propagationOverride.clear();
             }
             if (anyWrite)
@@ -3587,6 +3795,7 @@ private void shardDrainLoop() nothrow
             }
             if (gNotifyGate)
                 flushPendingNotify();
+            flushTracking(track & TRACK_ID);
             if (pend0 !is null)
             {
                 myAof().flush(); // durable before the EXEC reply ships
@@ -3671,11 +3880,14 @@ private void shardDrainLoop() nothrow
                 if (parseValue(p[10 .. $], apos, arena, acmd) == ParseStatus.ok)
                 {
                     gRespProto = p[8] & HOP_DB_RESP3 ? 3 : 2;
+                    gApplyWriter = meta >> 8;
+                    scope (exit)
+                        gApplyWriter = 0;
                     raftDispatch(acmd, cast(uint) adb, arReply, arena, clk);
                 }
                 if (tag !is null)
                 {
-                    answer(meta, tag, arReply.data);
+                    answer(meta & 0xFF, tag, arReply.data);
                 }
             }
         }
@@ -3689,7 +3901,7 @@ private void shardDrainLoop() nothrow
             // [u16 db][raw]. A non-leader replies READONLY here.
             import dreads.stream : nowMs;
 
-            immutable rq = cast(uint) meta;
+            immutable rq = cast(uint) meta & 0xFF;
             auto pend = cast(ShardPending*) tag;
             bool ok = false, tooBig = false;
             if (p.length >= 2 && gReplicator !is null && gReplicator.isLeader && !unitMayRun(p[2 .. $]))
@@ -3709,7 +3921,7 @@ private void shardDrainLoop() nothrow
                 tooBig = p.length - 2 > gReplicator.MAX_COMMAND;
                 if (gReplicator !is null && !tooBig)
                     ok = gReplicator.proposeForClient(p[2 .. $], nowMs(), adb, rq,
-                            cast(void*) pend, (p[0] & HOP_DB_RESP3) != 0);
+                            cast(void*) pend, (p[0] & HOP_DB_RESP3) != 0, meta >> 8);
             }
             if (!ok && pend !is null)
             {
@@ -4454,6 +4666,7 @@ private void amqpDataExec(scope const(char)[][] args, ref ByteBuffer reply,
         }
         if (gNotifyGate)
             flushPendingNotify();
+        flushTracking(0);
         return;
     }
     // cross-shard: synchronous hop (AMQP fibers may block; the drain delivers).
@@ -4575,6 +4788,7 @@ private void amqpApplyRpush(int db, scope const(char)[] key, scope const(char)[]
     propagationOverride.clear();
     if (gNotifyGate)
         flushPendingNotify();
+    flushTracking(0);
 }
 
 private void amqpPushStage(scope const(char)[][] args, int db = -1) nothrow @trusted
@@ -5062,7 +5276,7 @@ private void shardMqttFanout(scope const(char)[] topic, scope const(char)[] msg,
 // 2.5b, see remoteBlockServe). Rare path: the GC alloc for the copy + task is
 // fine here (same class as acquireShardPending's pool growth).
 private void spawnRemoteBlock(const ref RVal cmd, uint reqShard, ShardPending* pend,
-        uint db, bool resp3, bool noBlock) nothrow
+        uint db, bool resp3, bool noBlock, ulong track = 0) nothrow
 {
     import dreads.shard : shardEnqueue, shardWake, ShardMsg;
 
@@ -5076,9 +5290,9 @@ private void spawnRemoteBlock(const ref RVal cmd, uint reqShard, ShardPending* p
     auto bytes = enc.data.dup;
     try
         cast(void) runTask((ubyte[] by, uint rq, ShardPending* pd, uint dbx, bool r3,
-                bool nb) nothrow {
-            remoteBlockServe(by, rq, pd, dbx, r3, nb);
-        }, bytes, reqShard, pend, db, resp3, noBlock);
+                bool nb, ulong tr) nothrow {
+            remoteBlockServe(by, rq, pd, dbx, r3, nb, tr);
+        }, bytes, reqShard, pend, db, resp3, noBlock, track);
     catch (Exception)
     {
         // spawn failed: reply an error so the requester never hangs
@@ -5099,7 +5313,7 @@ private void spawnRemoteBlock(const ref RVal cmd, uint reqShard, ShardPending* p
 // pend.cancel; we ALWAYS reply — possibly empty on a disconnect — so the
 // pending handshake completes and the requester's fiber never leaks.
 private void remoteBlockServe(ubyte[] cmdBytes, uint reqShard, ShardPending* pend,
-        uint db, bool resp3, bool noBlock) nothrow
+        uint db, bool resp3, bool noBlock, ulong track = 0) nothrow
 {
     import dreads.shard : myKeyspace, shardEnqueue, shardWake, ShardMsg;
 
@@ -5145,6 +5359,7 @@ private void remoteBlockServe(ubyte[] cmdBytes, uint reqShard, ShardPending* pen
         repError(reply, "ERR shard: malformed blocking hop");
     if (gNotifyGate) // events queued by the blocking serve (nobody else flushes here)
         flushPendingNotify();
+    flushTracking(track & TRACK_ID);
     shardEnqueue(reqShard, reply.data, cast(void*) pend, 0, ShardMsg.reply);
     shardWake(reqShard);
 }
@@ -5182,7 +5397,9 @@ enum uint HOP_NOBLOCK = 0x2000;
 // Bit 12: sent by the running script (a broadcast redis.call): it must pass where
 // a script hold puts every other hop aside.
 enum uint HOP_SCRIPT = 0x1000;
-static assert(gCmdCats.length < HOP_SCRIPT);
+/// Of a connection that tracks: its id follows the command (see trackTag).
+enum uint HOP_TRACK = 0x0800;
+static assert(gCmdCats.length < HOP_TRACK);
 
 // IR-1: the caller resolved the opcode (one lowercase+hash per command, at the
 // top of executeCommand) — this only maps it to a slot and a shard.
@@ -5195,20 +5412,27 @@ static assert(gCmdCats.length < HOP_SCRIPT);
 // same uniform path, keeping the client-ack the proven cross-shard hop everywhere.
 // Payload [u16 db][raw]; tag = this ShardPending, carried back verbatim.
 private void raftWriteViaHop(scope const(ubyte)[] rawCmd, ushort db, ref ByteBuffer o,
-        bool fromScript = false) nothrow
+        bool fromScript = false, ulong writer = 0) nothrow
 {
     import dreads.shard : ShardPending, releaseShardPending, shardWake;
 
-    auto p = cast(ShardPending*) raftWriteSend(rawCmd, db, fromScript);
+    auto p = cast(ShardPending*) raftWriteSend(rawCmd, db, fromScript, writer);
     shardWake(0);
     awaitShardPending(p);
     o.append(p.data);
     releaseShardPending(p);
 }
 
+/// The connection a write comes from, for its own CLIENT TRACKING (NOLOOP). Goes with
+/// the write to where it is applied, as gApplyWriter there; 0: it does not track.
+private ulong raftWriter(const ref Conn c) nothrow
+{
+    return c.tracking ? c.id : 0;
+}
+
 /// Hand a write to the raft log's shard, without waking it. The reply comes to the
 /// ShardPending returned.
-private void* raftWriteSend(scope const(ubyte)[] rawCmd, ushort db, bool fromScript) nothrow
+private void* raftWriteSend(scope const(ubyte)[] rawCmd, ushort db, bool fromScript, ulong writer = 0) nothrow
 {
     import dreads.shard : tShard, acquireShardPending, shardEnqueue, ShardMsg;
 
@@ -5217,7 +5441,7 @@ private void* raftWriteSend(scope const(ubyte)[] rawCmd, ushort db, bool fromScr
     hb.appendByte(cast(char)(db >> 8 | (fromScript ? 0x80 : 0) | (gRespProto >= 3 ? HOP_DB_RESP3 : 0)));
     hb.appendByte(cast(char)(db & 0xFF));
     hb.append(rawCmd);
-    shardEnqueue(0, hb.data, cast(void*) p, tShard, ShardMsg.raftPropose);
+    shardEnqueue(0, hb.data, cast(void*) p, tShard | writer << 8, ShardMsg.raftPropose);
     return cast(void*) p;
 }
 
@@ -5303,8 +5527,7 @@ private void raftDispatch(const ref RVal cmd, uint db, ref ByteBuffer reply, ref
     signalReadyKeys(cast(int) db, *ks);
     if (gNotifyGate)
         flushPendingNotify();
-    if (gTrackCount)
-        flushTrackingInval(0);
+    flushTracking(gApplyWriter);
 }
 
 private int opcodeOf(const ref RVal cmd) nothrow
@@ -5352,6 +5575,7 @@ private void raftApplyParts(const ref RVal unit, ushort db, ulong clock, uint re
 {
     import dreads.shard : tShard, acquireShardPending, shardEnqueue, shardWake, ShardMsg;
 
+    immutable writer = gApplyWriter;
     enum ubyte ALL = 255; // SELECT
     auto cmds = unit.arr[2 .. $];
     ByteBuffer owners; // of each command
@@ -5408,7 +5632,7 @@ private void raftApplyParts(const ref RVal unit, ushort db, ulong clock, uint re
         {
             if (clientPend !is null)
                 pends[s] = cast(size_t) acquireShardPending();
-            shardEnqueue(s, b.data, cast(void*) pends[s], tShard, ShardMsg.raftApply);
+            shardEnqueue(s, b.data, cast(void*) pends[s], tShard | writer << 8, ShardMsg.raftApply);
             shardWake(s);
             continue;
         }
@@ -5417,6 +5641,7 @@ private void raftApplyParts(const ref RVal unit, ushort db, ulong clock, uint re
         size_t pos = 0;
         cast(void) parseValue(b.data, pos, a, part);
         gRespProto = proto;
+        gApplyWriter = writer;
         raftDispatch(part, db, mine, a, clock);
     }
     if (clientPend is null)
@@ -5863,12 +6088,12 @@ private void raftRunUnit(ref Conn c, scope const(ubyte)[] unit, ref ByteBuffer o
 
     immutable db = cast(ushort) c.dbp.db;
     if (sharded())
-        return raftWriteViaHop(unit, db, o);
+        return raftWriteViaHop(unit, db, o, false, raftWriter(c));
     if (!unitMayRun(unit))
         return repNullArray(o);
     bool ok = false;
     try
-        ok = gReplicator.proposeWrite(unit, nowMs(), db, o);
+        ok = gReplicator.proposeWrite(unit, nowMs(), db, o, raftWriter(c));
     catch (Exception)
     {
     }
@@ -5884,8 +6109,7 @@ private void appliedWrite(uint db, const ref RVal cmd) nothrow
     signalReadyKeys(cast(int) db, *(sharded() ? myKeyspace2(db) : &gDbs[db]));
     if (gNotifyGate)
         flushPendingNotify();
-    if (gTrackCount)
-        flushTrackingInval(0);
+    flushTracking(gApplyWriter);
 }
 
 private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
@@ -5898,6 +6122,7 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
     if (!sharded())
         return 0; // shards==1: caller uses gDbs[db]
     immutable proto = gRespProto; // the client's (see applyOne); an enqueue below may yield
+    immutable writer = gApplyWriter; // ditto
     static Arena aarena;
     aarena.reset();
     RVal cmd;
@@ -5947,7 +6172,7 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
                 fb.appendByte(cast(char)(db >> 8));
                 fb.appendByte(cast(char)(db & 0xFF));
                 fb.append(raw);
-                shardEnqueue(s2, fb.data, null, reqShard, ShardMsg.raftApply);
+                shardEnqueue(s2, fb.data, null, reqShard | writer << 8, ShardMsg.raftApply);
                 shardWake(s2);
                 fb.release();
             }
@@ -5959,6 +6184,7 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
         // the reply to the client's ShardPending (a self-hop when reqShard==0).
         reply.clear();
         gRespProto = proto;
+        gApplyWriter = writer;
         raftDispatch(cmd, db, reply, aarena, clock);
         if (clientPend !is null)
         {
@@ -5988,7 +6214,7 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
     // pack the reply target into meta: high bit marks "client reply" so the owner
     // knows to hop the reply to reqShard; without a client (follower) we still
     // pass reqShard but tag=null suppresses the reply.
-    shardEnqueue(cast(uint) owner, hb.data, clientPend, reqShard, ShardMsg.raftApply);
+    shardEnqueue(cast(uint) owner, hb.data, clientPend, reqShard | writer << 8, ShardMsg.raftApply);
     shardWake(cast(uint) owner);
     return 1; // handled (reply, if any, is delivered by the owner)
 }
@@ -6002,6 +6228,14 @@ private Keyspace[] mySlice() nothrow @trusted
     return gShardKs[tShard * NUM_DBS .. (tShard + 1) * NUM_DBS];
 }
 
+/// This thread's keyspace was replaced (a raft snapshot): whoever watches or keeps
+/// copies has to know.
+private void keysReplaced() nothrow
+{
+    noteWriteAll();
+    flushTracking(0);
+}
+
 /// Clear ALL of this shard's dbs and replay a SELECT-framed RESP command stream
 /// into them (raft snapshot install, sharded). Runs on the owning shard.
 private void snapshotApplyLocal(scope const(ubyte)[] data) nothrow
@@ -6011,6 +6245,8 @@ private void snapshotApplyLocal(scope const(ubyte)[] data) nothrow
 
     foreach (ref k; mySlice())
         k.clear(); // a snapshot is authoritative for every db
+    scope (exit)
+        keysReplaced();
     {
         import dreads.ftindex : ftDropAllLocal;
 
@@ -6302,7 +6538,7 @@ private bool decodeHopSection(scope const(ubyte)[] payload, ref size_t pos, ref 
     pend = cast(void*)*cast(const(ulong)*) sec.ptr;
     immutable uint argc = *cast(const(uint)*)(sec.ptr + 8);
     immutable uint packed = *cast(const(uint)*)(sec.ptr + 12);
-    opcode = cast(int)(packed & 0x0FFF);
+    opcode = cast(int)(packed & (HOP_TRACK - 1));
     blocking = (packed & HOP_BLOCKING) != 0;
     resp3 = (packed & HOP_RESP3) != 0;
     noblock = (packed & HOP_NOBLOCK) != 0;
@@ -6311,6 +6547,14 @@ private bool decodeHopSection(scope const(ubyte)[] payload, ref size_t pos, ref 
     if (argc == 0 || sec.length < hdr)
         return false;
     auto raw = sec[hdr .. $];
+    if (expect((packed & HOP_TRACK) != 0, false))
+    {
+        if (raw.length < 8)
+            return false;
+        tHopTrack = *cast(const(ulong)*)(raw.ptr + raw.length - 8);
+        trackStart(); // (so its end looks at tHopTrack)
+        raw = raw[0 .. $ - 8];
+    }
     rawOut = raw; // the original RESP bytes (the owner's AOF logs these verbatim)
     auto arr = arena.allocArray!RVal(argc);
     auto offs = sec.ptr + 16;
@@ -6607,6 +6851,7 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
     // and collect (block per pending; the drain fiber delivers while we wait)
     void scatter(int op, const ref RVal hc, scope const(ubyte)[] hraw) nothrow
     {
+        immutable track = c.tracking ? trackTag(c) : 0;
         foreach (uint sIdx; 0 .. n)
         {
             auto p = acquireShardPending();
@@ -6615,6 +6860,8 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
             appendHopCmd(c.shardBc, hc, hraw,
                     cast(int)(cast(uint) op | (c.resp3 ? HOP_RESP3 : 0)
                         | (c.scriptCaller ? HOP_SCRIPT : 0)), db, cast(void*) p);
+            if (track)
+                hopTrack(c.shardBc, track, hc, hraw.length);
             shardEnqueue(sIdx, c.shardBc.data, null, tShard, ShardMsg.cmd);
         }
         foreach (uint sIdx; 0 .. n)
@@ -7450,6 +7697,8 @@ private void shardFire(ref Conn c, int owner, int opcode, uint db, const ref RVa
         // batch travels as ONE ring slot at the flush point (with the wakes).
         appendHopCmd(c.hopBatch[owner], cmd, rawCmd,
                 cast(int)(cast(uint) opcode | (c.resp3 ? HOP_RESP3 : 0)), db, cast(void*) p);
+        if (expect(c.tracking, false))
+            hopTrack(c.hopBatch[owner], trackTag(c), cmd, rawCmd.length);
         c.shardTouch |= 1UL << owner;
     }
     else
@@ -7459,6 +7708,8 @@ private void shardFire(ref Conn c, int owner, int opcode, uint db, const ref RVa
         c.shardBc.clear();
         appendHopCmd(c.shardBc, cmd, rawCmd,
                 cast(int)(cast(uint) opcode | (c.resp3 ? HOP_RESP3 : 0)), db, cast(void*) p);
+        if (c.tracking)
+            hopTrack(c.shardBc, trackTag(c), cmd, rawCmd.length);
         shardEnqueue(cast(uint) owner, c.shardBc.data, null, tShard, ShardMsg.cmd);
         shardWake(cast(uint) owner);
     }
@@ -7622,6 +7873,7 @@ private void shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena, int 
         shardEnqueue, shardWake, ShardMsg;
 
     // encode the whole transaction as one coalesced batch
+    immutable track = c.tracking ? trackTag(c) : 0;
     auto p = acquireShardPending();
     c.shardBc.clear();
     if (c.watchedCount) // [u32 bytes][records] first
@@ -7650,6 +7902,8 @@ private void shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena, int 
                 flags |= HOP_BLOCKING | HOP_NOBLOCK; // one-shot form on the owner
             appendHopCmd(c.shardBc, qcmd, c.multiQueue.data[qs .. qpos],
                     cast(int)(cast(uint) opc | flags), cast(uint) c.dbp.db, cast(void*) p);
+            if (track)
+                hopTrack(c.shardBc, track, qcmd, qpos - qs);
         }
     }
     shardEnqueue(cast(uint) owner, c.shardBc.data, null, tShard,
@@ -7782,6 +8036,8 @@ private void shardFireBlocking(ref Conn c, int owner, int opcode, uint db,
             cast(int)(cast(uint) opcode | HOP_BLOCKING | (c.resp3 ? HOP_RESP3 : 0)
                 | (noBlock ? HOP_NOBLOCK : 0)),
             db, cast(void*) p);
+    if (c.tracking)
+        hopTrack(c.shardBc, trackTag(c), cmd, rawCmd.length);
     shardEnqueue(cast(uint) owner, c.shardBc.data, null, tShard, ShardMsg.cmd);
     shardWake(cast(uint) owner);
     import core.atomic : atomicOp;
@@ -8147,8 +8403,7 @@ private void scriptShardDone(ulong dbs) nothrow
         flushPendingNotify();
     if (gReplicator !is null)
     {
-        if (gTrackCount)
-            flushTrackingInval(0);
+        flushTracking(0);
         if (gConfig.maxmemory)
             raftMakeRoom();
     }
@@ -8166,9 +8421,28 @@ private void installScriptHoldHooks() nothrow
             gReplicator.scriptEnd();
         wakeForDeferred();
     };
+    {
+        import dreads.scripting : gScriptShardRead;
+
+        gScriptShardRead = (ulong track, const ref RVal cmd) nothrow {
+            if (track & TRACK_READS)
+                trackRead(track & ~TRACK_READS, cmd.arr);
+        };
+    }
+    if (!sharded())
+    {
+        import dreads.scripting : gScriptShardWrote, scriptCallerTrack;
+
+        gScriptShardWrote = (const ref RVal cmd) nothrow {
+            noteWriteInside(cmd);
+            flushTracking(scriptCallerTrack() & TRACK_ID);
+            return false; // who waits is woken at the end of the EVAL
+        };
+    }
     if (gConfig.raftNodeId != 0)
     {
-        import dreads.scripting : gScriptCommit, gScriptRunAhead, gScriptShardDone, gScriptUnitCmd;
+        import dreads.scripting : gScriptCommit, gScriptRunAhead, gScriptShardDone, gScriptUnitCmd,
+            scriptCallerTrack;
 
         gScriptUnitCmd = (const ref RVal cmd) nothrow {
             immutable op = opcodeOf(cmd);
@@ -8182,6 +8456,7 @@ private void installScriptHoldHooks() nothrow
             gApplying = false;
             propagationOverride.clear();
             noteWriteInside(cmd);
+            flushTracking(scriptCallerTrack() & TRACK_ID);
         };
         gScriptCommit = (scope const(ubyte)[] entry, ushort db, ulong clock) nothrow {
             return gReplicator.scriptCommit(entry, clock, db,
@@ -8286,7 +8561,7 @@ version (DreadsDashboard)
 private void installScriptShardHooks() nothrow
 {
     import dreads.scripting : gScriptRoute, gScriptEveryShard, gScriptShardPropose,
-        gScriptShardWrote, gScriptShardDone, SCRIPT_CROSSSLOT, SCRIPT_KEYLESS;
+        gScriptShardWrote, gScriptShardDone, scriptCallerTrack, SCRIPT_CROSSSLOT, SCRIPT_KEYLESS;
 
     static assert(SHARD_CROSSSLOT == SCRIPT_CROSSSLOT);
 
@@ -8337,7 +8612,8 @@ private void installScriptShardHooks() nothrow
         import core.atomic : atomicLoad, MemoryOrder;
 
         noteWriteInside(cmd);
-        return (tKeyWaiters & ~WATCH_BIT) != 0 || gNotifyGate || myAof().enabled
+        flushTracking(scriptCallerTrack() & TRACK_ID);
+        return (tKeyWaiters & ~(WATCH_BIT | TRACK_BIT)) != 0 || gNotifyGate || myAof().enabled
             || atomicLoad!(MemoryOrder.raw)(gBlockedClients) != 0;
     };
     gScriptShardDone = &scriptShardDone;
@@ -8446,7 +8722,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
         gPubSub.dropAll(&c.sub); // no further connSink after this
         gShardPubSub.dropAll(&c.shardSub);
         shutdownOutput(*c); // stops the writer fiber; the ring is freed by Conn.~this
-        trackDisable(*c); // drop tracking registry membership + gTrackCount
+        trackDisable(*c); // drop tracking registry membership
         unregisterMonitor(c);
         unregisterConn(c.id);
         if (c.pauseBlocked) // parked on the pause barrier at disconnect — un-count
@@ -8590,6 +8866,10 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 gReplaying = true;
             // per-connection scratch (handleCommand may yield to other fibers mid-
             // replay, so this must not be shared TLS)
+            immutable outerChunk = c.inChunk;
+            c.inChunk = true;
+            scope (exit)
+                c.inChunk = outerChunk;
             c.pauseReplayBuf.clear();
             c.pauseReplayBuf.append(c.pausedBuf.data);
             c.pausedBuf.clear();
@@ -8615,8 +8895,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 postCommand(*c, outb, replyPre);
                 if (gNotifyGate)
                     flushPendingNotify();
-                if (gTrackCount)
-                    flushTrackingInval(c.id); // grouped invalidations for this command
+                flushTracking(c.id); // grouped invalidations for this command
                 arena.reset();
             }
             if (c.shardPendCount > 0)
@@ -8734,6 +9013,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 import dreads.det : refreshWall;
 
                 c.lastActiveMs = refreshWall();
+                c.inChunk = true;
 
                 size_t pos = 0;
                 // The pipeline walk starts once the chunk's first command is
@@ -8796,8 +9076,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                     postCommand(*c, outb, replyPre);
                     if (gNotifyGate)
                         flushPendingNotify(); // publish keyspace events the command queued
-                    if (gTrackCount)
-                        flushTrackingInval(c.id); // grouped invalidations for this command
+                    flushTracking(c.id); // grouped invalidations for this command
                     arena.reset();
                 }
                 c.lastChunkLocal = c.chunkHops == 0;
@@ -8811,6 +9090,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                     flushPending(*c, outb);
                 myAof().flush();
                 flushOut();
+                c.inChunk = false;
             }
         }
     }
@@ -8851,12 +9131,14 @@ private void flushBeforeBlock(ref Conn c, ref ByteBuffer o) nothrow
 {
     if (c.remoteBlock)
         return; // synthetic conn: `o` is the hop reply staging, nothing to flush
-    if (o.empty)
+    if (o.empty && c.pendingInval.empty)
         return;
     try
     {
         if (c.subMode)
         {
+            o.append(c.pendingInval.data); // (behind the replies)
+            c.pendingInval.clear();
             auto m = rcFromBytes(o.data);
             if (c.oq.push(m))
                 c.oqEvt.emit();
@@ -9935,8 +10217,8 @@ private void raftWriteStage(ref Conn c, scope const(ubyte)[] rawCmd, bool alone,
         afterWait(c);
     }
     if (alone)
-        return raftWriteViaHop(rawCmd, cast(ushort) c.dbp.db, o);
-    c.shardPends[c.shardPendCount++] = raftWriteSend(rawCmd, cast(ushort) c.dbp.db, false);
+        return raftWriteViaHop(rawCmd, cast(ushort) c.dbp.db, o, false, raftWriter(c));
+    c.shardPends[c.shardPendCount++] = raftWriteSend(rawCmd, cast(ushort) c.dbp.db, false, raftWriter(c));
     c.shardTouch |= 1; // woken once, at the flush
     c.raftStaged = true;
 }
@@ -10672,6 +10954,17 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
                 size_t qstart = qpos;
                 if (parseValue(c.multiQueue.data, qpos, arena, qcmd) != ParseStatus.ok)
                     break; // impossible: queued bytes were already parsed once
+                // One CLIENT TRACKING message for the whole EXEC, at its end (the serve
+                // loop). But nobody may wait with a change noted, as a command for
+                // another shard will.
+                if (expect(tTrackPend, false) && sharded())
+                {
+                    import dreads.shard : here = tShard;
+
+                    immutable to = opcodeOf(qcmd);
+                    if (to < 0 || isScriptOp(to) || shardOwnerOf(qcmd, to, gCmdCats[to].name) != cast(int) here)
+                        flushTracking(c.id);
+                }
                 // an earlier hop / commit of this EXEC may have let a script in
                 if (tScriptHold)
                     scriptGate(c, qcmd, cmdIx!"exec", null);
@@ -11388,6 +11681,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     case "FCALL_RO":
         // Sharded: a function runs from HERE, like EVAL. It must not hop: the
         // owner's drain fiber would wait for a script that may need that drain.
+        trackScript(c);
         if (!sharded())
             break;
         {
@@ -11421,6 +11715,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             immutable evalPrev = gTotalErrorReplies;
             immutable evalOut = o.length;
             scriptSetCallerCmds(&c.totCmds); // each redis.call counts on the caller
+            trackScript(c);
             evalCommand(args, *c.dbp, o, arena, bySha, readOnly);
             immutable wrote = scriptLastWrote();
             scriptSetCallerCmds(null);
@@ -11439,7 +11734,10 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             }
             if (wrote && !sharded()) // sharded: done where the keys live
             {
-                noteWriteAll();
+                import dreads.scripting : gLuaPoolUp;
+
+                if (!gLuaPoolUp) // (else each write was noted, see gScriptShardWrote)
+                    noteWriteAll();
                 wakeKeyActivity();
                 signalReadyKeys(c.dbp.db, *c.dbp);
             }
@@ -11615,13 +11913,13 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
                 else
                 {
                     try
-                        gReplicator.proposeWrite(rawCmd, nowMs(), cast(ushort) c.dbp.db, o);
+                        gReplicator.proposeWrite(rawCmd, nowMs(), cast(ushort) c.dbp.db, o, raftWriter(c));
                     catch (Exception)
                         repError(o, "ERR replication error");
                 }
                 return true;
             }
-            auto h = gReplicator.proposeAsync(rawCmd, nowMs(), cast(ushort) c.dbp.db);
+            auto h = gReplicator.proposeAsync(rawCmd, nowMs(), cast(ushort) c.dbp.db, raftWriter(c));
             if (h is null) // lost leadership since the flush-point check
             {
                 repError(o, "READONLY You can't write against a read only replica.");
@@ -11712,34 +12010,24 @@ private bool runDataCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             else if (pureWrite)
                 myAof().appendIR(cmd, cidx, rawCmd);
         }
-        // CLIENT TRACKING: a write invalidates the cached copies of its keys; a
-        // read by a tracking client records its keys. Gated by gTrackCount so a
-        // server with no tracking clients pays only this one comparison.
-        if (gTrackCount > 0)
-            trackAfterUpper(c, cmd, isW);
+        // CLIENT TRACKING: noteWrite noted what changed; a read by a tracking client
+        // is recorded. One test while nobody tracks.
+        if (expect(tTrackOn, false))
+        {
+            import dreads.shard : tShard;
+
+            if (!isW && c.tracking && !c.trackBcast && trackShouldRecord(c))
+                trackRead(c.id | cast(ulong) tShard << TRACK_SHARD, cmd.arr);
+            // (one message for a whole EXEC: see there)
+            if (!c.inExec)
+                flushTracking(c.id);
+        }
     }
     propagationOverride.clear();
     // The one-shot CLIENT CACHING toggle is consumed by the command it preceded.
     if (c.trackCachingYes && (c.trackOptin || c.trackOptout))
         c.trackCachingYes = false;
     return keep;}
-
-// CLIENT TRACKING wants the uppercase command name; built here, out of line,
-// only when a tracking client exists (executeCommand's callers bound the name
-// to 16 bytes).
-pragma(inline, false) private void trackAfterUpper(ref Conn c, const ref RVal cmd, bool isW) nothrow
-{
-    auto name = cmd.arr[0].str;
-    char[16] ub = void;
-    immutable n = name.length <= ub.length ? name.length : ub.length;
-    foreach (i; 0 .. n)
-    {
-        immutable ch = name[i];
-        ub[i] = ch >= 'a' && ch <= 'z' ? cast(char)(ch - 32) : ch;
-    }
-    trackAfterCommand(c, cast(string) ub[0 .. n], cmd.arr, isW);
-}
-
 
 /// RAFT STATUS | LEADER | ADDNODE id@host:port | REMOVENODE id
 /// Dynamic membership over joint consensus (dreads-specific admin command).
@@ -12500,11 +12788,8 @@ private void noteEvicted(scope const(char)[] victim) nothrow
     import dreads.obj : gEvictedKeys;
 
     notifyKeyspaceEvent(NClass.evicted, "evicted", victim);
-    if (gTrackCount) // CLIENT TRACKING: an evicted key invalidates cached copies
-    {
-        trackInvalidateKey(victim);
-        gExpireKeys.set(victim, Unit()); // server-caused: exempt from NOLOOP
-    }
+    if (tTrackOn) // CLIENT TRACKING: an evicted key invalidates cached copies
+        trackServerChange(victim);
     gEvictedKeys++;
 }
 
@@ -12731,7 +13016,7 @@ private bool freeMemoryIfNeeded() nothrow
 // its `expired` notification would never fire).
 private void maintExpireTick() @trusted nothrow
 {
-    import dreads.det : freezeClock;
+    import dreads.det : freezeClock, refreshWall;
     import dreads.obj : gActiveExpire;
 
     // Cheap early-out: with active expiry off (the default) this fast timer
@@ -12743,7 +13028,7 @@ private void maintExpireTick() @trusted nothrow
     // self-expires (that would fork the truth about a key's life).
     if (gReplicator !is null && !gReplicator.isLeader)
         return;
-    freezeClock(0); // pin this cycle's clock to wall time (see maintEvictionTick)
+    freezeClock(refreshWall()); // this cycle's clock (the cached one stands still while no command comes)
     // A CLIENT PAUSE freezes replicated mutation: active expiry (an expiry
     // is a propagated DEL) is held until the window lifts, like eviction.
     immutable paused = gPauseUntilMs != 0 && nowMs() < gPauseUntilMs;
@@ -12756,8 +13041,7 @@ private void maintExpireTick() @trusted nothrow
         d.activeSubExpireCycle(); // reap due hash-field TTLs (the "path pro resto")
     }
     flushPendingNotify(); // deliver the "expired"/"hexpired" events queued
-    if (gTrackCount) // deliver invalidations queued by active expiry (no writer)
-        flushTrackingInval(0);
+    flushTracking(0);
 }
 
 // Active AMQP x-message-ttl expiry on its own FAST timer (50ms): RabbitMQ
@@ -12777,12 +13061,13 @@ private void amqpTtlTick() @trusted nothrow
         if (tShard == 0)
             stopAmqpFirst(); // (here: vibe sets its own handler when the loop starts)
     }
-    import dreads.det : freezeClock;
+    import dreads.det : freezeClock, refreshWall;
     import dreads.amqp : amqpTtlSweep;
 
-    freezeClock(0); // pin this cycle's clock to wall time (see maintEvictionTick)
+    freezeClock(refreshWall()); // this cycle's clock (the cached one stands still while no command comes)
     amqpTtlSweep();
     flushPendingNotify(); // deliver any events the sweep queued
+    flushTracking(0);
 }
 
 // Eviction tick for the databases THIS thread owns (see maintExpireTick).
@@ -12792,19 +13077,19 @@ private void maintEvictionTick() @trusted nothrow
     if (tSkinConns.length && !gReplicator.isLeader)
         skinsDrop();
     watchTick();
+    trackTick();
     // Pin THIS cycle's clock to wall time. detNow() otherwise returns the
     // last command's frozen gClock (never reset to 0 after dispatch), which
     // is stale here — so a background eviction cycle would compare against a
     // frozen "now".
-    import dreads.det : freezeClock;
+    import dreads.det : freezeClock, refreshWall;
     import dreads.obj : lruClock;
 
-    freezeClock(0); // 0 => freeze the current wall clock into gClock
+    freezeClock(refreshWall()); // this cycle's clock (the cached one stands still while no command comes)
     lruClock = cast(uint)(nowMs() / 1000);
     runEvictionCycle(); // opt-in background maxmemory eviction (skips under pause)
     flushPendingNotify(); // deliver any events the eviction cycle queued
-    if (gTrackCount)
-        flushTrackingInval(0);
+    flushTracking(0);
     // (the AMQP x-message-ttl reaper runs on its own fast 50ms timer —
     // amqpTtlTick — so a 1ms-TTL queue expires promptly, RabbitMQ-style)
     // $SYS/broker/* stats every ~10 ticks (10s), per shard, to its subscribers
@@ -14805,6 +15090,44 @@ private bool clientCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
 
 // CLIENT TRACKING <ON|OFF> [REDIRECT id] [PREFIX p ...] [BCAST] [OPTIN] [OPTOUT]
 // [NOLOOP] — enable/disable client-side caching invalidation for this connection.
+private bool trackOverlap(ref Conn c, scope const(char)[][] prefixes, ref ByteBuffer o) nothrow
+{
+    static bool overlap(scope const(char)[] a, scope const(char)[] b) @nogc nothrow
+    {
+        immutable n = a.length < b.length ? a.length : b.length;
+        return a[0 .. n] == b[0 .. n];
+    }
+
+    bool refuse(scope const(char)[] p, scope const(char)[] with_, scope const(char)[] which) nothrow
+    {
+        static ByteBuffer e;
+        e.clear();
+        e.append("ERR Prefix '");
+        e.append(p);
+        e.append("' overlaps with ");
+        e.append(which);
+        e.append(" prefix '");
+        e.append(with_);
+        e.append("'. Prefixes for a single client must not overlap.");
+        repError(o, cast(const(char)[]) e.data);
+        return true;
+    }
+
+    foreach (i, p; prefixes)
+    {
+        const(char)[] hit;
+        foreach (old, ref _; c.trackPrefixes)
+            if (hit is null && overlap(p, old))
+                hit = old.length ? old : "";
+        if (hit !is null)
+            return refuse(p, hit, "an existing");
+        foreach (q; prefixes[i + 1 .. $])
+            if (overlap(p, q))
+                return refuse(p, q, "another provided");
+    }
+    return false;
+}
+
 private void clientTracking(ref Conn c, const(RVal)[] opts, ref ByteBuffer o) nothrow
 {
     bool on;
@@ -14819,8 +15142,7 @@ private void clientTracking(ref Conn c, const(RVal)[] opts, ref ByteBuffer o) no
     }
     bool bcast, optin, optout, noloop, haveRedir;
     long redir = 0;
-    Dict!Unit prefixes; // parsed into a scratch, only applied on success (its
-    // ~this reclaims it at scope exit — no manual teardown)
+    Vector!(const(char)[]) prefixes; // applied on success only
     size_t i = 1;
     while (i < opts.length)
     {
@@ -14837,7 +15159,7 @@ private void clientTracking(ref Conn c, const(RVal)[] opts, ref ByteBuffer o) no
         }
         else if (eqICDebug(a, "PREFIX") && i + 1 < opts.length)
         {
-            prefixes.set(opts[i + 1].str, Unit());
+            prefixes.put(opts[i + 1].str);
             i += 2;
         }
         else if (eqICDebug(a, "BCAST"))
@@ -14887,11 +15209,32 @@ private void clientTracking(ref Conn c, const(RVal)[] opts, ref ByteBuffer o) no
         repSimple(o, "OK");
         return;
     }
-    if (haveRedir && redir != 0 && connById(cast(ulong) redir).isNull)
+    uint redirShard;
+    if (haveRedir && redir != 0)
     {
-        repError(o, "ERR The client ID you want redirect to does not exist");
+        import dreads.shard : tShard;
+
+        redirShard = tShard;
+        if (connById(cast(ulong) redir).isNull)
+        {
+            immutable at = trackAsk(TrackMsg.find, cast(ulong) redir);
+            if (at < 0)
+            {
+                repError(o, "ERR The client ID you want redirect to does not exist");
+                return;
+            }
+            redirShard = cast(uint) at;
+        }
+    }
+    if (c.tracking && c.trackBcast != bcast)
+    {
+        repError(o, "ERR You can't switch BCAST mode on/off before disabling tracking for this client, "
+                ~ "and then re-enabling it with a different mode.");
         return;
     }
+    // prefixes add up over several CLIENT TRACKING, and must not overlap
+    if (trackOverlap(c, prefixes[], o))
+        return;
     // Can't flip OPTIN<->OPTOUT without disabling tracking first (Valkey guard).
     // Enabling on RESP2 without a redirect is allowed but inert: nothing is
     // delivered until the client switches to RESP3 (which engages async output).
@@ -14901,27 +15244,38 @@ private void clientTracking(ref Conn c, const(RVal)[] opts, ref ByteBuffer o) no
                 ~ "tracking for this client, and then re-enabling it with a different mode.");
         return;
     }
+    import core.atomic : atomicOp;
+
     immutable wasTracking = c.tracking;
+    if (!wasTracking)
+        atomicOp!"+="(gTrackers, 1);
+    if (bcast != (wasTracking && c.trackBcast))
+        atomicOp!"+="(gBcasters, bcast ? 1 : -1);
     c.tracking = true;
+    c.trackRedirShard = redirShard;
     c.trackBcast = bcast;
     c.trackOptin = optin;
     c.trackOptout = optout;
     c.trackNoloop = noloop;
     c.trackRedir = haveRedir ? cast(ulong) redir : 0;
     c.trackRedirBroken = false;
-    c.trackPrefixes.free();
-    foreach (p, ref _; prefixes)
+    foreach (p; prefixes[])
         c.trackPrefixes.set(p, Unit());
+    if (bcast && prefixes.length == 0)
+        c.trackPrefixes.set("", Unit());
+    trackStart();
     if (bcast)
+    {
         gBcastConns.set(connIdKey(c.id), Unit());
+        tBcastAny = true;
+        cast(void) trackAsk(TrackMsg.listen, 0); // before the OK: from here on it is told
+    }
     else
         gBcastConns.remove(connIdKey(c.id));
     // RESP3 self-tracking pushes arrive from other fibers, so its output must be
     // the async (oq) path; a redirect target already engaged it by subscribing.
     if (c.trackRedir == 0 && c.resp3)
         enterSubMode(c);
-    if (!wasTracking)
-        gTrackCount++;
     repSimple(o, "OK");
 }
 

@@ -376,8 +376,10 @@ for only at the boundaries where another service or shard is involved.
   redirection target a `message __redis__:invalidate`), spooled per command and
   flushed at the command boundary so a client's own-key push trails its reply;
   key expiry and eviction invalidate too, and a dead redirection target yields a
-  `tracking-redir-broken` push. `tracking.tcl` passes 29/0 (skips: rax-memory
-  accounting, in-script command tracking, BCAST prefix-collision error strings).
+  `tracking-redir-broken` push. Works across shards and under raft (on every node):
+  the shard that owns a key knows who read it and tells them. `tracking.tcl` passes
+  37 tests with 1 and with 4 shards (not: rax-memory accounting, a `lazyfree` field of
+  `INFO`).
 - **Connection introspection & admin (`CLIENT`)**: `CLIENT INFO`/`LIST` emit the
   full Valkey field set (`age`/`idle`, `tot-net-in`/`tot-net-out`/`tot-cmds`,
   `lib-name`/`lib-ver`, `redir`, `resp`, `cmd=container|subcommand`, …), with one
