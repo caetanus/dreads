@@ -5835,7 +5835,7 @@ private void lmove(ref Keyspace ks, scope const(char)[] src, scope const(char)[]
 }
 
 /// SPOP: deterministic pop of the first live slots, but always propagated as
-/// SREM of the removed members so the log never depends on table layout.
+/// SREM of the removed members so the AOF never depends on table layout.
 private void spop(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Arena arena) @nogc nothrow
 {
     if (args.length < 1 || args.length > 2)
@@ -5868,13 +5868,19 @@ private void spop(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
     auto n = cast(size_t)(howMany < cast(long) obj.set.length ? howMany : obj.set.length);
     auto members = arena.allocArray!(const(char)[])(n);
     size_t got = 0;
-    foreach (i; 0 .. obj.set.capacity)
-    {
-        if (got == n)
-            break;
-        if (obj.set.slotLive(i))
-            members[got++] = arena.dupString(obj.set.keyAt(i));
-    }
+    import dreads.obj : gApplying;
+
+    if (gApplying) // raft: the log has the SPOP itself, and the tables of two nodes differ
+        foreach (m; obj.set.pick(detNow(), n, arena))
+            members[got++] = arena.dupString(m);
+    else
+        foreach (i; 0 .. obj.set.capacity)
+        {
+            if (got == n)
+                break;
+            if (obj.set.slotLive(i))
+                members[got++] = arena.dupString(obj.set.keyAt(i));
+        }
     if (withCount)
         repArrayHeader(o, n);
     foreach (m; members[0 .. n])

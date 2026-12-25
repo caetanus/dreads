@@ -14,6 +14,7 @@ module dreads.smallset;
 // convention, NOT a destructor (a union field may not have one).
 
 import dreads.dict : canonicalInt, Dict, Unit;
+import dreads.mem : Arena;
 import dreads.alloc : KeyspaceAllocator;
 import emplace.hashmap : HashMap;
 import std.experimental.allocator : reallocate;
@@ -90,6 +91,94 @@ struct SmallSet
     const(char)[] keyAt(size_t i) const @nogc nothrow
     {
         return big ? large.keyAt(i) : at(i);
+    }
+
+    // ----- a choice that every replica makes alike -----
+
+    /// `n` (<= length) members, chosen by `seed` and the CONTENT alone: neither the
+    /// encoding nor the order in which they came in matters, and those differ on a node
+    /// that was rebuilt from a snapshot. The members are the set's own bytes.
+    ///
+    /// They are taken in the order of the low bits of their hashes, from where `seed`
+    /// says, with about one member for each value of those bits. In the table those of
+    /// one value are found without going through the rest.
+    const(char)[][] pick(ulong seed, size_t n, ref Arena arena) const @nogc nothrow @trusted
+    {
+        import core.bitop : bsr;
+        import std.algorithm.sorting : sort;
+
+        static struct Cand
+        {
+            uint group, hash;
+            const(char)[] m;
+            int opCmp(ref const Cand o) const @nogc nothrow
+            {
+                if (group != o.group)
+                    return group < o.group ? -1 : 1;
+                if (hash != o.hash)
+                    return hash < o.hash ? -1 : 1;
+                return m < o.m ? -1 : m > o.m;
+            }
+        }
+
+        if (n > length)
+            n = length;
+        auto res = arena.allocArray!(const(char)[])(n);
+        if (n == 0)
+            return res;
+        immutable groups = size_t(1) << bsr(length); // <= length < the table's capacity
+        immutable mask = cast(uint)(groups - 1);
+        seed ^= length * 0x9E37_79B9_7F4A_7C15;
+        immutable first = cast(uint)((seed ^ seed >> 32) * 0xBF58_476D_1CE4_E5B9 >> 32);
+        if (!big)
+        {
+            auto c = arena.allocArray!Cand(count);
+            size_t least = 0;
+            foreach (i; 0 .. count)
+            {
+                immutable h = cast(uint) typeof(large).hashOf(at(i));
+                c[i] = Cand((h - first) & mask, h, at(i));
+                if (c[i].opCmp(c[least]) < 0)
+                    least = i;
+            }
+            if (n == 1)
+                res[0] = c[least].m;
+            else
+            {
+                sort(c);
+                foreach (i; 0 .. n)
+                    res[i] = c[i].m;
+            }
+            return res;
+        }
+        size_t got = 0;
+        Cand[32] few = void;
+        foreach (g; 0 .. groups)
+        {
+            immutable low = (first + g) & mask;
+            Cand[] c = few[];
+            size_t k = 0;
+            for (size_t home = low; home < large.capacity; home += groups)
+                large.eachHomedAt(home, (size_t slot) @nogc nothrow {
+                    if (k == c.length)
+                    {
+                        auto more = arena.allocArray!Cand(2 * k);
+                        more[0 .. k] = c[];
+                        c = more;
+                    }
+                    auto m = large.keyAt(slot);
+                    c[k++] = Cand(0, cast(uint) typeof(large).hashOf(m), m);
+                });
+            if (k > 1)
+                sort(c[0 .. k]);
+            foreach (ref e; c[0 .. k])
+            {
+                res[got++] = e.m;
+                if (got == n)
+                    return res;
+            }
+        }
+        assert(false, "a member without a home");
     }
 
     // ----- mutations -----
@@ -265,3 +354,45 @@ struct SmallSet
     }
 }
 
+
+@nogc nothrow unittest // pick: the same whatever the history of the set
+{
+    import core.stdc.stdio : snprintf;
+
+    foreach (total; [1, 5, 100, 700, 5000])
+    {
+        SmallSet a, b, c;
+        scope (exit)
+        {
+            a.free();
+            b.free();
+            c.free();
+        }
+        char[24] buf = void;
+        const(char)[] name(int i)
+        {
+            return buf[0 .. snprintf(buf.ptr, buf.length, "member:%d", i)];
+        }
+
+        foreach (i; 0 .. total * 3) // a: grew three times as large, then shrank
+            a.set(name(i), Unit());
+        foreach (i; total .. total * 3)
+            a.del(name(i));
+        foreach_reverse (i; 0 .. total)
+            b.set(name(i), Unit());
+        Arena ar;
+        for (ulong seed = 1; a.length; seed += 7)
+        {
+            ar.reset();
+            immutable n = seed % 3 == 0 ? 1 : seed % 40;
+            auto x = a.pick(seed, n, ar), y = b.pick(seed, n, ar);
+            assert(x.length == (n < a.length ? n : a.length) && x.length == y.length);
+            foreach (i; 0 .. x.length)
+                assert(x[i] == y[i]);
+            foreach (ref m; x) // (their bytes go with the members)
+                m = ar.dupString(m);
+            foreach (m; x)
+                assert(a.del(m) && b.del(m)); // and none twice
+        }
+    }
+}

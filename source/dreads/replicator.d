@@ -199,6 +199,7 @@ private enum CommitKind : uint
     snapshot = 1, // payload = keyspace snapshot, meta = snapshot index
     fail = 2, // tag = slot; proposal rejected (not leader) — wake with error
     membershipAck = 3, // tag = slot, meta = 1/0 result of a membership change
+    replay = 4, // like snapshot: this node's own, and all entries after it follow again
 }
 
 // ctlQ item discriminator (main loop -> raft loop).
@@ -206,6 +207,7 @@ private enum CtlKind : uint
 {
     membership = 0, // payload = encoded(members + peers), tag = ack slot
     compact = 1, // payload = keyspace snapshot, meta = applied index to compact to
+    replay = 2, // send the snapshot (CommitKind.replay) and the entries once more
 }
 
 // A pending client write. Lives entirely on the main loop: proposeWrite fills
@@ -229,6 +231,8 @@ private struct Pending
     void* clientPend;
     bool resp3; // the client's protocol: the apply frames the reply in it
     bool write; // a client write not applied (or failed) yet, see unapplied
+    bool here; // a script's writes, applied here before they were proposed
+    bool orphan; // the one who waited gave up
 }
 
 // ---------------------------------------------------------------------------
@@ -409,6 +413,8 @@ final class Replicator
         p.ready = false;
         p.failed = false;
         p.ackResult = false;
+        p.here = false;
+        p.orphan = false;
         p.idx = 0; // set when proposed; a reused slot must not carry a stale index
         p.reqShard = 0;
         p.resp3 = false;
@@ -454,6 +460,7 @@ final class Replicator
         unapplied++;
         proposed++;
         propQ.put(slot.reqBuf.data, cast(void*) slot, 0, CommitKind.apply);
+        sent++;
         return cast(void*) slot;
     }
 
@@ -520,7 +527,10 @@ final class Replicator
         // Never wait here: this is the fiber that takes the other shards' messages, and
         // the raft thread may be waiting for what they answer to.
         if (!backlogRuns && propQ.tryPut(slot.reqBuf.data, cast(void*) slot, 0, CommitKind.apply))
+        {
+            sent++;
             propQ.nudge();
+        }
         else
         {
             backlog.put(slot);
@@ -551,7 +561,10 @@ final class Replicator
             now.clear();
             swap(now, backlog);
             foreach (slot; now[])
+            {
                 propQ.put(slot.reqBuf.data, cast(void*) slot, 0, CommitKind.apply);
+                sent++;
+            }
         }
         backlogRuns = false;
     }
@@ -572,6 +585,14 @@ final class Replicator
     {
         if (!atomicLoad(leaderFlag))
             return false;
+        if (ahead) // after the script's own (see scriptBegin)
+        {
+            immutable uint n = cast(uint) rawCmd.length;
+            later.append((&n)[0 .. 1]);
+            later.append((&db)[0 .. 1]);
+            later.append(rawCmd);
+            return true;
+        }
         import dreads.stream : nowMs;
 
         static ByteBuffer sbuf; // main-loop-only scratch; the queue copies it out
@@ -590,7 +611,185 @@ final class Replicator
         // A full queue drops the DEL (returns false) — the caller then keeps the
         // key (reads nil) and re-proposes next access. The parked consumer is
         // woken by nudgeProposals() on the timer. tag=null => no reply slot.
-        return propQ.tryPut(sbuf.data, null, 0, CommitKind.apply);
+        if (!propQ.tryPut(sbuf.data, null, 0, CommitKind.apply))
+            return false;
+        sent++;
+        return true;
+    }
+
+    // SCRIPTS. A script on the leader runs on the keyspace itself, ahead of the log, and
+    // its writes go into the log as one transaction when it ends. For the other nodes to
+    // get the same result, what runs here must stand at the same place as in the log: it
+    // begins once everything in the log is applied, and nothing else goes in before its
+    // own entry. If that entry is lost (another leader), this node takes its snapshot and
+    // its log again.
+
+    private ulong sent; // proposals handed to the raft thread...
+    private shared ulong takenPub; // ...and those it has put in its log or refused
+    private shared ulong lastIndexPub;
+    private shared ulong termPub;
+    private bool ahead; // from scriptBegin to scriptEnd
+    private bool settling; // a script's entry is on its way
+    private ulong aheadTerm;
+    private ByteBuffer later; // [u32 length][u16 db][command] of the server's own writes
+
+    /// Everything that was proposed or was in the log is applied: a script may begin.
+    /// False: not yet, ask again (after waiting: the main thread does it).
+    bool scriptBegin() nothrow
+    {
+        immutable term = atomicLoad(termPub);
+        if (backlogRuns || backlog.length || atomicLoad(takenPub) != sent || compacting
+                || appliedIndex < atomicLoad(lastIndexPub))
+            return false;
+        aheadTerm = term;
+        ahead = true;
+        return true;
+    }
+
+    void scriptEnd() nothrow
+    {
+        endAsked = settling;
+        if (!ahead || settling)
+            return;
+        ahead = false;
+        if (later.length == 0)
+            return;
+        import std.algorithm.mutation : swap;
+
+        static ByteBuffer now;
+        now.clear();
+        swap(now, later);
+        auto d = now.data;
+        while (d.length > 6)
+        {
+            immutable n = *cast(const(uint)*) d.ptr;
+            cast(void) proposeServerWrite(d[6 .. 6 + n], *cast(const(ushort)*)(d.ptr + 4));
+            d = d[6 + n .. $];
+        }
+        propQ.nudge();
+    }
+
+    /// The writes of a script, which this node has already done with this clock: put them
+    /// in the log and wait until they are committed. False: they are not, after `maxMs` or
+    /// for good, and the keyspace is again what the log says. (After `maxMs` they may
+    /// still be committed later, like any write whose client gave up.)
+    bool scriptCommit(scope const(ubyte)[] rawCmd, ulong clock, ushort db, long maxMs) nothrow
+    {
+        import core.time : MonoTime;
+
+        settling = true;
+        scope (exit)
+        {
+            settling = false;
+            if (endAsked)
+                scriptEnd();
+        }
+        try
+        {
+            if (ahead)
+            {
+                auto slot = acquireSlot();
+                slot.here = true;
+                slot.reqBuf.clear();
+                ubyte[10] hdr = void;
+                foreach (i; 0 .. 8)
+                    hdr[i] = cast(ubyte)(clock >> (8 * i));
+                hdr[8] = cast(ubyte) db;
+                hdr[9] = cast(ubyte)(db >> 8);
+                slot.reqBuf.append(hdr[]);
+                slot.reqBuf.append(rawCmd);
+                slot.write = true;
+                unapplied++;
+                proposed++;
+                propQ.put(slot.reqBuf.data, cast(void*) slot, aheadTerm, CommitKind.apply);
+                sent++;
+                immutable t0 = MonoTime.currTime;
+                while (!slot.ready)
+                {
+                    immutable ec = slot.done.emitCount;
+                    immutable left = maxMs.msecs - (MonoTime.currTime - t0);
+                    if (slot.ready || left <= 0.msecs)
+                        break;
+                    slot.done.wait(left, ec);
+                }
+                if (slot.ready)
+                {
+                    immutable lost = slot.failed;
+                    releaseSlot(slot);
+                    if (!lost)
+                        return true;
+                }
+                else
+                {
+                    slot.here = false; // should it still come, it is a write like others
+                    slot.orphan = true;
+                }
+            }
+            if (!undoing)
+                undoFrom();
+            auto slot = acquireSlot();
+            redone = slot;
+            ctlQ.put(null, null, 0, CtlKind.replay);
+            static ByteBuffer none;
+            cast(void) awaitWrite(cast(void*) slot, none);
+        }
+        catch (Exception)
+            assert(false, "raft: a script's writes can neither be logged nor undone");
+        return false;
+    }
+
+    // UNDO. From the loss on, what comes from the raft thread is thrown away, up to the
+    // snapshot that `replay` sends: all of it comes again behind that one. What a script
+    // cannot have changed (scripts, functions, users) is not done twice, and must not be:
+    // the thread that loads scripts is the one that waits here.
+    private bool undoing;
+    private ulong redoUpto; // where the keyspace stood
+    private Pending* redone; // woken when it is there again
+    private bool endAsked;
+
+    private void undoFrom() nothrow
+    {
+        undoing = true;
+        redoUpto = appliedIndex;
+    }
+
+    private void redoneAt(ulong idx) nothrow
+    {
+        if (redone is null || undoing || idx < redoUpto)
+            return;
+        auto slot = redone;
+        redone = null;
+        wakeSlot(slot, false, false);
+    }
+
+    private static bool notKeys(const ref RVal cmd) nothrow
+    {
+        import dreads.commands : eqIC = eqICKeyword;
+
+        if (cmd.type != RType.Array || cmd.arr.length == 0)
+            return false;
+        auto n = cmd.arr[0].str;
+        return eqIC(n, "SCRIPT") || eqIC(n, "FUNCTION") || eqIC(n, "ACL");
+    }
+
+    /// The snapshot of this node's own past, without what is still in place.
+    private const(ubyte)[] onlyKeys(return scope const(ubyte)[] data, ref Arena arena) nothrow
+    {
+        static ByteBuffer kept;
+        kept.clear();
+        size_t pos = 0;
+        while (pos < data.length)
+        {
+            immutable at = pos;
+            RVal cmd;
+            arena.reset();
+            if (parseValue(data, pos, arena, cmd) != ParseStatus.ok)
+                break;
+            if (!notKeys(cmd))
+                kept.append(data[at .. pos]);
+        }
+        arena.reset();
+        return kept.data;
     }
 
     /// Wake the proposal consumer to drain expiry/eviction DELs enqueued via the
@@ -628,7 +827,7 @@ final class Replicator
     {
         if (appliedIndex == 0)
             return;
-        while (applying || compacting)
+        while (applying || compacting || ahead)
             sleep(1.msecs);
         sendCompaction();
     }
@@ -672,16 +871,33 @@ final class Replicator
                     final switch (cast(CommitKind) kind)
                     {
                     case CommitKind.apply:
+                        if (undoing)
+                        {
+                            if (tag !is null) // scriptCommit's, and it gave up
+                                wakeSlot(cast(Pending*) tag, true, false);
+                            break;
+                        }
                         applyOne(payload.data, tag, meta, arena, reply);
                         appliedIndex = meta;
+                        redoneAt(meta);
                         break;
                     case CommitKind.snapshot:
+                    case CommitKind.replay:
+                        if (undoing && kind == CommitKind.snapshot)
+                            break; // the replay brings it
+                        undoing = false;
+                        immutable past = redone !is null && meta <= redoUpto;
+                        if (!past)
+                            redoneAt(meta); // first: this one may bring scripts to load
                         if (gLogOrderReset !is null)
                             gLogOrderReset(meta);
-                        loadSnapshot(payload.data, arena, reply);
+                        loadSnapshot(past ? onlyKeys(payload.data, arena) : payload.data, arena, reply);
                         appliedIndex = meta;
+                        redoneAt(meta);
                         break;
                     case CommitKind.fail:
+                        if (tag !is null && (cast(Pending*) tag).here)
+                            undoFrom();
                         if (tag !is null)
                             wakeSlot(cast(Pending*) tag, true, false);
                         break;
@@ -722,6 +938,8 @@ final class Replicator
             releaseSlot(slot);
             return;
         }
+        if (slot.orphan)
+            return releaseSlot(slot);
         slot.failed = failed;
         slot.ackResult = ackResult;
         slot.ready = true;
@@ -766,6 +984,13 @@ final class Replicator
             pos = 0;
             cast(void) parseValue(raw, pos, arena, cmd);
         }
+        if (tag !is null && (cast(Pending*) tag).here) // done already
+        {
+            (cast(Pending*) tag).reply.clear();
+            return wakeSlot(cast(Pending*) tag, false, false);
+        }
+        if (redone !is null && idx <= redoUpto && notKeys(cmd))
+            return; // (nobody waits for it: it was answered the first time)
         import dreads.commands : dispatch;
 
         // Mark the deterministic re-execution window: a lazy expiry fired here
@@ -864,7 +1089,7 @@ final class Replicator
     {
         if (!atomicLoad(compactWanted))
             return;
-        if (appliedIndex <= lastCompactApplied || compacting)
+        if (appliedIndex <= lastCompactApplied || compacting || ahead) // (ahead: not the state at appliedIndex)
             return;
         try
             sendCompaction();
@@ -1011,9 +1236,12 @@ private final class RaftWorker
                     void* tag;
                     ulong meta;
                     uint kind;
+                    ulong n = 0;
                     while (rep.propQ.take(buf, tag, meta, kind))
                     {
-                        auto idx = node.proposeLocal(buf.data);
+                        n++;
+                        // (meta: a script's writes, good for that term only)
+                        auto idx = meta != 0 && meta != log.currentTerm ? 0 : node.proposeLocal(buf.data);
                         // tag == null is a SERVER-originated fire-and-forget write
                         // (an expiry/eviction DEL, proposeServerWrite): no client
                         // slot to track, reply, or fail — just replicate it.
@@ -1027,7 +1255,8 @@ private final class RaftWorker
                     }
                     node.flush();
                     auto rd = node.takeReady();
-                    processReadyLocked(rd);
+                    processReadyLocked(rd); // (publishes lastIndex, before this:)
+                    atomicStore(rep.takenPub, atomicLoad(rep.takenPub) + n);
                 }
                 // Reject lost-leadership proposals after releasing the lock.
                 foreach (p; failed[])
@@ -1057,6 +1286,16 @@ private final class RaftWorker
                     {
                     case CtlKind.membership:
                         applyMembership(buf.data, tag);
+                        break;
+                    case CtlKind.replay:
+                        {
+                            nodeMtx.lock();
+                            scope (exit)
+                                nodeMtx.unlock();
+                            node.replay();
+                            rep.commitQ.put(log.snapshotData, null, cast(ulong) log.snapshotIndex,
+                                    CommitKind.replay);
+                        }
                         break;
                     case CtlKind.compact:
                         {
@@ -1121,14 +1360,15 @@ private final class RaftWorker
         if (rd.truncatedFrom > 0)
             failWaiting(rd.truncatedFrom, Index.max);
         // A leader's snapshot must reach the keyspace before its later entries:
-        // ship it first, in order, through the same commit stream.
+        // ship it before them, in order, through the same commit stream.
         if (rd.applySnapshot !is null)
         {
-            rep.commitQ.put(rd.applySnapshot.data, null,
-                    cast(ulong) rd.applySnapshot.lastIncludedIndex, CommitKind.snapshot);
             // Entries of ours that it covers are not applied one by one any more: what
             // became of them is not known here, and nobody else will answer for them.
             failWaiting(0, rd.applySnapshot.lastIncludedIndex);
+            // (After that: a script's writes must be known to be lost, see undoFrom.)
+            rep.commitQ.put(rd.applySnapshot.data, null,
+                    cast(ulong) rd.applySnapshot.lastIncludedIndex, CommitKind.snapshot);
         }
         if (rd.persistUpto > 0)
             log.awaitDurable(rd.persistUpto); // yields under the fiber-lock
@@ -1199,6 +1439,8 @@ private final class RaftWorker
 
     private void publishStatus() nothrow
     {
+        atomicStore(rep.lastIndexPub, cast(ulong) log.lastIndex);
+        atomicStore(rep.termPub, cast(ulong) log.currentTerm);
         atomicStore(rep.leaderFlag, node.currentRole == Role.leader);
         atomicStore(rep.leaderIdVal, cast(uint) node.currentLeader);
         atomicStore(rep.snapIndexVal, cast(ulong) log.snapshotIndex);

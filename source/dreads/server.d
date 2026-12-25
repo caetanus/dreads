@@ -5134,6 +5134,12 @@ private void raftDispatch(const ref RVal cmd, uint db, ref ByteBuffer reply, ref
         if (parseValue(cast(const(ubyte)[]) raw.str, pos, arena, q) != ParseStatus.ok)
             break; // impossible: parsed by the leader, and by logOrder
         immutable at = reply.length;
+        if (unitSelects(q, db)) // (nobody waits for the replies of such a one)
+        {
+            signalReadyKeys(cast(int) ks.db, *ks);
+            ks = sharded() ? myKeyspace2(db) : &gDbs[db];
+            continue;
+        }
         if (part)
             reply.append("\0\0\0\0"); // the length of the reply, for raftGather
         tEvicting = evicting;
@@ -5171,6 +5177,7 @@ private int opcodeOf(const ref RVal cmd) nothrow
 // command as the client sent it. (A client's own MULTI never gets to the log.)
 // <watched> is [u32 bucket][u64 place] for each watched key: how far this node had
 // applied the log when the client began to watch.
+// A script's (see scriptBegin) may have SELECT <db> between its commands.
 private bool isRaftUnit(const ref RVal cmd) @nogc nothrow
 {
     return cmd.type == RType.Array && cmd.arr.length && cmd.arr[0].str == "MULTI";
@@ -5185,12 +5192,23 @@ private bool isUnitPart(const ref RVal cmd) @nogc nothrow
     return cmd.type == RType.Array && cmd.arr.length && cmd.arr[0].str == "PART";
 }
 
+private bool unitSelects(const ref RVal cmd, ref uint db) nothrow
+{
+    long n;
+    if (cmd.type != RType.Array || cmd.arr.length != 2 || cmd.arr[0].str != "SELECT"
+            || !parseLong(cmd.arr[1].str, n) || n < 0 || n >= NUM_DBS)
+        return false;
+    db = cast(uint) n;
+    return true;
+}
+
 /// (main thread, applying) Pass a transaction on to the shards of its keys.
 private void raftApplyParts(const ref RVal unit, ushort db, ulong clock, uint reqShard,
         void* clientPend, int proto) nothrow
 {
     import dreads.shard : tShard, acquireShardPending, shardEnqueue, shardWake, ShardMsg;
 
+    enum ubyte ALL = 255; // SELECT
     auto cmds = unit.arr[2 .. $];
     ByteBuffer owners; // of each command
     ulong mask = 0;
@@ -5204,6 +5222,12 @@ private void raftApplyParts(const ref RVal unit, ushort db, ulong clock, uint re
             int so = -1;
             if (parseValue(cast(const(ubyte)[]) raw.str, pos, a, q) == ParseStatus.ok)
             {
+                uint sel;
+                if (unitSelects(q, sel))
+                {
+                    owners.appendByte(cast(char) ALL);
+                    continue;
+                }
                 immutable op = opcodeOf(q);
                 if (op >= 0)
                     so = shardOwnerOf(q, op, gCmdCats[op].name);
@@ -5230,11 +5254,11 @@ private void raftApplyParts(const ref RVal unit, ushort db, ulong clock, uint re
         }
         size_t n = 0;
         foreach (o; owners.data)
-            n += o == s;
+            n += o == s || o == ALL;
         repArrayHeader(b, 1 + n);
         repBulk(b, "PART");
         foreach (i, o; owners.data)
-            if (o == s)
+            if (o == s || o == ALL)
                 repBulk(b, cmds[i].str);
         if (s != tShard)
         {
@@ -8962,7 +8986,7 @@ private void wakeForDeferred() nothrow
     shardWake(tShard);
 }
 
-// Raft: wait until every write proposed on this node so far has been applied.
+// Raft leader: a script begins once all that is in the log is applied (see scriptBegin).
 private bool raftSettle() nothrow
 {
     import core.time : MonoTime, usecs;
@@ -8970,7 +8994,7 @@ private bool raftSettle() nothrow
 
     immutable lim = gConfig.luaTimeLimitMs > 0 ? gConfig.luaTimeLimitMs : 5000;
     immutable t0 = MonoTime.currTime;
-    while (gReplicator.unapplied != 0)
+    while (!gReplicator.scriptBegin())
     {
         if ((MonoTime.currTime - t0).total!"msecs" > lim)
             return false;
@@ -8982,13 +9006,59 @@ private bool raftSettle() nothrow
     return true;
 }
 
+/// The script wrote to these databases here and ends: who waits for data is told.
+private void scriptShardDone(ulong dbs) nothrow
+{
+    wakeKeyActivity();
+    foreach (db; 0 .. NUM_DBS)
+        if (dbs >> db & 1)
+            signalReadyKeys(cast(int) db, *(sharded() ? myKeyspace2(db) : &gDbs[db]));
+    if (gNotifyGate)
+        flushPendingNotify();
+    if (gReplicator !is null)
+    {
+        if (gTrackCount)
+            flushTrackingInval(0);
+        if (gConfig.maxmemory)
+            raftMakeRoom();
+    }
+    myAof().flush(); // on its way to disk before the script's reply is
+}
+
 // What a script hold needs from the server (see dreads.hold), any shard count.
 private void installScriptHoldHooks() nothrow
 {
     import dreads.hold : gHoldBacklog, gHoldReleased;
     import dreads.scripting : gScriptFence, gScriptHoldBarrier;
 
-    gHoldReleased = () nothrow { wakeForDeferred(); };
+    gHoldReleased = () nothrow {
+        if (gReplicator !is null && !sharded())
+            gReplicator.scriptEnd();
+        wakeForDeferred();
+    };
+    if (gConfig.raftNodeId != 0)
+    {
+        import dreads.scripting : gScriptCommit, gScriptRunAhead, gScriptShardDone, gScriptUnitCmd;
+
+        gScriptUnitCmd = (const ref RVal cmd) nothrow {
+            immutable op = opcodeOf(cmd);
+            return op >= 0 && gUnitCmd[op];
+        };
+        gScriptRunAhead = (const ref RVal cmd, ushort db, ulong clock, ref Arena arena, ref ByteBuffer reply) nothrow {
+            import dreads.obj : gApplying;
+
+            gApplying = true;
+            cast(void) dispatch(cmd, *(sharded() ? myKeyspace2(db) : &gDbs[db]), reply, arena, clock);
+            gApplying = false;
+            propagationOverride.clear();
+            noteWriteInside(cmd);
+        };
+        gScriptCommit = (scope const(ubyte)[] entry, ushort db, ulong clock) nothrow {
+            return gReplicator.scriptCommit(entry, clock, db,
+                    gConfig.luaTimeLimitMs > 0 ? gConfig.luaTimeLimitMs : 5000);
+        };
+        gScriptShardDone = &scriptShardDone;
+    }
     gHoldBacklog = () nothrow => !tDeferred.empty;
     gScriptHoldBarrier = () nothrow {
         import dreads.shard : shardLaneBarrier, tShard;
@@ -9012,6 +9082,7 @@ private void installScriptHoldHooks() nothrow
             if (!on)
             {
                 tPropHold = false;
+                gReplicator.scriptEnd();
                 wakeForDeferred();
                 return true;
             }
@@ -9082,17 +9153,7 @@ private void installScriptShardHooks() nothrow
         return (tKeyWaiters & ~WATCH_BIT) != 0 || gNotifyGate || myAof().enabled
             || atomicLoad!(MemoryOrder.raw)(gBlockedClients) != 0;
     };
-    gScriptShardDone = (ulong dbs) nothrow {
-        import dreads.shard : myKeyspace;
-
-        wakeKeyActivity();
-        foreach (db; 0 .. NUM_DBS)
-            if (dbs >> db & 1)
-                signalReadyKeys(cast(int) db, *myKeyspace(db));
-        if (gNotifyGate)
-            flushPendingNotify();
-        myAof().flush(); // on its way to disk before the script's reply is
-    };
+    gScriptShardDone = &scriptShardDone;
 }
 
 // Bring the shard fabric up. Main thread becomes shard 0 (its listener is runServer's

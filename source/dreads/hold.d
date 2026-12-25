@@ -9,6 +9,7 @@ module dreads.hold;
 // without going back to the event loop (see dreads.scripting). Past that budget
 // the loop runs again and every path that reaches a client keyspace asks here.
 
+import core.atomic : atomicLoad;
 import core.time : MonoTime, msecs;
 
 import vibe.core.sync : createManualEvent, LocalManualEvent;
@@ -28,6 +29,9 @@ public bool tScriptHold;
 public bool tExecRunning;
 /// Raft follower: the hold also stops committed entries from being applied.
 public bool tHoldApply;
+
+/// The running script waits for the raft log, and nothing it did can be undone any more.
+public shared bool gHoldMayEnd;
 
 /// Runs on the shard when its hold ends (the server replays deferred hops).
 public __gshared void function() nothrow gHoldReleased;
@@ -55,7 +59,8 @@ public void setPauseUntil(ulong ms) nothrow @nogc
 
 /// `maxMs` (0 = none): give the shard back after that long whatever happens. A
 /// script is bounded by lua-time-limit, but a write waiting for a lost raft
-/// quorum is not, and it must not take the reads down with it.
+/// quorum is not, and it must not take the reads down with it. (On a raft leader it
+/// goes only while such a write waits: until then what the script wrote may be undone.)
 public void scriptHoldBegin(long maxMs, uint gen = 0) nothrow
 {
     tHoldGen = gen;
@@ -128,7 +133,7 @@ public void scriptHoldWait() nothrow
         }
         immutable ec = tHoldEvt.emitCount;
         cast(void) tHoldEvt.waitUninterruptible(200.msecs, ec);
-        if (tScriptHold && tHoldMaxMs != 0
+        if (tScriptHold && tHoldMaxMs != 0 && (tHoldApply || atomicLoad(gHoldMayEnd))
                 && (MonoTime.currTime - tHoldSince).total!"msecs" > tHoldMaxMs)
             scriptHoldEnd();
     }
