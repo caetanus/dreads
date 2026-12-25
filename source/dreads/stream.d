@@ -82,7 +82,7 @@ private struct SEntry
 public struct PelEntry
 {
     StreamID id;
-    const(char)[] consumer; // slice of the group's consumers dict key: stable
+    const(char)[] consumer; // the ConsumerInfo's name
     ulong deliveryTimeMs;
     ulong deliveryCount;
 }
@@ -92,6 +92,15 @@ public struct ConsumerInfo
 {
     ulong seenTime; // last attempted interaction (any XREADGROUP/XCLAIM)
     ulong activeTime; // last successful read/claim of real data; 0 = never
+    // What the pending entries point to. (Not to the table's key: a short one lives in the
+    // slot, which moves when the table grows and is reused when a consumer goes.)
+    const(char)[] name;
+
+    void free() @nogc nothrow
+    {
+        freeSlice(name);
+        name = null;
+    }
 }
 
 /// Consumer group: last-delivered cursor + pending entries list (sorted).
@@ -114,8 +123,8 @@ public struct Group
     }
 
     /// Independent deep copy — cursor, entries-read, consumers, and the PEL, with
-    /// every copied PEL entry's `consumer` slice re-pointed into the COPY's own
-    /// consumers dict (dict keys are stable). The result owns nothing of `this`,
+    /// every copied PEL entry's `consumer` re-pointed to the COPY's own
+    /// consumers. The result owns nothing of `this`,
     /// so it outlives the source group (COPY/MOVE then DEL of the source key).
     Group dup() const @nogc nothrow @trusted
     {
@@ -125,17 +134,15 @@ public struct Group
         g.entriesRead = entriesRead;
         foreach (ci; 0 .. src.consumers.capacity) // consumers first
             if (src.consumers.slotLive(ci))
-                g.consumers.set(src.consumers.keyAt(ci), *src.consumers.valAt(ci));
+            {
+                auto info = *src.consumers.valAt(ci);
+                info.name = mallocDup(info.name);
+                g.consumers.set(info.name, info);
+            }
         foreach (pe; src.pending) // then the PEL, pointing into the copy's dict
         {
-            const(char)[] stable;
-            foreach (ci; 0 .. g.consumers.capacity)
-                if (g.consumers.slotLive(ci) && g.consumers.keyAt(ci) == pe.consumer)
-                {
-                    stable = g.consumers.keyAt(ci);
-                    break;
-                }
-            g.pelSet(pe.id, stable, pe.deliveryTimeMs, pe.deliveryCount);
+            auto ci = g.consumers.get(pe.consumer);
+            g.pelSet(pe.id, ci.name, pe.deliveryTimeMs, pe.deliveryCount);
         }
         return g;
     }
@@ -146,7 +153,7 @@ public struct Group
     }
 
     /// Registers the consumer (if new) and bumps its seen-time; returns the
-    /// dict-owned (stable) name slice.
+    /// name its pending entries point to.
     const(char)[] ensureConsumer(scope const(char)[] name, ulong now) @nogc nothrow
     {
         bool created;
@@ -158,18 +165,14 @@ public struct Group
     const(char)[] ensureConsumer(scope const(char)[] name, ulong now, out bool created) @nogc nothrow
     {
         if (auto ci = consumers.get(name))
+        {
             ci.seenTime = now;
-        else
-        {
-            consumers.set(name, ConsumerInfo(now, 0));
-            created = true;
+            return ci.name;
         }
-        foreach (i; 0 .. consumers.capacity)
-        {
-            if (consumers.slotLive(i) && consumers.keyAt(i) == name)
-                return consumers.keyAt(i);
-        }
-        return null; // unreachable
+        created = true;
+        auto own = mallocDup(name);
+        consumers.set(own, ConsumerInfo(now, 0, own));
+        return own;
     }
 
     /// Marks a consumer as having read/claimed real data (active-time).

@@ -735,69 +735,9 @@ public void dumpKey(ref ByteBuffer buf, scope const(char)[] key, RObj* obj, bool
             }
         case ObjType.stream:
             {
-                obj.stream.walkRange(StreamID.minId, StreamID.maxId, 0, (id, pairs) {
-                    repArrayHeader(buf, 3 + pairs.length * 2);
-                    repBulk(buf, "XADD");
-                    repBulk(buf, key);
-                    char[48] ib = void;
-                    auto ilen = snprintf(ib.ptr, ib.length, "%llu-%llu", id.ms, id.seq);
-                    repBulk(buf, ib[0 .. ilen]);
-                    foreach (ref p; pairs)
-                    {
-                        repBulk(buf, p.field);
-                        repBulk(buf, p.value);
-                    }
-                    return 0;
-                });
-                char[48] lb = void;
-                auto llen = snprintf(lb.ptr, lb.length, "%llu-%llu",
-                        obj.stream.lastId.ms, obj.stream.lastId.seq);
-                if (obj.stream.length == 0
-                        && (obj.stream.lastId.ms != 0 || obj.stream.lastId.seq != 0))
-                {
-                    // empty stream with history: materialize then delete
-                    repArrayHeader(buf, 5);
-                    repBulk(buf, "XADD");
-                    repBulk(buf, key);
-                    repBulk(buf, lb[0 .. llen]);
-                    repBulk(buf, "f");
-                    repBulk(buf, "v");
-                    repArrayHeader(buf, 3);
-                    repBulk(buf, "XDEL");
-                    repBulk(buf, key);
-                    repBulk(buf, lb[0 .. llen]);
-                }
-                // groups (their PEL is volatile and not persisted — DRIFT)
-                bool first = true;
-                foreach (gi; 0 .. obj.stream.groups.capacity)
-                {
-                    if (!obj.stream.groups.slotLive(gi))
-                        continue;
-                    auto g = obj.stream.groups.valAt(gi);
-                    char[48] gb = void;
-                    auto glen = snprintf(gb.ptr, gb.length, "%llu-%llu",
-                            g.lastDelivered.ms, g.lastDelivered.seq);
-                    repArrayHeader(buf, first
-                            && obj.stream.length == 0 && obj.stream.lastId.ms == 0
-                            && obj.stream.lastId.seq == 0 ? 6 : 5);
-                    repBulk(buf, "XGROUP");
-                    repBulk(buf, "CREATE");
-                    repBulk(buf, key);
-                    repBulk(buf, obj.stream.groups.keyAt(gi));
-                    repBulk(buf, gb[0 .. glen]);
-                    if (first && obj.stream.length == 0 && obj.stream.lastId.ms == 0
-                            && obj.stream.lastId.seq == 0)
-                        repBulk(buf, "MKSTREAM");
-                    first = false;
-                }
-                if (obj.stream.length != 0 || obj.stream.lastId.ms != 0
-                        || obj.stream.lastId.seq != 0)
-                {
-                    repArrayHeader(buf, 3);
-                    repBulk(buf, "XSETID");
-                    repBulk(buf, key);
-                    repBulk(buf, lb[0 .. llen]);
-                }
+                import dreads.streamops : streamDumpCmds;
+
+                streamDumpCmds(buf, key, obj.stream);
                 break;
             }
         case ObjType.sug:

@@ -21,6 +21,10 @@ import dreads.mem : ByteBuffer, Arena;
 import dreads.dict : fmtLong;
 import dreads.resp : RVal, RType, ParseStatus, parseValue, repArrayHeader, repBulk;
 import dreads.commands : parseLong, parseDouble, fmtDouble;
+import dreads.det : detNow = now;
+import dreads.stream : StreamID;
+import dreads.streamops : Ghosts, repClaim, repClaimEnd, repGroupConsumer, repGroupCreate,
+    repStreamEnd, repStreamId;
 import emplace.vector : Vector;
 
 // ---------------------------------------------------------------------------
@@ -621,6 +625,14 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
     ulong stLastMs, stLastSeq, stMaxDelMs, stMaxDelSeq, stAdded;
     Vector!(const(char)[]) stGName; // consumer group names
     Vector!ulong stGMs, stGSeq; // group last-delivered id
+    Vector!long stGRead; // entries-read, -1 = unknown
+    // consumers and pending entries of all the groups, group after group
+    Vector!(const(char)[]) stCName;
+    Vector!size_t stCGroup;
+    Vector!StreamID stPId;
+    Vector!ulong stPTime, stPCount;
+    Vector!size_t stPCons; // index in stCName
+    Vector!size_t stPGroup;
 
     size_t pos = 0;
     RVal cmd;
@@ -711,40 +723,93 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
         }
         else if (verb == "XDEL")
         {
-            // XDEL key id — mark the matching entry deleted (history-only marker)
-            ulong ms, seq;
-            if (cmd.arr.length >= 3 && parseStreamId(cmd.arr[2].str, ms, seq))
-                foreach (j; 0 .. stMs.length)
-                    if (stMs[j] == ms && stSeq[j] == seq && !stDel[j])
-                    {
-                        stDel[j] = true;
-                        if (ms > stMaxDelMs || (ms == stMaxDelMs && seq > stMaxDelSeq))
-                            stMaxDelMs = ms, stMaxDelSeq = seq;
-                        break;
-                    }
+            // XDEL key id... — entries that were there only to be claimed
+            foreach (ref a; cmd.arr[2 .. $])
+            {
+                StreamID id;
+                if (!parseStreamId(a.str, id.ms, id.seq))
+                    return false;
+                size_t lo = 0, hi = stMs.length;
+                while (lo < hi)
+                {
+                    immutable mid = lo + (hi - lo) / 2;
+                    if (StreamID(stMs[mid], stSeq[mid]) < id)
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                if (lo < stMs.length && stMs[lo] == id.ms && stSeq[lo] == id.seq)
+                    stDel[lo] = true;
+            }
         }
         else if (verb == "XSETID")
         {
-            ulong ms, seq;
-            if (cmd.arr.length >= 3 && parseStreamId(cmd.arr[2].str, ms, seq))
-                stLastMs = ms, stLastSeq = seq;
+            // XSETID key last ENTRIESADDED n MAXDELETEDID id
+            long added;
+            if (cmd.arr.length != 7 || !parseStreamId(cmd.arr[2].str, stLastMs, stLastSeq)
+                    || !parseLong(cmd.arr[4].str, added)
+                    || !parseStreamId(cmd.arr[6].str, stMaxDelMs, stMaxDelSeq))
+                return false;
+            stAdded = added;
             if (kind == Kind.none)
                 kind = Kind.stream;
         }
         else if (verb == "XGROUP")
         {
-            // XGROUP CREATE key group id [MKSTREAM]
+            // XGROUP CREATE key group id [MKSTREAM] [ENTRIESREAD n]
             if (cmd.arr.length >= 5 && cmd.arr[1].str == "CREATE")
             {
                 ulong ms, seq;
                 if (parseStreamId(cmd.arr[4].str, ms, seq))
                 {
+                    long read = -1;
+                    if (cmd.arr.length > 6)
+                        cast(void) parseLong(cmd.arr[$ - 1].str, read);
                     stGName.put(cmd.arr[3].str);
                     stGMs.put(ms);
                     stGSeq.put(seq);
+                    stGRead.put(read);
                 }
                 if (kind == Kind.none)
                     kind = Kind.stream;
+            }
+            else if (cmd.arr.length == 5 && cmd.arr[1].str == "CREATECONSUMER")
+            {
+                stCName.put(cmd.arr[4].str);
+                stCGroup.put(stGName.length - 1);
+            }
+            else if (cmd.arr.length == 4 && cmd.arr[1].str == "DESTROY" && stGName.length)
+            {
+                stGName.popBack(); // (made only to make the stream)
+                stGMs.popBack();
+                stGSeq.popBack();
+                stGRead.popBack();
+            }
+            else
+                return false;
+        }
+        else if (verb == "XCLAIM")
+        {
+            // XCLAIM key group consumer 0 id... TIME t RETRYCOUNT n FORCE JUSTID
+            long time, count;
+            if (cmd.arr.length < 12 || !parseLong(cmd.arr[$ - 5].str, time)
+                    || !parseLong(cmd.arr[$ - 3].str, count))
+                return false;
+            size_t c = stCName.length;
+            while (c > 0 && !(stCGroup[c - 1] == stGName.length - 1 && stCName[c - 1] == cmd.arr[3].str))
+                c--;
+            if (c == 0)
+                return false;
+            foreach (ref a; cmd.arr[5 .. $ - 6])
+            {
+                StreamID id;
+                if (!parseStreamId(a.str, id.ms, id.seq))
+                    return false;
+                stPId.put(id);
+                stPTime.put(time);
+                stPCount.put(count);
+                stPCons.put(c - 1);
+                stPGroup.put(stGName.length - 1);
             }
         }
         else if (verb == "FT.SUGADD")
@@ -916,14 +981,62 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
             w.saveLen(stMaxDelSeq);
             w.saveLen(stAdded);
             w.saveLen(stGName.length); // consumer groups
+            void u64(ulong v) @nogc nothrow
+            {
+                foreach (b; 0 .. 8)
+                    w.u8(cast(ubyte)(v >> (8 * b)));
+            }
+
+            void rawId(StreamID id) @nogc nothrow
+            {
+                foreach_reverse (b; 0 .. 8)
+                    w.u8(cast(ubyte)(id.ms >> (8 * b)));
+                foreach_reverse (b; 0 .. 8)
+                    w.u8(cast(ubyte)(id.seq >> (8 * b)));
+            }
+
+            size_t p0 = 0, c0 = 0; // where the group's begin
             foreach (g; 0 .. stGName.length)
             {
                 w.saveRawString(stGName[g]);
                 w.saveLen(stGMs[g]);
                 w.saveLen(stGSeq[g]);
-                w.saveLen(0); // entries_read
-                w.saveLen(0); // global PEL (compactor does not persist it)
-                w.saveLen(0); // consumers
+                w.saveLen(cast(ulong) stGRead[g]);
+                size_t p1 = p0, c1 = c0;
+                while (p1 < stPId.length && stPGroup[p1] == g)
+                    p1++;
+                while (c1 < stCName.length && stCGroup[c1] == g)
+                    c1++;
+                w.saveLen(p1 - p0);
+                foreach (p; p0 .. p1)
+                {
+                    rawId(stPId[p]);
+                    u64(stPTime[p]);
+                    w.saveLen(stPCount[p]);
+                }
+                w.saveLen(c1 - c0);
+                foreach (c; c0 .. c1)
+                {
+                    size_t n = 0;
+                    ulong active = 0;
+                    foreach (p; p0 .. p1)
+                        if (stPCons[p] == c)
+                        {
+                            n++;
+                            if (stPTime[p] > active)
+                                active = stPTime[p];
+                        }
+                    w.saveRawString(stCName[c]);
+                    // when it was seen and active is not in the commands: the last delivery
+                    u64(active ? active : detNow());
+                    u64(active ? active : ulong.max);
+                    w.saveLen(n);
+                    foreach (p; p0 .. p1)
+                        if (stPCons[p] == c)
+                            rawId(stPId[p]);
+                }
+                p0 = p1;
+                c0 = c1;
             }
             break;
         }
@@ -1357,7 +1470,7 @@ private bool skipBytes(ref RdbReader r, ulong n) @nogc nothrow
 // (numfields, field...)?, value..., lp-count]. Field/value may be int-encoded, so
 // each is emitted right after it is read (before the next read reuses scratch).
 private bool decodeStreamListpack(scope const(ubyte)[] lp, scope const(char)[] key,
-    ulong mMs, ulong mSeq, ref ByteBuffer sink) @nogc nothrow
+    ulong mMs, ulong mSeq, ref Ghosts ghosts, ref ByteBuffer sink) @nogc nothrow
 {
     import dreads.commands : parseLong;
     import core.stdc.stdio : snprintf;
@@ -1404,6 +1517,7 @@ private bool decodeStreamListpack(scope const(ubyte)[] lp, scope const(char)[] k
         }
         if (!delEntry)
         {
+            ghosts.before(sink, key, StreamID(mMs + cast(ulong) msd, mSeq + cast(ulong) seqd));
             repArrayHeader(sink, cast(uint)(3 + nf * 2));
             repBulk(sink, "XADD");
             repBulk(sink, key);
@@ -1434,82 +1548,145 @@ private bool decodeStreamListpack(scope const(ubyte)[] lp, scope const(char)[] k
     return true;
 }
 
-// STREAM_LISTPACKS_3 (21) -> XADD... + XSETID + XGROUP CREATE... The consumer PEL
-// and consumer records are read+skipped (groups are rebuilt via XGROUP CREATE;
-// per-consumer pending is not modelled — DRIFT, like the compactor which drops it).
+// STREAM_LISTPACKS_3 (21) -> XADD... + XGROUP CREATE/CREATECONSUMER + XCLAIM... + XSETID.
+// When each consumer was last seen is skipped: no command sets it.
 private bool decodeStream(ref RdbReader r, scope const(char)[] key, bool v3,
     ref ByteBuffer sink, bool redis8 = false) @nogc nothrow
 {
-    import core.stdc.stdio : snprintf;
+    static bool rawId(ref RdbReader r, out StreamID id) @nogc nothrow
+    {
+        ubyte b;
+        foreach (i; 0 .. 16)
+        {
+            if (!r.u8(b))
+                return false;
+            if (i < 8)
+                id.ms = id.ms << 8 | b;
+            else
+                id.seq = id.seq << 8 | b;
+        }
+        return true;
+    }
+
+    static struct Pending
+    {
+        StreamID id;
+        ulong time, count;
+    }
 
     bool enc;
     ulong numLp;
     if (!r.loadLen(numLp, enc)) return false;
+    Vector!StreamID lpId;
+    Vector!(const(char)[]) lp; // (the entries go out after the pending ones are known)
     foreach (_; 0 .. numLp)
     {
         const(char)[] rawkey, rawlp;
         if (!r.loadString(rawkey) || rawkey.length != 16 || !r.loadString(rawlp))
             return false;
-        ulong mMs = 0, mSeq = 0;
+        StreamID m;
         foreach (i; 0 .. 8)
-            mMs = (mMs << 8) | cast(ubyte) rawkey[i];
+            m.ms = (m.ms << 8) | cast(ubyte) rawkey[i];
         foreach (i; 0 .. 8)
-            mSeq = (mSeq << 8) | cast(ubyte) rawkey[8 + i];
-        if (!decodeStreamListpack(cast(const(ubyte)[]) rawlp, key, mMs, mSeq, sink))
-            return false;
+            m.seq = (m.seq << 8) | cast(ubyte) rawkey[8 + i];
+        lpId.put(m);
+        lp.put(rawlp);
     }
-    ulong length, lastMs, lastSeq, firstMs, firstSeq, mdMs, mdSeq, added;
-    if (!r.loadLen(length, enc) || !r.loadLen(lastMs, enc) || !r.loadLen(lastSeq, enc)
-        || !r.loadLen(firstMs, enc) || !r.loadLen(firstSeq, enc)
-        || !r.loadLen(mdMs, enc) || !r.loadLen(mdSeq, enc) || !r.loadLen(added, enc))
+    ulong length, added;
+    StreamID last, first, maxDel;
+    if (!r.loadLen(length, enc) || !r.loadLen(last.ms, enc) || !r.loadLen(last.seq, enc)
+        || !r.loadLen(first.ms, enc) || !r.loadLen(first.seq, enc)
+        || !r.loadLen(maxDel.ms, enc) || !r.loadLen(maxDel.seq, enc) || !r.loadLen(added, enc))
         return false;
-    // set last-id (also covers an empty stream that still has history)
-    repArrayHeader(sink, 3);
-    repBulk(sink, "XSETID");
-    repBulk(sink, key);
-    char[48] ib = void;
-    immutable il = snprintf(ib.ptr, ib.length, "%llu-%llu", lastMs, lastSeq);
-    repBulk(sink, ib[0 .. il]);
     ulong ng;
     if (!r.loadLen(ng, enc)) return false;
-    foreach (_; 0 .. ng)
+    ByteBuffer groups; // their commands, which go after the entries
+    Ghosts ghosts;
+    foreach (gi; 0 .. ng)
     {
         const(char)[] gname;
         if (!r.loadString(gname)) return false;
-        ulong gMs, gSeq, eread;
-        if (!r.loadLen(gMs, enc) || !r.loadLen(gSeq, enc) || !r.loadLen(eread, enc))
+        StreamID at;
+        ulong eread, pelN, consN;
+        if (!r.loadLen(at.ms, enc) || !r.loadLen(at.seq, enc) || !r.loadLen(eread, enc)
+                || !r.loadLen(pelN, enc))
             return false;
-        ulong pelN;
-        if (!r.loadLen(pelN, enc)) return false;
-        foreach (_2; 0 .. pelN) // global PEL: id(16) + delivery-time(8) + count(varint)
+        repGroupCreate(groups, key, gname, at, cast(long) eread, numLp == 0 && gi == 0);
+        Vector!Pending pel; // in order of id
+        foreach (_2; 0 .. pelN) // id(16) + delivery-time(8) + count(varint)
         {
-            if (!skipBytes(r, 24)) return false;
-            ulong dc;
-            if (!r.loadLen(dc, enc)) return false;
+            Pending p;
+            if (!rawId(r, p.id)) return false;
+            foreach (i; 0 .. 8)
+            {
+                ubyte b;
+                if (!r.u8(b)) return false;
+                p.time |= cast(ulong) b << (8 * i);
+            }
+            if (!r.loadLen(p.count, enc) || p.time > long.max || p.count > long.max
+                    || pel.length && p.id <= pel[pel.length - 1].id)
+                return false;
+            pel.put(p);
+            ghosts.pending.put(p.id);
         }
-        ulong consN;
         if (!r.loadLen(consN, enc)) return false;
         foreach (_2; 0 .. consN) // consumer: name + seen(8) + active(8) + pel ids(16 each)
         {
             const(char)[] cname;
+            ulong left;
             if (!r.loadString(cname)) return false;
             if (!skipBytes(r, v3 ? 16 : 8)) return false; // seen (+ active on v3)
-            ulong cpelN;
-            if (!r.loadLen(cpelN, enc)) return false;
-            if (!skipBytes(r, cpelN * 16)) return false;
+            if (!r.loadLen(left, enc)) return false;
+            repGroupConsumer(groups, key, gname, cname);
+            StreamID[128] run = void; // of the same time and count
+            size_t n = 0;
+            Pending of;
+            void flush() @nogc nothrow
+            {
+                if (n == 0)
+                    return;
+                repClaim(groups, key, gname, cname, n);
+                foreach (id; run[0 .. n])
+                    repStreamId(groups, id);
+                repClaimEnd(groups, of.time, of.count);
+                n = 0;
+            }
+
+            for (; left > 0; left--)
+            {
+                StreamID id;
+                if (!rawId(r, id)) return false;
+                size_t lo = 0, hi = pel.length;
+                while (lo < hi)
+                {
+                    immutable mid = lo + (hi - lo) / 2;
+                    if (pel[mid].id < id)
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                if (lo == pel.length || pel[lo].id != id)
+                    return false;
+                if (n == run.length || n && (pel[lo].time != of.time || pel[lo].count != of.count))
+                    flush();
+                of = pel[lo];
+                run[n++] = id;
+            }
+            flush();
         }
         ulong more; // seen as 0 only: what follows another number is not known here
         if (redis8 && (!r.loadLen(more, enc) || more != 0)) return false;
-        repArrayHeader(sink, 5);
-        repBulk(sink, "XGROUP");
-        repBulk(sink, "CREATE");
-        repBulk(sink, key);
-        repBulk(sink, gname);
-        char[48] gb = void;
-        immutable gl = snprintf(gb.ptr, gb.length, "%llu-%llu", gMs, gSeq);
-        repBulk(sink, gb[0 .. gl]);
     }
-    return true; // (the rest, of XADD IDMP, has no place here)
+    // (the rest, of XADD IDMP, has no place here)
+    ghosts.sort();
+    foreach (i; 0 .. lp.length)
+        if (!decodeStreamListpack(cast(const(ubyte)[]) lp[i], key, lpId[i].ms, lpId[i].seq, ghosts, sink))
+            return false;
+    cast(void) ghosts.rest(sink, key);
+    sink.append(groups.data);
+    ghosts.remove(sink, key);
+    repStreamEnd(sink, key, numLp == 0 && ng == 0, last, added, maxDel);
+    return true;
 }
 
 // SET_INTSET (11): <enc u32 LE><len u32 LE><len ints, `enc` bytes each, LE>.

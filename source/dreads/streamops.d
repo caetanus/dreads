@@ -10,7 +10,8 @@ import dreads.mem : Arena, ByteBuffer;
 import dreads.notify : notifyKeyspaceEvent, NClass;
 import dreads.obj : Keyspace, ObjType, RObj;
 import dreads.resp;
-import dreads.stream : ConsumerInfo, FieldPair, Group, PelEntry, Stream, StreamID, nowMs;
+import dreads.det : nowMs = now; // (the time of the log entry, in raft)
+import dreads.stream : ConsumerInfo, FieldPair, Group, PelEntry, Stream, StreamID;
 
 /// XINFO lag: how many entries the group hasn't read. Unknown (nil) when a
 /// tombstone sits after the cursor — the logical distance can't be counted;
@@ -30,11 +31,284 @@ private void repWrongTypeS(ref ByteBuffer o) @nogc nothrow
     repError(o, "WRONGTYPE Operation against a key holding the wrong kind of value");
 }
 
-private void repStreamId(ref ByteBuffer o, StreamID id) @nogc nothrow
+public void repStreamId(ref ByteBuffer o, StreamID id) @nogc nothrow
 {
     char[48] b = void;
     auto n = snprintf(b.ptr, b.length, "%llu-%llu", id.ms, id.seq);
     repBulk(o, b[0 .. n]);
+}
+
+/// XCLAIM key group consumer 0 <n ids>... : the ids follow, then repClaimEnd. Puts them
+/// in the pending list as they were, whatever is there and at whatever time it runs.
+public void repClaim(ref ByteBuffer o, scope const(char)[] key, scope const(char)[] group,
+        scope const(char)[] consumer, size_t n) @nogc nothrow
+{
+    repArrayHeader(o, 5 + n + 6);
+    repBulk(o, "XCLAIM");
+    repBulk(o, key);
+    repBulk(o, group);
+    repBulk(o, consumer);
+    repBulk(o, "0");
+}
+
+public void repClaimEnd(ref ByteBuffer o, ulong timeMs, ulong count) @nogc nothrow
+{
+    repBulk(o, "TIME");
+    repNumber(o, timeMs);
+    repBulk(o, "RETRYCOUNT");
+    repNumber(o, count);
+    repBulk(o, "FORCE");
+    repBulk(o, "JUSTID");
+}
+
+private void repNumber(ref ByteBuffer o, long n) @nogc nothrow
+{
+    char[24] b = void;
+    repBulk(o, b[0 .. snprintf(b.ptr, b.length, "%lld", n)]);
+}
+
+public void repGroupCreate(ref ByteBuffer o, scope const(char)[] key, scope const(char)[] group,
+        StreamID at, long entriesRead, bool mkstream) @nogc nothrow
+{
+    repArrayHeader(o, 5 + (entriesRead >= 0 ? 2 : 0) + (mkstream ? 1 : 0));
+    repBulk(o, "XGROUP");
+    repBulk(o, "CREATE");
+    repBulk(o, key);
+    repBulk(o, group);
+    repStreamId(o, at);
+    if (mkstream)
+        repBulk(o, "MKSTREAM");
+    if (entriesRead >= 0)
+    {
+        repBulk(o, "ENTRIESREAD");
+        repNumber(o, entriesRead);
+    }
+}
+
+public void repGroupConsumer(ref ByteBuffer o, scope const(char)[] key, scope const(char)[] group,
+        scope const(char)[] consumer) @nogc nothrow
+{
+    repArrayHeader(o, 5);
+    repBulk(o, "XGROUP");
+    repBulk(o, "CREATECONSUMER");
+    repBulk(o, key);
+    repBulk(o, group);
+    repBulk(o, consumer);
+}
+
+/// What ends the commands that rebuild a stream: its counters. `bare` is one with neither
+/// entries nor groups, which has to be made first.
+public void repStreamEnd(ref ByteBuffer o, scope const(char)[] key, bool bare, StreamID last,
+        ulong added, StreamID maxDeleted) @nogc nothrow
+{
+    if (bare)
+    {
+        repGroupCreate(o, key, "g", StreamID(0, 0), -1, true);
+        repArrayHeader(o, 4);
+        repBulk(o, "XGROUP");
+        repBulk(o, "DESTROY");
+        repBulk(o, key);
+        repBulk(o, "g");
+    }
+    repArrayHeader(o, 7);
+    repBulk(o, "XSETID");
+    repBulk(o, key);
+    repStreamId(o, last);
+    repBulk(o, "ENTRIESADDED");
+    repNumber(o, added);
+    repBulk(o, "MAXDELETEDID");
+    repStreamId(o, maxDeleted);
+}
+
+/// Entries deleted from the stream and still pending in a group. XCLAIM takes only what the
+/// stream has: they are added in their place among the others, claimed, and deleted again.
+public struct Ghosts
+{
+    import emplace.vector : Vector;
+
+    Vector!StreamID pending; // of every group; in order after sort()
+    private Vector!StreamID gone; // the ones that were not among the entries
+    private size_t at;
+
+    void sort() @nogc nothrow @trusted
+    {
+        import std.algorithm.sorting : sort;
+
+        cast(void) sort(pending[]);
+    }
+
+    /// Before the entry `id` goes out.
+    void before(ref ByteBuffer o, scope const(char)[] key, StreamID id) @nogc nothrow
+    {
+        for (; at < pending.length && pending[at] <= id; at++)
+        {
+            if (pending[at] == id || gone.length && gone[gone.length - 1] == pending[at])
+                continue;
+            gone.put(pending[at]);
+            repArrayHeader(o, 5);
+            repBulk(o, "XADD");
+            repBulk(o, key);
+            repStreamId(o, pending[at]);
+            repBulk(o, "f");
+            repBulk(o, "v");
+        }
+    }
+
+    /// After the last entry; says whether there were any.
+    bool rest(ref ByteBuffer o, scope const(char)[] key) @nogc nothrow
+    {
+        before(o, key, StreamID.maxId);
+        return gone.length != 0;
+    }
+
+    /// Once they are claimed.
+    void remove(ref ByteBuffer o, scope const(char)[] key) @nogc nothrow
+    {
+        for (size_t i = 0; i < gone.length;)
+        {
+            immutable n = gone.length - i > 128 ? 128 : gone.length - i;
+            repArrayHeader(o, 2 + n);
+            repBulk(o, "XDEL");
+            repBulk(o, key);
+            foreach (_; 0 .. n)
+                repStreamId(o, gone[i++]);
+        }
+    }
+}
+
+/// The commands that rebuild a stream: entries, groups, consumers and what is pending.
+/// (Of the consumers, when each was last seen is not in any command.)
+public void streamDumpCmds(ref ByteBuffer o, scope const(char)[] key, ref Stream st) @nogc nothrow
+{
+    Ghosts ghosts;
+    size_t ngroups;
+    foreach (gi; 0 .. st.groups.capacity)
+        if (st.groups.slotLive(gi))
+        {
+            ngroups++;
+            foreach (ref pe; st.groups.valAt(gi).pending)
+                ghosts.pending.put(pe.id);
+        }
+    if (ngroups > 1)
+        ghosts.sort();
+    st.walkRange(StreamID.minId, StreamID.maxId, 0, (id, pairs) {
+        ghosts.before(o, key, id);
+        repArrayHeader(o, 3 + pairs.length * 2);
+        repBulk(o, "XADD");
+        repBulk(o, key);
+        repStreamId(o, id);
+        foreach (ref p; pairs)
+        {
+            repBulk(o, p.field);
+            repBulk(o, p.value);
+        }
+        return 0;
+    });
+    bool make = !ghosts.rest(o, key) && st.length == 0;
+    foreach (gi; 0 .. st.groups.capacity)
+    {
+        if (!st.groups.slotLive(gi))
+            continue;
+        auto g = st.groups.valAt(gi);
+        auto gname = st.groups.keyAt(gi);
+        repGroupCreate(o, key, gname, g.lastDelivered, g.entriesRead, make);
+        make = false;
+        foreach (ci; 0 .. g.consumers.capacity)
+            if (g.consumers.slotLive(ci))
+                repGroupConsumer(o, key, gname, g.consumers.keyAt(ci));
+        auto left = g.pending;
+        while (left.length)
+        {
+            // together, the ones delivered together
+            size_t n = 1;
+            while (n < left.length && n < 128 && left[n].consumer == left[0].consumer
+                    && left[n].deliveryTimeMs == left[0].deliveryTimeMs
+                    && left[n].deliveryCount == left[0].deliveryCount)
+                n++;
+            repClaim(o, key, gname, left[0].consumer, n);
+            foreach (ref pe; left[0 .. n])
+                repStreamId(o, pe.id);
+            repClaimEnd(o, left[0].deliveryTimeMs, left[0].deliveryCount);
+            left = left[n .. $];
+        }
+    }
+    ghosts.remove(o, key);
+    repStreamEnd(o, key, make, st.lastId,
+            st.entriesAdded > st.length ? st.entriesAdded : st.length, st.maxDeletedId);
+}
+
+/// What a claim did, for the log: run again it would find other times.
+private struct ClaimLog
+{
+    const(char)[] key, group, consumer;
+    private ByteBuffer ids; // of the ones not written yet, which have the same count
+    private size_t n;
+    private ulong time, count;
+
+    @disable this(this);
+
+    private static ref ByteBuffer log() @nogc nothrow
+    {
+        import dreads.commands : propagationOverride;
+
+        return propagationOverride;
+    }
+
+    void start(bool madeConsumer) @nogc nothrow
+    {
+        log().clear();
+        if (madeConsumer)
+            repGroupConsumer(log(), key, group, consumer);
+    }
+
+    void claimed(StreamID id, ulong timeMs, ulong cnt) @nogc nothrow
+    {
+        if (n && (cnt != count || n == 128))
+            flush();
+        time = timeMs;
+        count = cnt;
+        n++;
+        repStreamId(ids, id);
+    }
+
+    void evicted(StreamID id) @nogc nothrow
+    {
+        repArrayHeader(log(), 4);
+        repBulk(log(), "XACK");
+        repBulk(log(), key);
+        repBulk(log(), group);
+        repStreamId(log(), id);
+    }
+
+    void cursor(StreamID id, long entriesRead) @nogc nothrow
+    {
+        repArrayHeader(log(), 7);
+        repBulk(log(), "XGROUP");
+        repBulk(log(), "SETID");
+        repBulk(log(), key);
+        repBulk(log(), group);
+        repStreamId(log(), id);
+        repBulk(log(), "ENTRIESREAD");
+        repNumber(log(), entriesRead);
+    }
+
+    private void flush() @nogc nothrow
+    {
+        repClaim(log(), key, group, consumer, n);
+        log().append(ids.data);
+        repClaimEnd(log(), time, count);
+        ids.clear();
+        n = 0;
+    }
+
+    void end() @nogc nothrow
+    {
+        import dreads.commands : gWriteNoOp;
+
+        if (n)
+            flush();
+        gWriteNoOp = log().empty;
+    }
 }
 
 private void repEntry(ref ByteBuffer o, StreamID id, const(FieldPair)[] pairs) @nogc nothrow
@@ -703,10 +977,16 @@ public void xgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
     }
     if (eqICKeyword(sub, "SETID"))
     {
-        // XGROUP SETID key group id|$ [ENTRIESREAD n] — n is accepted, unused
+        // XGROUP SETID key group id|$ [ENTRIESREAD n]: without it, not known
         if (args.length != 4 && !(args.length == 6 && eqICKeyword(args[4].str, "ENTRIESREAD")))
         {
             repError(o, "ERR wrong number of arguments for 'xgroup' command");
+            return;
+        }
+        long entriesRead = -1;
+        if (args.length == 6 && (!parseLong(args[5].str, entriesRead) || entriesRead < -1))
+        {
+            repError(o, "ERR value for ENTRIESREAD must be positive or -1");
             return;
         }
         auto g = obj is null ? null : obj.stream.groups.get(gname);
@@ -722,6 +1002,7 @@ public void xgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
             return;
         }
         g.lastDelivered = at;
+        g.entriesRead = entriesRead;
         repSimple(o, "OK");
         notifyKeyspaceEvent(NClass.stream, "xgroup-setid", key);
         return;
@@ -935,6 +1216,7 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
         {
             StreamID after;
             cast(void) parseId(spec, 0, after);
+            g.ensureConsumer(cname, now);
             // history: this consumer's pending entries with id > after. Entries
             // deleted from the stream (XDEL/trim) still appear — with a nil field
             // list — so the client can see which pending ids are now gone (#5570).
@@ -957,7 +1239,9 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
                 if (pe.id > after && pe.consumer == cname)
                 {
                     auto id = pe.id;
-                    if (obj.stream.getEntry(id, (pairs) { repEntry(o, id, pairs); return 0; }) < 0)
+                    if (obj.stream.getEntry(id, (pairs) { repEntry(o, id, pairs); return 0; }) >= 0)
+                        g.pelSet(id, pe.consumer, now, pe.deliveryCount + 1); // (delivered again)
+                    else
                     {
                         repArrayHeader(o, 2); // gone from the stream: [id, nil]
                         repStreamId(o, id);
@@ -1242,11 +1526,16 @@ public void xautoclaim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
     repArrayHeader(o, 3);
     repStreamId(o, nextCursor);
     repArrayHeader(o, n);
+    auto done = ClaimLog(args[0].str, args[1].str, consumer);
+    done.start(madeConsumer);
+    if (n)
+        g.markActive(consumer, now);
     foreach (id; claimable[0 .. n])
     {
         auto pi = g.pelFind(id);
         auto dc = g.pending[pi].deliveryCount + (justId ? 0 : 1);
         g.pelSet(id, consumer, now, dc);
+        done.claimed(id, now, dc);
         if (justId)
             repStreamId(o, id);
         else
@@ -1257,7 +1546,9 @@ public void xautoclaim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
     {
         repStreamId(o, id);
         g.pelRemove(id); // evict the tombstone from the PEL
+        done.evicted(id);
     }
+    done.end();
 }
 
 /// XCLAIM key group consumer min-idle-time id [id ...] [JUSTID]
@@ -1300,6 +1591,7 @@ public void xclaim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
     }
     bool force, justId;
     long idleMs = -1, timeMs = -1, retry = -1;
+    StreamID lastId;
     for (size_t oi = k; oi < args.length;)
     {
         auto opt = args[oi].str;
@@ -1342,15 +1634,12 @@ public void xclaim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         }
         else if (eqICKeyword(opt, "LASTID") && oi + 1 < args.length)
         {
-            StreamID li;
-            if (!parseId(args[oi + 1].str, 0, li))
+            if (!parseId(args[oi + 1].str, 0, lastId))
             {
                 repError(o, "ERR Invalid stream ID specified as stream command argument");
                 return;
             }
             oi += 2;
-            if (li > g.lastDelivered) // LASTID only advances the group cursor
-                g.lastDelivered = li;
         }
         else
         {
@@ -1373,29 +1662,16 @@ public void xclaim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
     auto consumer = g.ensureConsumer(args[2].str, now, madeConsumer);
     if (madeConsumer) // XCLAIM auto-creates the target consumer
         notifyKeyspaceEvent(NClass.stream, "xgroup-createconsumer", args[0].str);
-    // Whether this id will be claimed: an in-PEL entry past min-idle that still
-    // exists in the stream, or (FORCE) a not-in-PEL id that exists in the stream.
-    bool willClaim(StreamID id)
+    auto done = ClaimLog(args[0].str, args[1].str, consumer);
+    done.start(madeConsumer);
+    if (lastId > g.lastDelivered) // LASTID only advances the group cursor
     {
-        immutable inStream = obj.stream.getEntry(id, (pairs) => 0) >= 0;
-        auto pi = g.pelFind(id);
-        if (pi >= 0)
-        {
-            auto idle = now > g.pending[pi].deliveryTimeMs ? now - g.pending[pi].deliveryTimeMs : 0;
-            return idle >= cast(ulong) minIdle && inStream;
-        }
-        return force && inStream;
+        g.lastDelivered = lastId;
+        done.cursor(lastId, g.entriesRead);
     }
-
+    // (counted as they are claimed: an id said twice may be claimed once)
+    ByteBuffer claimed;
     size_t n = 0;
-    foreach (ref a; ids)
-    {
-        StreamID id;
-        cast(void) parseId(a.str, 0, id);
-        if (willClaim(id))
-            n++;
-    }
-    repArrayHeader(o, n);
     // delivery time: TIME wins, else now-IDLE, else now.
     immutable dtime = timeMs >= 0 ? cast(ulong) timeMs
         : (idleMs >= 0 ? (now > cast(ulong) idleMs ? now - cast(ulong) idleMs : 0) : now);
@@ -1409,7 +1685,10 @@ public void xclaim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         if (obj.stream.getEntry(id, (pairs) => 0) < 0)
         {
             if (pi >= 0)
-                g.pelRemove(id); // deleted from the stream: evict from the PEL, don't claim
+            {
+                done.evicted(id);
+                g.pelRemove(id);
+            } // deleted from the stream: evict from the PEL, don't claim
             continue; // FORCE on a non-existent message is ignored
         }
         if (pi >= 0)
@@ -1418,14 +1697,20 @@ public void xclaim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
             if (idle < cast(ulong) minIdle)
                 continue;
         }
-        immutable baseCount = pi >= 0 ? g.pending[pi].deliveryCount : 0;
+        immutable baseCount = pi >= 0 ? g.pending[pi].deliveryCount : 1;
         immutable dc = retry >= 0 ? cast(ulong) retry : (justId ? baseCount : baseCount + 1);
         g.pelSet(id, consumer, dtime, dc);
+        g.markActive(consumer, now);
+        done.claimed(id, dtime, dc);
+        n++;
         if (justId)
-            repStreamId(o, id);
+            repStreamId(claimed, id);
         else
-            obj.stream.getEntry(id, (pairs) { repEntry(o, id, pairs); return 0; });
+            obj.stream.getEntry(id, (pairs) { repEntry(claimed, id, pairs); return 0; });
     }
+    done.end();
+    repArrayHeader(o, n);
+    o.append(claimed.data);
     // NB: XCLAIM/XAUTOCLAIM emit NO standalone keyspace event — only the consumer
     // auto-creation below fires `xgroup-createconsumer` (verified against the suite).
 }
