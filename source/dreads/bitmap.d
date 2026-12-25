@@ -380,7 +380,7 @@ public void bitop(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
     }
     if (maxLen == 0)
     {
-        ks.del(args[1].str);
+        gWriteNoOp = !ks.del(args[1].str);
         repInt(o, 0);
         return;
     }

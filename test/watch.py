@@ -105,10 +105,19 @@ def one(mode, port, bad):
         wrong = []
         for i in range(N):
             k = "k%d" % i
-            a("DEL", k, ) , a("DEL", "{%s}b" % k)
-            for x in before:
-                a(*script(x, k))
-            check("watch", a("WATCH", k), b"+OK")
+            for _ in range(50):
+                a("DEL", k, ) , a("DEL", "{%s}b" % k)
+                t0 = time.time()
+                for x in before:
+                    a(*script(x, k))
+                check("watch", a("WATCH", k), b"+OK")
+                # what runs out in 40 ms must still be there when WATCH is answered: on a
+                # busy machine it may not be, and then there is nothing to notice
+                if not name.startswith("ran out") or time.time() - t0 < .03:
+                    break
+                a("UNWATCH")
+            else:
+                wrong.append("machine too slow for this case")
             for x in after:
                 if x[0] == "sleep":
                     if i < 8:

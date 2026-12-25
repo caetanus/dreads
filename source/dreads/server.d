@@ -36,7 +36,7 @@ import dreads.aclcat : cmdIx, gCmdCats;
 import dreads.authpw : initAuthPw;
 import dreads.aof : Aof, aofLoad, aofRewrite, aofShardFile;
 import dreads.commands : dispatch, dispatchPlain, globMatch, globMatchAny, isWriteCommand, isPausedByWrite,
-    cmdWriteByIdx, cmdDenyOomByIdx, raftLogsByIdx, gScriptWritesHook, propagationOverride, parseLong, gWriteNoOp;
+    cmdWriteByIdx, cmdDenyOomByIdx, raftLogsByIdx, gScriptWritesHook, propagationOverride, parseLong, gWriteNoOp, dispatchWrite, markNothing, plainIncr;
 import dreads.shard : sharded, myKeyspace, ShardPending;
 import vibe.core.taskpool : TaskPool;
 import dreads.stats : gTotalErrorReplies, statErrorReply, resetErrorStats,
@@ -867,6 +867,14 @@ private ulong* tWatchCount; // [WATCH_BUCKETS], allocated by the first WATCH
 /// A write changed something: `cmd` says which keys. Counts it for WATCH and wakes
 /// who waits for any activity; one test when there is neither.
 pragma(inline, true)
+/// Whether the command just run (gWriteNoOp and propagationOverride are its own) wrote.
+/// GETEX is not in the write table, but leaves its effect in the override when it does.
+private bool didWrite(int op, scope const(ubyte)[] reply) nothrow
+{
+    return !gWriteNoOp && reply.length && reply[0] != '-'
+        && (cmdWriteByIdx(op) || !propagationOverride.empty);
+}
+
 private void noteWrite(const ref RVal cmd) nothrow
 {
     gWriteEpoch++;
@@ -3957,7 +3965,7 @@ private void shardDrainLoop() nothrow
                     {
                         immutable errPrev = gTotalErrorReplies;
                         if (!dispatchPlain(cmd, *myKeyspace(db), reply, opcode))
-                            cast(void) dispatch(cmd, *myKeyspace(db), reply, arena, 0, opcode);
+                            cast(void) dispatchWrite(cmd, *myKeyspace(db), reply, arena, 0, opcode);
                         // commandstats/errorstats on the OWNER (phase 2.5c): the
                         // requester's executeCommand returns at the hop, before
                         // its stats tail, so a hopped command was counted
@@ -3971,8 +3979,7 @@ private void shardDrainLoop() nothrow
                     // executeCommand): wake THIS shard's parked blockers. The
                     // wake must fire where the keyspace changed — without this a
                     // blocked BLPOP/XREAD whose data arrives by hop never wakes.
-                    if (cmdWriteByIdx(opcode) && !gWriteNoOp && reply.length
-                            && reply.data[0] != '-')
+                    if (didWrite(opcode, reply.data))
                     {
                         noteWrite(cmd);
                         signalReadyKeys(cast(int) db, *myKeyspace(db));
@@ -4142,7 +4149,9 @@ private void shardDrainLoop() nothrow
                                 cast(const(char)[]) nbuf[0 .. name.length], cmd,
                                 reply, arena);
                     }
-                    if (!served)
+                    if (served)
+                        propagationOverride.clear(); // it logged what it did itself
+                    else
                         cast(void) dispatch(cmd, *myKeyspace(db), reply, arena);
                 }
                 else if (opcode == cmdIx!"debug")
@@ -4152,14 +4161,13 @@ private void shardDrainLoop() nothrow
                 }
                 else
                 {
-                    cast(void) dispatch(cmd, *myKeyspace(db), reply, arena, 0, opcode);
+                    cast(void) dispatchWrite(cmd, *myKeyspace(db), reply, arena, 0, opcode);
                     immutable errored = reply.length > ob && reply.data[ob] == '-';
                     if (errored && gTotalErrorReplies == errPrev)
                         statErrorReply(cast(const(char)[]) reply.data[ob .. $]);
                     statCall(opcode, errored);
                 }
-                if (cmdWriteByIdx(opcode) && !gWriteNoOp
-                        && !(reply.length > ob && reply.data[ob] == '-'))
+                if (didWrite(opcode, reply.data[ob .. $]))
                 {
                     noteWriteInside(cmd);
                     anyWrite = true;
@@ -5049,8 +5057,8 @@ private void amqpDataExec(scope const(char)[][] args, ref ByteBuffer reply,
 
             gNotifyDb = db;
         }
-        cast(void) dispatch(cmd, *(sharded() ? myKeyspace2(cast(uint) db) : &gDbs[db]), reply, arena, 0, opcode);
-        if (cmdWriteByIdx(opcode) && !gWriteNoOp && reply.length && reply.data[0] != '-')
+        cast(void) dispatchWrite(cmd, *(sharded() ? myKeyspace2(cast(uint) db) : &gDbs[db]), reply, arena, 0, opcode);
+        if (didWrite(opcode, reply.data))
         {
             noteWrite(cmd);
             signalReadyKeys(db, *(sharded() ? myKeyspace2(cast(uint) db) : &gDbs[db]));
@@ -5898,6 +5906,13 @@ private enum ubyte HOP_DB_RESP3 = 0x40;
 
 /// After a write from the raft log reached THIS thread's keyspace: what the
 /// normal write path does for those who wait for data here.
+/// A command of the log was refused, or had nothing to change (see didWrite).
+private bool appliedNothing(const ref RVal cmd, scope const(ubyte)[] reply) nothrow
+{
+    return gWriteNoOp || reply.length && reply[0] == '-'
+        || !cmdWriteByIdx(opcodeOf(cmd)) && propagationOverride.empty;
+}
+
 private void raftDispatch(const ref RVal cmd, uint db, ref ByteBuffer reply, ref Arena arena,
         ulong clock) nothrow
 {
@@ -5911,9 +5926,12 @@ private void raftDispatch(const ref RVal cmd, uint db, ref ByteBuffer reply, ref
     if (!part && !isRaftUnit(cmd))
     {
         gApplying = true;
-        cast(void) dispatch(cmd, *ks, reply, arena, clock);
+        cast(void) dispatchWrite(cmd, *ks, reply, arena, clock, opcodeOf(cmd));
         gApplying = false;
-        appliedWrite(db, cmd);
+        if (appliedNothing(cmd, reply.data))
+            propagationOverride.clear();
+        else
+            appliedWrite(db, cmd);
         return;
     }
     if (!part && cmd.arr.length <= 2) // a watched key had changed (see logOrder)
@@ -5938,15 +5956,16 @@ private void raftDispatch(const ref RVal cmd, uint db, ref ByteBuffer reply, ref
         if (part)
             reply.append("\0\0\0\0"); // the length of the reply, for raftGather
         tEvicting = evicting;
-        cast(void) dispatch(q, *ks, reply, arena, clock);
+        immutable body0 = reply.length;
+        cast(void) dispatchWrite(q, *ks, reply, arena, clock, opcodeOf(q));
         tEvicting = false;
         if (evicting && reply.data[at .. $] == ":1\r\n")
             noteEvicted(q.arr[1].str);
         if (part)
             (() @trusted => *cast(uint*)(reply.data.ptr + at) = cast(uint)(reply.length - at - 4))();
-        propagationOverride.clear();
-        if (raftLogsByIdx(opcodeOf(q)))
+        if (!appliedNothing(q, reply.data[body0 .. $]))
             noteWriteInside(q);
+        propagationOverride.clear();
     }
     gApplying = false;
     // whoever waits is woken at the end
@@ -9987,10 +10006,13 @@ private void installScriptHoldHooks() nothrow
             import dreads.obj : gApplying;
 
             gApplying = true;
-            cast(void) dispatch(cmd, *(sharded() ? myKeyspace2(db) : &gDbs[db]), reply, arena, clock);
+            cast(void) dispatchWrite(cmd, *(sharded() ? myKeyspace2(db) : &gDbs[db]), reply, arena, clock,
+                    opcodeOf(cmd));
             gApplying = false;
+            if (!appliedNothing(cmd, reply.data))
+                noteWriteInside(cmd);
             propagationOverride.clear();
-            noteWriteInside(cmd);
+            gWriteNoOp = false; // (the EVAL's own from here on)
             flushTracking(scriptCallerTrack() & TRACK_ID);
         };
         gScriptCommit = (scope const(ubyte)[] entry, ushort db, ulong clock) nothrow {
@@ -13795,6 +13817,20 @@ private bool raftRefuses(int cidx, int owner) nothrow
     return cmdDenyOomByIdx(cidx) && shardIsFull(owner < 0 ? tShard : cast(uint) owner) && gReplicator.isLeader;
 }
 
+/// CLIENT TRACKING, after a command: noteWrite noted what changed; a read by a client that
+/// tracks is recorded. Out of runDataCommand, which every command runs through.
+@hotText pragma(inline, false)
+private void trackAfter(ref Conn c, const ref RVal cmd, ref const ByteBuffer o, size_t at, int cidx) nothrow
+{
+    if (o.length > at && o.data[at] != '-' && !cmdWriteByIdx(cidx) && propagationOverride.empty && c.tracking && !c.trackBcast
+            && trackShouldRecord(c))
+        trackRead(c.id | cast(ulong) trackHere() << TRACK_SHARD, cmd.arr);
+    if (gThreadsPolicy)
+        tTrackWriter = c.id; // (its partition is held: see partExec)
+    else if (!c.inExec) // (one message for a whole EXEC: see there)
+        flushTracking(c.id);
+}
+
 /// The data tail every executed command ends in: the maxmemory gate, the @nogc
 /// dispatch, commandstats, and — for a write that changed something — WATCH
 /// epoch, blocked-reader wakes, AOF and CLIENT TRACKING. ONE implementation,
@@ -13809,7 +13845,15 @@ private bool runDataCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     immutable errPrev = gTotalErrorReplies; // leaf-vs-propagated guard (see stats.d)
     auto outBefore = o.length;
     gWriteNoOp = false; // a write command may flag itself a no-op (SETBIT/BITFIELD)
-    auto keep = dispatchPlain(cmd, *c.dbp, o, cidx) || dispatch(cmd, *c.dbp, o, arena, 0, cidx); // integer dispatch: no re-resolution
+    import dreads.aclcat : cmdIx;
+
+    bool keep = dispatchPlain(cmd, *c.dbp, o, cidx)
+        || (cidx == cmdIx!"incr" || cidx == cmdIx!"decr") && plainIncr(cmd, *c.dbp, o, cidx);
+    if (!keep)
+    {
+        keep = dispatch(cmd, *c.dbp, o, arena, 0, cidx); // integer dispatch: no re-resolution
+        markNothing(cidx, o, outBefore);
+    }
     immutable errored = o.length > outBefore && o.data[outBefore] == '-';
     // errorstats/total: only a REAL leaf error (a nested command — e.g. a script's
     // redis.call — that failed already bumped the counter during dispatch, so the
@@ -13838,19 +13882,9 @@ private bool runDataCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             else if (pureWrite)
                 myAof().appendIR(cmd, cidx, rawCmd);
         }
-        // CLIENT TRACKING: noteWrite noted what changed; a read by a tracking client
-        // is recorded. One test while nobody tracks.
-        if (expect(tTrackOn, false))
-        {
-            if (!isW && c.tracking && !c.trackBcast && trackShouldRecord(c))
-                trackRead(c.id | cast(ulong) trackHere() << TRACK_SHARD, cmd.arr);
-            // (one message for a whole EXEC: see there)
-            if (gThreadsPolicy)
-                tTrackWriter = c.id; // (its partition is held: see partExec)
-            else if (!c.inExec)
-                flushTracking(c.id);
-        }
     }
+    if (expect(tTrackOn, false))
+        trackAfter(c, cmd, o, outBefore, cidx);
     propagationOverride.clear();
     // The one-shot CLIENT CACHING toggle is consumed by the command it preceded.
     if (c.trackCachingYes && (c.trackOptin || c.trackOptout))

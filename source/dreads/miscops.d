@@ -3,7 +3,7 @@ module dreads.miscops;
 // LPOS, LMPOP, SORT, LCS, HRANDFIELD — the remaining list/string/hash tail.
 
 
-import dreads.commands : eqICKeyword, parseDouble, parseLong;
+import dreads.commands : gWriteNoOp, eqICKeyword, parseDouble, parseLong;
 import dreads.dict : StrVal;
 import dreads.mem : Arena, ByteBuffer;
 import dreads.obj : Keyspace, ObjType, RObj;
@@ -486,12 +486,13 @@ public void sortCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
             }
         }
         if (stored == 0)
-            ks.del(storeKey);
+            gWriteNoOp = !ks.del(storeKey);
         else
             ks.d.set(storeKey, lst);
         repInt(o, cast(long) stored);
         return;
     }
+    gWriteNoOp = true; // without STORE it only reads
     if (ngets == 0)
     {
         repArrayHeader(o, hits.length);

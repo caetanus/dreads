@@ -44,6 +44,88 @@ public ByteBuffer propagationOverride;
 /// a no-op flagged on one shard could be cleared by another before it was read.
 public bool gWriteNoOp;
 
+// Most commands need not set it: "0 removed" or "no such key" says it (see gNothing), and
+// dispatchWrite does it for them. Then nobody who watches or caches the key is told,
+// and the log must not have it: a refused SET NX found its lock free on replay.
+private enum : ubyte
+{
+    ZERO = 1, // an integer that is not above 0
+    NIL = 2,
+    EMPTY = 4
+}
+
+/// dispatch, for whoever then logs, wakes or tells about what was written: afterwards
+/// gWriteNoOp says whether nothing was.
+public bool dispatchWrite(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref Arena arena,
+        ulong applyTime, int idx) @nogc nothrow
+{
+    gWriteNoOp = false;
+    immutable at = o.length;
+    immutable keep = dispatch(cmd, ks, o, arena, applyTime, idx);
+    markNothing(idx, o, at);
+    return keep;
+}
+
+/// Its second half: `idx` answered in `o`, from `at` on.
+pragma(inline, true)
+public void markNothing(int idx, ref const ByteBuffer o, size_t at) @nogc nothrow
+{
+    if (idx >= 0 && gNothing[idx] != 0)
+        markSlow(idx, o, at);
+}
+
+pragma(inline, false)
+private void markSlow(int idx, ref const ByteBuffer o, size_t at) @nogc nothrow
+{
+    if (o.length > at + 1 && saysNothing(gNothing[idx], o.data[at .. $]))
+        gWriteNoOp = true;
+}
+
+private bool saysNothing(ubyte means, scope const(ubyte)[] r) @nogc nothrow
+{
+    switch (r[0])
+    {
+    case ':':
+        return (means & ZERO) && (r[1] == '0' || r[1] == '-');
+    case '_':
+        return (means & NIL) != 0;
+    case '$':
+        return (means & NIL) && r[1] == '-';
+    case '*', '~', '%':
+        return (means & NIL) && r[1] == '-' || (means & EMPTY) && r[1] == '0';
+    default:
+        return false;
+    }
+}
+
+/// What each write command answers when it changed nothing. Those that say the same when
+/// they did (ZADD: 0 added, one moved) are not here: they set gWriteNoOp.
+private immutable ubyte[gCmdCats.length] gNothing = () {
+    ubyte[gCmdCats.length] t;
+    size_t n;
+    void put(ubyte m, scope const(string)[] names...)
+    {
+        foreach (name; names)
+            foreach (i, c; gCmdCats)
+                if (c.name == name)
+                {
+                    t[i] |= m;
+                    n++;
+                }
+        n -= names.length;
+    }
+    put(ZERO, "del", "unlink", "delifeq", "setnx", "msetnx", "msetex", "renamenx", "copy", "move",
+        "expire", "pexpire", "expireat", "pexpireat", "persist", "lrem", "linsert", "lpushx",
+        "rpushx", "hdel", "hsetnx", "hsetex", "sadd", "srem", "smove", "zrem", "zremrangebyrank",
+        "zremrangebyscore", "zremrangebylex", "xdel", "xtrim", "xack", "pfadd", "json.del",
+        "json.forget", "vrem");
+    put(NIL, "getdel", "lpop", "rpop", "lmove", "rpoplpush", "lmpop", "zmpop", "spop", "xadd",
+        "json.set");
+    put(EMPTY, "lpop", "rpop", "spop", "zpopmin", "zpopmax");
+    assert(n == 0, "a name above is not a command");
+    return t;
+}();
+
 /// True while a script is running. Script effects replicate by replay, so
 /// commands whose output order is only incidentally stable (SORT BY nosort
 /// on a set) must pick the deterministic path when they see this.
@@ -81,6 +163,22 @@ public __gshared ScriptCountHook gScriptCountHook;
 
 /// Redis's proto-max-bulk-len default: 512MB per string value.
 private enum MAX_STRING_LEN = 512UL * 1024 * 1024;
+
+/// INCR and DECR (`idx` is one of them) out of the giant switch, whose registers any new case reshuffles.
+pragma(inline, false)
+public bool plainIncr(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, int idx) @nogc nothrow
+{
+    import dreads.det : freezeClock;
+
+    if (cmd.type != RType.Array || cmd.arr.length != 2 || cmd.arr[0].type != RType.BulkString
+            || cmd.arr[1].type != RType.BulkString)
+        return false;
+    freezeClock(0);
+    gNotifyDb = ks.db;
+    immutable up = idx == cmdIx!"incr";
+    incrDecr(ks, cmd.arr[1].str, up ? 1 : -1, up ? "incrby" : "decrby", o);
+    return true;
+}
 
 /// GET key and SET key value, exactly as `dispatch` serves them. They have a small
 /// function of their own among the hot ones: inside that huge switch they moved with
@@ -725,6 +823,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             }
             if ((nx && existing !is null) || (xx && existing is null) || ifeqFail)
             {
+                gWriteNoOp = true;
                 if (wantGet && existing !is null)
                     repStrVal(o, existing.str);
                 else
@@ -1601,6 +1700,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                 if (obj.hash.del(a.str))
                     deleted++;
             }
+            gWriteNoOp = deleted == 0;
             if (deleted > 0)
             {
                 notifyKeyspaceEvent(NClass.hash, "hdel", args[0].str);
@@ -1745,6 +1845,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                     repInt(o, 1);
                 }
             }
+            gWriteNoOp = affected.length == 0;
             if (affected.length > 0)
             {
                 propagationOverride.clear();
@@ -1897,6 +1998,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                 else
                     repInt(o, -1); // field exists, had no TTL
             }
+            gWriteNoOp = affected.length == 0;
             if (affected.length > 0)
             {
                 notifyKeyspaceEvent(NClass.hash, "hpersist", args[0].str);
@@ -2063,7 +2165,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                     else
                     {
                         notifyKeyspaceEvent(NClass.hash, "hexpire", args[0].str);
-                        repArrayHeader(propagationOverride, 4 + affected.length);
+                        repArrayHeader(propagationOverride, 5 + affected.length);
                         repBulk(propagationOverride, "HPEXPIREAT");
                         repBulk(propagationOverride, args[0].str);
                         char[24] wb = void;
@@ -2616,6 +2718,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                 }
                 if (obj is null)
                 {
+                    gWriteNoOp = true;
                     if (incr)
                         repNullBulk(o);
                     else
@@ -2679,6 +2782,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                     incrReplied = true;
                 }
             }
+            gWriteNoOp = changed == 0; // (an added one counts as changed)
             if (added || changed)
                 notifyKeyspaceEvent(NClass.zset, "zadd", args[0].str);
             // XX may have created no members; drop an empty key it produced
@@ -2765,7 +2869,8 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             import core.stdc.math : isnan;
 
             double cur;
-            if (!obj.zset.score(args[2].str, cur))
+            immutable had = obj.zset.score(args[2].str, cur);
+            if (!had)
                 cur = 0; // absent member starts at 0 (out double leaves NaN in D)
             immutable nv = cur + delta;
             if (isnan(nv)) // inf + -inf
@@ -2774,6 +2879,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                 ks.delIfEmpty(args[0].str, obj); // drop a key we may have just created
                 break;
             }
+            gWriteNoOp = had && nv == cur;
             obj.zset.add(nv, args[2].str);
             notifyKeyspaceEvent(NClass.zset, "zincr", args[0].str);
             repDouble(o, nv);
@@ -3386,6 +3492,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             auto oldLen = old.length;
             if (v.length == 0)
             {
+                gWriteNoOp = true;
                 repInt(o, cast(long) oldLen);
                 break;
             }
@@ -3504,11 +3611,13 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             }
             if (obj is null)
             {
+                gWriteNoOp = true;
                 repSimple(o, "OK");
                 break;
             }
             auto len = cast(long) obj.list.length;
             normalizeRange(start, stop, len);
+            gWriteNoOp = start == 0 && stop == len - 1;
             notifyKeyspaceEvent(NClass.list, "ltrim", args[0].str);
             if (start > stop)
             {
@@ -3658,6 +3767,12 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             if (src is null || !src.set.exists(args[2].str))
             {
                 repInt(o, 0);
+                break;
+            }
+            if (args[0].str == args[1].str)
+            {
+                gWriteNoOp = true;
+                repInt(o, 1);
                 break;
             }
             src.set.del(args[2].str);
@@ -4055,7 +4170,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                 break;
             }
             long n = 0;
-            foreach (ref a; args[1 .. $])
+            foreach (ref a; args[1 .. $]) // all, before the first is removed
             {
                 StreamID id;
                 if (!parseStreamId(a.str, 0, id))
@@ -4063,6 +4178,11 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                     repError(o, "ERR Invalid stream ID specified as stream command argument");
                     return true;
                 }
+            }
+            foreach (ref a; args[1 .. $])
+            {
+                StreamID id;
+                cast(void) parseStreamId(a.str, 0, id);
                 if (obj !is null && obj.stream.removeId(id))
                     n++;
             }
@@ -6140,7 +6260,9 @@ private void setStore(ref Keyspace ks, const(RVal)[] args, char op,
     if (card == 0)
     {
         tmp.free();
-        if (ks.del(args[0].str))
+        if (!ks.del(args[0].str))
+            gWriteNoOp = true;
+        else
             notifyKeyspaceEvent(NClass.generic, "del", args[0].str);
     }
     else

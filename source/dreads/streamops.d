@@ -5,7 +5,7 @@ module dreads.streamops;
 
 import core.stdc.stdio : snprintf;
 
-import dreads.commands : eqICKeyword, parseLong, parseUlong;
+import dreads.commands : gWriteNoOp, eqICKeyword, parseLong, parseUlong;
 import dreads.mem : Arena, ByteBuffer;
 import dreads.notify : notifyKeyspaceEvent, NClass;
 import dreads.obj : Keyspace, ObjType, RObj;
@@ -688,6 +688,7 @@ public void xgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
     if (eqICKeyword(sub, "DESTROY"))
     {
         immutable destroyed = obj !is null && obj.stream.groups.del(gname);
+        gWriteNoOp = !destroyed;
         repInt(o, destroyed ? 1 : 0);
         if (destroyed)
             notifyKeyspaceEvent(NClass.stream, "xgroup-destroy", key);
