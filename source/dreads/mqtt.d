@@ -146,9 +146,20 @@ public void mqttResumeSignal(scope const(char)[] clientId) nothrow @trusted
         if (auto pc = clientId in gLocalClients)
         {
             auto s = *pc;
-            if (s !is null && s.offline)
+            if (s !is null)
             {
                 s.freezeReq = true;
+                if (!s.offline) // still connected: it parks as if the client had gone, and freezes
+                {
+                    if (s.protoVer == 5 && s.wlock.tryLock()) // (as in takeoverLocal)
+                    {
+                        s.wlock.unlock();
+                        ByteBuffer b;
+                        mqttServerDisconnect(b, 0x8E); // Session taken over
+                        sendTo(s, b.data);
+                    }
+                    closeTcp(s);
+                }
                 try
                     s.reconnectEvt.emit();
                 catch (Exception)
@@ -247,6 +258,7 @@ public final class MqttConn
     // and released as PUBACK/PUBCOMP free window slots. Bounded by MQTT_OBOX_CAP
     // (heldBytes) so a stalled consumer can't grow memory without limit.
     HeldPub[] heldQ;
+    size_t heldAt; // the first that still waits (the ones before it have gone)
     size_t heldBytes;
     ubyte protoVer = 4; // MQTT protocol level: 4 = 3.1.1, 5 = 5.0 (v5 packets
     // carry a property block; v5 CONNACK/SUBACK use reason codes)
@@ -313,7 +325,9 @@ public final class MqttConn
     // Persistent sessions (session-expiry > 0) keep the full unacked QoS1/2
     // PUBLISH bytes per packet-id, so a reconnect redelivers them with DUP=1
     // [MQTT-4.4.0-1]. Cleared on PUBACK/PUBCOMP; empty for clean sessions.
-    const(char)[][ushort] inflightMsg;
+    Flight[ushort] flights;
+    ulong flightSeq;
+    bool savedQueue; // its record has the queue of when the server stopped
 
     this(TCPConnection c) nothrow
     {
@@ -757,13 +771,80 @@ private struct OExpiry // a queued offline PUBLISH with a message-expiry-interva
     MonoTime deadline; // absolute time the message expires (queue time + interval)
 }
 
-private struct HeldPub // a QoS1/2 delivery held behind a full send-window (flow control)
+private struct HeldPub // a QoS1/2 delivery that waits: for room in the send window, or for its client
 {
-    const(char)[] topic;
-    const(char)[] payload;
-    const(char)[] props; // the forwarded v5 property block (no alias/subid prefix)
+    char[] data; // topic, payload and the forwarded v5 property block (no alias), one after the other
+    uint topicLen, payloadLen;
     ubyte qos;
     bool retain;
+    bool expires;
+    MonoTime deadline; // the message-expiry-interval's end
+
+nothrow @nogc:
+    const(char)[] topic() const return
+    {
+        return data[0 .. topicLen];
+    }
+
+    const(char)[] payload() const return
+    {
+        return data[topicLen .. topicLen + payloadLen];
+    }
+
+    const(char)[] props() const return
+    {
+        return data[topicLen + payloadLen .. $];
+    }
+}
+
+private struct Flight // of a persistent session: a QoS1/2 packet sent and not acknowledged
+{
+    ulong seq; // they are sent again in the order they went out (and so are the PUBRELs)
+    const(char)[] pkt; // the whole topic in it, never an alias: those end with the connection;
+    // null = received (PUBREC), the PUBREL is not acknowledged
+}
+
+/// Remember a packet that has just been queued for a persistent session's client.
+private void flew(MqttConn s, ushort pid, scope const(char)[] pkt) nothrow
+{
+    if (s.sessionExpiry > 0)
+        try
+            s.flights[pid] = Flight(++s.flightSeq, pkt.idup);
+        catch (Exception)
+        {
+        }
+}
+
+/// Let a delivery wait. False when too much does already.
+private bool hold(MqttConn s, scope const(char)[] topic, scope const(char)[] payload,
+        scope const(char)[] props, ubyte qos, bool retain) nothrow @trusted
+{
+    immutable n = topic.length + payload.length + props.length;
+    if (s.heldBytes + n > MQTT_OBOX_CAP)
+        return false;
+    try
+    {
+        HeldPub h;
+        h.data = new char[n];
+        h.data[0 .. topic.length] = topic;
+        h.data[topic.length .. topic.length + payload.length] = payload;
+        h.data[topic.length + payload.length .. $] = props;
+        h.topicLen = cast(uint) topic.length;
+        h.payloadLen = cast(uint) payload.length;
+        h.qos = qos;
+        h.retain = retain;
+        if (s.protoVer == 5)
+            if (immutable e = msgExpiryFromProps(props))
+            {
+                h.expires = true;
+                h.deadline = MonoTime.currTime + dur!"seconds"(e);
+            }
+        s.heldQ ~= h;
+        s.heldBytes += n;
+        return true;
+    }
+    catch (Exception)
+        return false;
 }
 
 private Match[] tMatchBuf;
@@ -1094,7 +1175,9 @@ pragma(inline, false) private void mqttSessionRead(MqttConn c) nothrow @trusted
     sessKey(c.clientId, kb);
     const(char)[][2] a = ["hgetall", cast(const(char)[]) kb.data];
     gMqttExec(a[], rb);
-    mqttSessionSubs(c, mqttReplyFields(rb.data));
+    auto fields = mqttReplyFields(rb.data);
+    mqttSessionSubs(c, fields);
+    queueRead(c, fields);
 }
 
 /// The client left: the session has its interval to live, uint.max means for ever.
@@ -1124,6 +1207,12 @@ pragma(inline, false) private void mqttSessionHold(MqttConn c) nothrow @trusted
     sessKey(c.clientId, kb);
     const(char)[][2] a = ["persist", cast(const(char)[]) kb.data];
     gMqttExec(a[], rb);
+    if (c.savedQueue) // it is this connection's now
+    {
+        c.savedQueue = false;
+        const(char)[][3] q = ["hdel", cast(const(char)[]) kb.data, QUEUE_FIELD];
+        gMqttExec(q[], rb);
+    }
 }
 
 /// Subscribe `c` to what its record says.
@@ -1213,6 +1302,7 @@ public void mqttSessionRestore(scope const(char)[] clientId, long ttl, scope con
         c.offline = true;
         atomicOp!"+="(gMqttClientsConnected, 1); // (as one that has just left: teardown takes it back)
         mqttSessionSubs(c, fields);
+        queueRead(c, fields);
         gLocalClients[c.clientId] = c;
         auto writer = runTask(&mqttWriter, c);
         cast(void) runTask((MqttConn c, Task w) nothrow {
@@ -1515,7 +1605,7 @@ private void takeoverLocal(scope const(char)[] clientId, ulong gen,
             if (victim !is null && victim.connGen < gen)
             {
                 victim.taken = true;
-                if (victim.offline)
+                if (victim.offline && victim.connected)
                 {
                     mqttDiscardParked(victim); // (nobody else would end it before its interval does)
                     return;
@@ -1585,6 +1675,59 @@ private void takeoverLocal(scope const(char)[] clientId, ulong gen,
 public void mqttTakeover(scope const(char)[] clientId, ulong gen) nothrow @trusted
 {
     takeoverLocal(clientId, gen, true);
+}
+
+/// A delivery to a session whose client is away: QoS 1 and 2 wait in `heldQ`, QoS 0 in the obox.
+pragma(inline, false) private bool deliverAway(MqttConn s, ref Match m, scope const(char)[] topic,
+        scope const(char)[] payload, scope const(char)[] props, scope const(uint)[] subIds,
+        ubyte pubQos, bool retain) nothrow @trusted
+{
+    immutable v5 = s.protoVer == 5;
+    immutable keeps = m.rap && retain;
+    immutable qos = pubQos < m.qos ? pubQos : m.qos;
+    static ByteBuffer pre, pkt; // TLS, no yield here
+    auto all = props;
+    if (v5 && (subIds.length != 0 || m.subId != 0))
+    {
+        pre.clear();
+        void one(uint id)
+        {
+            if (id == 0)
+                return;
+            pre.appendByte(cast(char) 0x0B); // subscription-identifier
+            encodeVarint(pre, id);
+        }
+
+        foreach (id; subIds)
+            one(id);
+        if (subIds.length == 0)
+            one(m.subId);
+        pre.append(props);
+        all = cast(const(char)[]) pre.data;
+    }
+    if (qos >= 1)
+    {
+        if (hold(s, topic, payload, all, qos, keeps))
+            return true;
+        atomicOp!"+="(gMqttDropped, 1);
+        return false;
+    }
+    pkt.clear();
+    buildPublish(pkt, topic, payload, keeps, v5, all);
+    if ((s.maxPktSize != 0 && pkt.length > s.maxPktSize) || s.obox.length + pkt.length > MQTT_OBOX_CAP)
+    {
+        atomicOp!"+="(gMqttDropped, 1);
+        return false;
+    }
+    if (v5)
+        if (immutable e = msgExpiryFromProps(props)) // for mqttExpireOfflineQueue
+            try
+                s.oExprQ ~= OExpiry(s.obox.length, MonoTime.currTime + dur!"seconds"(e));
+            catch (Exception)
+            {
+            }
+    s.obox.append(pkt.data);
+    return true;
 }
 
 /// Keep a retained message in this thread's map. False when it is not to be delivered: one
@@ -1733,22 +1876,8 @@ public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payl
         if (m.noLocal && s is publisher)
             return false; // v5 no-local: don't echo the publisher's own message back
         immutable v5 = s.protoVer == 5;
-        // Publication-expiry: a message queued for an OFFLINE session that carries
-        // a message-expiry-interval is tracked (start offset + deadline) so the
-        // reconnect flush can drop it if expired / decrement it [MQTT-3.3.2-5].
-        immutable size_t oStart = s.obox.length;
-        immutable uint expE = (s.offline && v5) ? msgExpiryFromProps(props) : 0;
-        void recordExpiry() nothrow
-        {
-            if (expE != 0 && s.obox.length > oStart)
-                try
-                    s.oExprQ ~= OExpiry(oStart, MonoTime.currTime + dur!"seconds"(expE));
-                catch (Exception)
-                {
-                }
-        }
-        scope (exit)
-            recordExpiry();
+        if (expect(s.offline, false))
+            return deliverAway(s, m, topic, payload, props, coSubIds, pubQos, retain);
         // v5 outbound topic alias: map this topic to a short alias for a client
         // that advertised topic-alias-maximum. First delivery of a topic REGISTERS
         // it (full topic + alias); later ones REUSE (empty topic + alias). The
@@ -1827,6 +1956,7 @@ public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payl
             sidBuf.append(props);
             dprops = cast(const(char)[]) sidBuf.data;
         }
+        auto plainProps = aliasVal != 0 ? dprops[3 .. $] : dprops; // for a later connection
         // v5 retain-as-published keeps the publisher's retain flag; otherwise a
         // forwarded delivery clears retain [MQTT-3.3.1-9].
         immutable delRetain = m.rap && retain;
@@ -1838,13 +1968,11 @@ public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payl
             // tightened by the client's v5 receive-maximum (flow control): we must
             // not hold more unacked QoS1/2 toward it than it advertised.
             immutable size_t win = s.sendMax < MQTT_QOS1_WINDOW ? s.sendMax : MQTT_QOS1_WINDOW;
-            // ONLINE flow control: deliver immediately only if the window has room
-            // AND nothing is already held (preserve FIFO order); otherwise HOLD and
-            // release on a PUBACK/PUBCOMP. OFFLINE sessions keep the prior behavior
-            // (queue in obox now, or degrade to QoS0 when the window is full).
-            immutable bool holdPath = !s.offline;
+            // Flow control: deliver immediately only if the client is here, the window has
+            // room and nothing waits already (FIFO); otherwise it waits (`hold`) and goes as
+            // PUBACK/PUBCOMP free slots, or when the client returns.
             ushort pid = 0;
-            if ((!holdPath || s.heldQ.length == 0)
+            if (s.heldQ.length == 0
                 && s.inflight.length + s.outQos2.length < win)
                 pid = nextDeliveryPid(s);
             if (pid != 0)
@@ -1868,11 +1996,18 @@ public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payl
                         s.outQos2[pid] = 1; // awaiting PUBREC
                     else
                         s.inflight[pid] = true;
-                    // Keep for redelivery only when actually SENT to a live client
-                    // (persistent session). An offline conn just QUEUES it in obox,
-                    // so recording it as inflight would double-deliver on resume.
-                    if (s.sessionExpiry > 0 && !s.offline)
-                        s.inflightMsg[pid] = (cast(const(char)[]) q1.data).idup;
+                    if (s.sessionExpiry > 0)
+                    {
+                        if (aliasVal != 0) // (an alias is of this connection only)
+                        {
+                            q1.clear();
+                            if (effQos == 2)
+                                buildPublishQos2(q1, topic, payload, delRetain, pid, v5, plainProps);
+                            else
+                                buildPublishQos1(q1, topic, payload, delRetain, pid, v5, plainProps);
+                        }
+                        flew(s, pid, cast(const(char)[]) q1.data);
+                    }
                 }
                 catch (Exception)
                 {
@@ -1888,29 +2023,9 @@ public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payl
                 }
                 return true;
             }
-            // window saturated (or messages already held): HOLD as QoS1/2 and
-            // release on the next PUBACK/PUBCOMP, rather than degrading to QoS0.
-            // Bounded by MQTT_OBOX_CAP; only ONLINE sessions hold (offline queues
-            // in obox), and a full hold-queue falls through to the QoS0 path.
-            if (holdPath)
-            {
-                immutable msz = topic.length + payload.length + props.length;
-                if (s.heldBytes + msz <= MQTT_OBOX_CAP)
-                {
-                    try
-                    {
-                        s.heldQ ~= HeldPub(topic.idup, payload.idup,
-                                props.length ? props.idup : null,
-                                cast(ubyte) effQos, delRetain);
-                        s.heldBytes += msz;
-                        return true;
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
-                // hold-queue full -> fall through to the QoS0 degradation below
-            }
+            if (hold(s, topic, payload, plainProps, cast(ubyte) effQos, delRetain))
+                return true;
+            // (too much waits: it goes as QoS 0)
         }
         if (delRetain)
         {
@@ -2190,7 +2305,7 @@ private void mqttWriter(MqttConn c) nothrow
             // Socket died mid-write: do NOT kill the writer (a reconnect needs
             // it). Mark offline and park; the serve fiber drives the will/expiry
             // and wakes us on rebind. The in-flight wbox is dropped — QoS0 loss
-            // is spec-legal, QoS1/2 are redelivered (inflightMsg) on reconnect.
+            // is spec-legal, QoS1/2 are redelivered (`flights`) on reconnect.
             c.offline = true;
             continue;
         }
@@ -2346,55 +2461,290 @@ private ushort nextDeliveryPid(MqttConn c) @trusted nothrow
 /// tracked in flight exactly like an immediate QoS1/2 delivery.
 private void mqttReleaseHeld(MqttConn s) nothrow @trusted
 {
-    if (s.heldQ.length == 0)
+    if (s.heldQ.length == 0 || s.offline)
         return;
     immutable v5 = s.protoVer == 5;
     immutable size_t win = s.sendMax < MQTT_QOS1_WINDOW ? s.sendMax : MQTT_QOS1_WINDOW;
     static ByteBuffer q1; // TLS
-    while (s.heldQ.length != 0 && s.inflight.length + s.outQos2.length < win)
+    while (s.heldAt < s.heldQ.length && s.inflight.length + s.outQos2.length < win)
     {
-        auto h = s.heldQ[0];
-        immutable pid = nextDeliveryPid(s);
-        if (pid == 0)
-            break; // no free id despite window room (defensive)
-        q1.clear();
-        if (h.qos == 2)
-            buildPublishQos2(q1, h.topic, h.payload, h.retain, pid, v5, h.props);
-        else
-            buildPublishQos1(q1, h.topic, h.payload, h.retain, pid, v5, h.props);
-        if ((s.maxPktSize != 0 && q1.length > s.maxPktSize)
-            || s.obox.length + q1.length > MQTT_OBOX_CAP)
-            atomicOp!"+="(gMqttDropped, 1); // can't queue now: drop (obox full/too big)
-        else
+        auto h = s.heldQ[s.heldAt];
+        long left = 0;
+        if (h.expires)
+            left = (h.deadline - MonoTime.currTime).total!"msecs";
+        if (!h.expires || left > 0)
         {
-            s.obox.append(q1.data);
-            try
+            immutable pid = nextDeliveryPid(s);
+            if (pid == 0)
+                break; // no free id despite window room (defensive)
+            q1.clear();
+            if (h.qos == 2)
+                buildPublishQos2(q1, h.topic, h.payload, h.retain, pid, v5, h.props);
+            else
+                buildPublishQos1(q1, h.topic, h.payload, h.retain, pid, v5, h.props);
+            if (h.expires) // what is left of it [MQTT-3.3.2-6]
             {
-                if (h.qos == 2)
-                    s.outQos2[pid] = 1; // awaiting PUBREC
-                else
-                    s.inflight[pid] = true;
-                if (s.sessionExpiry > 0 && !s.offline)
-                    s.inflightMsg[pid] = (cast(const(char)[]) q1.data).idup;
+                immutable at = expiryValueOffsetInPacket(q1.data);
+                immutable secs = cast(uint)((left + 999) / 1000);
+                if (at >= 0)
+                    foreach (k; 0 .. 4)
+                        q1.data[cast(size_t) at + k] = cast(ubyte)(secs >> ((3 - k) * 8));
             }
-            catch (Exception)
+            if (s.maxPktSize != 0 && q1.length > s.maxPktSize)
+                atomicOp!"+="(gMqttDropped, 1); // the client does not take it
+            else if (s.obox.length + q1.length > MQTT_OBOX_CAP)
+                break; // (it does not read: later)
+            else
             {
-            }
-            if (!s.dirty)
-            {
-                s.dirty = true;
+                s.obox.append(q1.data);
                 try
-                    tDirty ~= s;
+                {
+                    if (h.qos == 2)
+                        s.outQos2[pid] = 1; // awaiting PUBREC
+                    else
+                        s.inflight[pid] = true;
+                }
                 catch (Exception)
                 {
                 }
+                flew(s, pid, cast(const(char)[]) q1.data);
+                if (!s.dirty)
+                {
+                    s.dirty = true;
+                    try
+                        tDirty ~= s;
+                    catch (Exception)
+                    {
+                    }
+                }
             }
         }
-        immutable msz = h.topic.length + h.payload.length + h.props.length;
-        s.heldBytes = s.heldBytes > msz ? s.heldBytes - msz : 0;
-        foreach (i; 1 .. s.heldQ.length)
-            s.heldQ[i - 1] = s.heldQ[i];
-        s.heldQ.length = s.heldQ.length - 1;
+        s.heldBytes -= h.data.length;
+        s.heldQ[s.heldAt++] = HeldPub.init;
+    }
+    if (s.heldAt == s.heldQ.length)
+    {
+        s.heldQ = null;
+        s.heldAt = 0;
+    }
+    else if (s.heldAt >= 1024 && s.heldAt * 2 > s.heldQ.length)
+        try
+        {
+            s.heldQ = s.heldQ[s.heldAt .. $].dup;
+            s.heldAt = 0;
+        }
+        catch (Exception)
+        {
+        }
+}
+
+/// The client is back: what it had not acknowledged goes again, in order [MQTT-4.4.0-1,
+/// 4.6.0-1], and then what waited for it.
+private void mqttRedeliver(MqttConn c) nothrow @trusted
+{
+    import std.algorithm.sorting : sort;
+
+    try
+    {
+        ByteBuffer late; // QoS 0 of while it was away
+        late.append(c.obox.data);
+        c.obox.clear();
+        auto pids = c.flights.keys;
+        pids.sort!((a, b) => c.flights[a].seq < c.flights[b].seq);
+        foreach (pid; pids)
+        {
+            auto pkt = c.flights[pid].pkt;
+            if (pkt.length)
+            {
+                c.obox.appendByte(cast(char)(pkt[0] | 0x08)); // DUP
+                c.obox.append(pkt[1 .. $]);
+            }
+            else
+            {
+                char[4] rel = [cast(char)((PT_PUBREL << 4) | 0x02), 2, cast(char)(pid >> 8), cast(char)(pid & 0xFF)];
+                c.obox.append(rel[]);
+            }
+        }
+        c.obox.append(late.data);
+    }
+    catch (Exception)
+    {
+    }
+    mqttReleaseHeld(c);
+}
+
+// The queue in the session's record, its field QUEUE_FIELD, when the server stops: the next
+// packet id and when, then what is not acknowledged ('F', in order) and what waits ('H').
+private enum QUEUE_FIELD = "\1";
+
+private void num(ref ByteBuffer b, ulong x, int bytes) nothrow
+{
+    foreach_reverse (k; 0 .. bytes)
+        b.appendByte(cast(char)(x >> (k * 8)));
+}
+
+private ulong num(ref const(char)[] v, int bytes) nothrow
+{
+    ulong x = 0;
+    if (v.length < bytes)
+        v = null;
+    else
+    {
+        foreach (c; v[0 .. bytes])
+            x = x << 8 | c;
+        v = v[bytes .. $];
+    }
+    return x;
+}
+
+private const(char)[] part(ref const(char)[] v, ulong n) nothrow
+{
+    if (v.length < n)
+    {
+        v = null;
+        return null;
+    }
+    auto p = v[0 .. cast(size_t) n];
+    v = v[cast(size_t) n .. $];
+    return p;
+}
+
+private void queueWrite(MqttConn c) nothrow @trusted
+{
+    import dreads.stream : nowMs;
+    import std.algorithm.sorting : sort;
+
+    if (c.flights.length == 0 && c.heldAt >= c.heldQ.length)
+        return;
+    ByteBuffer b;
+    b.appendByte(1);
+    b.num(c.nextPid, 2);
+    try
+    {
+        auto pids = c.flights.keys;
+        pids.sort!((x, y) => c.flights[x].seq < c.flights[y].seq);
+        foreach (pid; pids)
+        {
+            auto pkt = c.flights[pid].pkt;
+            b.appendByte('F');
+            b.appendByte((pid in c.outQos2) !is null ? 2 : 1);
+            b.num(pid, 2);
+            b.num(pkt.length, 4);
+            b.append(pkt);
+        }
+        foreach (ref h; c.heldQ[c.heldAt .. $])
+        {
+            b.appendByte('H');
+            b.appendByte(h.qos);
+            b.appendByte(h.retain);
+            b.num(h.expires ? nowMs() + (h.deadline - MonoTime.currTime).total!"msecs" : 0, 8);
+            b.num(h.topicLen, 4);
+            b.num(h.payloadLen, 4);
+            b.num(h.data.length, 4);
+            b.append(h.data);
+        }
+        const(char)[][2] f = [QUEUE_FIELD, cast(const(char)[]) b.data];
+        sessionWrite(c, f[]);
+    }
+    catch (Exception)
+    {
+    }
+}
+
+private void queueRead(MqttConn c, scope const(char)[][] fields) nothrow @trusted
+{
+    import dreads.stream : nowMs;
+
+    const(char)[] v;
+    for (size_t i = 0; i + 1 < fields.length; i += 2)
+        if (fields[i] == QUEUE_FIELD)
+            v = fields[i + 1];
+    if (v.length < 3 || v[0] != 1)
+        return;
+    c.savedQueue = true;
+    v = v[1 .. $];
+    c.nextPid = cast(ushort) v.num(2);
+    try
+        while (v.length)
+        {
+            immutable kind = v.num(1);
+            if (kind == 'F')
+            {
+                immutable qos = v.num(1);
+                immutable pid = cast(ushort) v.num(2);
+                auto pkt = v.part(v.num(4));
+                if (pid == 0)
+                    break;
+                if (qos == 2)
+                    c.outQos2[pid] = pkt.length ? 1 : 2;
+                else
+                    c.inflight[pid] = true;
+                c.flights[pid] = Flight(++c.flightSeq, pkt.idup);
+            }
+            else if (kind == 'H')
+            {
+                HeldPub h;
+                h.qos = cast(ubyte) v.num(1);
+                h.retain = v.num(1) != 0;
+                immutable at = v.num(8);
+                h.topicLen = cast(uint) v.num(4);
+                h.payloadLen = cast(uint) v.num(4);
+                h.data = v.part(v.num(4)).dup;
+                if (h.data.length < cast(size_t) h.topicLen + h.payloadLen || h.topicLen == 0)
+                    break;
+                if (at)
+                {
+                    h.expires = true;
+                    h.deadline = MonoTime.currTime + dur!"msecs"(cast(long) at - cast(long) nowMs());
+                }
+                c.heldQ ~= h;
+                c.heldBytes += h.data.length;
+            }
+            else
+                break;
+        }
+    catch (Exception)
+    {
+    }
+}
+
+/// The server stops. First on every shard: clients out (no will: nobody has gone wrong), so
+/// that no publish is under way.
+public void mqttStop() nothrow @trusted
+{
+    try
+        foreach (c; gLocalClients.values)
+        {
+            c.willTopic = null;
+            if (!c.offline)
+                closeTcp(c);
+        }
+    catch (Exception)
+    {
+    }
+}
+
+/// Whether all have left. Then what waits for those that will return is written.
+public bool mqttStopped() nothrow @trusted
+{
+    try
+        foreach (c; gLocalClients.values)
+            if (!c.offline)
+                return false;
+    catch (Exception)
+    {
+    }
+    return true;
+}
+
+public void mqttStopWrite() nothrow @trusted
+{
+    try
+        foreach (c; gLocalClients.values)
+            if (!c.taken && !atomicLoad(c.redirect))
+                queueWrite(c);
+    catch (Exception)
+    {
     }
 }
 
@@ -2699,35 +3049,16 @@ private void mqttAdoptState(MqttConn parked, MqttConn newc) nothrow @trusted
     }
     newc.inflight = parked.inflight;
     newc.outQos2 = parked.outQos2;
-    newc.inflightMsg = parked.inflightMsg;
+    newc.flights = parked.flights;
+    newc.flightSeq = parked.flightSeq;
+    newc.nextPid = parked.nextPid;
+    newc.savedQueue = parked.savedQueue;
     newc.oExprQ = parked.oExprQ;
     newc.heldQ = parked.heldQ;
+    newc.heldAt = parked.heldAt;
     newc.heldBytes = parked.heldBytes;
     mqttExpireOfflineQueue(newc); // drop expired, decrement survivors
-    try
-        foreach (pid, msg; newc.inflightMsg)
-        {
-            auto dup = msg.dup;
-            if (dup.length)
-                dup[0] = cast(char)(dup[0] | 0x08); // set the DUP bit [MQTT-4.4.0-1]
-            newc.obox.append(dup);
-        }
-    catch (Exception)
-    {
-    }
-    try
-        foreach (pid, st; newc.outQos2)
-            if (st == 2)
-            {
-                newc.obox.appendByte(cast(char)((PT_PUBREL << 4) | 0x02));
-                newc.obox.appendByte(cast(char) 2);
-                newc.obox.appendByte(cast(char)(pid >> 8));
-                newc.obox.appendByte(cast(char)(pid & 0xFF));
-            }
-    catch (Exception)
-    {
-    }
-    mqttReleaseHeld(newc); // flow any messages held behind the window pre-drop
+    // (mqttRedeliver sends it, once the CONNACK can go)
 }
 
 /// SAME-shard reconnect: adopt the parked session onto newc, then signal the
@@ -2736,6 +3067,8 @@ private void mqttAdoptState(MqttConn parked, MqttConn newc) nothrow @trusted
 private bool mqttMigrateParked(MqttConn parked, MqttConn newc) nothrow @trusted
 {
     mqttAdoptState(parked, newc);
+    if (!parked.offline)
+        return true; // (takeoverLocal closes it next)
     parked.willTopic = null;
     parked.discard = true;
     try
@@ -2849,6 +3182,10 @@ private bool mqttParkOrEnd(MqttConn c, bool cleanDisc) nothrow @trusted
 
     closeTcp(c); // release the dead/disconnected fd; the SESSION lives on in us
     c.offline = true;
+    // What had not left was for that connection (with its aliases): QoS 1 and 2 are in
+    // `flights` and go again, QoS 0 is lost with it.
+    c.obox.clear();
+    c.oExprQ = null;
     mqttFlushDirty();
     if (queueHold)
     {
@@ -2878,7 +3215,7 @@ private bool mqttParkOrEnd(MqttConn c, bool cleanDisc) nothrow @trusted
             catch (Exception)
                 return 0;
         }();
-        immutable newEc = () @trusted {
+        immutable newEc = c.freezeReq ? ec + 1 : () @trusted { // (asked for before it parked)
             try
                 return c.reconnectEvt.waitUninterruptible(timeout, ec);
             catch (Exception)
@@ -2894,6 +3231,11 @@ private bool mqttParkOrEnd(MqttConn c, bool cleanDisc) nothrow @trusted
                 // stable obox+state. Same-thread cooperative scheduling => no other
                 // fiber runs between these stores, so no delivery races the freeze.
                 c.freezeReq = false;
+                if (willPending && willAt <= MonoTime.currTime)
+                {
+                    fireWill(c); // it was connected, and its will had no delay
+                    mqttFlushDirty();
+                }
                 c.willTopic = null; // session lives on the new shard: our will must NOT fire
                 atomicStore!(MemoryOrder.rel)(c.redirect, true);
                 atomicStore!(MemoryOrder.rel)(c.frozen, true);
@@ -4149,6 +4491,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             // shards via a broadcast. connGen (global monotonic) makes the
             // newest win regardless of broadcast arrival order.
             bool resumedOffline = false;
+            c.offline = true; // what comes for it meanwhile (these yield) waits for the CONNACK
             if (okPair && clientId.length != 0)
             {
                 immutable g = atomicOp!"+="(gMqttConnGen, 1);
@@ -4166,13 +4509,20 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                     MqttConn parked;
                     try
                         if (auto pc = c.clientId in gLocalClients)
-                            if (*pc !is c && (*pc).offline)
+                            // (not one that another shard has already taken over: what
+                            // is left of it here is old, and ends within a second)
+                            if (*pc !is c && !(*pc).taken && !atomicLoad((*pc).redirect))
                                 parked = *pc;
                     catch (Exception)
                     {
                     }
-                    if (parked !is null && !c.cleanStart)
+                    if (parked !is null && !c.cleanStart && parked.sessionExpiry != 0)
+                        // (one that is still connected too: a client that lost its network
+                        // is back before its old connection is known to be dead)
                         resumedOffline = mqttMigrateParked(parked, c);
+                    else if (parked !is null && !parked.offline)
+                    {
+                    } // takeoverLocal sees to it
                     else if (parked !is null && c.cleanStart)
                         mqttDiscardParked(parked); // fresh session takes over
                     else if (parked is null && !c.cleanStart)
@@ -4189,6 +4539,8 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                     catch (Exception)
                     {
                     }
+                    if (c.sessionExpiry != 0)
+                        parkedPoolPut(c); // where the session is, for whoever comes through another shard
                     if (gMqttConnBcast !is null)
                         gMqttConnBcast(c.clientId, g);
                 }
@@ -4210,12 +4562,15 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             }
             if (sessPresent && c.sessionExpiry != 0)
                 mqttSessionHold(c);
+            c.offline = false;
+            if (sessPresent)
+                mqttRedeliver(c);
             // CONNACK: reason/rc 0 on success, else unacceptable-protocol-version.
             // assignedId is non-empty only for an empty-ClientId v5 client.
             mqttConnack(o, c.protoVer, sessPresent, okPair ? 0 : 1, assignedId, serverKa);
             // a migrated session's queued messages go out right after the CONNACK,
             // in the same response buffer (ordering guaranteed, no writer race)
-            if (resumedOffline && !c.obox.empty)
+            if (!c.obox.empty)
             {
                 o.append(c.obox.data);
                 c.obox.clear();
@@ -4385,7 +4740,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             try
             {
                 c.inflight.remove(pid);
-                c.inflightMsg.remove(pid);
+                c.flights.remove(pid);
             }
             catch (Exception)
             {
@@ -4404,7 +4759,8 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             {
                 if ((pid in c.outQos2) !is null)
                     c.outQos2[pid] = 2; // PUBREL sent, awaiting PUBCOMP
-                c.inflightMsg.remove(pid); // PUBLISH done; redeliver PUBREL instead
+                if (pid in c.flights)
+                    c.flights[pid] = Flight(++c.flightSeq, null); // PUBLISH done; redeliver PUBREL instead
             }
             catch (Exception)
             {
@@ -4421,7 +4777,10 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
         {
             immutable pid = cast(ushort)((p[0] << 8) | p[1]);
             try
+            {
                 c.outQos2.remove(pid);
+                c.flights.remove(pid);
+            }
             catch (Exception)
             {
             }
@@ -4653,6 +5012,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                             // receive-maximum window degrades to QoS0.
                             immutable ubyte effQos = r.qos < granted[fi] ? r.qos : granted[fi];
                             ushort rpid = 0;
+                            immutable rAt = o.length;
                             if (effQos >= 1)
                             {
                                 immutable size_t win = c.sendMax < MQTT_QOS1_WINDOW
@@ -4680,6 +5040,8 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                                 {
                                 }
                             }
+                            if (rpid != 0)
+                                flew(c, rpid, cast(const(char)[]) o.data[rAt .. $]);
                             break;
                         }
                 }
