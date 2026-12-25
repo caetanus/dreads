@@ -2,7 +2,7 @@
 """BIN DIR PORT. FUNCTION LOAD, DELETE and FLUSH survive a restart with AOF, before and
 after a rewrite, with 1 and 4 shards, whichever connection they came through."""
 import sys, os, time, threading
-exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_tx.py")).read().split("def state(")[0])
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_common.py")).read().split("def state(")[0])
 LIB = "#!lua name=%s\nredis.register_function('f%s', function() return %d end)"
 bad = []
 for n, shards in enumerate("14"):

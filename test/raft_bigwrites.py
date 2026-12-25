@@ -2,7 +2,7 @@
 """BIN DIR PORT. Raft with big writes: many at once replicate, and one that no frame can
 carry is refused with an error; the leader stays and the next write goes on."""
 import sys, os, time, threading
-exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_tx.py")).read().split("def state(")[0])
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_common.py")).read().split("def state(")[0])
 MB = 1 << 20
 bad = []
 

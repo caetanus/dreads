@@ -9,7 +9,7 @@ For good: another takes over, takes writes, and all end up the same. No write an
 with OK is lost. Uses PORT..PORT+2 and +100 for each shard count, 10 ports apart.
 """
 import os, sys, threading
-exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_tx.py")).read().split("def state(")[0])
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_common.py")).read().split("def state(")[0])
 PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 21040
 SHIM = """#define _GNU_SOURCE
 #include <dlfcn.h>

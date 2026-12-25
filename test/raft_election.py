@@ -10,7 +10,7 @@ sync of the vote stops the node: it may not vote twice. Uses PORT..PORT+2 and +1
 shard count, 10 ports apart.
 """
 import os, sys
-exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_tx.py")).read().split("def state(")[0])
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_common.py")).read().split("def state(")[0])
 PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 21900
 ROUNDS, DELAY, LIMIT = 4, "300000", 15.0
 SHIM = """#define _GNU_SOURCE

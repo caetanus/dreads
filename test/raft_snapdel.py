@@ -3,7 +3,7 @@
 log, must be gone there too once it has the leader's snapshot: users, functions, keys.
 Then scripts that write while others upload scripts and functions: nobody waits long."""
 import sys, os, time, signal, threading
-exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_tx.py")).read().split("def state(")[0])
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "raft_common.py")).read().split("def state(")[0])
 LIB = "#!lua name=%s\nredis.register_function('%s', function() return %d end)"
 
 
