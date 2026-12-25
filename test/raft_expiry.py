@@ -23,7 +23,12 @@ def run_exp(shards, base, secs=8):
         peers = ",".join("%d@127.0.0.1:%d" % (j + 1, q + 100) for j, q in enumerate(ports) if j != i)
         ps[p] = subprocess.Popen([BIN, "--port", str(p), "--shards", shards, "--dir", d, "--raft-node-id", str(i + 1), "--raft-port", str(p + 100),
                                   "--raft-peers", peers], stdout=open(d + "/log", "w"), stderr=subprocess.STDOUT)
-    lead, acked, end = leader(ports), [0] * 12, time.time() + secs
+    try:
+        lead = leader(ports)
+    except SystemExit:
+        [x.kill() for x in ps.values()]
+        raise
+    acked, end = [0] * 12, time.time() + secs
     again = {}
 
     def renew(i):  # set again right when it runs out, while others look at it

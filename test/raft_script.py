@@ -138,6 +138,21 @@ def run(shards, base):
                 c("RAFT", "COMPACT"), c("SET", "after", turn)
             old = ps[ports.index(lead)]
             others = [p for p in ps if p is not old]
+            # scripts that queue up share an entry: some of these are lost together
+            pairs = [[0, b""] for _ in range(12)]
+
+            def busy(n):
+                x = C(lead)
+                x.s.settimeout(60)
+                while True:
+                    r = x("EVAL", ADD, 2, "b%d.%d:x" % (turn, n), "b%d.%d:y" % (turn, n))
+                    if not isinstance(r, bytes) or r[:1] == b"-":
+                        pairs[n][1] = r
+                        return
+                    pairs[n][0] += 1
+
+            bs = [threading.Thread(target=guard, args=(busy, n)) for n in range(len(pairs))]
+            [t.start() for t in bs], time.sleep(.3)
             [p.send_signal(signal.SIGSTOP) for p in others]
             said = []
 
@@ -168,6 +183,11 @@ def run(shards, base):
             if t.is_alive() or not said or not str(said[0]).startswith(("b'-NOREPLICAS", 'b"-READONLY')):
                 bad.append("cut off %d: the script was answered %r %s" % (turn, said, errs[:1]))
             got = equal(ports, bad, "cut off %d" % turn)
+            [b.join(20) for b in bs]
+            for n, (acks, last) in enumerate(pairs):
+                x, y = [int(got.get((0, "b%d.%d:%s" % (turn, n, c)), (0, 0))[1]) for c in "xy"]
+                if x != y or not acks <= x <= acks + 1 or not last:
+                    bad.append("cut off %d: a script of a batch: %d answered, then %r; keys %d %d" % (turn, acks, last, x, y))
             vals = [got.get((0, k), (0, 0))[1] for k in ks]
             if vals != [b"110"] * 8 or (0, "only here") in got or (0, "gone") not in got:
                 bad.append("cut off %d: not undone: %r" % (turn, vals))
