@@ -224,6 +224,7 @@ public final class MqttConn
     // separate Timer); will-delay is orchestrated in the same wait loop.
     LocalManualEvent reconnectEvt;
     bool discard; // set to make a parked session END now (migrated away / clean_start)
+    bool taken; // a newer connection (another shard's) has the client id, and so the session's record
     // Cross-shard reconnect handshake: a reconnect on ANOTHER shard asks this
     // session's owner shard (shardId) to FREEZE it (drop subs so obox stops
     // growing) + become a redirect, then adopts the frozen state. `redirect` is
@@ -809,16 +810,11 @@ private void addLive(ref SubEntry e) @trusted nothrow
 {
     if (e.c is null || e.gen != e.c.gen)
         return; // stale (unsubscribed/disconnected)
-    // An OFFLINE persistent session has a closed socket but a live obox queue:
-    // include it (deliver into the queue). Otherwise require a live socket.
-    if (!e.c.offline)
-    {
-        try
-            if (!e.c.tcp.connected)
-                return;
-        catch (Exception)
-            return;
-    }
+    // An OFFLINE persistent session has a closed socket but a live obox queue: include it
+    // (deliver into the queue). So it is for one whose socket has just died and whose fiber
+    // has not come to it yet: what it gets waits in the obox too. Only an ended one is out.
+    if (e.c.closed && !e.c.offline)
+        return;
     if (tMatchLen >= tMatchBuf.length)
     {
         try
@@ -1014,29 +1010,373 @@ private bool mqttSessionExists(scope const(char)[] clientId) nothrow @trusted
     return d.length >= 2 && d[0] == ':' && d[1] == '1';
 }
 
-/// Persist the session with a TTL (seconds); expiry==uint.max means "never
-/// expire" -> no TTL. expiry==0 means discard (handled by the caller via del).
-private void mqttSessionPut(scope const(char)[] clientId, uint expiry) nothrow @trusted
+// The record is a hash: its field "" says the protocol level and the session-expiry-interval,
+// and there is a field for each subscription, "<share group>\0<filter>": qos, options and
+// subscription identifier. While the client is connected it has no TTL: a server that dies
+// then owes the session its whole interval.
+private char[5] sessMeta(MqttConn c) @nogc nothrow
+{
+    immutable e = c.sessionExpiry;
+    char[5] m = [cast(char) c.protoVer, cast(char)(e >> 24), cast(char)(e >> 16), cast(char)(e >> 8), cast(char) e];
+    return m;
+}
+
+private uint be32(scope const(char)[] b) @nogc nothrow pure @safe
+{
+    return b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3];
+}
+
+pragma(inline, false) private void sessionWrite(MqttConn c, scope const(char)[][] fields) nothrow @trusted
+{
+    if (gMqttExec is null || c.clientId.length == 0)
+        return;
+    ByteBuffer kb, rb;
+    sessKey(c.clientId, kb);
+    immutable meta = sessMeta(c);
+    auto a = ["hset", cast(const(char)[]) kb.data, "", meta[]] ~ fields;
+    gMqttExec(a, rb);
+    if (rb.length > 6 && rb.data[0 .. 6] == "-WRONG") // a record of before there were fields
+    {
+        const(char)[][2] d = ["del", cast(const(char)[]) kb.data];
+        gMqttExec(d[], rb);
+        gMqttExec(a, rb);
+    }
+}
+
+private string subField(scope const(char)[] group, scope const(char)[] filter)
+{
+    return cast(string)(group ~ '\0' ~ filter);
+}
+
+private string subValue(ref const SubInfo s)
+{
+    char[6] v = [cast(char) s.qos, cast(char) s.opts, cast(char)(s.subId >> 24),
+        cast(char)(s.subId >> 16), cast(char)(s.subId >> 8), cast(char) s.subId];
+    return v.idup;
+}
+
+// (Out of line, all of them: the function that handles every packet is no place for their buffers.)
+pragma(inline, false) private void keepSub(ref const(char)[][] fields, scope const(char)[] group,
+        scope const(char)[] filter, SubInfo s) nothrow
+{
+    try
+    {
+        fields ~= subField(group, filter);
+        fields ~= subValue(s);
+    }
+    catch (Exception)
+    {
+    }
+}
+
+pragma(inline, false) private void dropSub(ref const(char)[][] fields, scope const(char)[] group,
+        scope const(char)[] filter) nothrow
+{
+    try
+        fields ~= subField(group, filter);
+    catch (Exception)
+    {
+    }
+}
+
+pragma(inline, false) private void sessionDrop(MqttConn c, scope const(char)[][] fields) nothrow @trusted
+{
+    if (gMqttExec is null || c.clientId.length == 0)
+        return;
+    ByteBuffer kb, rb;
+    sessKey(c.clientId, kb);
+    gMqttExec(["hdel", cast(const(char)[]) kb.data] ~ fields, rb);
+}
+
+pragma(inline, false) private void mqttSessionRead(MqttConn c) nothrow @trusted
+{
+    ByteBuffer kb, rb;
+    sessKey(c.clientId, kb);
+    const(char)[][2] a = ["hgetall", cast(const(char)[]) kb.data];
+    gMqttExec(a[], rb);
+    mqttSessionSubs(c, mqttReplyFields(rb.data));
+}
+
+/// The client left: the session has its interval to live, uint.max means for ever.
+private void mqttSessionPut(MqttConn c) nothrow @trusted
 {
     import core.stdc.stdio : snprintf;
 
-    if (gMqttExec is null || clientId.length == 0)
+    if (gMqttExec is null || c.clientId.length == 0)
         return;
-    static ByteBuffer kb, rb;
-    sessKey(clientId, kb);
-    if (expiry == uint.max)
+    immutable expiry = c.sessionExpiry;
+    sessionWrite(c, null);
+    ByteBuffer kb, rb;
+    sessKey(c.clientId, kb);
+    char[16] eb = void;
+    immutable n = snprintf(eb.ptr, eb.length, "%u", expiry);
+    const(char)[][3] a = [expiry == uint.max ? "persist" : "expire", cast(const(char)[]) kb.data, eb[0 .. n]];
+    gMqttExec(a[0 .. expiry == uint.max ? 2 : 3], rb);
+}
+
+/// The client is back: the record stays for as long as it is connected.
+pragma(inline, false) private void mqttSessionHold(MqttConn c) nothrow @trusted
+{
+    if (gMqttExec is null)
+        return;
+    sessionWrite(c, null);
+    ByteBuffer kb, rb;
+    sessKey(c.clientId, kb);
+    const(char)[][2] a = ["persist", cast(const(char)[]) kb.data];
+    gMqttExec(a[], rb);
+}
+
+/// Subscribe `c` to what its record says.
+private void mqttSessionSubs(MqttConn c, scope const(char)[][] fields) nothrow @trusted
+{
+    try
+        for (size_t i = 0; i + 1 < fields.length; i += 2)
+        {
+            auto f = fields[i], v = fields[i + 1];
+            if (f.length < 2 || v.length < 6)
+                continue;
+            size_t z = 0;
+            while (z < f.length && f[z] != '\0')
+                z++;
+            if (z + 1 >= f.length || !mqttValidFilter(f[z + 1 .. $]) || c.filters.length >= MQTT_MAX_SUBS)
+                continue;
+            auto s = SubInfo(v[0] & 3, v[1], z ? f[0 .. z].idup : null, be32(v[2 .. 6]));
+            auto filter = f[z + 1 .. $].idup;
+            if (trieSubscribe(filter, c, s.qos, s.opts, s.shareGroup, s.subId))
+            {
+                c.filters ~= filter;
+                c.subInfo ~= s;
+            }
+        }
+    catch (Exception)
     {
-        const(char)[][3] a = ["set", cast(const(char)[]) kb.data, "1"];
-        gMqttExec(a[], rb);
     }
-    else
+}
+
+/// The fields and values of an array reply.
+public const(char)[][] mqttReplyFields(return scope const(ubyte)[] d) nothrow @trusted
+{
+    const(char)[][] r;
+    size_t at = 0;
+    long num()
     {
-        char[16] eb = void;
-        immutable n = snprintf(eb.ptr, eb.length, "%u", expiry);
-        const(char)[][5] a = ["set", cast(const(char)[]) kb.data, "1", "EX",
-            cast(const(char)[]) eb[0 .. (n > 0 ? n : 0)]];
-        gMqttExec(a[], rb);
+        long x = 0;
+        for (at++; at < d.length && d[at] >= '0' && d[at] <= '9'; at++)
+            x = x * 10 + (d[at] - '0');
+        at += 2;
+        return x;
     }
+
+    if (d.length < 4 || d[0] != '*')
+        return null;
+    cast(void) num();
+    while (at < d.length && d[at] == '$')
+    {
+        immutable n = cast(size_t) num();
+        if (at + n + 2 > d.length)
+            break;
+        r ~= cast(const(char)[]) d[at .. at + n];
+        at += n + 2;
+    }
+    return r;
+}
+
+/// At start, or on taking the lead: the session of a client that is not here, held as if it
+/// had just left, so that what is published before it returns waits for it. `ttl` is what
+/// is left of its interval in ms, negative when the client was connected.
+public void mqttSessionRestore(scope const(char)[] clientId, long ttl, scope const(char)[][] fields) nothrow @trusted
+{
+    import core.atomic : atomicOp;
+    import dreads.shard : tShard;
+
+    const(char)[] meta;
+    for (size_t i = 0; i + 1 < fields.length; i += 2)
+        if (fields[i].length == 0)
+            meta = fields[i + 1];
+    if (meta.length < 5 || fields.length < 4 || clientId.length == 0)
+        return; // (with no subscriptions there is nothing to wait for)
+    try
+    {
+        if (clientId in gLocalClients)
+            return;
+        auto c = new MqttConn(TCPConnection.init);
+        c.clientId = clientId.idup;
+        c.protoVer = meta[0];
+        c.sessionExpiry = be32(meta[1 .. 5]);
+        if (ttl >= 0)
+            c.sessionExpiry = cast(uint)((ttl + 999) / 1000);
+        if (c.sessionExpiry == 0)
+            return;
+        c.shardId = tShard;
+        c.connGen = atomicOp!"+="(gMqttConnGen, 1);
+        c.connected = true;
+        c.offline = true;
+        atomicOp!"+="(gMqttClientsConnected, 1); // (as one that has just left: teardown takes it back)
+        mqttSessionSubs(c, fields);
+        gLocalClients[c.clientId] = c;
+        auto writer = runTask(&mqttWriter, c);
+        cast(void) runTask((MqttConn c, Task w) nothrow {
+            cast(void) mqttParkOrEnd(c, true);
+            mqttTeardown(c, w);
+        }, c, writer);
+    }
+    catch (Exception)
+    {
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Retained messages: every thread has them all in memory, and the keyspace has each in the
+// key "mqtt.retained.<topic>" of the skin's database: a version, the qos, when it expires (ms
+// of the wall clock, 0 = never), its properties after their length, the payload.
+
+public enum MQTT_RETAINED_PREFIX = "mqtt.retained.";
+public enum MQTT_SESSION_PREFIX = MQTT_SESS_PREFIX;
+/// Bits of the QoS a retained message is spread with at start: only to be kept, not delivered;
+/// and no message at all, but the end of what one thread had, with the load it belongs to as seq.
+private enum ubyte RETAIN_LOAD = 0x80, RETAIN_END = 0x40;
+
+/// Write what is retained for `topic` now, or that nothing is, before it is acknowledged.
+pragma(inline, false) private void retainedKeep(scope const(char)[] topic) nothrow @trusted
+{
+    import core.stdc.stdio : snprintf;
+    import dreads.stream : nowMs;
+
+    if (gMqttExec is null)
+        return;
+    static struct Bufs
+    {
+        ByteBuffer key, val, rb;
+        bool busy;
+    }
+
+    static Bufs mine; // TLS; whoever comes while it waits for another shard has its own
+    Bufs own;
+    auto u = mine.busy ? &own : &mine;
+    u.busy = true;
+    scope (exit)
+        u.busy = false;
+    ref ByteBuffer key() => u.key;
+    ref ByteBuffer val() => u.val;
+    key.clear();
+    key.append(MQTT_RETAINED_PREFIX);
+    key.append(topic);
+    auto name = cast(const(char)[]) key.data[MQTT_RETAINED_PREFIX.length .. $];
+    foreach (_; 0 .. 100) // (the write yields, and another client may have replaced it meanwhile)
+    {
+        ulong seq = 0;
+        long at = 0;
+        val.clear();
+        try
+            if (auto r = name in gRetained)
+            {
+                seq = r.seq;
+                if (r.payload.length)
+                {
+                    if (r.hasExpiry)
+                        at = cast(long) nowMs() + (r.deadline - MonoTime.currTime).total!"msecs";
+                    char[14] h = void;
+                    h[0] = 1;
+                    h[1] = r.qos;
+                    foreach (k; 0 .. 8)
+                        h[2 + k] = cast(char)(at >> ((7 - k) * 8));
+                    foreach (k; 0 .. 4)
+                        h[10 + k] = cast(char)(r.props.length >> ((3 - k) * 8));
+                    val.append(h[]);
+                    val.append(r.props);
+                    val.append(r.payload);
+                }
+            }
+        catch (Exception)
+        {
+        }
+        char[24] tb = void;
+        immutable n = at ? snprintf(tb.ptr, tb.length, "%lld", at) : 0;
+        const(char)[][5] a = [val.length ? "set" : "del", cast(const(char)[]) key.data,
+            cast(const(char)[]) val.data, "PXAT", tb[0 .. n]];
+        gMqttExec(a[0 .. val.length == 0 ? 2 : at ? 5 : 3], u.rb);
+        try
+        {
+            auto r = name in gRetained;
+            if (r is null || r.seq == seq)
+                return;
+        }
+        catch (Exception)
+            return;
+    }
+}
+
+/// One of them, read at start: to every thread's map.
+public void mqttRetainedLoad(scope const(char)[] topic, scope const(char)[] v) nothrow @trusted
+{
+    import core.atomic : atomicOp;
+    import dreads.stream : nowMs;
+
+    if (v.length < 14 || v[0] != 1)
+        return;
+    immutable long at = cast(long)(cast(ulong) be32(v[2 .. 6]) << 32 | be32(v[6 .. 10]));
+    immutable size_t pl = be32(v[10 .. 14]);
+    if (14 + pl > v.length)
+        return;
+    ByteBuffer props;
+    if (at)
+    {
+        immutable left = at - cast(long) nowMs();
+        if (left <= 0)
+            return;
+        immutable s = cast(uint)((left + 999) / 1000);
+        props.appendByte(2); // message-expiry-interval
+        foreach (k; 0 .. 4)
+            props.appendByte(cast(char)(s >> ((3 - k) * 8)));
+    }
+    props.append(v[14 .. 14 + pl]);
+    immutable seq = atomicOp!"+="(gMqttRetainSeq, 1);
+    immutable q = cast(ubyte)(v[1] | RETAIN_LOAD);
+    mqttDeliverLocal(topic, v[14 + pl .. $], true, seq, q, null, cast(const(char)[]) props.data);
+    if (gMqttFanout !is null)
+        gMqttFanout(topic, v[14 + pl .. $], true, seq, q, cast(const(char)[]) props.data);
+}
+
+private ulong tLoad; // the load this thread's memory is of
+private uint tLoadsEnded; // how many threads have spread theirs
+
+/// A load begins: what this thread knew of an earlier one (it led before, and another has
+/// led since) is forgotten.
+public void mqttLoadBegin(ulong load) nothrow @trusted
+{
+    if (load <= tLoad)
+        return;
+    tLoad = load;
+    tLoadsEnded = 0;
+    if (load == 1)
+        return;
+    gRetained = null;
+    tRetainedBytes = 0;
+    try
+        foreach (id; gLocalClients.keys)
+        {
+            auto c = gLocalClients[id];
+            if (!c.offline)
+                continue;
+            gLocalClients.remove(id); // (so that its end does not delete the record)
+            c.willTopic = null;
+            mqttDiscardParked(c);
+        }
+    catch (Exception)
+    {
+    }
+}
+
+public void mqttLoadEnd(ulong load) nothrow @trusted
+{
+    mqttDeliverLocal("", "", true, load, RETAIN_END);
+    if (gMqttFanout !is null)
+        gMqttFanout("", "", true, load, RETAIN_END, null);
+}
+
+public bool mqttLoaded(ulong load, uint threads) nothrow @nogc
+{
+    return load != 0 && tLoad == load && tLoadsEnded >= threads;
 }
 
 /// Discard the persistent session (clean_start, or session-expiry-interval 0).
@@ -1174,6 +1514,12 @@ private void takeoverLocal(scope const(char)[] clientId, ulong gen,
             auto victim = *pc;
             if (victim !is null && victim.connGen < gen)
             {
+                victim.taken = true;
+                if (victim.offline)
+                {
+                    mqttDiscardParked(victim); // (nobody else would end it before its interval does)
+                    return;
+                }
                 // v5: tell the displaced client WHY (Session taken over, 0x8E)
                 // before we close its socket, instead of a bare TCP reset. Only for
                 // an ONLINE v5 session (an offline/parked one has no live socket).
@@ -1241,6 +1587,91 @@ public void mqttTakeover(scope const(char)[] clientId, ulong gen) nothrow @trust
     takeoverLocal(clientId, gen, true);
 }
 
+/// Keep a retained message in this thread's map. False when it is not to be delivered: one
+/// that is read at start, or the mark that ends those.
+pragma(inline, false) private bool retainedStore(scope const(char)[] topic, scope const(char)[] payload,
+        ulong seq, ubyte pubQos, scope const(char)[] props) nothrow @trusted
+{
+    if (pubQos & RETAIN_END)
+    {
+        mqttLoadBegin(seq);
+        if (seq == tLoad)
+            tLoadsEnded++;
+        return false;
+    }
+    immutable loading = (pubQos & RETAIN_LOAD) != 0;
+    pubQos &= 3;
+    try
+    {
+        auto old = topic in gRetained;
+        // seq-gated: apply only a strictly newer op (converges every shard
+        // regardless of the order the SPSC lanes deliver same-topic writes
+        // from different origins). A tombstone (empty payload) keeps its seq
+        // so a late lower-seq SET is rejected, not resurrected.
+        if (old !is null && seq <= old.seq)
+        {
+            // stale replica write: ignore
+        }
+        else if (old !is null)
+        {
+            // both payload AND stored props count against the byte cap (the
+            // byte-cap lesson: a topic-count cap over variable props is no RAM
+            // bound); the old entry's props are discounted on replace.
+            immutable oldLen = old.payload.length + old.props.length;
+            if (payload.length == 0)
+            {
+                // tombstone (delete): TTL'd so the sweep reaps it (see above)
+                gRetained[cast(string) topic] = Retained(null, seq, null,
+                        MonoTime.currTime + dur!"seconds"(MQTT_TOMBSTONE_TTL_S), true);
+                tRetainedBytes -= oldLen;
+            }
+            else
+            {
+                Retained r = makeRetained(payload, seq, props, pubQos);
+                immutable newLen = r.payload.length + r.props.length;
+                if (tRetainedBytes - oldLen + newLen <= MQTT_MAX_RETAINED_BYTES)
+                {
+                    gRetained[cast(string) topic] = r;
+                    tRetainedBytes += newLen - oldLen;
+                }
+                else
+                    atomicOp!"+="(gMqttRetainedDropped, 1);
+            }
+        }
+        else // new topic
+        {
+            if (payload.length == 0)
+            {
+                // tombstone on an absent topic: seq-stamped, topic-count-capped,
+                // and TTL'd so an empty-retain flood to distinct topics can't
+                // permanently pin the cap (the sweep reaps it after the TTL)
+                if (gRetained.length < MQTT_MAX_RETAINED_TOPICS)
+                    gRetained[topic.idup] = Retained(null, seq, null,
+                            MonoTime.currTime + dur!"seconds"(MQTT_TOMBSTONE_TTL_S), true);
+                else
+                    atomicOp!"+="(gMqttRetainedDropped, 1);
+            }
+            else
+            {
+                Retained r = makeRetained(payload, seq, props, pubQos);
+                immutable newLen = r.payload.length + r.props.length;
+                if (gRetained.length < MQTT_MAX_RETAINED_TOPICS
+                        && tRetainedBytes + newLen <= MQTT_MAX_RETAINED_BYTES)
+                {
+                    gRetained[topic.idup] = r;
+                    tRetainedBytes += newLen;
+                }
+                else
+                    atomicOp!"+="(gMqttRetainedDropped, 1);
+            }
+        }
+    }
+    catch (Exception)
+    {
+    }
+    return !loading;
+}
+
 /// Deliver `topic`/`payload` to THIS thread's matching subscribers, and update
 /// this thread's retained map when asked. Called for local publishes AND for
 /// fan-in from other shards (the drain's mqttPub case).
@@ -1254,74 +1685,8 @@ public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payl
 {
     if (retain)
     {
-        try
-        {
-            auto old = topic in gRetained;
-            // seq-gated: apply only a strictly newer op (converges every shard
-            // regardless of the order the SPSC lanes deliver same-topic writes
-            // from different origins). A tombstone (empty payload) keeps its seq
-            // so a late lower-seq SET is rejected, not resurrected.
-            if (old !is null && seq <= old.seq)
-            {
-                // stale replica write: ignore
-            }
-            else if (old !is null)
-            {
-                // both payload AND stored props count against the byte cap (the
-                // byte-cap lesson: a topic-count cap over variable props is no RAM
-                // bound); the old entry's props are discounted on replace.
-                immutable oldLen = old.payload.length + old.props.length;
-                if (payload.length == 0)
-                {
-                    // tombstone (delete): TTL'd so the sweep reaps it (see above)
-                    gRetained[cast(string) topic] = Retained(null, seq, null,
-                            MonoTime.currTime + dur!"seconds"(MQTT_TOMBSTONE_TTL_S), true);
-                    tRetainedBytes -= oldLen;
-                }
-                else
-                {
-                    Retained r = makeRetained(payload, seq, props, pubQos);
-                    immutable newLen = r.payload.length + r.props.length;
-                    if (tRetainedBytes - oldLen + newLen <= MQTT_MAX_RETAINED_BYTES)
-                    {
-                        gRetained[cast(string) topic] = r;
-                        tRetainedBytes += newLen - oldLen;
-                    }
-                    else
-                        atomicOp!"+="(gMqttRetainedDropped, 1);
-                }
-            }
-            else // new topic
-            {
-                if (payload.length == 0)
-                {
-                    // tombstone on an absent topic: seq-stamped, topic-count-capped,
-                    // and TTL'd so an empty-retain flood to distinct topics can't
-                    // permanently pin the cap (the sweep reaps it after the TTL)
-                    if (gRetained.length < MQTT_MAX_RETAINED_TOPICS)
-                        gRetained[topic.idup] = Retained(null, seq, null,
-                                MonoTime.currTime + dur!"seconds"(MQTT_TOMBSTONE_TTL_S), true);
-                    else
-                        atomicOp!"+="(gMqttRetainedDropped, 1);
-                }
-                else
-                {
-                    Retained r = makeRetained(payload, seq, props, pubQos);
-                    immutable newLen = r.payload.length + r.props.length;
-                    if (gRetained.length < MQTT_MAX_RETAINED_TOPICS
-                            && tRetainedBytes + newLen <= MQTT_MAX_RETAINED_BYTES)
-                    {
-                        gRetained[topic.idup] = r;
-                        tRetainedBytes += newLen;
-                    }
-                    else
-                        atomicOp!"+="(gMqttRetainedDropped, 1);
-                }
-            }
-        }
-        catch (Exception)
-        {
-        }
+        if (!retainedStore(topic, payload, seq, pubQos, props))
+            return;
     }
     if (atomicLoad!(MemoryOrder.raw)(gMqttSubTotal) == 0)
         return;
@@ -2110,6 +2475,8 @@ private void fireWill(MqttConn c) nothrow @trusted
     if (gMqttFanout !is null)
         gMqttFanout(c.willTopic, cast(const(char)[]) c.willPayload, c.willRetain,
                 rseq, 0, c.willProps);
+    if (c.willRetain)
+        retainedKeep(c.willTopic);
     c.willTopic = null;
 }
 
@@ -2469,7 +2836,7 @@ private bool mqttParkOrEnd(MqttConn c, bool cleanDisc) nothrow @trusted
     // registered owner of its client id.
     immutable queueHold = c.sessionExpiry > 0 && c.filters.length > 0;
     immutable willDelayHold = !cleanDisc && c.willTopic.length != 0 && wdEff > 0;
-    bool eligible = c.connected && c.clientId.length != 0
+    bool eligible = c.connected && !c.taken && c.clientId.length != 0
         && (queueHold || willDelayHold);
     if (eligible)
         try
@@ -2485,7 +2852,7 @@ private bool mqttParkOrEnd(MqttConn c, bool cleanDisc) nothrow @trusted
     mqttFlushDirty();
     if (queueHold)
     {
-        mqttSessionPut(c.clientId, c.sessionExpiry); // advertise session-present
+        mqttSessionPut(c); // advertise session-present
         parkedPoolPut(c); // and make it resumable from ANY shard (cross-shard reconnect)
     }
 
@@ -2642,12 +3009,12 @@ private void mqttTeardown(MqttConn c, Task writer) nothrow
     // record for session-expiry-interval seconds (Redis TTL) so a later
     // clean_start=0 reconnect resumes it; expiry 0 discards it. A takeover skips
     // this — the newer connection already owns the client id's session.
-    if (stillMine)
+    if (stillMine && !c.taken && !atomicLoad(c.redirect))
     {
         if (c.sessionExpiry == 0)
             mqttSessionDel(c.clientId);
         else
-            mqttSessionPut(c.clientId, c.sessionExpiry);
+            mqttSessionPut(c);
     }
     c.gen++; // invalidate any remaining trie entries (lazily skipped)
     // Last Will: an abnormal disconnect (TCP death / takeover / protocol error)
@@ -3835,9 +4202,14 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             {
                 if (c.cleanStart)
                     mqttSessionDel(c.clientId);
-                else
-                    sessPresent = mqttSessionExists(c.clientId);
+                else if (mqttSessionExists(c.clientId))
+                {
+                    sessPresent = true;
+                    mqttSessionRead(c); // nobody held it: what the record says is the session
+                }
             }
+            if (sessPresent && c.sessionExpiry != 0)
+                mqttSessionHold(c);
             // CONNACK: reason/rc 0 on success, else unacceptable-protocol-version.
             // assignedId is non-empty only for an empty-ClientId v5 client.
             mqttConnack(o, c.protoVer, sessPresent, okPair ? 0 : 1, assignedId, serverKa);
@@ -3971,6 +4343,8 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                         mqttDeliverLocal(topic, payload, retain, rseq, qos, c, props);
                         if (gMqttFanout !is null)
                             gMqttFanout(topic, payload, retain, rseq, qos, props);
+                        if (retain)
+                            retainedKeep(topic);
                     }
                     try
                         c.q2pids ~= pid;
@@ -3991,6 +4365,8 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                 mqttDeliverLocal(topic, payload, retain, rseq, qos, c, props);
                 if (gMqttFanout !is null)
                     gMqttFanout(topic, payload, retain, rseq, qos, props);
+                if (retain)
+                    retainedKeep(topic);
             }
             if (qos == 1)
             {
@@ -4093,6 +4469,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             size_t ng = 0;
             static const(char)[][64] filters;
             static bool[64] retainOk; // per-filter: send retained on subscribe?
+            const(char)[][] kept; // for the session's record
             while (i < p.length)
             {
                 if (ng >= granted.length)
@@ -4189,7 +4566,12 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                 immutable isNew = trieSubscribe(actualFilter, c, grant,
                         cast(ubyte)(v5 ? optByte : 0), sg, subId);
                 if (!isNew)
+                {
                     c.filters.length = c.filters.length - 1; // replaced: no new entry
+                    foreach (idx, f; c.filters)
+                        if (f == actualFilter && idx < c.subInfo.length && c.subInfo[idx].shareGroup == sg)
+                            c.subInfo[idx] = SubInfo(grant, cast(ubyte)(v5 ? optByte : 0), sg, subId);
+                }
                 else // keep subInfo index-aligned with filters (for session resume)
                     try
                         c.subInfo ~= SubInfo(grant, cast(ubyte)(v5 ? optByte : 0), sg, subId);
@@ -4202,6 +4584,8 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                 retainOk[ng] = shareGroup.length == 0 && (rh == 0 || (rh == 1 && isNew));
                 filters[ng] = actualFilter;
                 granted[ng++] = grant;
+                if (c.sessionExpiry != 0)
+                    keepSub(kept, sg, actualFilter, SubInfo(grant, cast(ubyte)(v5 ? optByte : 0), sg, subId));
             }
             if (ng == 0)
                 return false; // [MQTT-3.8.3-3] at least one filter required
@@ -4318,6 +4702,8 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                 {
                 }
             }
+            if (kept.length)
+                sessionWrite(c, kept); // (yields; the SUBACK goes out after)
             return true;
         }
     case PT_UNSUBSCRIBE:
@@ -4334,6 +4720,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             if (v5 && !mqttSkipProps(p, i)) // v5 UNSUBSCRIBE properties (user-props)
                 return false;
             size_t nf = 0;
+            const(char)[][] gone; // from the session's record
             while (i < p.length)
             {
                 const(char)[] filter;
@@ -4360,10 +4747,12 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                 if (!mqttValidFilter(actualFilter))
                     continue; // ack it, but never trie-walk a malformed filter
                 trieUnsubscribe(actualFilter, c, true, group);
+                if (c.sessionExpiry != 0)
+                    dropSub(gone, group, actualFilter);
                 // remove ONE matching teardown record (the conn may still hold
                 // other subscriptions — different group — at the same filter)
                 foreach (idx, f; c.filters)
-                    if (f == actualFilter)
+                    if (f == actualFilter && (idx >= c.subInfo.length || c.subInfo[idx].shareGroup == group))
                     {
                         c.filters[idx] = c.filters[$ - 1];
                         c.filters.length = c.filters.length - 1;
@@ -4394,6 +4783,8 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                 o.appendByte(cast(char)(pid >> 8));
                 o.appendByte(cast(char)(pid & 0xFF));
             }
+            if (gone.length)
+                sessionDrop(c, gone);
             return true;
         }
     case PT_PINGREQ:
