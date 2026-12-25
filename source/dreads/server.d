@@ -1683,6 +1683,8 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         }, true);
         if (gConfig.amqpPort != 0)
             cast(void) setTimer(50.msecs, () @trusted nothrow { amqpTtlTick(); }, true);
+        if (gConfig.mqttPort != 0)
+            cast(void) setTimer(50.msecs, () @trusted nothrow { mqttLoadTick(); }, true);
         if (gConfig.kafkaPort != 0)
             cast(void) setTimer(50.msecs, () @trusted nothrow {
                 import dreads.kafkagroup : kgroupSweep;
@@ -1744,19 +1746,19 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             amqpDataExec(args, reply, cast(int) gConfig.mqttDb); // persistent-session state, MQTT's db
         };
         cast(void) listenTCP(gConfig.mqttPort, delegate(TCPConnection conn) @trusted nothrow {
-            skinServe(conn, () nothrow { serveMqttClient(conn); });
+            skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn); });
         }, listenOpts);
         if (gConfig.mqttTlsPort != 0)
             cast(void) listenTCP(gConfig.mqttTlsPort, delegate(TCPConnection conn) @trusted nothrow {
-                skinServe(conn, () nothrow { serveMqttClient(conn, true); });
+                skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, true); });
             }, listenOpts);
         if (gConfig.mqttWsPort != 0)
             cast(void) listenTCP(gConfig.mqttWsPort, delegate(TCPConnection conn) @trusted nothrow {
-                skinServe(conn, () nothrow { serveMqttClient(conn, false, true); }); // MQTT over WebSocket
+                skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, false, true); }); // MQTT over WebSocket
             }, listenOpts);
         if (gConfig.mqttWssPort != 0)
             cast(void) listenTCP(gConfig.mqttWssPort, delegate(TCPConnection conn) @trusted nothrow {
-                skinServe(conn, () nothrow { serveMqttClient(conn, true, true); }); // MQTT over WebSocket over TLS
+                skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, true, true); }); // MQTT over WebSocket over TLS
             }, listenOpts);
         gMqttFanout = (scope const(char)[] topic, scope const(char)[] payload,
                 bool retain, ulong seq, ubyte pubQos, scope const(char)[] props) nothrow {
@@ -8805,19 +8807,19 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
         try
         {
             cast(void) listenTCP(gConfig.mqttPort, delegate(TCPConnection conn) @trusted nothrow {
-                skinServe(conn, () nothrow { serveMqttClient(conn); });
+                skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn); });
             }, sopts);
             if (gConfig.mqttTlsPort != 0)
                 cast(void) listenTCP(gConfig.mqttTlsPort, delegate(TCPConnection conn) @trusted nothrow {
-                    skinServe(conn, () nothrow { serveMqttClient(conn, true); });
+                    skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, true); });
                 }, sopts);
             if (gConfig.mqttWsPort != 0)
                 cast(void) listenTCP(gConfig.mqttWsPort, delegate(TCPConnection conn) @trusted nothrow {
-                    skinServe(conn, () nothrow { serveMqttClient(conn, false, true); });
+                    skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, false, true); });
                 }, sopts);
             if (gConfig.mqttWssPort != 0)
                 cast(void) listenTCP(gConfig.mqttWssPort, delegate(TCPConnection conn) @trusted nothrow {
-                    skinServe(conn, () nothrow { serveMqttClient(conn, true, true); });
+                    skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, true, true); });
                 }, sopts);
         }
         catch (Exception)
@@ -8902,6 +8904,8 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
         cast(void) setTimer(1.seconds, () @trusted nothrow { maintEvictionTick(); }, true);
         if (gConfig.amqpPort != 0)
             cast(void) setTimer(50.msecs, () @trusted nothrow { amqpTtlTick(); }, true);
+        if (gConfig.mqttPort != 0)
+            cast(void) setTimer(50.msecs, () @trusted nothrow { mqttLoadTick(); }, true);
         if (gConfig.kafkaPort != 0)
             cast(void) setTimer(50.msecs, () @trusted nothrow {
                 import dreads.kafkagroup : kgroupSweep;
@@ -15163,23 +15167,13 @@ private bool amqpPutBack() nothrow @trusted
 {
     import dreads.amqp : amqpSawKey;
     import dreads.amqpkept : keptQueue;
-    import dreads.shard : myKeyspace, shardOfSlot, tShard;
-    import dreads.slots : keyToSlot;
-    import std.conv : to;
+    import dreads.shard : myKeyspace;
 
     ByteBuffer got;
     try
     {
-        if (gReplicator !is null) // what the last leader logged for this shard is applied by then
-        {
-            int i;
-            while (sharded() && shardOfSlot(keyToSlot(i.to!string)) != tShard)
-                i++;
-            const(char)[][5] mark = ["dreads.amqpdone", i.to!string, "{" ~ i.to!string ~ "}", "0", "0"];
-            amqpDataExec(mark[], got);
-            if (got.length == 0 || got.data[0] != ':')
-                return false;
-        }
+        if (!raftCaughtUp())
+            return false;
         if (amqpHasTopo())
         {
             import dreads.amqp : amqpTopoLoad, TOPO_KEY;
@@ -15240,6 +15234,138 @@ private bool amqpBackWait() nothrow
     foreach (_; 0 .. 5000)
     {
         if (amqpTopoReady && atomicLoad!(MemoryOrder.raw)(gAmqpBackShards) >= (sharded() ? gShardCount : 1))
+            return true;
+        try
+            sleep(2.msecs);
+        catch (Exception)
+            return false;
+    }
+    return false;
+}
+
+/// In raft: once this answers, what the last leader logged for this shard is applied.
+private bool raftCaughtUp() nothrow @trusted
+{
+    import dreads.shard : shardOfSlot, tShard;
+    import dreads.slots : keyToSlot;
+    import std.conv : to;
+
+    if (gReplicator is null)
+        return true;
+    try
+    {
+        ByteBuffer got;
+        int i;
+        while (sharded() && shardOfSlot(keyToSlot(i.to!string)) != tShard)
+            i++;
+        const(char)[][5] mark = ["dreads.amqpdone", i.to!string, "{" ~ i.to!string ~ "}", "0", "0"];
+        amqpDataExec(mark[], got);
+        return got.length != 0 && got.data[0] == ':';
+    }
+    catch (Exception)
+        return false;
+}
+
+// What MQTT keeps in the keyspace (retained messages, sessions) goes to the memory of every
+// shard at start and on taking the lead, before a client is served. Shard 0 says when, each
+// reads what is in its part and tells the others (mqtt.d).
+private shared ulong gMqttLoad;
+private bool tMqttLeads, tMqttLoads;
+private ulong tMqttLoad;
+
+private void mqttLoadTick() nothrow @trusted
+{
+    import core.atomic : atomicOp;
+    import dreads.shard : tShard;
+
+    immutable leads = gReplicator is null || gReplicator.isLeader;
+    if (tShard == 0)
+    {
+        if (leads && !tMqttLeads)
+            atomicOp!"+="(gMqttLoad, 1);
+        tMqttLeads = leads;
+    }
+    if (!leads || tMqttLoads || tMqttLoad == atomicLoad(gMqttLoad))
+        return;
+    tMqttLoads = true;
+    try
+        runTask(() nothrow {
+            immutable load = atomicLoad(gMqttLoad);
+            if (mqttLoadMine(load))
+                tMqttLoad = load;
+            tMqttLoads = false;
+        });
+    catch (Exception)
+        tMqttLoads = false;
+}
+
+private bool mqttLoadMine(ulong load) nothrow @trusted
+{
+    import dreads.mqtt : MQTT_RETAINED_PREFIX, MQTT_SESSION_PREFIX, mqttLoadBegin, mqttLoadEnd,
+        mqttReplyFields, mqttRetainedLoad, mqttSessionRestore;
+    import dreads.shard : myKeyspace;
+
+    if (!raftCaughtUp())
+        return false;
+    mqttLoadBegin(load);
+    immutable db = cast(int) gConfig.mqttDb;
+    static bool begins(scope const(char)[] k, string p) @nogc nothrow
+    {
+        return k.length > p.length && k[0 .. p.length] == p;
+    }
+
+    try
+    {
+        ByteBuffer names, got; // names: each after its length
+        foreach (k, ref v; *(sharded() ? myKeyspace(db) : &gDbs[db]))
+            if (begins(k, MQTT_RETAINED_PREFIX) || begins(k, MQTT_SESSION_PREFIX))
+            {
+                uint n = cast(uint) k.length;
+                names.append((cast(const(char)*)&n)[0 .. 4]);
+                names.append(k);
+            }
+        for (size_t at = 0; at < names.length;)
+        {
+            immutable n = *cast(const(uint)*) names.data[at .. at + 4].ptr;
+            auto k = cast(const(char)[]) names.data[at + 4 .. at + 4 + n];
+            at += 4 + n;
+            const(char)[] h;
+            long l;
+            size_t p = 0;
+            if (begins(k, MQTT_RETAINED_PREFIX))
+            {
+                const(char)[][2] a = ["get", k];
+                amqpDataExec(a[], got, db);
+                if (respLine(got.data, p, h) && h.length > 1 && h[0] == '$' && parseLong(h[1 .. $], l)
+                        && l >= 0 && p + l <= got.length)
+                    mqttRetainedLoad(k[MQTT_RETAINED_PREFIX.length .. $], cast(const(char)[]) got.data[p .. p + l]);
+                continue;
+            }
+            const(char)[][2] t = ["pttl", k];
+            amqpDataExec(t[], got, db);
+            long ttl;
+            if (!respLine(got.data, p, h) || h.length < 2 || !parseLong(h[1 .. $], ttl) || ttl == -2)
+                continue;
+            const(char)[][2] a = ["hgetall", k];
+            amqpDataExec(a[], got, db);
+            mqttSessionRestore(k[MQTT_SESSION_PREFIX.length .. $], ttl, mqttReplyFields(got.data));
+        }
+    }
+    catch (Exception)
+        return false;
+    mqttLoadEnd(load);
+    return true;
+}
+
+private bool mqttLoadWait() nothrow
+{
+    import dreads.mqtt : mqttLoaded;
+    import dreads.shard : gShardCount;
+    import vibe.core.core : sleep;
+
+    foreach (_; 0 .. 5000)
+    {
+        if (mqttLoaded(atomicLoad(gMqttLoad), sharded() ? gShardCount : 1))
             return true;
         try
             sleep(2.msecs);
