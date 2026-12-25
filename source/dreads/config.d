@@ -49,6 +49,9 @@ public struct Config
     /// with the connection: it goes back to the queue after a kill -9, a power cut or, in
     /// raft, a change of leader. Off by default: each delivery and ack writes to the log.
     bool amqpDurableUnacked = false;
+    /// What waits for a persistent MQTT session that is away, or was not acknowledged by it, is
+    /// written with the session a few times a second, not only when the server stops.
+    bool mqttDurableQueue = false;
     ushort kafkaTlsPort = 0;
     /// Advertise ONE KAFKA BROKER PER SHARD instead of one for the whole
     /// process. Shard i additionally listens on kafka-port + i, Metadata lists
@@ -422,6 +425,11 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
         if (value != "yes" && value != "no")
             return false;
         cfg.amqpDurableUnacked = value == "yes";
+        return true;
+    case "mqtt-durable-queue":
+        if (value != "yes" && value != "no")
+            return false;
+        cfg.mqttDurableQueue = value == "yes";
         return true;
     case "appendonly":
         if (value == "yes")

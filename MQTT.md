@@ -14,6 +14,21 @@ the acknowledgement. With `appendonly yes` they survive a `kill -9` within the e
 window; under Raft the next leader has them. Every shard knows them before the first client
 is served, and what is published before a client returns waits for it.
 
+**What waits for a client** — the QoS 1 and 2 messages queued for one that is away, and those it
+has not acknowledged — is written with its session when the server stops (`SIGTERM`), so it is
+there after a restart or on the next Raft leader. After a `kill -9`, a power cut or the sudden
+loss of a leader it is there only with
+
+```
+--mqtt-durable-queue yes
+```
+
+which writes it ten times a second; what is acknowledged before that never gets written. Off by
+default, for its price (instructions per message, one shard, log on): none for clients that are not
+persistent, 2 600 to 3 900 for one that is away, 4 500 to 7 500 for a persistent one that is there
+and lags, and what waits is in memory twice. A tenth of a second can still be lost, and a QoS 2
+message acknowledged in it can come again. QoS 0 is never written.
+
 > Stated honestly, like the rest of dreads. This page tells you what works, what
 > is an extension, and where it differs from a classic broker (mosquitto / EMQX /
 > HiveMQ).
@@ -131,10 +146,6 @@ differences below are the exceptions.
 
 ### Not done yet — gaps we will close
 
-- **What waits for a client survives a stop, not a crash**: the QoS 1 and 2 messages queued for
-  one that is away, and those it has not acknowledged, are written with its session on `SIGTERM`
-  (and so are on the next Raft leader), and lost by a `kill -9` or a power loss. QoS 0 ones are
-  never written.
 - **Cross-shard shared subscriptions can double-deliver.** ⚠️ The one real
   correctness gap: a `$share/<group>` whose members are spread across **different
   shards** gets **one delivery per shard-with-members** (a duplicate, never a
