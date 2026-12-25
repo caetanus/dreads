@@ -358,6 +358,13 @@ public __gshared bool function() nothrow gScriptHoldBarrier;
 /// Sharded raft: stop (true) / resume (false) this node's other proposals, on
 /// shard 0 where they all pass. Stopping returns like gScriptHoldBarrier.
 public __gshared bool function(bool on) nothrow gScriptFence;
+/// Raft: may this command go into the log with the script's other writes?
+public __gshared bool function(const ref RVal cmd) nothrow gScriptUnitCmd;
+/// Raft leader, on the shard of its keys: run it now, as the other nodes will.
+public __gshared void function(const ref RVal cmd, ushort db, ulong clock, ref Arena arena,
+        ref ByteBuffer reply) nothrow gScriptRunAhead;
+/// Raft leader, main thread: log those writes. False: lost, and undone here.
+public __gshared bool function(scope const(ubyte)[] entry, ushort db, ulong clock) nothrow gScriptCommit;
 
 // The script's current RESP level (redis.setresp). Thread-local: only the VM
 // thread touches it. Controls how redis.call replies convert to Lua AND the
@@ -1353,6 +1360,8 @@ private void encodeEffect(scope const(RVal)[] arr) nothrow @nogc
 /// leader, 2 = replication error. Runs on the MAIN thread (the single
 /// keyspace writer) — inline for tests/standalone, or the cmd-drain in pool
 /// mode. NOT @nogc: the raft path parks the fiber awaiting consensus.
+private bool gRunAhead; // TLS: serveCmdSlot's call goes into the log with the script's others
+
 package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
         scope const(RVal)[] arr, bool isWrite, ulong clock, ulong userId, int respLevel,
         ref Arena arena, ref ByteBuffer reply, ref ByteBuffer effScratch) nothrow
@@ -1526,6 +1535,15 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
         auto dbIdx = cast(size_t) ks.db;
         if (dbIdx >= NUM_DBS)
             dbIdx = 0;
+        if (gRunAhead)
+        {
+            if (!gReplicator.isLeader || !tScriptHold) // (the hold was given up)
+                return 1;
+            gScriptRunAhead(cmd, cast(ushort) dbIdx, clock, arena, reply);
+            gCmdSlot.logs = true;
+            gScriptWrote = true;
+            return 0;
+        }
         if (gScriptShardPropose !is null)
         {
             if (!gReplicator.isLeader)
@@ -1635,7 +1653,8 @@ private enum CmdOp : ubyte
     release, // the script ended: finish its writes here, let the clients back in
     aclCheck, // redis.acl_check_cmd: only the shards know the users
     fence, // sharded raft: hold the node's other proposals...
-    unfence // ...and let them go
+    unfence, // ...and let them go
+    commit // raft: the script's writes so far, for the log (main thread)
 }
 
 private struct CmdSlot
@@ -1653,6 +1672,9 @@ private struct CmdSlot
     const(ubyte)[] reply; // in the serving shard's own buffer, until its next call
     int status; // 0 ok / 1 readonly-replica / 2 repl error
     bool needDone; // outcome: call gScriptShardDone on this shard at the end
+    bool unit; // raft: run it here, it goes into the log with the script's other writes
+    bool logs; // outcome: it did, and may have changed something
+    const(ubyte)[] entry; // commit: the entry
     ulong doneDbs; // release: databases written here (see gScriptShardDone)
     ulong* callerCmds;
     shared(ManualEvent) done;
@@ -1679,6 +1701,11 @@ private bool gPoolCallerHolds; // unsharded: the requester took the hold itself
 private ulong[MAX_SHARDS] gPoolWrote; // per shard, the written databases it must finish
 private bool[MAX_SHARDS] gPoolHeld; // the shards this script holds
 private uint gPoolGen; // numbers the scripts
+// Raft: the running script's writes, not in the log yet (Lua thread).
+private ByteBuffer gUnitCmds; // each one a bulk string
+private uint gUnitCount;
+private ushort gUnitDb, gUnitLastDb;
+private enum UNIT_MAX = 16 << 20; // then what there is goes first: a frame ends at 64 MB
 private bool gPoolFenced; // sharded raft: the node's other proposals are stopped
 
 /// Binds gCtx for the run: inline uses the passed keyspace and the wall clock;
@@ -1736,7 +1763,30 @@ private int poolRoundTrip(scope const(RVal)[] arr, bool isWrite, ref ByteBuffer 
         if (owner >= 0)
             shard = owner;
     }
+    bool unit;
+    if (gScriptUnitCmd !is null)
+    {
+        RVal cmd;
+        cmd.type = RType.Array;
+        cmd.arr = cast(RVal[]) arr;
+        unit = gScriptUnitCmd(cmd);
+        // one that goes its own way must find in the log what came before it
+        if (gUnitCount != 0 && isWrite && !unit && !commitUnit())
+            return 2;
+        import dreads.hold : gHoldMayEnd;
+
+        atomicStore(gHoldMayEnd, isWrite && !unit);
+    }
+    scope (exit)
+    {
+        import dreads.hold : gHoldMayEnd;
+
+        if (gScriptUnitCmd !is null)
+            atomicStore(gHoldMayEnd, false);
+    }
     encodeCmd(gCmdSlot.bytes, arr);
+    gCmdSlot.unit = unit;
+    gCmdSlot.logs = false;
     gCmdSlot.db = gCtx.db;
     gCmdSlot.clock = gCtx.clock;
     gCmdSlot.userId = gCtx.userId;
@@ -1764,7 +1814,47 @@ private int poolRoundTrip(scope const(RVal)[] arr, bool isWrite, ref ByteBuffer 
     if (gCmdSlot.needDone)
         gPoolWrote[shard] |= 1UL << gCtx.db;
     reply.append(gCmdSlot.reply);
-    return gCmdSlot.status; // gScriptWrote is set by the shard that ran it
+    immutable status = gCmdSlot.status; // gScriptWrote is set by the shard that ran it
+    if (gCmdSlot.logs)
+    {
+        if (gUnitCount == 0)
+            gUnitDb = gUnitLastDb = gCtx.db;
+        else if (gUnitLastDb != gCtx.db)
+        {
+            import core.stdc.stdio : snprintf;
+
+            char[40] b = void;
+            char[8] num = void;
+            immutable n = snprintf(num.ptr, num.length, "%u", cast(uint) gCtx.db);
+            immutable m = snprintf(b.ptr, b.length, "*2\r\n$6\r\nSELECT\r\n$%d\r\n%s\r\n", n, num.ptr);
+            repBulk(gUnitCmds, b[0 .. m]);
+            gUnitCount++;
+            gUnitLastDb = gCtx.db;
+        }
+        repBulk(gUnitCmds, cast(const(char)[]) gCmdSlot.bytes.data);
+        gUnitCount++;
+        if (gUnitCmds.length > UNIT_MAX && !commitUnit())
+            return 2;
+    }
+    return status;
+}
+
+/// The script's writes so far go into the log as one entry. False: they are lost.
+private bool commitUnit() nothrow
+{
+    static ByteBuffer entry;
+    entry.clear();
+    repArrayHeader(entry, 2 + gUnitCount);
+    repBulk(entry, "MULTI");
+    repBulk(entry, ""); // no watched keys
+    entry.append(gUnitCmds.data);
+    gUnitCmds.clear();
+    gUnitCount = 0;
+    gCmdSlot.op = CmdOp.commit;
+    gCmdSlot.entry = entry.data;
+    gCmdSlot.db = gUnitDb;
+    gCmdSlot.clock = gCtx.clock;
+    return cmdSlotRun(0) && gCmdSlot.status == 0;
 }
 
 // THE MAILBOXES. While a script is short, the thread of the shard it is working on
@@ -1939,6 +2029,15 @@ private bool cmdSlotRun(uint shard) nothrow
 /// something to finish (wakes, AOF), it is done before the caller gets its reply.
 private void poolScriptDone(ReqSlot* req) nothrow
 {
+    import dreads.replicator : gReplicator;
+
+    // before anybody else can see what it wrote
+    if (gUnitCount != 0 && !commitUnit())
+    {
+        req.reply.clear();
+        repError(req.reply, gReplicator.isLeader ? "NOREPLICAS Not enough good replicas to write."
+                : "READONLY You can't write against a read only replica.");
+    }
     foreach (i, ref held; gPoolHeld[0 .. gCmdQs.length])
         if (held)
         {
@@ -2369,6 +2468,9 @@ private void serveCmdSlot() nothrow
     case CmdOp.unfence:
         cast(void) gScriptFence(false);
         return;
+    case CmdOp.commit:
+        slot.status = gScriptCommit(slot.entry, slot.db, slot.clock) ? 0 : 2;
+        return;
     case CmdOp.call:
         break;
     }
@@ -2398,12 +2500,15 @@ private void serveCmdSlot() nothrow
             && cmd.type == RType.Array && cmd.arr.length > 0)
     {
         auto dbi = slot.db < NUM_DBS ? slot.db : 0;
+        gRunAhead = slot.unit;
+        scope (exit)
+            gRunAhead = false;
         slot.status = executeScriptCommand(*siblingDb(dbi), cmd, cmd.arr,
                 slot.isWrite, slot.clock, slot.userId, slot.resp, arena, reply, eff);
     }
     else
         repError(reply, "ERR internal script command error");
-    slot.needDone = slot.isWrite && gScriptShardWrote !is null && gScriptShardWrote(cmd);
+    slot.needDone = slot.logs || slot.isWrite && gScriptShardWrote !is null && gScriptShardWrote(cmd);
 }
 
 /// Redis reply -> Lua value conversion rules.

@@ -239,6 +239,9 @@ or clearly mark as accepted drift.
 > its watched keys had changed, with keys of several shards too: each shard applies its
 > part at once (two reads sent apart may still see one shard's part before the other's).
 > PUBLISH in it is sent once the entry is applied, and not at all if it did not run.
+> The writes of a script are one entry too (reads stay on the leader, a script that only
+> reads makes none): it runs on the leader ahead of the log, everybody else waits until the
+> entry is committed, and if it is lost the node goes back to its snapshot and its log.
 > Still run one by one: transactions with scripts, vector sets, search commands, blocking
 > commands or commands for all shards (DBSIZE, FLUSHALL...).
 
