@@ -126,7 +126,22 @@ private ulong nextScriptRandSeed() nothrow @nogc
     import core.atomic : atomicOp;
     import dreads.stream : nowMs;
 
-    return atomicOp!"+="(gRandSeedCtr, 1) ^ nowMs();
+    return scriptRandSeed(atomicOp!"+="(gRandSeedCtr, 1), nowMs());
+}
+
+// (A plain xor gave two scripts in a row one seed when both numbers went up by one.)
+private ulong scriptRandSeed(ulong run, ulong ms) nothrow @nogc pure @safe
+{
+    immutable x = (run * 0x9E37_79B9_7F4A_7C15 ^ ms) * 0xBF58_476D_1CE4_E5B9;
+    return x ^ x >> 32;
+}
+
+@nogc nothrow pure @safe unittest
+{
+    foreach (ulong run; 1 .. 200)
+        foreach (ulong ms; 1_798_000_000_000 .. 1_798_000_000_100)
+            foreach (ulong later; 0 .. 4)
+                assert(scriptRandSeed(run, ms) != scriptRandSeed(run + 1, ms + later));
 }
 
 /// Deny-oom policy for the script in flight (THREAD-LOCAL, like gPoolMode): the
