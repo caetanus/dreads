@@ -60,7 +60,7 @@ public __gshared void delegate(scope const(char)[] key, scope const(char)[] payl
 ///
 /// Not marked redelivered: these were never put on the wire.
 private void returnBatchRemainder(scope const(char)[] key, ref ByteBuffer batch,
-        ref size_t batchPos, ref int batchLeft) nothrow @trusted
+        ref size_t batchPos, ref int batchLeft, ulong firstId = 0) nothrow @trusted
 {
     if (batchLeft <= 0)
     {
@@ -105,8 +105,140 @@ private void returnBatchRemainder(scope const(char)[] key, ref ByteBuffer batch,
         return;
     // REVERSE: each push lands at the head, so pushing last-first restores the
     // original order at the front of the queue.
-    foreach_reverse (rec; rest)
-        gAmqpPushFront(key, cast(const(char)[]) rec);
+    foreach_reverse (i, rec; rest)
+        toFront(key, firstId ? firstId + i : 0, cast(const(char)[]) rec);
+}
+
+/// `amqp-durable-unacked`: what is delivered moves to a hash beside its queue, under a
+/// number, until it is settled (see amqpkept.d). A record's number, 0 = not kept, goes
+/// with it wherever a delivery is held.
+public __gshared bool gAmqpKeep;
+/// Take up to `count`: gAmqpPopN's reply, and the first one's number.
+public __gshared int delegate(scope const(char)[] key, uint count, ref ByteBuffer outRaw,
+        out ulong first) nothrow gAmqpTake;
+/// Settled: pairs of first number and how many.
+public __gshared void delegate(scope const(char)[] key, scope const(ulong[2])[] ids) nothrow gAmqpDone;
+/// Back to the front of its queue, if it is still kept.
+public __gshared void delegate(scope const(char)[] key, ulong id, scope const(char)[] record) nothrow gAmqpBack;
+/// The queue goes, and what it had delivered with it.
+public __gshared void delegate(scope const(char)[] key) nothrow gAmqpForget;
+
+private void toFront(scope const(char)[] key, ulong id, scope const(char)[] record) nothrow
+{
+    if (id)
+        gAmqpBack(key, id, record);
+    else if (gAmqpPushFront !is null)
+        gAmqpPushFront(key, record);
+}
+
+/// The queue goes: its list, the ones of the higher priorities it has used (whatever is
+/// still known of the queue: its declaration may be gone by now), and what is kept of each.
+private void delQueueKeys(scope const(char)[] queue) nothrow @trusted
+{
+    ByteBuffer q, key;
+    q.append(queue); // (each delete yields)
+    foreach (lvl; 0 .. 256)
+    {
+        if (lvl > 0 && !prioBitGet(q.data.asChars, lvl))
+            continue;
+        queueKeyPrio(q.data.asChars, lvl, key);
+        gAmqpDelKey(key.data.asChars);
+        if (gAmqpKeep)
+            gAmqpForget(key.data.asChars);
+    }
+}
+
+/// A list found at start: a queue's higher priority is read only if it is known to be used.
+public void amqpSawKey(scope const(char)[] key) nothrow @trusted
+{
+    if (key.length < 6 + 4 || key[0 .. 6] != "amq.q." || key[$ - 4] != '\x1f')
+        return;
+    uint lvl;
+    foreach (c; key[$ - 3 .. $])
+    {
+        if (c < '0' || c > '9')
+            return;
+        lvl = lvl * 10 + (c - '0');
+    }
+    if (lvl < 256)
+        prioAnnounce(key[6 .. $ - 4], lvl);
+}
+
+/// One record off the head of `key`, and its number.
+private bool takeOne(scope const(char)[] key, bool keep, ref ByteBuffer pay, out ulong id) nothrow @trusted
+{
+    if (!keep)
+        return gAmqpPop(key, pay);
+    ByteBuffer raw; // $N\r\n<record>\r\n
+    if (gAmqpTake(key, 1, raw, id) != 1)
+        return false;
+    auto d = raw.data;
+    size_t i = 1, n = 0;
+    for (; i < d.length && d[i] != '\r'; i++)
+        n = n * 10 + (d[i] - '0');
+    pay.append(d[i + 2 .. i + 2 + n]);
+    return true;
+}
+
+/// Settled deliveries on their way to their queue's shard, those of one queue together.
+package struct DoneBatch
+{
+    private ByteBuffer key;
+    private ulong[2][64] ids;
+    private uint n;
+
+    void add(scope const(char)[] q, scope const(ubyte)[] blob, ulong id) nothrow
+    {
+        static ByteBuffer k; // TLS
+        queueKeyPrio(q, recordPrio(q, blob), k);
+        if (n && k.data != key.data || n == ids.length)
+        {
+            ByteBuffer mine; // (the flush yields)
+            mine.append(k.data);
+            flush();
+            key.clear();
+            key.append(mine.data);
+        }
+        else if (n && ids[n - 1][0] + ids[n - 1][1] == id)
+        {
+            ids[n - 1][1]++;
+            return;
+        }
+        else if (n == 0)
+        {
+            key.clear();
+            key.append(k.data);
+        }
+        ids[n++] = [id, 1];
+    }
+
+    void flush() nothrow @trusted
+    {
+        if (n == 0)
+            return;
+        ulong[2][64] now = void;
+        immutable m = n;
+        now[0 .. m] = ids[0 .. m];
+        n = 0;
+        ByteBuffer k;
+        k.append(key.data);
+        gAmqpDone(k.data.asChars, now[0 .. m]);
+    }
+
+    void release() nothrow
+    {
+        key.release();
+    }
+}
+
+/// One settled by itself (dead-lettered, dropped).
+package void doneOne(scope const(char)[] q, scope const(ubyte)[] blob, ulong id) nothrow
+{
+    if (id == 0)
+        return;
+    DoneBatch b;
+    b.add(q, blob, id);
+    b.flush();
 }
 public __gshared bool delegate(scope const(char)[] key, ref ByteBuffer outPayload) nothrow gAmqpPop;
 /// BATCHED pop: takes up to `count` messages in ONE core exec (`LPOP key n`).
@@ -2324,10 +2456,10 @@ private struct Unacked
     string queue;
     const(ubyte)[] blob; // stored record (rk+props+body), for requeue/dead-letter
     ushort chan; // owning channel: channel.close requeues just this channel's
-    int deaths; // reserved for a future x-death header hop count (loop bound)
     bool fromGet; // basic.get delivery: OUTSIDE the consumer qos window
     // (RabbitMQ: qos governs consumers only), so its settle must not
     // decrement the channel's consumer-window counter.
+    ulong keptId; // its number in the keyspace, 0 = not kept there (gAmqpKeep)
     CuCell* cu; // delivering consumer's unacked counter (null for basic.get):
     // released by the UnackedMap when this record leaves it, so no settle path
     // has to remember to.
@@ -2666,7 +2798,7 @@ unittest // UnackedMap: AA-compatible surface over the dense sliding window
     // static storage would abort.
     static Unacked mk(ushort ch, string ct = "")
     {
-        return Unacked("q", dupBlob(cast(const(ubyte)[]) "body"), ch, 0, false, null, ct);
+        return Unacked("q", dupBlob(cast(const(ubyte)[]) "body"), ch, false, 0, null, ct);
     }
 
     UnackedMap m;
@@ -2787,6 +2919,7 @@ private final class AmqpConn
     ubyte loginUserLen;
     long connectedMs; // wall time at connect (registry age)
     bool[string] cancelledTags; // basic.cancel'ed consumer tags
+    DoneBatch done; // acked in this batch of frames
     UnackedMap unacked; // delivery-tag -> record (no_ack=false consumers)
     size_t unackedBytes; // running sum of unacked blob bytes (byte-cap the window)
     size_t pendingBytes; // running sum of in-progress publish body bytes across channels (DoS cap)
@@ -3020,10 +3153,8 @@ public void serveAmqpClient(TCPConnection tcp, bool tls = false) nothrow
                     auto adSeeds = bindingSourcesTo(q, false);
                     ctlBroadcast(9, q, "", "");
                     autoDeleteExchangeSweep(adSeeds);
-                    static ByteBuffer xk; // TLS: teardown runs serially per conn
-                    queueKey(q, xk);
                     if (gAmqpDelKey !is null)
-                        gAmqpDelKey(xk.data.asChars);
+                        delQueueKeys(q);
                 }
         }
         releaseChannels(c); // free malloc-plane bufs on THIS (owning) thread
@@ -3233,6 +3364,7 @@ public void serveAmqpClient(TCPConnection tcp, bool tls = false) nothrow
                 return; // framing error
             if (!handleFrame(c, ftype, chan, payload, outb))
             {
+                c.done.flush();
                 if (gAmqpAofFlush !is null)
                     gAmqpAofFlush();
                 if (!outb.empty)
@@ -3241,6 +3373,7 @@ public void serveAmqpClient(TCPConnection tcp, bool tls = false) nothrow
             }
             pos += 7 + fsize + 1;
         }
+        c.done.flush();
         if (!outb.empty)
         {
             if (gAmqpAofFlush !is null)
@@ -4215,9 +4348,9 @@ private bool handleFrame(AmqpConn c, ubyte ftype, ushort chan,
                 immutable dklen = dk.length <= delKeyStore.length ? dk.length : delKeyStore.length;
                 delKeyStore[0 .. dklen] = cast(const(char)[]) dk.data[0 .. dklen];
                 auto delKey = cast(const(char)[]) delKeyStore[0 .. dklen];
-                immutable n = gAmqpLen !is null ? gAmqpLen(delKey) : 0;
+                immutable n = queueDepth(q); // every priority level
                 if (gAmqpDelKey !is null)
-                    gAmqpDelKey(delKey); // DEL the backing list
+                    delQueueKeys(q); // DEL the backing lists
                 if (queueExists(q)) // dedupe: only stream a delete for a known queue
                 {
                     auto adSeeds = bindingSourcesTo(q, false);
@@ -4348,16 +4481,20 @@ private bool handleFrame(AmqpConn c, ubyte ftype, ushort chan,
                 // drain expired heads (dead-letter or drop) before delivering
                 immutable getTtl = queueTtl(q);
                 bool getHit = false;
+                ulong getId; // its number, when it is kept until acked
                 if (!getFull && gAmqpPop !is null)
                 {
                     int drained = 0;
                     // bound the expired-head drain so a queue full of expired
                     // messages can't stall the serve fiber in one get
-                    while (drained < 4096 && gAmqpPop(getKey, pay))
+                    while (drained < 4096 && takeOne(getKey, gAmqpKeep && !getNoAck, pay, getId))
                     {
                         if (isExpired(pay.data, getTtl))
                         {
-                            deadLetter(q, pay.data, "expired");
+                            ByteBuffer dead; // (its settling hops)
+                            dead.append(pay.data);
+                            deadLetter(q, dead.data, "expired");
+                            doneOne(q, dead.data, getId);
                             pay.clear();
                             drained++;
                             continue;
@@ -4389,7 +4526,7 @@ private bool handleFrame(AmqpConn c, ubyte ftype, ushort chan,
                     if (!getNoAck)
                         try
                         {
-                            c.unacked[gtag] = Unacked(q.idup, dupBlob(recCopy.data), chan, 0, true);
+                            c.unacked[gtag] = Unacked(q.idup, dupBlob(recCopy.data), chan, true, getId);
                             c.unackedBytes += recCopy.data.length;
                             // NOT counted in the channel's consumer window:
                             // qos is a consumer contract (fromGet above).
@@ -5272,7 +5409,7 @@ private const(char)[] recordRoutingKey(return scope const(ubyte)[] blob) @nogc n
 
 /// Copy `blob` into `dst` with the v3 redelivered bit set (for requeue). A
 /// non-v3 record (bare RESP-side value) has no flag slot and passes through.
-private void markRedelivered(ref ByteBuffer dst, scope const(ubyte)[] blob) @nogc nothrow @trusted
+package void markRedelivered(ref ByteBuffer dst, scope const(ubyte)[] blob) @nogc nothrow @trusted
 {
     dst.clear();
     dst.append(cast(const(char)[]) blob);
@@ -5912,6 +6049,7 @@ private void emitContent(ref ByteBuffer o, ushort chan, scope const(ubyte)[] blo
 // try/catch, so this lives in a named nothrow helper.)
 private void releaseChannels(AmqpConn c) nothrow @trusted
 {
+    c.done.release();
     try
         foreach (ref ch; c.chans)
         {
@@ -5943,6 +6081,7 @@ private void requeueAllUnacked(AmqpConn c) nothrow @trusted
         import std.algorithm.sorting : sort;
 
         ulong[] tags;
+        c.done.flush();
         foreach (t, ref u; c.unacked)
             tags ~= t;
         sort!"a > b"(tags);
@@ -5955,8 +6094,7 @@ private void requeueAllUnacked(AmqpConn c) nothrow @trusted
                 queueKeyPrio(u.queue, recordPrio(u.queue, u.blob), kb6);
                 static ByteBuffer rq6; // TLS: redelivered-marked copy
                 markRedelivered(rq6, u.blob);
-                if (gAmqpPushFront !is null)
-                    gAmqpPushFront(kb6.data.asChars, rq6.data.asChars);
+                toFront(kb6.data.asChars, u.keptId, rq6.data.asChars);
                 enforceMaxLen(u.queue); // x-max-length holds across requeues
             }
     }
@@ -6016,6 +6154,8 @@ private void dropUnacked(AmqpConn c, ulong tag, Unacked* pu = null) nothrow @tru
             {
                 chanUnackedDec(c, p.chan);
             }
+            if (p.keptId)
+                c.done.add(p.queue, p.blob, p.keptId);
             c.unacked.remove(tag);
         }
     catch (Exception)
@@ -6069,6 +6209,7 @@ private void settleNegative(AmqpConn c, ulong tag, bool requeue) nothrow @truste
         if (dlim >= 0 && recordDeliveryCount(u.blob) >= dlim)
         {
             deadLetter(u.queue, u.blob, "delivery_limit");
+            doneOne(u.queue, u.blob, u.keptId);
             return;
         }
         queueKeyPrio(u.queue, recordPrio(u.queue, u.blob), kb4);
@@ -6076,14 +6217,14 @@ private void settleNegative(AmqpConn c, ulong tag, bool requeue) nothrow @truste
         // (both TLS buffers are consumed by gAmqpPushFront before its yield)
         static ByteBuffer rq4; // TLS
         markRedelivered(rq4, u.blob);
-        if (gAmqpPushFront !is null)
-            gAmqpPushFront(kb4.data.asChars, rq4.data.asChars);
+        toFront(kb4.data.asChars, u.keptId, rq4.data.asChars);
         // x-max-length holds across REQUEUES too (RabbitMQ): an over-cap
         // queue head-drops (dead-lettering via DLX when configured)
         enforceMaxLen(u.queue);
         return;
     }
     deadLetter(u.queue, u.blob, "rejected");
+    doneOne(u.queue, u.blob, u.keptId);
 }
 
 /// The queue's x-delivery-limit, or -1 when unset. A record whose delivery
@@ -7020,9 +7161,7 @@ package void a10DeleteQueue(scope const(char)[] q) nothrow @trusted
         auto adSeeds = bindingSourcesTo(q, false);
         ctlBroadcast(9, q, "", "");
         if (gAmqpDelKey !is null)
-            queueEachLevel(q, (scope const(char)[] key) nothrow {
-                gAmqpDelKey(key); // every priority level, not just level 0
-            });
+            delQueueKeys(q); // every priority level, not just level 0
         autoDeleteExchangeSweep(adSeeds);
     }
     catch (Exception)
@@ -7279,7 +7418,7 @@ package void a10Unbind(scope const(char)[] source, scope const(char)[] dest,
 
 /// Pop one deliverable record from `q` (expired heads are dead-lettered and
 /// skipped, bounded). False = empty.
-package bool a10Pop(scope const(char)[] q, ref ByteBuffer outPayload) nothrow @trusted
+package bool a10Pop(scope const(char)[] q, ref ByteBuffer outPayload, out ulong id) nothrow @trusted
 {
     if (gAmqpPop is null)
         return false;
@@ -7293,7 +7432,7 @@ package bool a10Pop(scope const(char)[] q, ref ByteBuffer outPayload) nothrow @t
     while (guard++ < 64)
     {
         outPayload.clear();
-        if (!gAmqpPop(key, outPayload))
+        if (!takeOne(key, gAmqpKeep, outPayload, id))
             return false;
         immutable qttl = queueTtl(q);
         if (isExpired(outPayload.data, qttl)
@@ -7301,6 +7440,7 @@ package bool a10Pop(scope const(char)[] q, ref ByteBuffer outPayload) nothrow @t
                     && !recordRedelivered(outPayload.data)))
         {
             deadLetter(q, outPayload.data, "expired");
+            doneOne(q, outPayload.data, id);
             continue;
         }
         return true;
@@ -7310,7 +7450,7 @@ package bool a10Pop(scope const(char)[] q, ref ByteBuffer outPayload) nothrow @t
 
 /// Requeue a popped record to the queue FRONT (marked redelivered); dropped
 /// when the queue no longer exists. x-max-length holds.
-package void a10Requeue(scope const(char)[] q, scope const(ubyte)[] blob) nothrow @trusted
+package void a10Requeue(scope const(char)[] q, scope const(ubyte)[] blob, ulong id = 0) nothrow @trusted
 {
     if (!queueExists(q))
         return;
@@ -7318,8 +7458,7 @@ package void a10Requeue(scope const(char)[] q, scope const(ubyte)[] blob) nothro
     queueKeyPrio(q, recordPrio(q, blob), kbr); // back to its OWN level
     static ByteBuffer rqr; // TLS
     markRedelivered(rqr, blob);
-    if (gAmqpPushFront !is null)
-        gAmqpPushFront(kbr.data.asChars, rqr.data.asChars);
+    toFront(kbr.data.asChars, id, rqr.data.asChars);
     try
         enforceMaxLen(q.idup);
     catch (Exception)
@@ -7331,7 +7470,7 @@ package void a10Requeue(scope const(char)[] q, scope const(ubyte)[] blob) nothro
 /// annotations land in the 0-9-1 headers table; x-* keys re-emit as
 /// annotations on the next 1.0 delivery). Prepend-wins on key collision.
 package void a10RequeueAnn(scope const(char)[] q, scope const(ubyte)[] blob,
-        scope const(ubyte)[] extraTbl, bool requeue = true) nothrow @trusted
+        scope const(ubyte)[] extraTbl, bool requeue = true, ulong id = 0) nothrow @trusted
 {
     if (requeue && !queueExists(q))
         return;
@@ -7390,14 +7529,14 @@ package void a10RequeueAnn(scope const(char)[] q, scope const(ubyte)[] blob,
     {
         // modified + undeliverable-here: dead-letter WITH the annotations
         deadLetter(q, cast(const(ubyte)[]) nrec.data, "rejected");
+        doneOne(q, blob, id);
         return;
     }
     static ByteBuffer kra; // TLS
     queueKeyPrio(q, recordPrio(q, cast(const(ubyte)[]) nrec.data), kra);
     static ByteBuffer rqa; // TLS
     markRedelivered(rqa, cast(const(ubyte)[]) nrec.data);
-    if (gAmqpPushFront !is null)
-        gAmqpPushFront(kra.data.asChars, rqa.data.asChars);
+    toFront(kra.data.asChars, id, rqa.data.asChars);
     try
         enforceMaxLen(q.idup);
     catch (Exception)
@@ -7406,9 +7545,10 @@ package void a10RequeueAnn(scope const(char)[] q, scope const(ubyte)[] blob,
 }
 
 /// Dead-letter (or drop) a client-rejected record.
-package void a10Reject(scope const(char)[] q, scope const(ubyte)[] blob) nothrow @trusted
+package void a10Reject(scope const(char)[] q, scope const(ubyte)[] blob, ulong id = 0) nothrow @trusted
 {
     deadLetter(q, blob, "rejected");
+    doneOne(q, blob, id);
 }
 
 /// ACTIVE x-message-ttl expiry (called ~1/s per shard from the maintenance
@@ -7480,7 +7620,7 @@ public void amqpTtlSweep() nothrow @trusted
                     auto adSeeds = bindingSourcesTo(q, false);
                     ctlBroadcast(9, q, "", ""); // exactly like queue.delete
                     if (gAmqpDelKey !is null)
-                        gAmqpDelKey(key);
+                        delQueueKeys(q);
                     autoDeleteExchangeSweep(adSeeds);
                     continue;
                 }
@@ -7567,10 +7707,8 @@ private void qConsumerDec(string q) nothrow @trusted
         {
             auto adSeeds = bindingSourcesTo(q, false);
             ctlBroadcast(9, q, "", "");
-            static ByteBuffer adk; // TLS: consumed by the DEL before any yield
-            queueKey(q, adk);
             if (gAmqpDelKey !is null)
-                gAmqpDelKey(adk.data.asChars);
+                delQueueKeys(q);
             autoDeleteExchangeSweep(adSeeds); // sources that lost this queue's bindings
         }
 }
@@ -7654,11 +7792,14 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
             ByteBuffer batch;
             size_t batchPos = 0;
             int batchLeft = 0;
+            immutable keep = gAmqpKeep && !na;
+            ulong batchId; // the number of the next one in the batch, when they are kept
+            long qttl = -1; // the queue's TTL, as of the batch (a queue's never changes)
             // The fiber has five exits (cancel, channel closed, channel
             // reopened, queue deleted, conn closing) plus the loop falling
             // through; none of them can be allowed to drop a prefetched tail.
             scope (exit)
-                returnBatchRemainder(kb.data.asChars, batch, batchPos, batchLeft);
+                returnBatchRemainder(kb.data.asChars, batch, batchPos, batchLeft, batchId);
             // runTask runs this fiber SYNCHRONOUSLY up to its first yield — a
             // same-shard pop + sendTo here would put the first delivery on the
             // wire BEFORE the consume-ok still staged in the handler's reply
@@ -7819,7 +7960,9 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                         // drain now.
                         if (cMaxPrio > 0)
                             cast(void) queueKeyRead(qq, kb);
-                        if (gAmqpPopN !is null)
+                        if (keep)
+                            batchLeft = gAmqpTake(kb.data.asChars, 64, batch, batchId);
+                        else if (gAmqpPopN !is null)
                             batchLeft = gAmqpPopN(kb.data.asChars, 64, batch);
                         else if (gAmqpPop !is null && gAmqpPop(kb.data.asChars, pay))
                         {
@@ -7827,6 +7970,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                         }
                         if (batchLeft == 0)
                             break; // queue empty
+                        qttl = queueTtl(qq);
                     }
                     if (batchLeft > 0)
                     {
@@ -7865,6 +8009,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                     }
                     else
                         batchLeft = 0; // legacy path: `pay` already filled
+                    immutable id = keep ? batchId++ : 0;
                     // x-message-ttl: an expired head is dead-lettered (or
                     // dropped), never delivered. Count it toward the burst so a
                     // backlog of expired heads can't drain unboundedly in one
@@ -7873,12 +8018,12 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                     // redelivered) message reaching an active consumer is
                     // delivered; only its requeued copy expires
                     // (zeroTTLDelivery pins both halves).
-                    immutable qttl = queueTtl(qq);
                     if (isExpired(pay.data, qttl)
                             && !(effectiveTtl(pay.data, qttl) == 0
                                 && !recordRedelivered(pay.data)))
                     {
                         deadLetter(qq, pay.data, "expired");
+                        doneOne(qq, pay.data, id);
                         burst++;
                         continue;
                     }
@@ -7903,9 +8048,8 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                     {
                         // tail first, then THIS record on top of it: pushes go
                         // to the head, so the last push ends up frontmost.
-                        returnBatchRemainder(kb.data.asChars, batch, batchPos, batchLeft);
-                        if (gAmqpPushFront !is null)
-                            gAmqpPushFront(kb.data.asChars, pay.data.asChars);
+                        returnBatchRemainder(kb.data.asChars, batch, batchPos, batchLeft, batchId);
+                        toFront(kb.data.asChars, id, pay.data.asChars);
                         break;
                     }
                     immutable tg = cc.nextTag++;
@@ -7918,7 +8062,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                     if (!na)
                         try
                         {
-                            cc.unacked[tg] = Unacked(qq, dupBlob(pay.data), chn, 0, false, cu, tt);
+                            cc.unacked[tg] = Unacked(qq, dupBlob(pay.data), chn, false, id, cu, tt);
                             cc.unackedBytes += pay.data.length;
                             // fresh lookup (the pop yielded; AA may have moved)
                             if (auto uch = chn in cc.chans)

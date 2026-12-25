@@ -592,6 +592,7 @@ private struct A10Out
     immutable(ubyte)[] blob;
     uint handle;
     bool stream; // stream deliveries: dispositions never touch the log
+    ulong keptId; // see amqp.gAmqpKeep
 }
 
 private struct A10Session
@@ -2092,7 +2093,7 @@ private void a10RequeueUnsettled(A10Conn c, ushort fchan, uint handle) nothrow
         foreach (id; drop)
         {
             if (auto po = id in ps.unsettled)
-                a10Requeue(po.queue, po.blob);
+                a10Requeue(po.queue, po.blob, po.keptId);
             ps.unsettled.remove(id);
         }
     }
@@ -2203,6 +2204,11 @@ private void a10HandleDisposition(A10Conn c, ushort fchan, ref A10Dec fields,
     catch (Exception)
     {
     }
+    import dreads.amqp : DoneBatch;
+
+    DoneBatch done;
+    scope (exit)
+        done.flush();
     foreach (id; c.dispScratch)
     {
         auto po = id in ps.unsettled;
@@ -2273,10 +2279,10 @@ private void a10HandleDisposition(A10Conn c, ushort fchan, ref A10Dec fields,
                 annTbl.appendByte('t');
                 annTbl.appendByte(1);
                 a10RequeueAnn(po.queue, po.blob, cast(const(ubyte)[]) annTbl.data,
-                        !modUndeliverable);
+                        !modUndeliverable, po.keptId);
             }
             else if (modUndeliverable)
-                a10Reject(po.queue, po.blob); // undeliverable-here: dead-letter
+                a10Reject(po.queue, po.blob, po.keptId); // undeliverable-here: dead-letter
             else
             {
                 import dreads.amqp : a10RequeueAnn;
@@ -2287,16 +2293,18 @@ private void a10HandleDisposition(A10Conn c, ushort fchan, ref A10Dec fields,
                 dcTbl.append("x-a10-dc");
                 dcTbl.appendByte('t');
                 dcTbl.appendByte(1);
-                a10RequeueAnn(po.queue, po.blob, cast(const(ubyte)[]) dcTbl.data);
+                a10RequeueAnn(po.queue, po.blob, cast(const(ubyte)[]) dcTbl.data, true, po.keptId);
             }
             break;
         case 0x26: // released
-            a10Requeue(po.queue, po.blob);
+            a10Requeue(po.queue, po.blob, po.keptId);
             break;
         case 0x25: // rejected
-            a10Reject(po.queue, po.blob);
+            a10Reject(po.queue, po.blob, po.keptId);
             break;
         default: // accepted (0x24)
+            if (po.keptId)
+                done.add(po.queue, po.blob, po.keptId);
             break;
         }
         try
@@ -4055,6 +4063,7 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
                 long streamOffThis = -1;
                 pay.clear();
                 bool got;
+                ulong keptId;
                 if (pl5.stream)
                 {
                     import dreads.amqp : a10PeekAt;
@@ -4155,7 +4164,7 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
                     }
                 }
                 else
-                    got = a10Pop(pl5.rkey, pay);
+                    got = a10Pop(pl5.rkey, pay, keptId);
                 // Re-validate link+session after the fetch park: a DETACH/END the
                 // serve loop processed during the hop removes/rehashes ps5.links
                 // (freeing/moving the A10Link pl5 aliases) and already requeued
@@ -4173,7 +4182,7 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
                         {
                             import dreads.amqp : a10Requeue;
 
-                            a10Requeue(linkRkey, cast(const(ubyte)[]) pay.data);
+                            a10Requeue(linkRkey, cast(const(ubyte)[]) pay.data, keptId);
                         }
                         return;
                     }
@@ -4228,7 +4237,7 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
                 pl5.outCredit--;
                 try
                     ps5.unsettled[did] = A10Out(pl5.rkey,
-                            (cast(const(ubyte)[]) pay.data).idup, h5, pl5.stream);
+                            (cast(const(ubyte)[]) pay.data).idup, h5, pl5.stream, keptId);
                 catch (Exception)
                 {
                 }

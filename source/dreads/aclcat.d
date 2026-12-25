@@ -332,6 +332,9 @@ immutable CmdCats[] gCmdCats = [
     {"vgetattr", AclCat.fast | AclCat.read},
     {"dreads.vinit", AclCat.admin | AclCat.dangerous | AclCat.slow | AclCat.write}, // dreads-internal exact restore (aof dumpKey)
     {"dreads.vaddraw", AclCat.admin | AclCat.dangerous | AclCat.slow | AclCat.write}, // dreads-internal exact restore (aof dumpKey)
+    {"dreads.amqptake", AclCat.admin | AclCat.dangerous | AclCat.slow | AclCat.write}, // amqpkept.d
+    {"dreads.amqpdone", AclCat.admin | AclCat.dangerous | AclCat.slow | AclCat.write},
+    {"dreads.amqpback", AclCat.admin | AclCat.dangerous | AclCat.slow | AclCat.write},
     {"dreads.vinit2", AclCat.admin | AclCat.dangerous | AclCat.slow | AclCat.write}, // native graph restore (D3)
     {"dreads.vnode", AclCat.admin | AclCat.dangerous | AclCat.slow | AclCat.write},
     {"dreads.vgraph", AclCat.admin | AclCat.dangerous | AclCat.slow | AclCat.write},

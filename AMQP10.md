@@ -112,6 +112,8 @@ Note that on the **delivery side 1.0 is more faithful than 0-9-1**: settlement i
 explicit (a `disposition`, driven by the client), and on a link detach or session
 end the broker **requeues** the link's unsettled deliveries — so at-least-once
 holds across a clean reconnect (no silent drop like 0-9-1's auto-ack).
+Across a hard crash it holds with `--amqp-durable-unacked yes`
+([what it costs](AMQP.md#durability-and-publisher-confirms)).
 
 ### Divergent by design — these will stay
 
