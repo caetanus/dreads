@@ -233,6 +233,45 @@ def cases(port, mode, bad):
     a("CLIENT", "TRACKING", "OFF")
 
 
+def limit(port, mode, bad):
+    """tracking-table-max-keys: what is forgotten is told, what is not is still known."""
+    b, keys = C(port), [b"lim%d" % i for i in range(400)]
+
+    def info(field):
+        return int([l for l in b("INFO").split(b"\r\n") if l.startswith(field + b":")][0].split(b":")[1])
+    b("FLUSHALL")
+    b.many(*[("SET", k, 1) for k in keys])
+    a = C(port, True)
+    a("CLIENT", "TRACKING", "ON", *(["NOLOOP"] if mode in MODES else []))  # (Valkey does not tell then)
+    for lowered in (False, True):
+        b("CONFIG", "SET", "tracking-table-max-keys", 1000 if lowered else 40)
+        a.many(*[("GET", k) for k in keys])
+        if lowered:
+            if info(b"tracking_total_keys") != 400:
+                bad.append("under the limit: %d keys known of 400" % info(b"tracking_total_keys"))
+            b("CONFIG", "SET", "tracking-table-max-keys", 40)
+            a("GET", keys[0])
+        got, end = a.told(.2), time.time() + 3
+        while info(b"tracking_total_keys") > 40 and time.time() < end:
+            got += a.told(.1)
+        got += a.told(.1)
+        left = info(b"tracking_total_keys")
+        if left > 40 or left == 0 or len(set(got)) < 360 or info(b"tracking_total_items") != left:
+            bad.append("limit%s: %d keys known, %d told" % (" lowered" if lowered else "", left, len(set(got))))
+        b.many(*[("SET", k, 2) for k in keys])
+        rest = a.told(.2)
+        if len(rest) != left or set(got) | set(rest) != set(keys):
+            bad.append("limit%s: %d known, then %d told" % (" lowered" if lowered else "", left, len(rest)))
+    b("CONFIG", "SET", "tracking-table-max-keys", 1000000)
+    if mode in MODES:  # readers that left do not pile up on a key nobody writes
+        for _ in range(300):
+            x = C(port)
+            x.many(("HELLO", 3), ("CLIENT", "TRACKING", "ON"), ("GET", keys[0]))
+            x.s.close()
+        if info(b"tracking_total_items") > 150:
+            bad.append("%d readers known, all but one gone" % info(b"tracking_total_items"))
+
+
 def race(port, mode, bad):
     """A copy kept by the rules of the protocol is never older than the last change."""
     stop, nk = time.time() + 2.5, 6
@@ -302,6 +341,7 @@ def run(mode, port, external=False):
                 pass
             time.sleep(.03)
         cases(port, mode, bad)
+        limit(port, mode, bad)
         n = race(port, mode, bad)
         if p and p.poll() is not None:
             bad.append("the server died: %d" % p.returncode)

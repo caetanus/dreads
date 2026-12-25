@@ -380,6 +380,8 @@ for only at the boundaries where another service or shard is involved.
   the shard that owns a key knows who read it and tells them. `tracking.tcl` passes
   37 tests with 1 and with 4 shards (not: rax-memory accounting, a `lazyfree` field of
   `INFO`).
+  At most `tracking-table-max-keys` keys are remembered (a million by default, 0 for no
+  limit): past that, one is forgotten at random and its readers are told.
 - **Connection introspection & admin (`CLIENT`)**: `CLIENT INFO`/`LIST` emit the
   full Valkey field set (`age`/`idle`, `tot-net-in`/`tot-net-out`/`tot-cmds`,
   `lib-name`/`lib-ver`, `redir`, `resp`, `cmd=container|subcommand`, …), with one
