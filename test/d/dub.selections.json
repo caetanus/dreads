@@ -1,0 +1,12 @@
+{
+	"fileVersion": 1,
+	"versions": {
+		"during": "0.6.0",
+		"eventcore": "0.9.41",
+		"silly": "1.1.1",
+		"stdx-allocator": "2.77.5",
+		"taggedalgebraic": "1.0.1",
+		"vibe-container": "1.7.2",
+		"vibe-core": "2.14.0"
+	}
+}
