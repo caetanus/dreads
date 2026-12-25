@@ -1557,6 +1557,11 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
     if (gReplicator !is null)
     {
         encodeCmd(effScratch, arr);
+        if (effScratch.length > gReplicator.MAX_COMMAND - UNIT_MAX - 1024)
+        {
+            repError(reply, "ERR command too large for the replication log (48 MB at most in a script)");
+            return 0;
+        }
         auto dbIdx = cast(size_t) ks.db;
         if (dbIdx >= NUM_DBS)
             dbIdx = 0;
