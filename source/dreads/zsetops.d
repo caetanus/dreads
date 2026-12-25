@@ -6,7 +6,7 @@ module dreads.zsetops;
 // store/non-store union/inter/diff commands (which also accept plain sets,
 // scored as 1, like Redis).
 
-import dreads.commands : eqICKeyword, normalizeRange, parseDouble, parseLong,
+import dreads.commands : gWriteNoOp, eqICKeyword, normalizeRange, parseDouble, parseLong,
     parseScoreBound, repDouble;
 import dreads.mem : Arena, ByteBuffer;
 import dreads.obj : Keyspace, ObjType, RObj;
@@ -343,7 +343,9 @@ public void zrangestore(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, r
         h.m = arena.dupString(h.m);
     if (hits.length == 0)
     {
-        if (ks.del(args[0].str))
+        if (!ks.del(args[0].str))
+            gWriteNoOp = true;
+        else
             notifyKeyspaceEvent(NClass.generic, "del", args[0].str);
         repInt(o, 0);
         return;
@@ -840,7 +842,9 @@ public void zsetCombine(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
         if (card == 0)
         {
             acc.free();
-            if (ks.del(dst))
+            if (!ks.del(dst))
+                gWriteNoOp = true;
+            else
                 notifyKeyspaceEvent(NClass.generic, "del", dst);
         }
         else
