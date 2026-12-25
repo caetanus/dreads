@@ -5572,11 +5572,16 @@ private void amqpInstallHooks() nothrow
         return true;
     };
     {
-        import dreads.amqp : gAmqpBack, gAmqpDone, gAmqpForget, gAmqpKeep, gAmqpTake;
+        import dreads.amqp : gAmqpBack, gAmqpDone, gAmqpForget, gAmqpKeep, gAmqpTake, gAmqpTopo, TOPO_KEY;
         import dreads.amqpkept : keptKey;
         import dreads.dict : fmtLong;
 
         gAmqpKeep = gConfig.amqpDurableUnacked;
+        gAmqpTopo = (scope const(char)[] field, scope const(char)[] value) nothrow {
+            ByteBuffer rt;
+            const(char)[][4] a = [value.length ? "hset" : "hdel", TOPO_KEY, field, value];
+            amqpDataExec(a[0 .. value.length ? 4 : 3], rt);
+        };
         gAmqpTake = (scope const(char)[] key, uint count, ref ByteBuffer outRaw, out ulong first) nothrow {
             static ByteBuffer rt, kk; // TLS: consumed before any yield
             char[24] nb = void;
@@ -15112,16 +15117,31 @@ private void maintExpireTick() @trusted nothrow
 // before all have, or it would be taken for one of those.
 private shared uint gAmqpBackShards;
 private bool tAmqpBack, tAmqpBackRuns;
+private shared bool gAmqpTopoOld; // somebody saw the lead lost: the shard that has the topology reads it again
+
+private bool amqpHasTopo() nothrow
+{
+    import dreads.amqp : TOPO_KEY;
+    import dreads.shard : shardOfSlot, tShard;
+    import dreads.slots : keyToSlot;
+
+    return !sharded() || shardOfSlot(keyToSlot(TOPO_KEY)) == tShard;
+}
 
 private void amqpBackTick() nothrow @trusted
 {
     import core.atomic : atomicOp;
 
     immutable leads = gReplicator is null || gReplicator.isLeader;
-    if (!leads && tAmqpBack)
+    if (tAmqpBack && (!leads || amqpHasTopo() && atomicLoad(gAmqpTopoOld)))
     {
+        import dreads.amqp : amqpTopoReady;
+
         tAmqpBack = false;
         atomicOp!"-="(gAmqpBackShards, 1);
+        amqpTopoReady = false;
+        if (!leads)
+            atomicStore(gAmqpTopoOld, true);
     }
     if (!leads || tAmqpBack || tAmqpBackRuns)
         return;
@@ -15160,6 +15180,26 @@ private bool amqpPutBack() nothrow @trusted
             if (got.length == 0 || got.data[0] != ':')
                 return false;
         }
+        if (amqpHasTopo())
+        {
+            import dreads.amqp : amqpTopoLoad, TOPO_KEY;
+
+            atomicStore(gAmqpTopoOld, false);
+            const(char)[][2] all = ["hgetall", TOPO_KEY];
+            amqpDataExec(all[], got);
+            const(char)[][] fields;
+            const(char)[] h;
+            long n;
+            size_t at = 0;
+            if (!respLine(got.data, at, h) || h.length < 2 || h[0] != '*')
+                return false;
+            while (respLine(got.data, at, h) && h.length > 1 && parseLong(h[1 .. $], n) && at + n + 2 <= got.length)
+            {
+                fields ~= cast(const(char)[]) got.data[at .. at + n];
+                at += n + 2;
+            }
+            amqpTopoLoad(fields);
+        }
         ByteBuffer names; // each after its length
         foreach (k, ref v; *(sharded() ? myKeyspace(gConfig.amqpDb) : &gDbs[gConfig.amqpDb]))
         {
@@ -15193,12 +15233,13 @@ private bool amqpPutBack() nothrow @trusted
 
 private bool amqpBackWait() nothrow
 {
+    import dreads.amqp : amqpTopoReady;
     import dreads.shard : gShardCount;
     import vibe.core.core : sleep;
 
     foreach (_; 0 .. 5000)
     {
-        if (atomicLoad!(MemoryOrder.raw)(gAmqpBackShards) >= (sharded() ? gShardCount : 1))
+        if (amqpTopoReady && atomicLoad!(MemoryOrder.raw)(gAmqpBackShards) >= (sharded() ? gShardCount : 1))
             return true;
         try
             sleep(2.msecs);

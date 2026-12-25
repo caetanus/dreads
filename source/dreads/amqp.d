@@ -1324,6 +1324,12 @@ public void amqpApplyCtl(scope const(ubyte)[] p) nothrow @trusted
             if ((cast(string) ex) in gQueueSeq || gQueueSeq.length < AMQP_MAX_QUEUEMETA)
                 gQueueSeq[ex] = seq; // tombstone: rejects a stale later declare
         }
+        else if (op == 15) // the durable topology is being learnt (amqpTopoLoad)
+        {
+            amqpTopoReady = a.length != 0;
+            if (!amqpTopoReady)
+                topoForget();
+        }
         else if (op == 14) // priority level in use: ex=queue, a=level (3 digits)
         {
             uint lvl = 0;
@@ -1413,8 +1419,19 @@ private bool queueExists(scope const(char)[] q) nothrow @trusted
 }
 
 private void ctlBroadcast(ubyte op, scope const(char)[] ex, scope const(char)[] a,
-        scope const(char)[] b, scope const(ubyte)[] extra = null) nothrow @trusted
+        scope const(char)[] b, scope const(ubyte)[] extra = null, bool keep = true) nothrow @trusted
 {
+    string[] fields, had; // what of the durable topology this may change, and as it was
+    if (keep && op <= 9 && gAmqpTopo !is null)
+        try
+        {
+            fields = topoFields(op, ex, a, b, extra);
+            foreach (f; fields)
+                had ~= topoValue(f);
+        }
+        catch (Exception)
+        {
+        }
     // gAmqpCtlFanout -> shardEnqueue YIELDS under ring backpressure; a shared
     // static staging buffer would be rewritten by a concurrent declare/bind on
     // this thread during that yield, replicating a corrupted op to peers. Fast
@@ -1450,6 +1467,219 @@ private void ctlBroadcast(ubyte op, scope const(char)[] ex, scope const(char)[] 
     amqpApplyCtl(cbp.data); // local first
     if (gAmqpCtlFanout !is null)
         gAmqpCtlFanout(cbp.data);
+    foreach (i, f; fields[0 .. had.length])
+        foreach (_; 0 .. 100) // (the write yields: another client's change of the same may come meanwhile)
+        {
+            auto now = topoValue(f);
+            if (now == had[i])
+                break;
+            gAmqpTopo(f, had[i] = now);
+        }
+}
+
+// ---------------------------------------------------------------------------
+// The durable topology: durable queues that are not exclusive, durable exchanges, and the
+// bindings between them, one field each in the hash TOPO_KEY of the skin's database, so
+// that the AOF, its rewrite, the raft log and its snapshots all carry them. A field says
+// what it is ('q', 'x', 'b' from an exchange to a queue, 'e' to an exchange) and its names,
+// each after its length; it is written before the declaration is answered.
+
+public enum TOPO_KEY = "amq.topology";
+/// Writes a field, or with an empty value takes it out.
+public __gshared void function(scope const(char)[] field, scope const(char)[] value) nothrow gAmqpTopo;
+
+private string topoField(char kind, scope const(char)[][] parts...)
+{
+    char[] f = [kind];
+    foreach (p; parts)
+    {
+        f ~= cast(char)(p.length >> 8);
+        f ~= cast(char)(p.length & 0xFF);
+        f ~= p;
+    }
+    return cast(string) f;
+}
+
+private const(char)[] topoPart(ref const(char)[] f) nothrow
+{
+    if (f.length < 2 || f.length < 2 + (f[0] << 8 | f[1]))
+    {
+        f = null;
+        return null;
+    }
+    immutable n = f[0] << 8 | f[1];
+    auto p = f[2 .. 2 + n];
+    f = f[2 + n .. $];
+    return p;
+}
+
+private string bindingField(scope const(char)[] ex, ref const Binding bd)
+{
+    return topoField(bd.toExchange ? 'e' : 'b', ex, bd.queue, bd.key, cast(const(char)[]) bd.args);
+}
+
+/// The fields a control operation can change.
+private string[] topoFields(ubyte op, scope const(char)[] ex, scope const(char)[] a,
+        scope const(char)[] b, scope const(ubyte)[] extra)
+{
+    string[] fs;
+    switch (op)
+    {
+    case 1, 5:
+        fs ~= topoField('x', ex);
+        break;
+    case 3, 8, 9:
+        fs ~= topoField('q', ex);
+        break;
+    case 2, 6:
+        fs ~= topoField(op == 2 ? 'b' : 'e', ex, a, b, cast(const(char)[]) extra);
+        break;
+    default:
+    }
+    if (op == 4 || op == 7) // an unbind names no arguments
+    {
+        if (auto l = cast(string) ex in gBindings)
+            foreach (ref bd; *l)
+                if (bd.alive && bd.toExchange == (op == 7) && bd.queue == a && bd.key == b)
+                    fs ~= bindingField(ex, bd);
+    }
+    else if (op == 5 || op == 9) // the bindings go with either end
+        foreach (src, ref l; gBindings)
+            foreach (ref bd; l)
+                if (bd.alive && (op == 5 && src == ex || bd.toExchange == (op == 5) && bd.queue == ex))
+                    fs ~= bindingField(src, bd);
+    return fs;
+}
+
+private bool durableQueue(scope const(char)[] q) nothrow @trusted
+{
+    auto f = cast(string) q in gQueueFlags;
+    return f !is null && (*f & 6) == 2 && queueExists(q);
+}
+
+private bool durableExchange(scope const(char)[] x) nothrow @trusted
+{
+    if (cast(string) x !in gExchanges)
+        return false;
+    auto f = cast(string) x in gExchFlags;
+    return f !is null ? (*f & 2) != 0 : x.length > 4 && x[0 .. 4] == "amq."; // (the predeclared ones)
+}
+
+/// What a field should hold now, empty when it should not be there.
+private string topoValue(scope const(char)[] field) nothrow @trusted
+{
+    try
+    {
+        const(char)[] f = field[1 .. $];
+        auto name = topoPart(f);
+        if (field[0] == 'q')
+        {
+            if (!durableQueue(name))
+                return null;
+            char[] v = [cast(char) gQueueFlags[cast(string) name]];
+            if (auto m = cast(string) name in gQueueMeta)
+            {
+                ubyte[43] t = 0; // as operation 3 has it
+                void be(size_t at, long x)
+                {
+                    foreach (k; 0 .. 8)
+                        t[at + k] = cast(ubyte)(x >> ((7 - k) * 8));
+                }
+
+                be(0, m.ttlMs);
+                be(8, m.maxLen);
+                t[16] = cast(ubyte)((m.dlxSet ? 1 : 0) | (m.dlrk.length ? 2 : 0) | (m.ttlSet ? 4 : 0) | (m.expSet ? 8 : 0));
+                be(17, m.expMs);
+                t[25] = m.overflow;
+                be(26, m.delLimit);
+                t[34] = m.maxPrio;
+                be(35, m.maxBytes);
+                v ~= topoField('m', m.dlx, m.dlrk, cast(const(char)[]) t[]);
+            }
+            return cast(string) v;
+        }
+        if (!durableExchange(name))
+            return null;
+        if (field[0] == 'x')
+        {
+            import std.conv : to;
+
+            auto fl = cast(string) name in gExchFlags;
+            auto ae = cast(string) name in gExchangeAE;
+            return cast(string)([cast(char)(fl is null ? 2 : *fl)] ~ topoField('x',
+                    gExchanges[cast(string) name].to!string, ae is null ? "" : *ae));
+        }
+        auto dest = topoPart(f), key = topoPart(f), args = topoPart(f);
+        immutable toEx = field[0] == 'e';
+        if (!(toEx ? durableExchange(dest) : durableQueue(dest)))
+            return null;
+        if (auto l = cast(string) name in gBindings)
+            foreach (ref bd; *l)
+                if (bd.alive && bd.toExchange == toEx && bd.queue == dest && bd.key == key
+                        && cast(const(char)[]) bd.args == args)
+                    return "1";
+    }
+    catch (Exception)
+    {
+    }
+    return null;
+}
+
+/// Before the first client, or on taking the lead: every shard forgets what it knew, learns
+/// each of `fields` (field, value, field, value...), and only then serves (amqpTopoReady).
+public void amqpTopoLoad(scope const(char)[][] fields) nothrow @trusted
+{
+    ctlBroadcast(15, "", "", "", null, false);
+    for (size_t i = 0; i + 1 < fields.length; i += 2)
+    {
+        if (fields[i].length < 3 || fields[i + 1].length == 0)
+            continue;
+        immutable kind = fields[i][0];
+        const(char)[] f = fields[i][1 .. $], v = fields[i + 1];
+        auto name = topoPart(f);
+        if (kind == 'b' || kind == 'e')
+        {
+            auto dest = topoPart(f), key = topoPart(f), args = topoPart(f);
+            ctlBroadcast(kind == 'b' ? 2 : 6, name, dest, key, cast(const(ubyte)[]) args, false);
+        }
+        else if (kind == 'x' && v.length > 1)
+        {
+            auto rest = v[2 .. $];
+            auto type = topoPart(rest), ae = topoPart(rest);
+            ctlBroadcast(1, name, type, v[0 .. 1], cast(const(ubyte)[]) ae, false);
+        }
+        else if (kind == 'q')
+        {
+            if (v.length > 1)
+            {
+                auto rest = v[2 .. $];
+                auto dlx = topoPart(rest), dlrk = topoPart(rest), t = topoPart(rest);
+                ctlBroadcast(3, name, dlx, dlrk, cast(const(ubyte)[]) t, false);
+            }
+            ctlBroadcast(8, name, v[0 .. 1], "", null, false);
+        }
+    }
+    ctlBroadcast(15, "", "ready", "", null, false);
+}
+
+public bool amqpTopoReady; // TLS
+
+private void topoForget()
+{
+    gQueues = null;
+    gQueueFlags = null;
+    gQueueMeta = null;
+    gQueueOwner = null;
+    gQueueLease = null;
+    gQueueConsGlobal = null;
+    gBindings = null;
+    foreach (x; gExchanges.keys)
+        if (x.length <= 4 || x[0 .. 4] != "amq.")
+        {
+            gExchanges.remove(x);
+            gExchFlags.remove(x);
+            gExchangeAE.remove(x);
+        }
 }
 
 /// Does exchange `x` still have any LIVE binding as SOURCE (queue-binds and
