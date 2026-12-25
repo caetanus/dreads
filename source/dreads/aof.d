@@ -1415,6 +1415,8 @@ private bool aofRouteApplies(const ref RVal cmd, int ci, scope const(char)[] lna
     import dreads.aclcat : cmdIx;
 
     auto k = commandRouteKeyIx(ci, cast(string) lname, cmd.arr);
+    if (ci == cmdIx!"xgroup" && cmd.arr.length > 2)
+        k = cmd.arr[2].str; // (its key follows the subcommand)
     if (k !is null)
         return shardOfSlot(keyToSlot(k)) == ownerShard;
     if (ci == cmdIx!"flushdb" || ci == cmdIx!"flushall")
