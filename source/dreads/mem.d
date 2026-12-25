@@ -192,6 +192,10 @@ public struct Arena
         head = null;
     }
 
+    /// Inline, like allocArray: every command goes through them, and apart from the other
+    /// hot functions their address, which any change elsewhere moves, decided 5% of SET's
+    /// throughput (micro-op cache; see dreads.hot).
+    pragma(inline, true)
     void* alloc(size_t size, size_t alignment = 16) @nogc nothrow @trusted
     {
         if (size == 0)
@@ -223,6 +227,7 @@ public struct Arena
         return alloc(size, alignment);
     }
 
+    pragma(inline, true)
     T[] allocArray(T)(size_t n) @nogc nothrow
     {
         if (n == 0)
