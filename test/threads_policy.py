@@ -50,7 +50,15 @@ for i in range(60):
     b.s.close(); p.s.close()
 ck("blpop woken x60",bad,0)
 w=[C() for _ in range(8)]
-for x in w: x.send("BLPOP","fifo","5"); time.sleep(0.03)
+def blocked():
+    r=a.c("INFO","clients"); r=r if isinstance(r,str) else r.decode()
+    return int(r.split("blocked_clients:")[1].split()[0])
+n0=blocked(); seen=[]
+for i,x in enumerate(w):  # each in line before the next one comes, however busy the machine
+    x.send("BLPOP","fifo","5"); end=time.time()+3
+    while blocked()<n0+i+1 and time.time()<end: time.sleep(.002)
+    seen.append(blocked()-n0)
+ck("blpop in line",seen,list(range(1,9)))
 p=C()
 for i in range(8): p.c("RPUSH","fifo",i)
 ck("blpop fifo",[x.rd() for x in w],[["fifo",str(i)] for i in range(8)])
