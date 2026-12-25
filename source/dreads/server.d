@@ -6093,7 +6093,7 @@ private immutable bool[gCmdCats.length] gUnitCmd = () {
                 "hexpiretime", "hgetdel", "hgetex", "hpersist", "hpexpire", "hpexpireat",
                 "hpexpiretime", "hpttl", "hsetex", "httl", "lcs", "move", "msetex", "object",
                 "pfmerge", "rename", "renamenx", "restore", "sort", "sort_ro", "substr",
-                "xautoclaim", "xclaim", "xgroup", "xinfo", "xpending", "xsetid", "xtrim",
+                "xackdel", "xautoclaim", "xclaim", "xdelex", "xgroup", "xinfo", "xpending", "xsetid", "xtrim",
                 "zdiff", "zdiffstore", "zinter", "zintercard", "zinterstore", "zlexcount",
                 "zrangestore", "zremrangebylex", "zremrangebyrank", "zremrangebyscore",
                 "zunion", "zunionstore"])

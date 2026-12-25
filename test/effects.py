@@ -121,6 +121,10 @@ XADD k 1-1 f v ; XTRIM k MAXLEN 0 ; 1
 - ; XADD k NOMKSTREAM * f v ; 0
 XADD k 1-1 f v ; XADD k * f w ; 1
 XADD k 1-1 f v ; XACK k g 9-9 ; 0
+XADD k 1-1 f v ; XACKDEL k g IDS 1 1-1 ; 0
+XADD k 1-1 f v ; XDELEX k IDS 1 9-9 ; 0
+XADD k 1-1 f v ; XDELEX k DELREF IDS 2 1-1 9-9 ; 1
+- ; XDELEX k IDS 1 1-1 ; 0
 XADD k 1-1 f v ; XGROUP DESTROY k g ; 0
 XADD k 1-1 f v ; XGROUP CREATE k g 0 ; 1
 PFADD k a ; PFADD k a ; 0
