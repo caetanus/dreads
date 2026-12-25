@@ -34,7 +34,7 @@ module dreads.replicator;
 
 import core.atomic : atomicLoad, atomicStore;
 import core.sync.mutex : Mutex;
-import core.time : msecs;
+import core.time : MonoTime, msecs, seconds;
 
 import vibe.core.core : runTask, setTimer, sleep;
 import vibe.core.sync : createManualEvent, LocalManualEvent, TaskMutex;
@@ -675,8 +675,6 @@ final class Replicator
     /// still be committed later, like any write whose client gave up.)
     bool scriptCommit(scope const(ubyte)[] rawCmd, ulong clock, ushort db, long maxMs) nothrow
     {
-        import core.time : MonoTime;
-
         settling = true;
         scope (exit)
         {
@@ -1211,6 +1209,8 @@ private final class RaftWorker
         nodeMtx = new TaskMutex;
         transport.start(rep.raftPort);
         cast(void) setTimer(20.msecs, () @trusted nothrow { onTick(); }, true);
+        persistEvt = createManualEvent();
+        runTask(() nothrow { persistLoop(); });
         runTask(() nothrow { ctlLoop(); });
         proposalLoop(); // never returns: this fiber IS the group-commit drainer
     }
@@ -1228,6 +1228,14 @@ private final class RaftWorker
             try
             {
                 rep.propQ.waitData();
+                // One batch at a time on its way to the disk: what comes meanwhile makes
+                // the next one, and the followers sync once for all of it.
+                while (persisting)
+                {
+                    immutable ec = persistEvt.emitCount;
+                    if (persisting)
+                        persistEvt.waitUninterruptible(ec);
+                }
                 failed.clear();
                 {
                     nodeMtx.lock();
@@ -1370,9 +1378,25 @@ private final class RaftWorker
             rep.commitQ.put(rd.applySnapshot.data, null,
                     cast(ulong) rd.applySnapshot.lastIncludedIndex, CommitKind.snapshot);
         }
-        if (rd.persistUpto > 0)
-            log.awaitDurable(rd.persistUpto); // yields under the fiber-lock
-        node.onPersisted(rd.persistUpto);
+        // A follower's answer says that it has the entries: they must be on disk first.
+        // A leader says nothing about its own, and counts itself for them only once they
+        // are (persistLoop): the others write them meanwhile, and its heartbeats do not
+        // stop when its disk does.
+        if (node.currentRole == Role.leader && !log.allDurable)
+        {
+            if (!persisting)
+            {
+                persisting = true;
+                persistSince = MonoTime.currTime;
+                persistEvt.emit();
+            }
+        }
+        else
+        {
+            if (rd.persistUpto > 0)
+                log.awaitDurable(rd.persistUpto); // yields under the fiber-lock
+            node.onPersisted(rd.persistUpto);
+        }
         // Only what fits: a wait for room here would hold nodeMtx, and with it the tick
         // and its heartbeats. (A leader just elected may have its whole log to apply:
         // it was deposed for its silence, and so was the next one.) The next tick, 20 ms
@@ -1387,6 +1411,47 @@ private final class RaftWorker
             transport.send(m);
         maybeCompactSignal();
         publishStatus();
+    }
+
+    // The leader's own copy of the log (see processReadyLocked).
+    private bool persisting; // there is something not on disk yet
+    private MonoTime persistSince; // how long the disk has been at it
+    private LocalManualEvent persistEvt; // `persisting` changed
+
+    // A leader whose disk is stuck serves nobody: after this long it falls silent, for
+    // another node to take over.
+    private enum DISK_PATIENCE = 5.seconds;
+
+    private void persistLoop() nothrow
+    {
+        while (true)
+        {
+            while (!persisting)
+            {
+                immutable ec = persistEvt.emitCount;
+                if (!persisting)
+                    persistEvt.waitUninterruptible(ec);
+            }
+            persistSince = MonoTime.currTime;
+            immutable seq = log.writeSeq, upto = log.lastIndex, cuts = log.truncations;
+            log.awaitWritten(seq);
+            try
+            {
+                nodeMtx.lock();
+                scope (exit)
+                    nodeMtx.unlock();
+                if (cuts == log.truncations)
+                    node.onPersisted(upto);
+                persisting = !log.allDurable;
+                persistSince = MonoTime.currTime;
+                auto rd = node.takeReady();
+                processReadyLocked(rd);
+            }
+            catch (Exception)
+            {
+            }
+            persistEvt.emit();
+        }
     }
 
     // Ship committed entries to the main loop, pairing each with its pending
@@ -1460,6 +1525,9 @@ private final class RaftWorker
             nodeMtx.lock();
             scope (exit)
                 nodeMtx.unlock();
+            if (persisting && node.currentRole == Role.leader
+                    && MonoTime.currTime - persistSince > DISK_PATIENCE)
+                return;
             node.tick();
             auto rd = node.takeReady();
             processReadyLocked(rd);
