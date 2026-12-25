@@ -1461,6 +1461,7 @@ private final class RaftWorker
                         break;
                     case CtlKind.compact:
                         {
+                            log.awaitSnapshot(); // not under the lock: heartbeats go on
                             nodeMtx.lock();
                             scope (exit)
                                 nodeMtx.unlock();

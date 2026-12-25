@@ -46,6 +46,9 @@ import raft.types;
 import dreads.mem : freeSlice, mallocDup;
 import dreads.syncer : Durability;
 
+import core.atomic : atomicLoad, atomicStore;
+import vibe.core.sync : createSharedManualEvent, ManualEvent;
+
 private enum FRAME_HDR = 20; // term(8) + index(8) + len(4)
 
 // A failed fdatasync must NEVER be swallowed: it means the bytes the caller is
@@ -62,6 +65,33 @@ private void fsyncOrDie(int fd) nothrow @nogc
             "dreads: FATAL: fdatasync failed (errno=%d) — refusing to acknowledge a non-durable raft write\n",
             errno);
         abort();
+    }
+}
+
+private void fatal(string what) nothrow @nogc
+{
+    cast(void) fprintf(stderr, "dreads: FATAL: %.*s (errno=%d)\n", cast(int) what.length, what.ptr, errno);
+    abort();
+}
+
+/// The names in the directory of `base`, on disk: a new or renamed file is lost without.
+private void fsyncDir(scope const(char)[] base) nothrow @nogc
+{
+    version (Posix)
+    {
+        import core.sys.posix.fcntl : O_RDONLY, open;
+        import core.sys.posix.unistd : close;
+
+        char[520] z = void;
+        size_t n = base.length;
+        while (n > 0 && base[n - 1] != '/')
+            n--;
+        z[0 .. n] = base[0 .. n];
+        z[n .. n + 2] = ".\0";
+        immutable fd = open(z.ptr, O_RDONLY);
+        if (fd < 0 || fsync(fd) != 0)
+            fatal("cannot sync the directory of the raft log");
+        close(fd);
     }
 }
 
@@ -127,6 +157,7 @@ final class RaftLog : Storage
         if (self.logF is null)
             return null;
         self.recover();
+        fsyncDir(base); // (the names of files made just now)
         return self;
     }
 
@@ -137,6 +168,9 @@ final class RaftLog : Storage
     {
         import dreads.config : gConfig;
 
+        if (!async_)
+            snapEvent_ = createSharedManualEvent();
+        async_ = true;
         // Only "full" gates the RPC reply on a per-batch fdatasync (Raft-strict
         // durability). "normal"/"off" must NOT pay that fsync+await on every
         // write's critical path — with the fiber-lock held across awaitDurable
@@ -152,7 +186,8 @@ final class RaftLog : Storage
             // starts at 0) and deadlocks the raft loop on restart.
         {
             writeSeq_ = snapIdx_ + len;
-            durability_ = new Durability(fileno(logF), writeSeq_, gConfig.fsyncBackend == "io_uring");
+            durability_ = new Durability(fileno(logF), writeSeq_, gConfig.fsyncBackend == "io_uring",
+                    () nothrow { fsyncDir(base_[0 .. baseLen_]); });
         }
     }
 
@@ -165,6 +200,10 @@ final class RaftLog : Storage
         // snapshot-installed follower never appended those entries). This is the
         // hang that stalled a newcomer's InstallSnapshotReply behind a durability
         // wait during compaction.
+        // But a snapshot that came from the leader must itself be there first: no log of
+        // ours has what it covers, and what follows it is worth nothing without it.
+        if (durability_ !is null && snapForeign_)
+            awaitSnapshot();
         if (index <= snapIdx_)
             return;
         if (durability_ !is null)
@@ -211,6 +250,7 @@ final class RaftLog : Storage
             durability_.stop();
             durability_ = null;
         }
+        awaitSnapshot();
         // Clean shutdown: make the active log durable and drop the crash backup
         // so the next start takes the fast (single-segment) recovery path.
         if (logF !is null)
@@ -337,13 +377,26 @@ final class RaftLog : Storage
         len = keep;
     }
 
-    // Rewrites the active log file from the in-memory entries — recovery-time
-    // normalisation only, never the hot path, so the fsync here is fine (it runs
-    // once at startup, not during live compaction).
+    // Puts the in-memory entries in a new active log file, in the place of the present one
+    // once it is on disk: until then that one and .raftlog.old have them. Recovery only.
     private void rewriteActiveFromMemory() nothrow
     {
-        fseek(logF, 0, SEEK_SET);
-        ftruncate(fileno(logF), 0);
+        char[528] active = void, tmp = void;
+        auto f = fopen(path(tmp, ".raftlog.tmp\0"), "w+b");
+        if (f is null)
+            fatal("cannot rewrite the raft log");
+        writeEntries(f);
+        fsyncOrDie(fileno(f));
+        if (rename(tmp.ptr, path(active, ".raftlog\0")) != 0)
+            fatal("cannot rewrite the raft log");
+        fsyncDir(base_[0 .. baseLen_]);
+        fclose(logF);
+        logF = f;
+    }
+
+    /// All entries, to a fresh log file.
+    private void writeEntries(FILE* f) nothrow
+    {
         ulong off = 0;
         foreach (i; 0 .. len)
         {
@@ -351,15 +404,21 @@ final class RaftLog : Storage
             writeLE64(h[0 .. 8], entries[i].term);
             writeLE64(h[8 .. 16], entries[i].index);
             writeLE32(h[16 .. 20], cast(uint) entries[i].payload.length);
-            fwrite(h.ptr, 1, FRAME_HDR, logF);
+            fwrite(h.ptr, 1, FRAME_HDR, f);
             if (entries[i].payload.length)
-                fwrite(entries[i].payload.ptr, 1, entries[i].payload.length, logF);
+                fwrite(entries[i].payload.ptr, 1, entries[i].payload.length, f);
             offsets[i] = off;
             off += FRAME_HDR + entries[i].payload.length;
         }
-        fflush(logF);
-        fsyncOrDie(fileno(logF));
-        fseek(logF, 0, SEEK_END);
+        if (fflush(f) != 0)
+            fatal("cannot write the raft log");
+    }
+
+    private const(char)* path(return ref char[528] z, string ext) nothrow @nogc
+    {
+        z[0 .. baseLen_] = base_[0 .. baseLen_];
+        z[baseLen_ .. baseLen_ + ext.length] = ext;
+        return z.ptr;
     }
 
     private void push(LogEntry e) nothrow
@@ -529,6 +588,10 @@ nothrow:
     {
         if (lastIncludedIndex <= snapIdx_)
             return;
+        // Is it our own log up to there (a compaction)? The files that stay until the
+        // snapshot is on disk have the same, then. Nothing has, if it is the leader's.
+        immutable own = lastIncludedIndex <= snapIdx_ + len && termAt(lastIncludedIndex) == lastIncludedTerm;
+        awaitSnapshot(); // (the last one; a compaction has done so before, see there)
         // Capture the config FIRST: it may alias an entry payload in the prefix
         // we are about to free (the config entry sits at index <= lastIncluded).
         // Empty config = carry the previous membership forward (don't clobber it).
@@ -549,8 +612,10 @@ nothrow:
         snapTerm_ = lastIncludedTerm;
         snapData_.freeSlice;
         snapData_ = mallocDup(cast(const(char)[]) data);
+        snapForeign_ = !own;
         writeSnapshotFile();
         rotateLog(); // seal + fresh log, no rewrite-in-place, no fsync
+        settleSnapshot();
     }
 
     /// Snapshot file layout: [u64 lastIncludedIndex][u64 lastIncludedTerm][data]
@@ -594,82 +659,101 @@ nothrow:
         fclose(f);
     }
 
+    /// (to .raftsnap.tmp, and to the page cache only: see settleSnapshot)
     private void writeSnapshotFile() nothrow
     {
-        char[520] zp = void;
         char[528] tmp = void;
-        zp[0 .. baseLen_] = base_[0 .. baseLen_];
-        zp[baseLen_ .. baseLen_ + 10] = ".raftsnap\0";
-        tmp[0 .. baseLen_] = base_[0 .. baseLen_];
-        tmp[baseLen_ .. baseLen_ + 14] = ".raftsnap.tmp\0";
-        auto f = fopen(tmp.ptr, "wb");
+        auto f = fopen(path(tmp, ".raftsnap.tmp\0"), "wb");
         if (f is null)
-            return;
+            fatal("cannot write the raft snapshot");
         ubyte[20] hdr; // [u64 idx][u64 term][u32 configLen]
         writeLE64(hdr[0 .. 8], snapIdx_);
         writeLE64(hdr[8 .. 16], snapTerm_);
         writeLE32(hdr[16 .. 20], cast(uint) snapConfig_.length);
-        fwrite(hdr.ptr, 1, 20, f);
-        if (snapConfig_.length)
-            fwrite(snapConfig_.ptr, 1, snapConfig_.length, f);
-        if (snapData_.length)
-            fwrite(snapData_.ptr, 1, snapData_.length, f);
-        fflush(f);
-        // No fdatasync: compaction must never block on disk sync — that would
-        // stall the raft loop and starve heartbeats (node-to-node sync). The
-        // atomic rename plus the retained .raftlog.old backup cover a crash;
-        // the async durability thread makes it durable on its own schedule.
+        bool ok = fwrite(hdr.ptr, 1, 20, f) == 20;
+        ok &= fwrite(snapConfig_.ptr, 1, snapConfig_.length, f) == snapConfig_.length;
+        ok &= fwrite(snapData_.ptr, 1, snapData_.length, f) == snapData_.length;
+        ok &= fflush(f) == 0;
+        if (!ok)
+            fatal("cannot write the raft snapshot");
         fclose(f);
-        rename(tmp.ptr, zp.ptr); // atomic replace
     }
 
-    /// Compaction rotation: seal the current log as a crash backup and start a
-    /// fresh one, re-writing the surviving in-memory entries into it BUFFERED
-    /// (page cache, no fdatasync). Appends — and therefore replication — keep
-    /// flowing across a compaction because nothing here waits on disk sync. The
-    /// sealed .raftlog.old covers a torn write until the async durability thread
-    /// catches up; recovery replays it then the active log.
+    /// Compaction rotation: seal the current log and start a fresh one, with the entries
+    /// after the snapshot written again BUFFERED (page cache, no fdatasync). Appends — and
+    /// therefore replication — keep flowing across a compaction because nothing here waits
+    /// for the disk. The sealed .raftlog.old stays until settleSnapshot is done: with the
+    /// last snapshot it has all that this one has; recovery replays it, then the active log.
     private void rotateLog() nothrow
     {
-        char[520] active = void, oldp = void;
-        active[0 .. baseLen_] = base_[0 .. baseLen_];
-        active[baseLen_ .. baseLen_ + 9] = ".raftlog\0";
-        oldp[0 .. baseLen_] = base_[0 .. baseLen_];
-        oldp[baseLen_ .. baseLen_ + 13] = ".raftlog.old\0";
-        // Retire the previous backup: the durability thread was retargeted off
-        // its fd a full rotation ago, so closing it now cannot race an fsync.
-        if (oldLogF !is null)
-        {
+        char[528] active = void, oldp = void;
+        if (oldLogF !is null) // (of a rotation that is settled: nobody syncs it any more)
             fclose(oldLogF);
-            oldLogF = null;
-        }
-        remove(oldp.ptr);
         fflush(logF);
-        rename(active.ptr, oldp.ptr); // seal current active as the crash backup
-        oldLogF = logF; // keep its fd open one rotation (durability grace period)
+        if (rename(path(active, ".raftlog\0"), path(oldp, ".raftlog.old\0")) != 0)
+            fatal("cannot rotate the raft log");
+        oldLogF = logF;
         logF = fopen(active.ptr, "w+b"); // fresh active segment
         if (logF is null)
-        {
-            logF = oldLogF; // pathological: reuse the sealed handle, skip rotate
-            oldLogF = null;
-            return;
-        }
-        ulong off = 0;
-        foreach (i; 0 .. len) // surviving entries (> snapIdx_)
-        {
-            ubyte[FRAME_HDR] h;
-            writeLE64(h[0 .. 8], entries[i].term);
-            writeLE64(h[8 .. 16], entries[i].index);
-            writeLE32(h[16 .. 20], cast(uint) entries[i].payload.length);
-            fwrite(h.ptr, 1, FRAME_HDR, logF);
-            if (entries[i].payload.length)
-                fwrite(entries[i].payload.ptr, 1, entries[i].payload.length, logF);
-            offsets[i] = off;
-            off += FRAME_HDR + entries[i].payload.length;
-        }
-        fflush(logF); // page cache only — the durability thread fsyncs later
+            fatal("cannot rotate the raft log");
+        writeEntries(logF); // the surviving entries (> snapIdx_)
         if (durability_ !is null)
             durability_.retarget(fileno(logF));
+    }
+
+    // The snapshot on its way to the disk. All of it off the raft loop, which would
+    // starve the heartbeats: on a thread of its own, for the log's has replies waiting.
+    private shared bool snapBusy_; // until .raftlog.old is gone
+    private bool snapForeign_; // the last one came from the leader (see saveSnapshot)
+    private shared(ManualEvent) snapEvent_; // it is
+    private bool async_; // there is an event loop to go on meanwhile
+
+    /// Snapshot and fresh log on disk, under their names; only then the sealed log goes.
+    private void settleSnapshot() nothrow
+    {
+        import core.thread : Thread;
+
+        atomicStore(snapBusy_, true);
+        if (!async_)
+            return settle();
+        try
+        {
+            auto t = new Thread(&settle, 256 * 1024);
+            t.isDaemon = true;
+            t.start();
+        }
+        catch (Throwable)
+            settle();
+    }
+
+    private void settle() nothrow
+    {
+        char[528] tmp = void, snap = void, oldp = void;
+        fsyncOrDie(fileno(oldLogF)); // (its last entries may count as written since)
+        auto f = fopen(path(tmp, ".raftsnap.tmp\0"), "r+b");
+        if (f is null)
+            fatal("cannot sync the raft snapshot");
+        fsyncOrDie(fileno(f));
+        fclose(f);
+        fsyncOrDie(fileno(logF));
+        if (rename(tmp.ptr, path(snap, ".raftsnap\0")) != 0)
+            fatal("cannot put the raft snapshot in its place");
+        fsyncDir(base_[0 .. baseLen_]);
+        remove(path(oldp, ".raftlog.old\0"));
+        atomicStore(snapBusy_, false);
+        if (async_)
+            snapEvent_.emit();
+    }
+
+    /// Fiber-side: yield until the last snapshot is on disk.
+    void awaitSnapshot() nothrow
+    {
+        while (atomicLoad(snapBusy_))
+        {
+            immutable ec = snapEvent_.emitCount;
+            if (atomicLoad(snapBusy_))
+                snapEvent_.waitUninterruptible(ec);
+        }
     }
 
     /// Periodic fsync for the "normal" durability level (host's 1s timer).
