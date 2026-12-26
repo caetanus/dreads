@@ -183,7 +183,17 @@ private string ask(ushort port, string hex, bool ours)
         if (f is null)
             return (r.length && r[$ - 1].startsWith("conn.close ") ? r : r ~ "GONE").join(" | ");
         if (num(f[1 .. 3]) == LAST)
+        {
+            // What it holds goes back before the next question: a channel that is closed has given
+            // back when the server says so, a connection that is cut off some time after.
+            if (!r.canFind("ch.close-ok"))
+                c.send(r.canFind!(x => x.startsWith("ch.close ")) ? method(1, 20, 41) : method(1, 20, 40, "\0\0\0\0\0\0\0"));
+            c.send(method(LAST - 1, 20, 10, "\0"));
+            for (auto g = c.next(); g !is null && num(g[1 .. 3]) != LAST - 1; g = c.next())
+            {
+            }
             return r.join(" | ");
+        }
         r ~= show(f);
         if (r[$ - 1].startsWith("conn.close "))
             c.send(method(0, 10, 51)); // (and it is closed, with nothing more to come)
