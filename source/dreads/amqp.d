@@ -22,8 +22,7 @@ import dreads.tls : TlsLeg, legPump, legTake, legDrainInto, legSend;
 // queue.declare/bind, basic.publish, basic.get, basic.consume with
 // AUTO-ACK semantics (explicit acks accepted and ignored — redelivery on
 // crash needs a PEL and comes with the stream-backed v2), publisher confirms
-// (confirm.select), channel/connection close. No heartbeat enforcement, no
-// exclusive/passive semantics, no basic.qos windows (consumers poll).
+// (confirm.select), channel/connection close. (AMQP.md has what came since.)
 
 import core.atomic : atomicLoad, atomicOp, MemoryOrder;
 
@@ -949,10 +948,8 @@ private ubyte[string] gQueueFlags; // TLS
 private ubyte[string] gExchFlags; // TLS (durable=2 | auto-delete=4 | internal=8)
 private shared ulong gAmqpConnGen; // atomic source for AmqpConn.connId
 private ulong[string] gQueueSeq; // TLS: per-name LWW seq (tombstones survive delete)
-// Live consumer count per queue, shard-local (a consumer and the queue.declare
-// that reports it share a connection, hence a shard, in the common case). Feeds
-// the consumer_count field of queue.declare-ok. Cross-shard consumers are not
-// summed here — an accepted best-effort, matching how RabbitMQ treats the field.
+// Live consumer count per queue, shard-local: a basic.get lets those here go first
+// (consumersOf counts them all).
 private uint[string] gQueueConsumers; // TLS
 /// Who consumes from a queue, over all threads and both protocols, in the order they came. It is
 /// looked at when a consumer comes or goes, and where priorities differ when one has no more room;
@@ -1092,9 +1089,29 @@ package ulong consumerEnter(scope const(char)[] q, int prio, bool exclusive, out
         return 0;
 }
 
-/// And goes: the next one's turn.
+/// How many there are, over all threads and both protocols.
+package uint consumersOf(scope const(char)[] q) nothrow @trusted
+{
+    try
+    {
+        amqpRegEnsure();
+        synchronized (gAmqpRegMutex)
+            if (auto u = cast(string) q in gConsumersOf)
+                return cast(uint) u.all.length;
+    }
+    catch (Exception)
+    {
+    }
+    return 0;
+}
+
+/// And goes: the next one's turn. With the last one a queue that is auto-delete goes too.
 package void consumerLeave(scope const(char)[] q, ulong id) nothrow @trusted
 {
+    bool last;
+    scope (exit)
+        if (last && !tStopping) // (else the server leaves, not the consumer)
+            autoDeleteQueue(cast(string) q);
     try
         synchronized (gAmqpRegMutex)
             if (auto u = cast(string) q in gConsumersOf)
@@ -1103,6 +1120,7 @@ package void consumerLeave(scope const(char)[] q, ulong id) nothrow @trusted
                     if (o.id == id)
                     {
                         u.all = u.all[0 .. i] ~ u.all[i + 1 .. $];
+                        last = u.all.length == 0;
                         break;
                     }
                 u.line.left(*u);
@@ -4838,13 +4856,12 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 {
                 }
                 immutable cnt = queueDepth(qq); // sums every priority level
-                immutable ccnt = (cast(string) qq in gQueueConsumers)
-                    ? gQueueConsumers[cast(string) qq] : 0u;
+                immutable ccnt = consumersOf(qq);
                 if (!(qflags & 16)) // nowait: no declare-ok
                     method(o, chan, 50, 11, (ref ByteBuffer b) @nogc nothrow {
                         putShortStr(b, qq);
                         putU32(b, cast(uint)(cnt < 0 ? 0 : cnt));
-                        putU32(b, ccnt); // live consumers on this queue (shard-local)
+                        putU32(b, ccnt); // live consumers on this queue
                     });
                 return true;
             }
@@ -4976,7 +4993,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
             {
                 cast(void) r.u16();
                 auto q = r.shortStr();
-                cast(void) r.u8(); // no-wait
+                immutable noAnswer = r.u8() & 1;
                 if (exclusiveDenied(c, chan, o, q, 50, 30))
                     return true; // another connection's exclusive queue: 405
                 {
@@ -5001,6 +5018,16 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 immutable pklen = pk.length <= purgeKeyStore.length ? pk.length : purgeKeyStore.length;
                 purgeKeyStore[0 .. pklen] = cast(const(char)[]) pk.data[0 .. pklen];
                 auto purgeKey = cast(const(char)[]) purgeKeyStore[0 .. pklen];
+                if (!queueExists(q))
+                {
+                    ByteBuffer t;
+                    t.append("NOT_FOUND - no queue '");
+                    t.append(q);
+                    t.append("' in vhost '/'");
+                    channelClose(o, chan, 404, t.data.asChars, 50, 30);
+                    c.chans.remove(chan);
+                    return true;
+                }
                 immutable n = queueDepth(q); // every priority level
                 if (gAmqpDelKey !is null)
                 {
@@ -5010,9 +5037,10 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                             gAmqpDelKey(key); // ... and the upper levels with it
                         });
                 }
-                method(o, chan, 50, 31, (ref ByteBuffer b) @nogc nothrow {
-                    putU32(b, cast(uint)(n < 0 ? 0 : n)); // purged message_count
-                });
+                if (!noAnswer)
+                    method(o, chan, 50, 31, (ref ByteBuffer b) @nogc nothrow {
+                        putU32(b, cast(uint)(n < 0 ? 0 : n)); // purged message_count
+                    });
                 return true;
             }
         case 40: // delete
@@ -5046,6 +5074,17 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 delKeyStore[0 .. dklen] = cast(const(char)[]) dk.data[0 .. dklen];
                 auto delKey = cast(const(char)[]) delKeyStore[0 .. dklen];
                 immutable n = queueDepth(q); // every priority level
+                immutable used = (qdel & 1) && consumersOf(q) != 0;
+                if (used || (qdel & 2) && n > 0)
+                {
+                    ByteBuffer t;
+                    t.append("PRECONDITION_FAILED - queue '");
+                    t.append(q);
+                    t.append(used ? "' in vhost '/' in use" : "' in vhost '/' not empty");
+                    channelClose(o, chan, 406, t.data.asChars, 50, 40);
+                    c.chans.remove(chan);
+                    return true;
+                }
                 if (gAmqpDelKey !is null)
                     delQueueKeys(q); // DEL the backing lists
                 if (queueExists(q)) // dedupe: only stream a delete for a known queue
@@ -8301,8 +8340,7 @@ public void amqpTtlSweep() nothrow @trusted
 // Consumer: a fiber that drains the queue to this connection. v1 POLLS the
 // data plane (1ms backoff when empty) — under load it never sleeps; a parked
 // wake integration (the BLPOP machinery) is the v2 upgrade.
-/// Per-queue live-consumer count (shard-local TLS), used only by the
-/// queue.declare-ok consumer_count field. Both run on the shard thread.
+/// Per-queue live-consumer count (shard-local TLS). Both run on the shard thread.
 private void qConsumerInc(string q) nothrow @trusted
 {
     try
@@ -8322,24 +8360,19 @@ private void qConsumerDec(string q) nothrow @trusted
     catch (Exception)
     {
     }
-    bool last = false;
     if (auto p = q in gQueueConsumers)
     {
         if (*p > 0)
             --*p;
         if (*p == 0)
-        {
             gQueueConsumers.remove(q);
-            last = true;
-        }
     }
-    if (!last)
-        return;
-    if (tStopping)
-        return; // the server leaves, not the consumer
-    // auto-delete: the queue dies when its LAST consumer goes away (it had
-    // at least one — this decrement proves it). Runs on the consumer fiber,
-    // where the tombstone broadcast + backing DEL may yield freely.
+}
+
+// auto-delete: the queue dies when its LAST consumer goes away. Runs on the consumer's fiber,
+// where the tombstone broadcast + backing DEL may yield freely.
+private void autoDeleteQueue(string q) nothrow @trusted
+{
     if (auto pf = q in gQueueFlags)
         if (*pf & 0x08)
         {
@@ -8385,7 +8418,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
     }
     try
         cast(void) runTask((AmqpConn cc, ushort chn, string qq, string tt, bool na, uint mg, int myPrio,
-                ulong number, Line line) nothrow {
+                ulong number, Line line, ulong flushed) nothrow {
             tAmqpLive++;
             scope (exit)
                 tAmqpLive--;
@@ -8457,9 +8490,8 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
             // clients + cross-shard publishes). Bounded: a nowait consume may
             // never flush, so give up parking after ~50 ticks.
             {
-                immutable wantFlush = cc.flushSeq + 1;
                 int parked = 0;
-                while (cc.flushSeq < wantFlush && parked++ < 50)
+                while (cc.flushSeq == flushed && parked++ < 50)
                 {
                     try
                         sleep(1.msecs);
@@ -8798,7 +8830,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                     ob.clear();
                 }
             }
-        }, c, chan, qs, ts, noAck, myGen, prio, number, line);
+        }, c, chan, qs, ts, noAck, myGen, prio, number, line, c.flushSeq); // (it may start after the flush)
     catch (Exception)
     {
         consumerLeave(q, number);

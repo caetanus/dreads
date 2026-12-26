@@ -193,12 +193,15 @@ final class Amqp
         call(20, 10, "\0", 11);
     }
 
+    uint consumers; /// how many the queue declared last has
+
     /// How many messages wait in it.
     uint queue(string name, Decl d = Decl.init)
     {
         immutable flags = d.passive | d.durable << 1 | d.exclusive << 2 | d.autoDelete << 3;
         auto r = call(50, 10, be(0, 2) ~ str(name) ~ cast(char) flags ~ encode(d.args), 11);
         r = r[1 + r[0] .. $];
+        consumers = r[4] << 24 | r[5] << 16 | r[6] << 8 | r[7];
         return r[0] << 24 | r[1] << 16 | r[2] << 8 | r[3];
     }
 
@@ -230,9 +233,12 @@ final class Amqp
         call(40, 40, be(0, 2) ~ str(exchange) ~ str(source) ~ str(key) ~ "\0" ~ encode(null), 51);
     }
 
-    void deleteQueue(string name) { call(50, 40, be(0, 2) ~ str(name) ~ "\0", 41); }
+    /// `flags`: 1 only if unused, 2 only if empty
+    void deleteQueue(string name, int flags = 0) { call(50, 40, be(0, 2) ~ str(name) ~ cast(char) flags, 41); }
     void deleteExchange(string name) { call(40, 20, be(0, 2) ~ str(name) ~ "\0", 21); }
     void purge(string name) { call(50, 30, be(0, 2) ~ str(name) ~ "\0", 31); }
+    void purgeQuietly(string name) { frame(1, be(50, 2) ~ be(30, 2) ~ be(0, 2) ~ str(name) ~ "\1"); }
+    size_t stray() const { return replies.length; } /// answers nobody has asked for
 
     /// Is there a queue (or exchange) of that name? Asked on a channel that is then replaced.
     bool has(string name, bool isQueue = true)
