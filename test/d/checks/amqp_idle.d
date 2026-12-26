@@ -21,6 +21,23 @@ private void check(Server s, ushort port, Report rep)
     Decl d = {args: ["x-max-priority": Val(5)]};
     see.queue("prio", d);
     see.queue("ten");
+    // what is there comes as soon as one consumes
+    double[] first;
+    see.confirms();
+    foreach (_; 0 .. 9)
+    {
+        see.publish("", "plain", "x");
+        auto c = new Amqp(port);
+        immutable t = clock;
+        c.consume("plain", 10);
+        c.expect(1);
+        first ~= clock - t;
+        c.cut();
+        eventually(() => see.queue("plain") == 1, 3.seconds, 2.msecs); // (it comes back)
+        see.purge("plain");
+    }
+    if (first.sort[$ / 2] > .02)
+        rep.fail(format("a new consumer has its first message after %.0f ms", first[$ / 2] * 1e3));
     Amqp[] cs;
     Receiver[] rs;
     void costs(string kind)
