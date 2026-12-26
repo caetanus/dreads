@@ -534,10 +534,15 @@ private bool haltPark() nothrow
 pragma(inline, false)
 private void shardStop() nothrow @trusted
 {
+    stopHere(gInbound[tShard]);
+}
+
+/// The same for the owner of any inbox (the threads policy has its own ones).
+public void stopHere(ShardInbound inb) nothrow @trusted
+{
     import core.thread : Thread;
     import core.time : hours;
 
-    auto inb = gInbound[tShard];
     atomicStore!(MemoryOrder.rel)(inb.stopped, true);
     for (;;)
         Thread.sleep(1.hours);
@@ -558,6 +563,12 @@ public bool shardMayRead() nothrow
 /// from here now.
 public ulong shardHaltAll() nothrow @trusted
 {
+    return haltAll(gInbound, tShard);
+}
+
+/// The same for the owners of `all`, of which this thread is number `me`.
+public ulong haltAll(ShardInbound[] all, uint me) nothrow @trusted
+{
     import core.thread : Thread;
     import core.time : msecs;
 
@@ -567,13 +578,13 @@ public ulong shardHaltAll() nothrow @trusted
     foreach (_; 0 .. 2000)
     {
         stopped = 0;
-        foreach (i, inb; gInbound)
-            if (i == tShard || atomicLoad!(MemoryOrder.acq)(inb.stopped))
+        foreach (i, inb; all)
+            if (i == me || atomicLoad!(MemoryOrder.acq)(inb.stopped))
                 stopped |= 1UL << i;
-        if (stopped == (gInbound.length >= 64 ? ulong.max : (1UL << gInbound.length) - 1))
+        if (stopped == (all.length >= 64 ? ulong.max : (1UL << all.length) - 1))
             break;
-        foreach (i; 0 .. gInbound.length)
-            shardWake(cast(uint) i);
+        foreach (inb; all)
+            inb.wake();
         Thread.sleep(1.msecs);
     }
     return stopped;

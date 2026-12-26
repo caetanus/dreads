@@ -2060,7 +2060,7 @@ private bool skinsStop() nothrow @trusted
 // clean shutdown. Standalone (shards==1) has no rings — just flush the last writes.
 private void gracefulDrain() nothrow @trusted
 {
-    import dreads.shard : gShardCount, shardHaltAll;
+    import dreads.shard : gShardCount, haltAll, shardHaltAll;
 
     // Publish the shutdown phase so any serve fiber that still runs before its loop
     // fully unwinds refuses new work.
@@ -2072,7 +2072,8 @@ private void gracefulDrain() nothrow @trusted
     }
     if (gThreadsPolicy)
     {
-        // no shard rings to drain: only the worker threads to stop, then the log
+        // no shard rings to drain: only the threads to stop, where they are (to end them
+        // waited for loops that under load are never idle), then the log
         // and no final collection: it would finalize, on this thread, reply
         // buffers that belong to the workers' freelists (see ByteBuffer.release)
         {
@@ -2080,12 +2081,10 @@ private void gracefulDrain() nothrow @trusted
 
             config.cleanup = "none";
         }
-        foreach (pool; gShardPools)
-            try
-                (cast(TaskPool) pool).terminate();
-            catch (Exception)
-            {
-            }
+        immutable stopped = haltAll(gThreadIn, tThread);
+        foreach (i; 0 .. gThreadIn.length)
+            if (!(stopped >> i & 1))
+                printf("dreads: thread %u did not stop in 2 s\n", cast(uint) i);
         aofSyncAll();
         return;
     }
@@ -9531,10 +9530,14 @@ private void threadPubFanout(scope const(char)[] chan, scope const(char)[] msg) 
 private void threadMsgLoop() nothrow
 {
     import dreads.det : refreshWall;
+    import dreads.shard : gHalt, stopHere;
 
     for (;;)
     {
         gThreadIn[tThread].waitData();
+        // (between two turns of a fiber no thread holds a partition, nor the log)
+        if (atomicLoad(gHalt) && tThread != 0)
+            stopHere(gThreadIn[tThread]);
         refreshWall();
         foreach (ref lane; gThreadIn[tThread].lanes)
         {

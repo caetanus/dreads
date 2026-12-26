@@ -1,7 +1,7 @@
 /// SIGTERM while clients keep every queue full: the server ends, soon, without growing, and what it
 /// acknowledged is there when it comes back. [MODE,...]
 ///
-/// MODE: 1, 4 (shards, with an AOF), raft1, raft4 (one voter). Each client sends SETs in deep
+/// MODE: 1, 4 (shards, with an AOF), T4 (--threads, with an AOF), raft1, raft4 (one voter). Each client sends SETs in deep
 /// pipelines and counts those answered.
 module checks.term_under_load;
 
@@ -63,7 +63,7 @@ private void load(ushort port, int n, ref size_t acked)
 private void one(Env e, string mode, ushort port, Report rep)
 {
     immutable raft = mode.startsWith("raft");
-    auto s = new Server(e.bin, format("%s/term-%d", e.dir, port), port, ["--shards", mode[$ - 1 .. $]] ~ (raft
+    auto s = new Server(e.bin, format("%s/term-%d", e.dir, port), port, [mode.startsWith("T") ? "--threads" : "--shards", mode[$ - 1 .. $]] ~ (raft
             ? ["--raft-node-id", "1", "--raft-peers", format("1=127.0.0.1:%d", port + 100), "--raft-port", (port + 100).to!string]
             : ["--appendonly", "yes"]));
     scope (exit) s.stop();
