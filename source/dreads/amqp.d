@@ -3790,11 +3790,20 @@ private string typeIn(scope const(ubyte)[] t, scope const(char)[] key) @nogc not
 private bool sameExchange(AmqpConn c, ref ByteBuffer o, ushort chan, scope const(char)[] ex, scope const(char)[] type,
         ubyte flags, scope const(char)[] alternate) nothrow @trusted
 {
+    ByteBuffer why;
+    return isExchange(ex, type, flags, alternate, why) || !refuse(c, o, chan, 406, 40, 10, "PRECONDITION_FAILED - ", why.data.asChars);
+}
+
+/// Whether the exchange that is there is this one; `why` not.
+package bool isExchange(scope const(char)[] ex, scope const(char)[] type, ubyte flags, scope const(char)[] alternate,
+        ref ByteBuffer why) nothrow @trusted
+{
     static immutable string[4] TYPES = ["direct", "fanout", "topic", "headers"];
     bool differs(string arg, scope const(char)[] asked, scope const(char)[] has) nothrow
     {
-        return !refuse(c, o, chan, 406, 40, 10, "PRECONDITION_FAILED - inequivalent arg '", arg, "' for exchange '", ex,
-                "' in vhost '/': received ", asked, " but current is ", has);
+        foreach (p; ["inequivalent arg '", arg, "' for exchange '", ex, "' in vhost '/': received ", asked, " but current is ", has])
+            why.append(p);
+        return false;
     }
 
     immutable is_ = TYPES[gExchanges[cast(string) ex]];
@@ -3837,7 +3846,7 @@ private bool sameExchange(AmqpConn c, ref ByteBuffer o, ushort chan, scope const
     return true;
 }
 
-private bool reserved(scope const(char)[] name) @nogc nothrow pure @safe
+package bool reserved(scope const(char)[] name) @nogc nothrow pure @safe
 {
     return name.length >= 4 && name[0 .. 4] == "amq.";
 }
@@ -6375,7 +6384,7 @@ package uint recordDeliveryCount(scope const(ubyte)[] blob) @nogc nothrow
 /// [basic.get-ok] carry it). Only the v4 record stores it; earlier records (and
 /// bare RESP-side values) predate the field and yield "" — which is also the
 /// correct value for a default-exchange publish.
-private const(char)[] recordExchange(return scope const(ubyte)[] blob) @nogc nothrow
+package const(char)[] recordExchange(return scope const(ubyte)[] blob) @nogc nothrow
 {
     if (blob.length >= 18 && blob[0] == 0x05 && blob[1] == 'A' && blob[2] == 'M'
             && blob[3] == 'Q')
@@ -8361,6 +8370,17 @@ package bool a10QueueFull(scope const(char)[] q) nothrow @trusted
     {
     }
     return false;
+}
+
+package ubyte a10ExchangeFlags(scope const(char)[] x) nothrow @trusted
+{
+    try
+        if (auto f = (cast(string) x) in gExchFlags)
+            return *f;
+    catch (Exception)
+    {
+    }
+    return 0;
 }
 
 package bool a10ExchangeExists(scope const(char)[] x) nothrow @trusted
