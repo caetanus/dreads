@@ -3,10 +3,13 @@
 	"versions": {
 		"during": "0.6.0",
 		"eventcore": "0.9.41",
+		"openssl": "3.4.0",
+		"openssl-static": "1.0.5+3.0.8",
 		"silly": "1.1.1",
 		"stdx-allocator": "2.77.5",
 		"taggedalgebraic": "1.0.1",
 		"vibe-container": "1.7.2",
-		"vibe-core": "2.14.0"
+		"vibe-core": "2.14.0",
+		"vibe-stream": "1.5.1"
 	}
 }

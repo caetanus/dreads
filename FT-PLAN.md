@@ -95,7 +95,7 @@ para respostas exatas. Tudo in-house; "suportar" = protocolo.
 ## Estado
 
 **F0 — feito (2026-11-12).** `source/dreads/ftindex.d` + ganchos em notify/obj/
-server/aof/replicator. `test/conformance/ft_diff.py`: **454 checagens, 0 diferenças**
+server/aof/replicator. `test/d/checks/ft_diff.d`: **454 checagens, 0 diferenças**
 contra o redis:8 em `--shards 1` e `--shards 4` (RESP2 e RESP3, manutenção
 após HSET/HDEL/DEL/RENAME/SET/HINCRBY/MULTI, DROPINDEX DD). Persistência: AOF
 (restart, DD reaplicado, BGREWRITEAOF re-emite o FT.CREATE literal), raft 3 nós
@@ -135,8 +135,8 @@ VADD +0,001%). `KNN` (k/$k, EF_RUNTIME, HYBRID_POLICY, BATCH_SIZE, AS,
 `=>{$YIELD_DISTANCE_AS}`), `VECTOR_RANGE` (+$EPSILON, YIELD), pré-filtro híbrido
 (varre exato quando o filtro é seletivo, senão anda no grafo filtrado — custo
 medido), scatter-gather (cada shard manda seus k, o roteador fica com o k global).
-`test/conformance/ft_vec_diff.py`: **2412 checagens, 0 diferenças** s1/s4.
-Persistência: `test/ft_vec_persist.py` (AOF restart/rewrite, raft réplicas/
+`test/d/checks/ft_vec_diff.d`: **2412 checagens, 0 diferenças** s1/s4.
+Persistência: `test/d/checks/ft_vec_persist.d` (AOF restart/rewrite, raft réplicas/
 snapshot/restart, s1/s4). Bench em VECTORS.md (`bench/vector/ftbench.py`).
 
 Fatos do wire (redis 8.10.2) que o F1 segue:
@@ -160,7 +160,7 @@ Achados fora do FT (RESP), no aceite com RedisVL:
   literal minúsculo) — corrigido.
 - O glob do dreads só entendia `*` e `?` — implementado o glob completo
   (`[...]`, `[^...]`, faixas, `\`) em `cd238b6`, por decisão do usuário
-  (2026-11-12); `test/conformance/glob_diff.py`: 0 diferenças s1/s4.
+  (2026-11-12); `test/d/checks/glob_diff.d`: 0 diferenças s1/s4.
 
 Aceite D-FT2: RedisVL 0.32 e langchain-redis 0.2.6 rodados contra o dreads —
 tudo que depende só de TAG/NUMERIC/VECTOR passa (incl. o uso real da API:
@@ -199,7 +199,7 @@ diferenças em 300 mil doubles contra o ZSCORE do redis:8), ordenação por scor
 (empate = ordem de indexação), FT.EXPLAIN / FT.EXPLAINCLI. Sharded: a busca de texto
 faz duas fases (estatísticas globais de cada shard — docs, comprimento, df por
 termo e por valor de TAG — e depois a consulta com elas), e o roteador ordena os
-campos dos documentos e escreve chave/score. `test/conformance/ft_text_diff.py`
+campos dos documentos e escreve chave/score. `test/d/checks/ft_text_diff.d`
 (corpus e consultas aleatórios, ~2.700 checagens por semente, EXPLAIN byte a byte,
 ordem e texto exato dos scores): s1 e s4 empatam com o redis:8 salvo as
 divergências abaixo; ft_diff 454/0 e ft_vec_diff 2412/0 seguem em s1/s4.
@@ -275,7 +275,7 @@ deixa passar dependem dela. Sharded: o roteador parseia o mesmo plano, cada shar
 extrai suas linhas (`dreads.ftaggpart`), o roteador as junta na ordem da raiz
 (sequência de indexação; distância num KNN, que guarda os k globais) e roda o
 pipeline uma vez; ADDSCORES usa as estatísticas globais em duas fases (como o
-FT.SEARCH de texto). `test/conformance/ft_agg_diff.py`: pipelines aleatórios
+FT.SEARCH de texto). `test/d/checks/ft_agg_diff.d`: pipelines aleatórios
 (corpus, LOAD/APPLY/FILTER/GROUPBY/SORTBY/LIMIT, cursores, RESP3, erros) —
 ~700 checagens por semente, 0 a 2 diferenças em s1 e s4, todas dependentes da
 ordem de hash dos grupos do redis:8 (ver abaixo). `dub test` 623/623 (teste
@@ -339,8 +339,8 @@ Divergências conhecidas do F4 (documentadas):
 do valor GEO, célula geohash, distância; leitor WKT, validação, predicados planos
 e esféricos) + `ftindex.d` (campos GEO/GEOSHAPE, `@f:[lon lat raio unidade]`,
 GEOFILTER, `@f:[WITHIN|CONTAINS|INTERSECTS|DISJOINT $wkt]`, `ismissing(@f)`).
-Harnesses `test/conformance/ft_geo_diff.py` (989 checagens, 0 diferenças s1/s4;
-pontos a centímetros da borda dos círculos) e `ft_shape_diff.py` (970 checagens
+Harnesses `test/d/checks/ft_geo_diff.d` (989 checagens, 0 diferenças s1/s4;
+pontos a centímetros da borda dos círculos) e `ft_shape_diff.d` (970 checagens
 por semente, polígonos côncavos com buracos, FLAT e SPHERICAL; 0 diferenças s1/s4
 salvo o abaixo). RedisVL: os testes de agregação (fixture com GEO) passam todos;
 restam só ON JSON (F6) e FT.ALIASADD (F7).
@@ -419,8 +419,8 @@ número de dígitos), `jregex.d` (regex de backtracking para `=~`), `jpath.d`
 (JSONPath + caminho legado, erros no texto do redis:8), `jsonops.d` (os 25
 `JSON.*`, RESP2/RESP3, notificações `json.<cmd>`), tipo `ReJSON-RL` no keyspace
 (AOF via JSON.SET, DUMP/RESTORE, MEMORY USAGE, SCAN TYPE, ACL @json).
-`FT.CREATE ON JSON` em `ftjson.d` + `ftindex.d`. `test/conformance/json_diff.py`
-**3010/0** (s1 e s4, `--tag`), `ft_json_diff.py` **111/0** (seeds 1–5, s1 e s4);
+`FT.CREATE ON JSON` em `ftjson.d` + `ftindex.d`. `test/d/checks/json_diff.d`
+**3010/0** (s1 e s4, `--tag`), `ft_json_diff.d` **111/0** (seeds 1–5, s1 e s4);
 `source/tests/json_tests.d`; RedisVL: só o teste de alias (F7) falha a mais que
 no redis:8; langchain-redis: só FT.ALTER (F7). A/B 2151/2052/2247 (=).
 
@@ -466,7 +466,7 @@ Divergências conhecidas do F6 (documentadas):
 do FT.AGGREGATE: ramo texto (o SEARCH, dialeto 2) e ramo vetor (KNN ou
 VECTOR_RANGE sob o FILTER do VSIM) por shard, fusão no roteador (fase 1 de
 estatísticas globais como no FT.SEARCH), depois LOAD/APPLY/GROUPBY/SORTBY/
-FILTER/LIMIT. `test/conformance/ft_hybrid_diff.py` **656/0** (seeds 1–3, 9–11;
+FILTER/LIMIT. `test/d/checks/ft_hybrid_diff.d` **656/0** (seeds 1–3, 9–11;
 s1 e s4, RESP2 e RESP3); RedisVL `test_hybrid` + `test_sql_redis_hybrid`
 28/28 com a checagem de versão contornada no teste (o dreads anuncia
 `redis_version` 7.4.0 — não mudado: os clientes só usam FT.HYBRID com ≥ 8.4).
@@ -507,7 +507,7 @@ Divergências conhecidas do F5 (documentadas):
   os min(K, WINDOW) por distância (RANGE: inteiro, a janela não corta); linha =
   YIELD_SCORE_AS do ramo (%.12g; vetor 1/(1+d)) e os campos do LOAD (sem LOAD:
   `__key`); COMBINE/LIMIT/SORTBY não se aplicam. Entre shards o roteador monta os
-  cursores (o parcial leva o total do texto). `ft_hybcur_diff.py` 360/0 s1+s4
+  cursores (o parcial leva o total do texto). `ft_hybcur_diff.d` 360/0 s1+s4
   (empates de score: o redis:8 não tem ordem fixa — o harness compara multiconjuntos).
 - Erro de expressão no pós-processamento: o `total_results` do redis:8 conta as
   linhas que ele percorreu antes de parar (depende da ordem interna dos ramos);
@@ -598,7 +598,7 @@ os termos da consulta que têm o documento nos campos do nó (de um padrão
 token casa por si ou pelo `+stem` com que foi indexado (≥ 4 bytes) — em
 todos os campos TEXT pedidos (sem FIELDS: todos), mantendo os bytes e a
 caixa do texto; FIELDS listados vêm primeiro no documento.
-`test/conformance/ft_hl_diff.py`: HIGHLIGHT **0 diferenças** (s1 e s4).
+`test/d/checks/ft_hl_diff.d`: HIGHLIGHT **0 diferenças** (s1 e s4).
 SUMMARIZE `[FIELDS] [FRAGS n] [LEN n] [SEPARATOR s]` (2026-11-14, levantado
 no fio por sondas + ajuste contra ~63 mil campos): matches a ≤ 7 tokens
 não-stopword se juntam num fragmento; o contexto é em BYTES — com g = tokens
@@ -617,7 +617,7 @@ brancos finais; o último token do campo só com pontuação depois); com
 HIGHLIGHT no campo, inteiro. Campos: uma cláusula com FIELDS vale para eles;
 sem FIELDS, para os campos que a query nomeia (RETURN e os dois FIELDS) ou,
 se não nomeia nenhum, para todos os devolvidos (NUMERIC, TAG, fora do
-schema também). `ft_hl_diff.py`: **0 diferenças**, SUMMARIZE incluso (5
+schema também). `ft_hl_diff.d`: **0 diferenças**, SUMMARIZE incluso (5
 seeds, s1 e s4).
 
 Divergência do F2b: FRAGS 0 devolve restos estranhos no redis:8.
@@ -636,7 +636,7 @@ existente colapsa nele. Sharded: estimativas e colapso pelas stats GLOBAIS
 (df de termo e de tag somados nos shards), o shard manda a explicação como 8º
 elemento do hit parcial. Corrigido junto: o slop de uma raiz OPTIONAL casada
 (`~hello world`) é o do seu agregado (TFIDF/BM25 davam slop 1). Harness
-`test/conformance/ft_explain_diff.py`: 433/0 em s1 e s4 (seeds 1–9).
+`test/d/checks/ft_explain_diff.d`: 433/0 em s1 e s4 (seeds 1–9).
 Divergências: NUMERIC em árvore com >16 valores distintos — o redis:8 estima
 pelas folhas da sua árvore, nós usamos a contagem exata (só muda a ORDEM das
 linhas da explicação); raro: ordem dos filhos de uma união num doc específico
@@ -671,14 +671,14 @@ várias regras novas das páginas atuais não existem lá (sueco et/ets, noruegu
 ers, finlandês illativos, francês elisões, húngaro dígrafos no R1, lituano
 -er-, romeno cedilha ş/ţ, holandês original e não Kraaij-Pohlmann…) — o oráculo
 decidiu, cada arquivo diz qual forma segue. Validação: `test/stem_driver.d` +
-`test/conformance/ft_stem_diff.py` (compara com o `+stem` do FT.EXPLAIN do
+`test/d/checks/ft_stem_diff.d` (compara com o `+stem` do FT.EXPLAIN do
 redis:8) sobre os vocabulários de teste do Snowball (só entradas): **28
 idiomas, 1.485.900 palavras, 0 diferenças**. Integração: LANGUAGE do índice
 (FT.INFO `default_language` em minúsculas, omitido se english), LANGUAGE_FIELD
 por documento (case-insensitive; inválido/vazio → padrão; sem `__language`
 implícito), `FT.SEARCH … LANGUAGE x` (inválido → `SEARCH_QUERY_BAD No such
 language`), HIGHLIGHT no idioma da query; regra dos ≥4 bytes no índice vale
-para todos. Harness `test/conformance/ft_lang_diff.py`: 0 diffs s1+s4 (seeds
+para todos. Harness `test/d/checks/ft_lang_diff.d`: 0 diffs s1+s4 (seeds
 1, 3).
 Pendente (decisão do usuário): `chinese` no redis:8 é SEGMENTAÇÃO Friso por
 dicionário (`我爱北京天安门` → `我 爱 北京 天安门`; a query vira INTERSECT dos
@@ -712,7 +712,7 @@ posições; NOT/OPTIONAL de algo que o índice não tem some da interseção
 (explicação e slop); termo nunca indexado nos campos da query = iterador vazio
 (máscara de campos por posting); NOT/OPTIONAL estimam o índice inteiro;
 prefixo com várias expansões embrulha a folha. ft_text_diff caiu de 45/53 para
-35/44 diferenças. Harness `test/conformance/ft_phon_diff.py` (0 diffs seeds
+35/44 diferenças. Harness `test/d/checks/ft_phon_diff.d` (0 diffs seeds
 1,4,5,7–10,13 em s1).
 Divergências: com muitas expansões o redis:8 usa um heap no iterador de união —
 a ordem dos filhos na explicação e, num doc com várias expansões de um
@@ -734,7 +734,7 @@ BM25STD.NORM não normalizava o score de texto (redis:8: sobre o melhor);
 (2) o stats phase do FT.HYBRID sharded não resolvia `$param` (rodava em
 dialeto 1) — df local; (3) FT.SEARCH dialeto 1: `$param` dentro de tag é erro
 de sintaxe no redis:8 (offset/near como ele), `a$` descarta o `$`, `a$*` é erro
-em todo dialeto. Harness `ft_hybrid_diff.py` sorteia EXPLAINSCORE e os scorers
+em todo dialeto. Harness `ft_hybrid_diff.d` sorteia EXPLAINSCORE e os scorers
 NORM/TANH: 656/0 s1+s4.
 Divergência: range NUMERIC que cruza mais de uma folha da árvore numérica do
 redis:8 (campo com >16 valores distintos) vira união lá — um nó a mais na
@@ -789,7 +789,7 @@ armazenamento em disco/Flex (`RERANK` é recusado em RAM, como no 8.12).
 
 ## Bateria
 
-`dub test`; `test/conformance/ft_diff.py` (diferencial de FT.* contra redis:8:
-respostas idênticas, módulo ordenação documentada); `json_diff.py`; RedisVL /
-langchain-redis (D-FT2); `vector_conformance.py` e `run-conformance.sh` sem
+`dub test`; `test/d/checks/ft_diff.d` (diferencial de FT.* contra redis:8:
+respostas idênticas, módulo ordenação documentada); `json_diff.d`; RedisVL /
+langchain-redis (D-FT2); `vector_conformance.d` e `run-conformance.sh` sem
 regressão; A/B instr/op do RESP com e sem índice criado.

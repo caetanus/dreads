@@ -30,13 +30,39 @@ struct Env
     string[] args; /// the rest
 }
 
+/// Servers that are up already, for the checks that share them (see checks/conformance.d). Each has
+/// a database of its own there: every `Client` begins in it.
+struct Shared
+{
+    static ushort one, four; /// dreads, with that many shards
+    static ushort reference; /// a Redis 8, 0 if there is none
+    static ushort skins; /// the first port of the protocols of `four`, in the order of `PROTOCOLS`
+    static int db;
+    enum PROTOCOLS = ["amqp", "mqtt", "kafka", "sqs"];
+
+    static bool on() { return four != 0; }
+    static ushort of(int shards) { return shards == 1 ? one : four; }
+    static ushort skin(string protocol) { return cast(ushort)(skins + PROTOCOLS.countUntil(protocol)); }
+
+    /// From the environment: what `text` wrote.
+    static void read(string s)
+    {
+        if (!s.length)
+            return;
+        auto n = s.splitter(',').map!(x => x.to!int).array;
+        one = cast(ushort) n[0], four = cast(ushort) n[1], reference = cast(ushort) n[2], skins = cast(ushort) n[3], db = n[4];
+    }
+
+    static string text(int db) { return format("%d,%d,%d,%d,%d", one, four, reference, skins, db); }
+}
+
 /// What went wrong, in any fiber.
 final class Report
 {
     private string[] bad;
 
     /// Note a failure.
-    void fail(string s) { bad ~= s; }
+    void fail(string s) nothrow { bad ~= s; }
 
     /// Note a failure unless `got` is `want`.
     void want(A, B)(string what, A got, B exp)
@@ -76,6 +102,8 @@ struct R
     char type;
     string s;
     R[] a;
+    char wire; /// the type byte as it came ('*' for `*-1`, `%` for a map...)
+    bool push; /// it came by itself (RESP3)
 
     bool nil() const { return type == '_'; }
     bool err() const { return type == '-'; }
@@ -92,6 +120,9 @@ struct R
         default: return s;
         }
     }
+
+    /// With its type as it came, for a comparison to the byte.
+    string exact() const { return wire ~ (nil ? "-1" : type == '*' ? "[" ~ a.map!(x => x.exact).join(", ") ~ "]" : s); }
 
     bool opEquals(string t) const { return toString == t; }
     bool opEquals(const R r) const { return toString == r.toString; }
@@ -122,9 +153,11 @@ final class Client
         sock.tcpNoDelay = true;
         open ~= this;
         this.timeout = timeout;
+        if (Shared.db)
+            enforce(opCall("SELECT", Shared.db) == "OK", "no such database");
     }
 
-    private Duration timeout;
+    Duration timeout; /// for a reply
     private static Client[] open;
 
     /// Close what the check left open.
@@ -165,7 +198,8 @@ final class Client
         buf ~= t[0 .. n];
     }
 
-    private string line()
+    /// The next line, without its end.
+    string line()
     {
         for (size_t from = pos;;)
         {
@@ -182,8 +216,28 @@ final class Client
         }
     }
 
+    /// The next `n` bytes, and the end of line after them.
+    string take(size_t n)
+    {
+        while (buf.length - pos < n + 2)
+            more();
+        auto s = buf[pos .. pos + n].idup;
+        pos += n + 2;
+        return s;
+    }
+
     /// The next reply or push.
     R read()
+    {
+        if (pos == buf.length)
+            more();
+        immutable t = buf[pos];
+        auto r = reply();
+        r.wire = t;
+        return r;
+    }
+
+    private R reply()
     {
         auto l = line();
         immutable t = l[0];
@@ -192,11 +246,7 @@ final class Client
             immutable n = l[1 .. $].to!long;
             if (n < 0)
                 return R('_');
-            while (buf.length - pos < n + 2)
-                more();
-            auto s = buf[pos .. pos + n].idup;
-            pos += n + 2;
-            return R('$', s);
+            return R('$', take(n));
         }
         if (t == '*' || t == '~' || t == '>' || t == '%')
         {
@@ -204,11 +254,28 @@ final class Client
             if (n < 0)
                 return R('_');
             auto r = R('*');
+            r.push = t == '>';
             foreach (_; 0 .. n)
                 r.a ~= read();
             return r;
         }
         return t == '_' ? R('_') : R(t, l[1 .. $]);
+    }
+
+    /// What comes up to and with `mark`, as it is on the wire.
+    string until(string mark)
+    {
+        for (;;)
+        {
+            immutable i = buf[pos .. $].countUntil(mark);
+            if (i >= 0)
+            {
+                auto s = buf[pos .. pos + i + mark.length].idup;
+                pos += s.length;
+                return s;
+            }
+            more();
+        }
     }
 
     /// Send commands without waiting for their replies (`read` gives them).
@@ -330,6 +397,7 @@ final class Server
     ushort port;
     string[] opts;
     string[string] env; /// added to ours
+    string[] under; /// a command to run it under (taskset, strace), with its arguments
     private Process pid;
     private bool started;
 
@@ -341,14 +409,26 @@ final class Server
         this.opts = opts.dup;
     }
 
+    /// One of the shared ones: not ours to start or stop.
+    static Server shared_(ushort port, string dir)
+    {
+        auto s = new Server(null, dir, port);
+        s.theirs = true;
+        return s;
+    }
+
+    private bool theirs;
+
     /// Start it, on an empty directory if `wipe`. Does not wait for it.
     Server start(bool wipe = false)
     {
+        if (theirs)
+            return this;
         if (wipe && dir.exists)
             dir.rmdirRecurse;
         dir.mkdirRecurse;
         auto log = File(dir.buildPath("log"), "a");
-        pid = adoptProcessID(spawnProcess([bin, "--port", port.to!string, "--dir", dir] ~ opts, File("/dev/null"), log, log, env));
+        pid = adoptProcessID(spawnProcess(under ~ [bin, "--port", port.to!string, "--dir", dir] ~ opts, File("/dev/null"), log, log, env));
         started = true;
         return this;
     }
@@ -361,9 +441,20 @@ final class Server
         return this;
     }
 
-    bool running() { return started && !pid.exited; }
+    bool running()
+    {
+        if (!theirs)
+            return started && !pid.exited;
+        try
+            return ask(port, q("PING"))[0] == "PONG";
+        catch (Exception)
+            return false;
+    }
 
     int id() { return cast(int) pid.pid; }
+
+    /// The exit code (minus the signal) of one that has ended.
+    int code() { return pid.wait; }
 
     /// SIGSTOP, SIGCONT...
     void signal(int sig) { pid.kill(sig); }
@@ -371,7 +462,7 @@ final class Server
     /// End it with `sig` and wait for that (SIGKILL after `limit`). False if it had to be killed.
     bool stop(int sig = 9, Duration limit = 20.seconds)
     {
-        if (!running)
+        if (theirs || !running)
             return true;
         pid.kill(sig);
         if (sig == 9)
@@ -389,7 +480,7 @@ final class Server
     bool ends(Duration limit) { return !running || !pid.wait(limit).isNull; }
 }
 
-/// Raft nodes on `port`, `port` + 1, ... (raft on + 100).
+/// Raft nodes on `port`, `port` + 1, ... (raft on + 100). An option "+N" is a node's own port + N.
 final class Raft
 {
     Server[] nodes;
@@ -404,14 +495,24 @@ final class Raft
                     peers ~= format("%d@127.0.0.1:%d", j + 1, port + j + 100);
             nodes ~= new Server(e.bin, e.dir.buildPath(format("%s-%d", name, port + i)), cast(ushort)(port + i),
                     ["--shards", shards, "--raft-node-id", (i + 1).to!string, "--raft-port",
-                        (port + i + 100).to!string, "--raft-peers", peers.join(",")] ~ opts);
+                        (port + i + 100).to!string, "--raft-peers", peers.join(",")]
+                    ~ opts.map!(o => o.startsWith("+") ? (port + i + o[1 .. $].to!int).to!string : o).array);
         }
-        foreach (n; nodes)
+        foreach (i, n; nodes)
         {
-            n.env = env;
+            n.env = own is null ? env : own(cast(int) i);
             n.start(true);
         }
     }
+
+    /// (an environment for each node)
+    this(Env e, string name, ushort port, string shards, string[string] delegate(int) own)
+    {
+        this.own = own;
+        this(e, name, port, shards);
+    }
+
+    private string[string] delegate(int) own;
 
     /// (`env` for every node)
     this(Env e, string name, ushort port, string shards, string[string] env)
@@ -474,10 +575,18 @@ final class Raft
         import std.file : getSize, timeLastModified;
 
         immutable snap = nodes[i].dir.buildPath("dreads.aof.raft.raftsnap"), log = nodes[i].dir.buildPath("dreads.aof.raft.raftlog");
-        immutable old = snap.exists ? snap.timeLastModified.stdTime : 0, size = log.getSize;
+        immutable old = snap.exists ? snap.timeLastModified.stdTime : 0, size = log.exists ? log.getSize : ulong.max;
         auto r = ask(nodes[i].port, q("RAFT", "COMPACT"))[0];
         enforce(r == "OK", "RAFT COMPACT: " ~ r.toString);
-        enforce(onChange(nodes[i].dir, () => snap.exists && snap.timeLastModified.stdTime != old && log.exists && log.getSize < size),
+        bool done()
+        {
+            try
+                return snap.exists && snap.timeLastModified.stdTime != old && log.getSize < size;
+            catch (Exception) // (there is no log for a moment, between the old one and the new)
+                return false;
+        }
+
+        enforce(onChange(nodes[i].dir, &done),
                 format("no snapshot on node %d", i));
     }
 

@@ -40,7 +40,7 @@ cosmetic or self-inflicted only.
 | ID | Origin | Sev | Finding | Commit | Regression test |
 |---|---|---|---|---|---|
 | BOOT-001 | own | HIGH | `kafkaAclPrime` did a blocking data-plane hop during boot, before the shard workers and the event loop existed — deadlocked every skin under sharding | `5287979` | `test/run-conformance.sh` (boots all five skins together) |
-| DB-001 | own | HIGH | `NUM_DBS=19` did not cover the four skin DBs; SQS (db 19) crashed on **every** operation | earlier on branch | `test/conformance/sqs_conformance.py` |
+| DB-001 | own | HIGH | `NUM_DBS=19` did not cover the four skin DBs; SQS (db 19) crashed on **every** operation | earlier on branch | `test/d/checks/sqs_conformance.d` |
 | R1-AMQP-01 | codex+GLM | CRITICAL | No handshake gate: a client skipping start-ok reached `queue.declare`/`basic.publish`/`consume` with an ACL configured | `cb17c8d` | pika suite |
 | R1-AMQP-02 | codex | HIGH | `fsize + 8 > frameMax` evaluated in 32-bit — wraps, defeating frame-max → unbounded buffering | `cb17c8d` | — |
 | R1-KAFKA-01 | GLM | CRITICAL | PLAIN accept-any recorded the *client-claimed* principal → claim `admin`, become super-user | `cb17c8d` | — |

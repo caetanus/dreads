@@ -14,7 +14,7 @@ Cluster, and a topic's log survives `kill -9` and replays on boot for free.
 
 > Stated honestly. This page tells you what works, what the conformance suites
 > cover, and where it differs from a real Kafka cluster. **When in doubt, the
-> tests are the source of truth** — `test/conformance/kafka_golib_conformance.py`
+> tests are the source of truth** — `test/d/checks/kafka_golib_conformance.d`
 > and the librdkafka harness, not the prose.
 
 ## Enabling it
@@ -123,7 +123,7 @@ golib as the yardsticks. The differences are architectural.
 - [SHARDING.md](SHARDING.md) — the slot model that places partitions on shards.
 - [AMQP.md](AMQP.md) — the other queue-shaped skin, same list-is-the-log idea.
 - `source/dreads/kafka.d` + `source/dreads/kafkagroup.d` — the implementation;
-  `test/conformance/kafka_golib_conformance.py` — the observable-behavior suite.
+  `test/d/checks/kafka_golib_conformance.d` — the observable-behavior suite.
 
 ## Under Raft
 
