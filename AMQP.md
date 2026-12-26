@@ -109,6 +109,15 @@ puts the message back at the **front** of the queue.
   the reply straight to the requesting channel's live fast-reply consumer (the
   dominant RPC pattern).
 - **Exclusive** and **passive** queues, **durable** / **auto-delete** flags.
+- **One consumer at a time** — on a queue declared with `x-single-active-consumer`
+  only the first consumer is fed, whatever thread the others are on. When it leaves,
+  what it had not acknowledged goes back and the next one, in the order they came, is
+  fed. The argument is part of the declaration: another value is refused (406).
+- **Exclusive consumers** — `basic.consume` with `exclusive` is refused (403) where
+  somebody consumes already, and so is any other while that one is there.
+- **Consumer priorities** — `x-priority` (`rabbitmq:priority` in AMQP 1.0): those with
+  the highest are fed while they have room in their window, then the next. It counts
+  over all shards and both protocols, and not on a queue that feeds one at a time.
 
 **Authentication** — SASL `PLAIN` / `AMQPLAIN` against the ACL user set; a refused
 login gets `ACCESS_REFUSED`. TLS via `amqp-tls-port` (`amqps://`).
