@@ -97,6 +97,15 @@ private int safeCount(int n) @nogc nothrow pure
     return (n < 0 || n > KAFKA_MAX_ARRAY) ? 0 : n;
 }
 
+/// Room for the `n` things a request says it has: never more than the rest of it can hold.
+private T[] roomFor(T)(ref const Rd r, int n, T with_ = T.init) nothrow
+{
+    immutable most = r.p.length > r.i ? (r.p.length - r.i) / 2 + 1 : 1;
+    auto a = new T[n < most ? n : most];
+    a[] = with_;
+    return a;
+}
+
 /// Highest request version we actually parse for each api key (must match the
 /// ApiVersions table). A higher version has a DIFFERENT wire layout, so parsing
 /// it at the pinned dialect shifts every field — that misparse fed the count
@@ -813,6 +822,18 @@ public void serveKafkaClient(TCPConnection tcp, bool tls = false) nothrow
     ByteBuffer inb;
     ByteBuffer outb;
     KafkaConnCtx ctx;
+    try
+    {
+        auto at = tcp.remoteAddress.toAddressString();
+        if (at.length <= ctx.hostBuf.length)
+        {
+            ctx.hostBuf[0 .. at.length] = at;
+            ctx.hostLen = cast(ubyte) at.length;
+        }
+    }
+    catch (Exception)
+    {
+    }
     for (;;)
     {
         if (leg !is null)
@@ -1305,6 +1326,8 @@ public struct KafkaConnCtx
     const(void)* user; // AclUser* of the authenticated principal (null = anon)
     char[64] principalBuf = void;
     ubyte principalLen;
+    ubyte hostLen;
+    char[46] hostBuf = void; // the client's address, for the rules of access
     bool saslHandshook; // mechanism accepted
     bool saslRawMode; // handshake v0: the NEXT frame is a bare SASL token
     bool authed;
@@ -1324,6 +1347,11 @@ public struct KafkaConnCtx
     const(char)[] principal() const return scope @nogc nothrow
     {
         return principalLen ? principalBuf[0 .. principalLen] : "ANONYMOUS";
+    }
+
+    const(char)[] host() const return scope @nogc nothrow
+    {
+        return hostBuf[0 .. hostLen];
     }
 }
 
@@ -1676,7 +1704,7 @@ private void handleDeleteGroups(ref Rd r, short ver, ref ByteBuffer o) nothrow @
 {
     auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
     immutable ngr = safeCount(r.i32());
-    const(char)[][64] names;
+    auto names = roomFor!(const(char)[])(r, ngr);
     size_t ng;
     foreach (_; 0 .. ngr)
     {
@@ -1686,7 +1714,8 @@ private void handleDeleteGroups(ref Rd r, short ver, ref ByteBuffer o) nothrow @
         if (ng < names.length && r.ok)
             names[ng++] = g;
     }
-    short[64] errs = 69;
+    auto errs = new short[ng];
+    errs[] = 69;
     foreach (i; 0 .. ng)
     {
         if (names[i].length == 0)
@@ -2553,10 +2582,10 @@ private void handleAddPartitionsToTxn(ref Rd r, short ver, ref ByteBuffer o) not
     putI32(req, 0);
     int nAll = 0;
     // remember the topic/partition layout for the response echo
-    const(char)[][32] tnames;
-    size_t[32] tnparts;
-    int[512] tparts;
-    size_t nt, npAll;
+    auto tnames = roomFor!(const(char)[])(r, ntopics);
+    auto tnparts = new size_t[tnames.length];
+    int[] tparts;
+    size_t nt;
     foreach (_; 0 .. ntopics)
     {
         if (!r.ok)
@@ -2577,9 +2606,9 @@ private void handleAddPartitionsToTxn(ref Rd r, short ver, ref ByteBuffer o) not
             immutable part = r.i32();
             if (!r.ok)
                 break;
-            if (nt < tnames.length && npAll < tparts.length)
+            if (nt < tnames.length)
             {
-                tparts[npAll++] = part;
+                tparts ~= part;
                 tnparts[nt]++;
             }
             putStr(req, topic);
@@ -2660,11 +2689,22 @@ private void handleEndTxn(ref Rd r, short ver, ref ByteBuffer o) nothrow @truste
         req.appendByte(cast(char)((pid >> (k * 8)) & 0xFF));
     putI32(req, epoch);
     req.appendByte(committed ? 1 : 0);
-    // partitions copied to STACK before the marker writes below hop
-    char[256][64] tbuf = void;
-    size_t[64] tlen;
-    int[64] parts;
-    size_t np;
+    // copied, all of them, before the writes below hop (rep is this thread's)
+    static struct Part
+    {
+        string topic;
+        int part;
+    }
+
+    static struct Offset
+    {
+        Part of;
+        long at;
+        string meta;
+        bool hasMeta;
+    }
+
+    Part[] parts;
     if (tid.length && kgOp(tid, cast(const(ubyte)[]) req.data, rep))
     {
         Rd rr = Rd(cast(const(ubyte)[]) rep.data);
@@ -2678,31 +2718,12 @@ private void handleEndTxn(ref Rd r, short ver, ref ByteBuffer o) nothrow @truste
                 immutable part = rr.i32();
                 if (!rr.ok)
                     break;
-                if (np < parts.length)
-                {
-                    immutable tl = topic.length <= 256 ? topic.length : 256;
-                    tbuf[np][0 .. tl] = topic[0 .. tl];
-                    tlen[np] = tl;
-                    parts[np] = part;
-                    np++;
-                }
+                parts ~= Part(topic.idup, part);
             }
             // buffered TxnOffsetCommit offsets: applied ONLY on commit.
-            // Copies go to STACK buffers first — the stores below hop and
-            // rep is a shared TLS buffer.
-            auto ogrp = rr.str();
+            auto ogrp = rr.str().idup;
             immutable nOffs = rr.i32();
-            char[256] gbuf = void;
-            immutable ogl = ogrp.length <= 256 ? ogrp.length : 256;
-            gbuf[0 .. ogl] = ogrp[0 .. ogl];
-            char[256][64] otb = void;
-            size_t[64] otl;
-            int[64] oparts;
-            long[64] ooffs;
-            bool[64] ometaHas;
-            char[128][64] ometab = void;
-            size_t[64] ometal;
-            size_t nol;
+            Offset[] offs;
             foreach (_; 0 .. (nOffs < 0 ? 0 : nOffs))
             {
                 auto t2 = rr.str();
@@ -2712,40 +2733,24 @@ private void handleEndTxn(ref Rd r, short ver, ref ByteBuffer o) nothrow @truste
                 auto m2 = rr.str();
                 if (!rr.ok)
                     break;
-                // ogrp.length > 249 would truncate into gbuf[256] and alias a
-                // different group's key — skip applying rather than mis-store.
-                if (committed && ogrp.length <= 249 && nol < oparts.length)
-                {
-                    immutable tl2 = t2.length <= 256 ? t2.length : 256;
-                    otb[nol][0 .. tl2] = t2[0 .. tl2];
-                    otl[nol] = tl2;
-                    oparts[nol] = p2;
-                    ooffs[nol] = o2;
-                    ometaHas[nol] = hasM;
-                    immutable ml2 = m2.length <= 128 ? m2.length : 128;
-                    ometab[nol][0 .. ml2] = m2[0 .. ml2];
-                    ometal[nol] = ml2;
-                    nol++;
-                }
+                if (committed && ogrp.length <= 249)
+                    offs ~= Offset(Part(t2.idup, p2), o2, m2.idup, hasM);
             }
-            foreach (i2; 0 .. nol)
+            foreach (ref x; offs)
             {
-                auto g2 = cast(const(char)[]) gbuf[0 .. ogl];
-                auto t3 = cast(const(char)[]) otb[i2][0 .. otl[i2]];
-                storeGroupOffset(g2, t3, oparts[i2], ooffs[i2]);
-                if (ometaHas[i2])
-                    storeGroupMeta(g2, t3, oparts[i2],
-                            cast(const(char)[]) ometab[i2][0 .. ometal[i2]]);
+                storeGroupOffset(ogrp, x.of.topic, x.of.part, x.at);
+                if (x.hasMeta)
+                    storeGroupMeta(ogrp, x.of.topic, x.of.part, x.meta);
             }
         }
     }
-    if (err == E_NONE && np > 0)
+    if (err == E_NONE && parts.length)
     {
         atomicStore(gKafkaTxnSeen, cast(ubyte) 1);
-        foreach (i; 0 .. np)
+        foreach (ref tp; parts)
         {
-            auto topic = cast(const(char)[]) tbuf[i][0 .. tlen[i]];
-            immutable part = parts[i];
+            auto topic = tp.topic;
+            immutable part = tp.part;
             if (!validTopic(topic) || part < 0)
                 continue;
             immutable base = partBase(topic, part);
@@ -3615,15 +3620,22 @@ private void handleLeaveGroup(ref Rd r, short ver, ref ByteBuffer o) nothrow @tr
     auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
     immutable flex = isFlexible(API_LEAVE_GROUP, ver); // v4 flexible
     const(char)[] group;
-    const(char)[][32] mids;
-    const(char)[][32] giis;
-    bool[32] giiNull;
+    const(char)[][] mids, giis;
+    bool[] giiNull;
+    void room(int n)
+    {
+        mids = roomFor!(const(char)[])(r, n);
+        giis = new const(char)[][mids.length];
+        giiNull = new bool[mids.length];
+    }
+
     size_t nm;
     if (flex)
     {
         group = r.cstr();
         immutable rawc = r.carrlen();
         immutable cnt = rawc < 0 ? 0 : safeCount(rawc);
+        room(cnt);
         foreach (i; 0 .. cnt)
         {
             if (!r.ok)
@@ -3646,6 +3658,7 @@ private void handleLeaveGroup(ref Rd r, short ver, ref ByteBuffer o) nothrow @tr
         if (ver >= 3)
         {
             immutable cnt = safeCount(r.i32());
+            room(cnt);
             foreach (i; 0 .. cnt)
             {
                 if (!r.ok)
@@ -3666,6 +3679,7 @@ private void handleLeaveGroup(ref Rd r, short ver, ref ByteBuffer o) nothrow @tr
             auto mid = r.str();
             if (r.ok)
             {
+                room(1);
                 mids[0] = mid;
                 giiNull[0] = true;
                 nm = 1;
@@ -3699,7 +3713,8 @@ private void handleLeaveGroup(ref Rd r, short ver, ref ByteBuffer o) nothrow @tr
         return;
     }
     // one atomic LEAVE op removes every named member and rebalances once
-    short[32] perr = KG_UNKNOWN_MEMBER;
+    auto perr = new short[nm];
+    perr[] = KG_UNKNOWN_MEMBER;
     if (r.ok && group.length && nm > 0)
     {
         static ByteBuffer req, rep; // TLS: consumed synchronously per hop
@@ -3764,8 +3779,8 @@ private void handleDescribeConfigs(ref Rd r, short ver, ref ByteBuffer o) nothro
     immutable nres = safeCount(r.i32());
     // STACK-local: the existence probe below hops cross-shard and yields; a
     // TLS static would be clobbered by another connection during the park.
-    byte[256] rtype;
-    const(char)[][256] rname;
+    auto rname = roomFor!(const(char)[])(r, nres);
+    auto rtype = new byte[rname.length];
     size_t nr;
     foreach (_; 0 .. nres)
     {
@@ -3872,7 +3887,7 @@ private void handleDescribeGroups(ref Rd r, short ver, ref ByteBuffer o) nothrow
     immutable ngroups = safeCount(r.i32());
     // STACK-local: the ops below hop cross-shard and yield; a shared static
     // would be clobbered by another connection during the park.
-    const(char)[][64] groups;
+    auto groups = roomFor!(const(char)[])(r, ngroups);
     size_t ng;
     foreach (_; 0 .. ngroups)
     {
@@ -4087,15 +4102,13 @@ private void handleCreateTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     // STACK-local (not TLS static): registerTopic below hops cross-shard and
     // yields; a shared static would be clobbered by another connection's
     // handleCreateTopics during the park, registering the wrong topic.
-    const(char)[][64] names;
-    int[64] nparts;
-    short[64] errs;
+    auto names = roomFor!(const(char)[])(r, ntopics);
+    auto nparts = new int[names.length];
+    auto errs = new short[names.length];
     // per-topic configs, flattened (slices point into the stable request buf)
-    enum size_t MAXCFG = 256;
-    size_t[64] cfgFrom;
-    size_t[64] cfgCount;
-    const(char)[][MAXCFG] cfgNames;
-    const(char)[][MAXCFG] cfgVals;
+    auto cfgFrom = new size_t[names.length];
+    auto cfgCount = new size_t[names.length];
+    const(char)[][] cfgNames, cfgVals;
     size_t ncfgAll;
     size_t nt;
     foreach (_; 0 .. ntopics)
@@ -4129,10 +4142,10 @@ private void handleCreateTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
             auto cval = r.str(); // config value (nullable)
             if (!knownTopicConfig(cname))
                 terr = E_INVALID_CONFIG; // 0081: unknown name fails the topic
-            else if (ncfgAll < MAXCFG && cval !is null)
+            else if (r.ok && cval !is null)
             {
-                cfgNames[ncfgAll] = cname;
-                cfgVals[ncfgAll] = cval;
+                cfgNames ~= cname;
+                cfgVals ~= cval;
                 ncfgAll++;
             }
         }
@@ -4188,15 +4201,13 @@ private void handleAlterConfigs(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     // Denial answers EVERY requested resource (one result per resource).
     immutable denied = !authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_ALTER_CONFIGS);
     immutable nres = safeCount(r.i32());
-    byte[16] rtypes;
-    const(char)[][16] rnames;
-    short[16] rerrs;
-    enum size_t MAXCFG = 128;
-    size_t[16] cfgFrom;
-    size_t[16] cfgCount;
-    const(char)[][MAXCFG] cfgNames;
-    const(char)[][MAXCFG] cfgVals;
-    bool[MAXCFG] cfgNull;
+    auto rnames = roomFor!(const(char)[])(r, nres);
+    auto rtypes = new byte[rnames.length];
+    auto rerrs = new short[rnames.length];
+    auto cfgFrom = new size_t[rnames.length];
+    auto cfgCount = new size_t[rnames.length];
+    const(char)[][] cfgNames, cfgVals;
+    bool[] cfgNull;
     size_t ncfgAll;
     size_t nr;
     foreach (_; 0 .. nres)
@@ -4216,11 +4227,11 @@ private void handleAlterConfigs(ref Rd r, short ver, ref ByteBuffer o) nothrow @
             auto cval = r.str(); // nullable
             if (rtype == 2 && !knownTopicConfig(cname))
                 rerr = E_INVALID_CONFIG;
-            else if (ncfgAll < MAXCFG)
+            else if (r.ok)
             {
-                cfgNames[ncfgAll] = cname;
-                cfgVals[ncfgAll] = cval;
-                cfgNull[ncfgAll] = cval is null;
+                cfgNames ~= cname;
+                cfgVals ~= cval;
+                cfgNull ~= cval is null;
                 ncfgAll++;
             }
         }
@@ -4424,9 +4435,9 @@ private void handleCreatePartitions(ref Rd r, short ver, ref ByteBuffer o) nothr
     // Denial answers EVERY requested topic (one result per topic is required).
     immutable denied = !authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_ALTER);
     immutable ntopics = safeCount(r.i32());
-    const(char)[][64] names;
-    int[64] counts;
-    short[64] errs;
+    auto names = roomFor!(const(char)[])(r, ntopics);
+    auto counts = new int[names.length];
+    auto errs = new short[names.length];
     size_t nt;
     foreach (_; 0 .. ntopics)
     {
@@ -4672,7 +4683,8 @@ private KafkaConnCtx* tKafkaCtx;
 
 /// Kafka ResourceType / AclOperation / PermissionType numeric constants.
 private enum KRES_TOPIC = 2, KRES_GROUP = 3, KRES_CLUSTER = 4, KRES_TXNID = 5;
-private enum KOP_ALL = 1, KOP_READ = 3, KOP_WRITE = 4, KOP_CREATE = 5,
+private enum KOP_ANY = 1, KOP_ALL = 2, KOP_READ = 3, // (ANY is for filters; it was taken for ALL here once)
+        KOP_WRITE = 4, KOP_CREATE = 5,
         KOP_DELETE = 6, KOP_ALTER = 7, KOP_DESCRIBE = 8, KOP_CLUSTER_ACTION = 9,
         KOP_DESCRIBE_CONFIGS = 10, KOP_ALTER_CONFIGS = 11, KOP_IDEMPOTENT_WRITE = 12;
 private enum KPERM_DENY = 2, KPERM_ALLOW = 3;
@@ -4728,6 +4740,19 @@ private bool isSuperUser(scope const(char)[] principal) nothrow @trusted
     return false;
 }
 
+/// Does a rule for `rule` cover `op`? A permission to read, write, delete or alter is one to
+/// describe too, and one to alter settings one to describe them; a refusal is only what it says.
+private bool aclCovers(byte rule, byte op, bool allow) @nogc nothrow pure @safe
+{
+    if (rule == op || rule == KOP_ALL || rule == KOP_ANY)
+        return true;
+    if (!allow)
+        return false;
+    if (op == KOP_DESCRIBE)
+        return rule == KOP_READ || rule == KOP_WRITE || rule == KOP_DELETE || rule == KOP_ALTER;
+    return op == KOP_DESCRIBE_CONFIGS && rule == KOP_ALTER_CONFIGS;
+}
+
 /// True if op is authorized on (rtype,name) for principal. resourceName is the
 /// topic/group/txn id; cluster ops pass "kafka-cluster".
 private bool authorize(KafkaConnCtx* ctx, byte rtype, scope const(char)[] name,
@@ -4750,36 +4775,27 @@ private bool authorize(KafkaConnCtx* ctx, byte rtype, scope const(char)[] name,
     }
     auto princForm = cast(const(char)[]) pb[0 .. pl];
 
+    auto host = ctx is null ? null : ctx.host;
     static ByteBuffer rb;
-    KAclBinding[128] all;
-    const(char)[][128] fields;
-    immutable n = aclLoadAll(rb, all, fields);
-    bool allow = false;
-    foreach (i; 0 .. n)
-    {
-        auto b = all[i];
-        if (b.rtype != rtype)
-            continue;
-        // principal: exact "User:x" or the wildcard "User:*"
-        if (b.principal != princForm && b.principal != "User:*")
-            continue;
-        // operation: exact or ALL
-        if (b.op != op && b.op != KOP_ALL)
-            continue;
+    bool allow = false, deny = false;
+    aclEach(rb, (const ref KAclBinding b, const(char)[]) nothrow {
+        // principal: exact "User:x" or the wildcard "User:*"; operation: see aclCovers;
+        // where the client is: its address, or anywhere
+        if (b.rtype != rtype || b.principal != princForm && b.principal != "User:*"
+            || !aclCovers(b.op, op, b.perm == KPERM_ALLOW)
+            || b.host.length && b.host != "*" && b.host != host)
+            return true;
         // resource name: LITERAL exact or "*", PREFIXED prefix, else skip
-        bool nameHit;
-        if (b.pattern == KPAT_LITERAL)
-            nameHit = b.name == name || b.name == "*";
-        else if (b.pattern == KPAT_PREFIXED)
-            nameHit = name.length >= b.name.length && name[0 .. b.name.length] == b.name;
-        if (!nameHit)
-            continue;
+        if (!(b.pattern == KPAT_LITERAL ? b.name == name || b.name == "*" : b.pattern == KPAT_PREFIXED
+            && name.length >= b.name.length && name[0 .. b.name.length] == b.name))
+            return true;
         if (b.perm == KPERM_DENY)
-            return false; // explicit DENY always wins
-        if (b.perm == KPERM_ALLOW)
+            deny = true; // always wins
+        else if (b.perm == KPERM_ALLOW)
             allow = true;
-    }
-    return allow;
+        return !deny;
+    });
+    return allow && !deny;
 }
 
 /// KIP-140 filter match. Filter name/principal/host may be null (= any);
@@ -4844,23 +4860,34 @@ private KAclBinding aclReadWire(ref Rd r, short ver, bool filter) nothrow @trust
 /// Enumerate every stored binding into bs (parsing the HGETALL reply).
 /// Returns the count. The slices point into the TLS reply buffer — consume
 /// them before the next hop.
-private size_t aclLoadAll(ref ByteBuffer rb, ref KAclBinding[128] bs,
-        ref const(char)[][128] fields) nothrow @trusted
+private size_t aclLoadAll(ref ByteBuffer rb, ref KAclBinding[] bs,
+        ref const(char)[][] fields) nothrow @trusted
+{
+    aclEach(rb, (const ref KAclBinding b, const(char)[] field) nothrow {
+        bs ~= b;
+        fields ~= field;
+        return true;
+    });
+    return bs.length;
+}
+
+/// The same one by one, until `take` says enough.
+private void aclEach(ref ByteBuffer rb, scope bool delegate(const ref KAclBinding, const(char)[]) nothrow take) nothrow @trusted
 {
     if (gKafkaExec is null)
-        return 0;
+        return;
     const(char)[][2] a = ["hgetall", KAFKA_ACL_KEY];
     gKafkaExec(a[], rb);
     auto d = cast(const(char)[]) rb.data;
-    size_t n, i2;
+    size_t i2;
     if (d.length < 4 || d[0] != '*')
-        return 0;
+        return;
     i2 = 1;
     long cnt = 0;
     while (i2 < d.length && d[i2] != '\r')
         cnt = cnt * 10 + (d[i2++] - '0');
     i2 += 2;
-    for (long e = 0; e + 1 < cnt && n < bs.length; e += 2)
+    for (long e = 0; e + 1 < cnt; e += 2)
     {
         // field bulk
         if (i2 >= d.length || d[i2] != '$')
@@ -4886,14 +4913,9 @@ private size_t aclLoadAll(ref ByteBuffer rb, ref KAclBinding[128] bs,
             break;
         i2 += cast(size_t) vl + 2;
         KAclBinding b;
-        if (aclParse(f, b))
-        {
-            bs[n] = b;
-            fields[n] = f;
-            n++;
-        }
+        if (aclParse(f, b) && !take(b, f))
+            return;
     }
-    return n;
 }
 
 private void putStrNullable(ref ByteBuffer o, scope const(char)[] v, bool isNull) nothrow
@@ -4916,8 +4938,8 @@ private void handleCreateAcls(ref Rd r, short ver, ref ByteBuffer o) nothrow @tr
     // as usual and answer every binding with the auth error instead.
     immutable denied = !authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_ALTER);
     immutable n = safeCount(r.i32());
-    KAclBinding[64] bs;
-    short[64] errs;
+    auto bs = roomFor!KAclBinding(r, n);
+    auto errs = new short[bs.length];
     size_t nb;
     foreach (_; 0 .. n)
     {
@@ -4968,11 +4990,11 @@ private void handleDescribeAcls(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     }
     auto f = aclReadWire(r, ver, true);
     static ByteBuffer rb;
-    KAclBinding[128] all;
-    const(char)[][128] fields;
+    KAclBinding[] all;
+    const(char)[][] fields;
     immutable n = aclLoadAll(rb, all, fields);
-    bool[128] hit;
-    bool[128] done;
+    auto hit = new bool[n];
+    auto done = new bool[n];
     size_t nhit;
     foreach (i; 0 .. n)
         if (aclMatchDefault(f, all[i]))
@@ -5025,7 +5047,7 @@ private void handleDeleteAcls(ref Rd r, short ver, ref ByteBuffer o) nothrow @tr
     // auth error and zero matches — an empty array would be unparseable.
     immutable denied = !authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_ALTER);
     immutable nf = safeCount(r.i32());
-    KAclBinding[16] filters;
+    auto filters = roomFor!KAclBinding(r, nf);
     size_t nfl;
     foreach (_; 0 .. nf)
     {
@@ -5047,8 +5069,8 @@ private void handleDeleteAcls(ref Rd r, short ver, ref ByteBuffer o) nothrow @tr
             continue;
         }
         static ByteBuffer rb;
-        KAclBinding[128] all;
-        const(char)[][128] fields;
+        KAclBinding[] all;
+        const(char)[][] fields;
         immutable n = aclLoadAll(rb, all, fields);
         putI16(o, E_NONE); // filter error_code
         putI16(o, -1); // error_message
@@ -5060,9 +5082,7 @@ private void handleDeleteAcls(ref Rd r, short ver, ref ByteBuffer o) nothrow @tr
         // STACK-local: the HDEL hops below yield; a TLS static would be
         // clobbered by another fiber's DeleteAcls during the park.
         ByteBuffer delArena;
-        size_t[64] delFrom;
-        size_t[64] delLen;
-        size_t ndel;
+        size_t[] delEnd;
         foreach (i; 0 .. n)
         {
             if (!aclMatchDefault(filters[fi], all[i]))
@@ -5078,21 +5098,16 @@ private void handleDeleteAcls(ref Rd r, short ver, ref ByteBuffer o) nothrow @tr
             o.appendByte(cast(char) all[i].op);
             o.appendByte(cast(char) all[i].perm);
             nm++;
-            if (ndel < delFrom.length)
-            {
-                delFrom[ndel] = delArena.length;
-                delArena.append(fields[i]);
-                delLen[ndel] = fields[i].length;
-                ndel++;
-            }
+            delArena.append(fields[i]);
+            delEnd ~= delArena.length;
         }
         patchI32(o, mOff, nm);
-        foreach (k; 0 .. ndel)
+        foreach (k, end; delEnd)
         {
             if (gKafkaExec is null)
                 break;
             static ByteBuffer rb2;
-            auto fslice = cast(const(char)[]) delArena.data[delFrom[k] .. delFrom[k] + delLen[k]];
+            auto fslice = cast(const(char)[]) delArena.data[k ? delEnd[k - 1] : 0 .. end];
             const(char)[][3] a = ["hdel", KAFKA_ACL_KEY, fslice];
             gKafkaExec(a[], rb2);
         }
@@ -5110,9 +5125,9 @@ private void handleIncrementalAlterConfigs(ref Rd r, short ver, ref ByteBuffer o
     immutable nres = safeCount(r.i32());
     // response staged AFTER the full parse (writes hop cross-shard mid-parse
     // is fine — slices point into the stable request buffer)
-    byte[16] rtypes;
-    const(char)[][16] rnames;
-    short[16] rerrs;
+    auto rnames = roomFor!(const(char)[])(r, nres);
+    auto rtypes = new byte[rnames.length];
+    auto rerrs = new short[rnames.length];
     size_t nr;
     // first pass records the ops; they are applied after validate_only is read
     struct Op
@@ -5124,8 +5139,7 @@ private void handleIncrementalAlterConfigs(ref Rd r, short ver, ref ByteBuffer o
         bool valueNull;
     }
 
-    Op[64] ops;
-    size_t nops;
+    Op[] ops;
     foreach (_; 0 .. nres)
     {
         if (!r.ok)
@@ -5140,11 +5154,8 @@ private void handleIncrementalAlterConfigs(ref Rd r, short ver, ref ByteBuffer o
             auto cname = r.str();
             immutable opt = r.i8();
             auto cval = r.str(); // nullable (null slice when absent)
-            if (nops < ops.length && r.ok)
-            {
-                ops[nops] = Op(nr, cname, opt, cval, cval is null);
-                nops++;
-            }
+            if (r.ok)
+                ops ~= Op(nr, cname, opt, cval, cval is null);
         }
         if (nr < rnames.length && r.ok)
         {
@@ -5171,9 +5182,8 @@ private void handleIncrementalAlterConfigs(ref Rd r, short ver, ref ByteBuffer o
             rerrs[i] = -1; // unknown topic: UNKNOWN_SERVER_ERROR pre-2.7
     }
     if (!validateOnly && !denied && gKafkaExec !is null)
-        foreach (i; 0 .. nops)
+        foreach (ref op; ops)
         {
-            auto op = ops[i];
             if (op.res >= nr || rtypes[op.res] != 2 || rerrs[op.res] != E_NONE)
                 continue;
             auto topic = rnames[op.res];
@@ -5183,7 +5193,7 @@ private void handleIncrementalAlterConfigs(ref Rd r, short ver, ref ByteBuffer o
             topicCfgKey(topic, keyb);
             // copy the key: topicCfgGet below reuses its own TLS keyb safely,
             // but gKafkaExec hops may interleave other fibers' handlers.
-            char[128 + 16] kstore = void;
+            char[16 + KAFKA_MAX_TOPIC] kstore = void;
             immutable kl = keyb.length <= kstore.length ? keyb.length : kstore.length;
             kstore[0 .. kl] = cast(const(char)[]) keyb.data[0 .. kl];
             auto key = cast(const(char)[]) kstore[0 .. kl];
@@ -5279,7 +5289,7 @@ private void handleDeleteTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     // an empty array would leave the client with no results to read.
     immutable denied = !authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_DELETE);
     immutable ntopics = safeCount(r.i32());
-    const(char)[][64] names;
+    auto names = roomFor!(const(char)[])(r, ntopics);
     size_t nt;
     foreach (_; 0 .. ntopics)
     {
@@ -5290,7 +5300,7 @@ private void handleDeleteTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
             names[nt++] = name;
     }
     cast(void) r.i32(); // timeout_ms
-    short[64] derrs = E_NONE;
+    auto derrs = new short[nt];
     foreach (i; 0 .. nt)
     {
         if (denied)
@@ -5323,7 +5333,7 @@ private void handleDeleteTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
         }
         static ByteBuffer cfgk;
         topicCfgKey(names[i], cfgk);
-        char[128 + 16] cst = void;
+        char[16 + KAFKA_MAX_TOPIC] cst = void;
         immutable cl = cfgk.length <= cst.length ? cfgk.length : cst.length;
         cst[0 .. cl] = cast(const(char)[]) cfgk.data[0 .. cl];
         const(char)[][2] a2 = ["del", cast(const(char)[]) cst[0 .. cl]];
