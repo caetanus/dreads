@@ -10075,7 +10075,9 @@ private void startPolicyThreads(ushort port) nothrow
         foreach (i; 1 .. gConfig.threads)
         {
             auto pool = new shared TaskPool(1, "thread");
-            pool.runTaskH(&policyThreadEntry, cast(uint) i, port);
+            // (not runTaskH: it waits for the thread, and this one serves clients already. Under
+            // load from the first moment it did not come back, and the threads after never ran)
+            pool.runTask(&policyThreadEntry, cast(uint) i, port);
             gShardPools ~= pool;
         }
     catch (Exception)
