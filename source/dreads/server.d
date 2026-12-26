@@ -1250,6 +1250,40 @@ private enum ulong PAUSE_POLL_MS = 100;
 private extern (C) int flock(int fd, int operation) nothrow @nogc;
 private __gshared int gPortLockFd = -1;
 
+/// Until nobody listens on `port`, for at most a second. The kernel takes some milliseconds to
+/// close what a killed process had in an io_uring, its listeners too: with SO_REUSEPORT some of
+/// our first clients would be given to them, and cut off.
+private void awaitPort(ushort port) @trusted nothrow
+{
+    version (linux)
+    {
+        import core.sys.posix.arpa.inet : htons;
+        import core.sys.posix.netinet.in_ : sockaddr_in, AF_INET;
+        import core.sys.posix.sys.socket : bind, setsockopt, sockaddr, socket, SOCK_STREAM, SOL_SOCKET, SO_REUSEADDR;
+        import core.sys.posix.unistd : close, usleep;
+        import core.stdc.errno : errno, EADDRINUSE;
+
+        if (port == 0)
+            return;
+        foreach (_; 0 .. 1000)
+        {
+            immutable s = socket(AF_INET, SOCK_STREAM, 0);
+            if (s < 0)
+                return;
+            int one = 1;
+            cast(void) setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, one.sizeof); // (but for one that listens)
+            sockaddr_in a;
+            a.sin_family = AF_INET;
+            a.sin_port = htons(port);
+            immutable taken = bind(s, cast(sockaddr*)&a, a.sizeof) != 0 && errno == EADDRINUSE;
+            close(s);
+            if (!taken)
+                return;
+            usleep(1000);
+        }
+    }
+}
+
 /// Refuse to start if a LIVE dreads already holds this port. SO_REUSEPORT would
 /// otherwise let a second instance silently co-bind and split client traffic —
 /// a whole class of "phantom" benchmark/test bugs (a subscribe lands on one, the
@@ -1296,6 +1330,7 @@ private bool acquirePortLock(ushort port, scope const(char)[] lockPath) @trusted
         return false; // another live instance holds this port
     }
     gPortLockFd = fd; // held for the process lifetime (auto-unlocks on exit)
+    awaitPort(port);
     return true;
     }
     else

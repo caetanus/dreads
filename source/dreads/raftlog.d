@@ -243,6 +243,13 @@ final class RaftLog : Storage
         return durability_ is null ? 0 : durability_.durableSeq;
     }
 
+    /// The raft thread is about to end: its fibers are not to be woken any more. (Any thread.)
+    void stopSync() nothrow
+    {
+        if (durability_ !is null)
+            durability_.stop();
+    }
+
     void close() nothrow
     {
         if (durability_ !is null)

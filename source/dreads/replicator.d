@@ -331,6 +331,7 @@ final class Replicator
     private ulong lastClock;
 
     private shared TaskPool raftPool;
+    private __gshared RaftLog openLog; // the raft thread's
 
     this(Config cfg, PeerAddress[] peers, ushort raftPort, string logBase, Keyspace* keys)
     {
@@ -363,6 +364,8 @@ final class Replicator
     {
         if (raftPool is null)
             return;
+        if (openLog !is null)
+            openLog.stopSync(); // its thread would wake a loop that is gone
         try
             (cast(TaskPool) raftPool).terminate();
         catch (Exception)
@@ -1332,6 +1335,7 @@ private final class RaftWorker
         log = RaftLog.open(rep.logBase);
         assert(log !is null, "cannot open raft log");
         log.enableAsyncDurability();
+        rep.openLog = log;
         // A stored snapshot is "committed and applied state" to the raft node
         // (lastApplied = snapshotIndex) — but the KEYSPACE starts empty: hand it
         // to the applier first, before any later entry, or everything it covered
