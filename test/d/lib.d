@@ -149,7 +149,9 @@ final class Client
 
     this(ushort port, Duration timeout = 10.seconds)
     {
+        doing = format("connecting to port %d", port);
         sock = connectTCP("127.0.0.1", port);
+        doing = null;
         sock.tcpNoDelay = true;
         open ~= this;
         this.timeout = timeout;
@@ -338,6 +340,9 @@ bool eventually(scope bool delegate() so, Duration limit = 10.seconds, Duration 
     }
 }
 
+/// What the check waits for without a limit of its own: said when it does not end in time (see main).
+__gshared string doing;
+
 /// Seconds since the first call.
 double clock()
 {
@@ -401,8 +406,21 @@ final class Server
     private Process pid;
     private bool started;
 
+    /// All there were. The collector must not come to end a `Process`: eventcore takes its lock for
+    /// that, and its thread that waits for children allocates while it holds the same lock. With the
+    /// collector's lock in the other's hands neither goes on. So they are let go here, by `letGo`.
+    private static Server[] all;
+
+    static void letGo()
+    {
+        foreach (s; all)
+            s.pid = Process.init;
+        all = null;
+    }
+
     this(string bin, string dir, ushort port, string[] opts...)
     {
+        all ~= this;
         this.bin = bin;
         this.dir = dir;
         this.port = port;
@@ -427,6 +445,8 @@ final class Server
         if (wipe && dir.exists)
             dir.rmdirRecurse;
         dir.mkdirRecurse;
+        doing = "starting " ~ bin;
+        scope (exit) doing = null;
         auto log = File(dir.buildPath("log"), "a");
         pid = adoptProcessID(spawnProcess(under ~ [bin, "--port", port.to!string, "--dir", dir] ~ opts, File("/dev/null"), log, log, env));
         started = true;
@@ -464,6 +484,8 @@ final class Server
     {
         if (theirs || !running)
             return true;
+        doing = format("ending process %d", id);
+        scope (exit) doing = null;
         pid.kill(sig);
         if (sig == 9)
             pid.wait;
