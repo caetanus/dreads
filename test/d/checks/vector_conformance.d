@@ -343,8 +343,8 @@ private immutable Test[] tests = [
         ok(r.a.length > 0 && r.a.all!(x => x.type == '*'), "a list for each layer: " ~ r.toString);
         auto others = iota(1, 40).map!(i => format("e%d", i)).array;
         ok(r.a.all!(l => names(l).all!(x => others.canFind(x))), "the others only: " ~ r.toString);
-        ok(r.a[0].a.length > 0 && r.a[0].a.length <= 32, "at most twice M on the lowest: " ~ r.toString);
-        ok(s.a[0].a.length == 2 * r.a[0].a.length, "WITHSCORES: " ~ s.toString);
+        ok(r.a[$ - 1].a.length > 0 && r.a[$ - 1].a.length <= 32, "at most twice M on the lowest (the last): " ~ r.toString);
+        ok(s.a.length == r.a.length && iota(r.a.length).all!(i => s.a[i].a.length == 2 * r.a[i].a.length), "WITHSCORES: " ~ s.toString);
         eq(c("VLINKS", "k", "nope"), "nil", "no such element");
         eq(c("VLINKS", "nokey", "e0"), "nil", "no key");
     }),
