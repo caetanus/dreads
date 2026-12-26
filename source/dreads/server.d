@@ -4075,14 +4075,16 @@ private void shardDrainLoop() nothrow
     //   cmd   → walk the coalesced batch, dispatch each section on MY keyspace,
     //           stage its reply for the requester shard (meta).
     //   reply → walk the coalesced reply batch, fill each pending, same-thread.
-    ulong replyTouch = 0;
+    // (static, as all that `handle` uses: its address is taken at the end, and with a frame to keep the
+    // compiler would take that of every message from the GC)
+    static ulong replyTouch;
     tDrainFiberUp = true;
     // A reply for the ShardPending `pend` of shard `to`, sent at the end of the pass.
     // NOTHING in `handle` may wait for room in another shard's lane: that shard could
     // be waiting for room in ours, which only this fiber makes.
     // (Inline where every hopped command passes; `answer` is the same, called.)
     pragma(inline, true)
-    void answerHere(ulong to, void* pend, scope const(ubyte)[] r) nothrow
+    static void answerHere(ulong to, void* pend, scope const(ubyte)[] r) nothrow
     {
         if (expect(to >= 64, false)) // rare wide shard id: unbatched
         {
@@ -4108,12 +4110,12 @@ private void shardDrainLoop() nothrow
     }
 
     pragma(inline, false)
-    void answer(ulong to, void* pend, scope const(ubyte)[] r) nothrow
+    static void answer(ulong to, void* pend, scope const(ubyte)[] r) nothrow
     {
         answerHere(to, pend, r);
     }
 
-    void handle(scope const(ubyte)[] p, void* tag, ulong meta, uint kind) nothrow
+    static void handle(scope const(ubyte)[] p, void* tag, ulong meta, uint kind) nothrow
     {
         if (expect(tDeferHops, false))
         {
@@ -10037,7 +10039,7 @@ private uint tOwnerHint;
 
 // This thread's copy of the drain handler and of its reply staging (installed
 // by shardDrainLoop, which returns at once under the threads policy).
-private void delegate(scope const(ubyte)[], void*, ulong, uint) nothrow tDrainHandle;
+private void function(scope const(ubyte)[], void*, ulong, uint) nothrow tDrainHandle;
 private ByteBuffer* tDrainReplies;
 
 private void inlineEnqueue(uint dst, scope const(ubyte)[] payload, void* tag, ulong meta,
@@ -10247,7 +10249,7 @@ private bool deferForScript(scope ref const(ubyte)[] p, void* tag, ulong meta, S
     return true;
 }
 
-private void replayDeferred(scope void delegate(scope const(ubyte)[], void*, ulong, uint) nothrow handle) nothrow @trusted
+private void replayDeferred(scope void function(scope const(ubyte)[], void*, ulong, uint) nothrow handle) nothrow @trusted
 {
     import std.algorithm.mutation : swap;
 
