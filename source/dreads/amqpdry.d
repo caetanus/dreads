@@ -26,16 +26,17 @@ private bool[string] tAsked; // the owner knows of us, and has not told us yet
 final class Dry
 {
     private LocalManualEvent evt;
-    private string key;
+    private string[] keys; // the queue's, or one for each of its priorities
     private bool told; // something came in
     private bool look; // see wake
 
-    this(string key) nothrow
+    this(string[] keys) nothrow
     {
-        this.key = key;
+        this.keys = keys;
         evt = createManualEvent();
         try
-            tHere[key] ~= this;
+            foreach (key; keys)
+                tHere[key] ~= this;
         catch (Exception)
         {
         }
@@ -44,18 +45,21 @@ final class Dry
     /// It consumes no more.
     void end() nothrow
     {
-        auto all = key in tHere;
-        if (all is null)
-            return;
-        foreach (i, d; *all)
-            if (d is this)
-            {
-                (*all)[i] = (*all)[$ - 1];
-                *all = (*all)[0 .. $ - 1];
-                break;
-            }
-        if (all.length == 0)
-            tHere.remove(key);
+        foreach (key; keys)
+        {
+            auto all = key in tHere;
+            if (all is null)
+                continue;
+            foreach (i, d; *all)
+                if (d is this)
+                {
+                    (*all)[i] = (*all)[$ - 1];
+                    *all = (*all)[0 .. $ - 1];
+                    break;
+                }
+            if (all.length == 0)
+                tHere.remove(key);
+        }
     }
 
     /// Something else to look at: the connection, the channel or the queue may be gone.
@@ -76,7 +80,8 @@ final class Dry
     {
         told = false;
         auto seen = evt.emitCount;
-        ask(key, db);
+        foreach (key; keys) // (only of those that told us since)
+            ask(key, db);
         if (!told && !look)
             cast(void) evt.wait(TICK, seen);
         look = false;
