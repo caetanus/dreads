@@ -16,8 +16,10 @@ import vibe.core.core : runTask, sleep;
 import vibe.core.sync : TaskMutex;
 import core.time : msecs;
 import dreads.mem : ByteBuffer;
+import dreads.config : gConfig;
 import dreads.dict : fmtLong;
-import dreads.amqp : argForm, Line, QUEUE_ARGS, QUEUE_ARGS_ANY, queueArgs, sameArgs;
+import dreads.amqpdry : Dry;
+import dreads.amqp : argForm, Line, QUEUE_ARGS, QUEUE_ARGS_ANY, queueArgs, queueMaxPrio, sameArgs, dryEnd, dryOf;
 
 // ---------------------------------------------------------------------------
 // Wire constants
@@ -614,6 +616,7 @@ private final class A10Conn
 {
     TlsLeg* tlsLeg; // null = plaintext (handed over by the 0-9-1 accept)
     TCPConnection tcp;
+    Dry[] dry; // its consumers (see dreads.amqpdry)
     uint givingBack; // links and sessions being given back to their queues
     bool gaveBack; // all of it is
     bool closing;
@@ -648,6 +651,13 @@ private void allBack(A10Conn c) nothrow
             sleep(1.msecs);
         catch (Exception)
             return;
+}
+
+/// Those that wait for their queue look at the connection and the link again.
+private void wakeLinks(A10Conn c) nothrow
+{
+    foreach (d; c.dry)
+        d.wake();
 }
 
 private void a10TeardownRequeue(A10Conn c) nothrow
@@ -764,6 +774,7 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
     scope (exit)
     {
         c.closing = true;
+        wakeLinks(c);
         a10TeardownRequeue(c);
         c.gaveBack = true;
         closeQuiet(tcp);
@@ -1020,6 +1031,7 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
                 if (auto ps = fchan in c.sessions)
                     foreach (ref l; ps.links)
                         l.detached = true; // (or they would take again what is given back)
+                wakeLinks(c);
                 a10RequeueUnsettled(c, fchan, uint.max);
                 try
                     c.sessions.remove(fchan);
@@ -1081,6 +1093,7 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
                         {
                             plf.outCredit = credit;
                             plf.drain = drain;
+                            wakeLinks(c);
                         }
                 }
                 break;
@@ -1118,6 +1131,7 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
                         // as a connection error (uncorrelated handle).
                         weAlreadyDetached = pl4.detached;
                         pl4.detached = true; // delivery fiber exits on its next pass
+                        wakeLinks(c);
                         if (pl4.pendingActive) // reclaim any in-flight fragment budget
                             c.pendingBytes = c.pendingBytes >= pl4.pending.length
                                 ? c.pendingBytes - pl4.pending.length : 0;
@@ -3965,6 +3979,13 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
                     consumerLeave(queue, number);
                 }
             }
+            Dry dry; // (a stream is never empty: there it looks every 1 ms)
+            if (line !is null)
+                dry = dryOf(queue, queueMaxPrio(queue), cc.dry);
+            scope (exit)
+                if (dry !is null)
+                    dryEnd(dry, cc.dry);
+            bool vain; // the last one to be told found nothing: others are faster
             // park until the attach reply flush (0-9-1 flushSeq lesson: the
             // attach echo must hit the wire before the first transfer)
             try
@@ -4203,7 +4224,13 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
                         a10Send(cc, cast(const(ubyte)[]) outd.data);
                     }
                     try
-                        sleep(1.msecs);
+                        if (dry is null || vain)
+                        {
+                            vain = false;
+                            sleep(1.msecs);
+                        }
+                        else
+                            vain = dry.wait(cast(uint) gConfig.amqpDb);
                     catch (Exception)
                         return;
                     continue;
@@ -4214,6 +4241,7 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
                     fprintf(stderr, "A10 DELIVER h=%u credit=%u pos=%lld\n", h5,
                             pl5.outCredit, pl5.streamPos);
                 }
+                vain = false;
                 // build transfer + message
                 immutable did = ps5.nextOutgoingId++;
                 pl5.deliveryCount++;

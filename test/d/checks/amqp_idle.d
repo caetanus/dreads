@@ -1,0 +1,105 @@
+/// Consumers of empty queues cost next to nothing, and have a message at once, whatever kind they are:
+/// of a plain queue, of one with priorities, over AMQP 1.0. [SHARDS,...]
+module checks.amqp_idle;
+
+import lib, amqp, amqp10;
+import std.file : readText;
+
+private enum N = 200; // consumers of a kind
+
+/// What the server's threads have used, in seconds.
+private double used(Server s)
+{
+    auto f = readText(format("/proc/%d/stat", s.id)).findSplitAfter(") ")[1].split;
+    return (f[11].to!double + f[12].to!double) / 100;
+}
+
+private void check(Server s, ushort port, Report rep)
+{
+    auto see = new Amqp(port);
+    see.queue("plain");
+    Decl d = {args: ["x-max-priority": Val(5)]};
+    see.queue("prio", d);
+    see.queue("ten");
+    Amqp[] cs;
+    Receiver[] rs;
+    void costs(string kind)
+    {
+        sleep(500.msecs);
+        immutable was = s.used;
+        sleep(2.seconds);
+        immutable share = (s.used - was) / 2;
+        if (share > .1)
+            rep.fail(format("%d consumers of an empty queue (%s) keep %.0f%% of a core busy", N, kind, share * 100));
+    }
+
+    foreach (queue; ["plain", "prio"])
+    {
+        foreach (_; 0 .. N)
+        {
+            cs ~= new Amqp(port);
+            cs[$ - 1].consume(queue, 10);
+        }
+        costs(queue);
+        // each level, and right after one another
+        double worst = 0;
+        auto mine = cs[$ - N .. $];
+        size_t all() { return mine.map!(c => c.got.length).sum; }
+        foreach (i; 0 .. 60)
+        {
+            immutable t = clock, before = all;
+            see.post("", queue, "x", Props(i % 7)); // (6 is more than it has)
+            if (!eventually(() => all == before + 1, 3.seconds, 1.msecs))
+                return rep.fail(format("message %d to %s does not come", i, queue));
+            worst = max(worst, clock - t);
+            sleep((i % 3 * 5).msecs);
+        }
+        if (worst > .05)
+            rep.fail(format("%s: a message took %.0f ms", queue, worst * 1e3));
+        foreach (c; mine)
+            c.cut();
+    }
+
+    foreach (_; 0 .. N)
+        rs ~= new Receiver(port, "ten", 100);
+    costs("AMQP 1.0");
+    foreach (r; rs[1 .. $])
+        r.cut();
+    sleep(200.msecs);
+    foreach (i; 0 .. 40) // (one, and the rest are gone)
+    {
+        immutable t = clock;
+        see.post("", "ten", "x");
+        rs[0].next();
+        rs[0].settle(i, i, Outcome.accepted);
+        if (i > 0 && clock - t > .05)
+            rep.fail(format("AMQP 1.0: message %d took %.0f ms", i, (clock - t) * 1e3));
+        sleep((i % 3 * 5).msecs);
+    }
+    immutable t = clock;
+    rs[0].detach();
+    if (clock - t > .05)
+        rep.fail(format("AMQP 1.0: a link that waits took %.0f ms to end", (clock - t) * 1e3));
+    rs[0].cut();
+    see.cut();
+}
+
+int run(Env e)
+{
+    bool ok = true;
+    foreach (i, shards; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    {
+        auto rep = new Report;
+        immutable port = cast(ushort)(e.port + 20 * i), at = cast(ushort)(port + 10);
+        auto s = new Server(e.bin, format("%s/amqp_idle%s", e.dir, shards), port, "--shards", shards, "--amqp-port", at.to!string);
+        scope (exit) s.stop();
+        s.start(true).up;
+        try
+            check(s, at, rep);
+        catch (Exception x)
+            rep.fail(x.msg);
+        ok &= rep.end(shards) == 0;
+        Client.closeAll();
+    }
+    return !ok;
+}
