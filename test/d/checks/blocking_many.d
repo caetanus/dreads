@@ -61,7 +61,7 @@ private void check(Report rep, string mode, ushort port, Server)
                 cs[i] ~= c;
                 n++;
                 // the first of a key is the first to get something
-                if (ways[i % $].waits.length > 1 && !eventually(() => blocked == n))
+                if (ways[i % $].waits.length > 1 && !eventually(() => blocked == n, 10.seconds, dur!"usecs"(50))) // (hundreds of times)
                     return rep.fail(format("%d wait, not %d", blocked, n));
             }
         }
