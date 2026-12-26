@@ -49,7 +49,7 @@ alias Table = Val[string];
 /// How to declare a queue or an exchange.
 struct Decl
 {
-    bool durable = true, exclusive, autoDelete, passive;
+    bool durable = true, exclusive, autoDelete, passive, internal;
     Table args;
 }
 
@@ -209,7 +209,7 @@ final class Amqp
 
     void exchange(string name, string type, Decl d = Decl.init)
     {
-        call(40, 10, be(0, 2) ~ str(name) ~ str(type) ~ cast(char)(d.passive | d.durable << 1) ~ encode(d.args), 11);
+        call(40, 10, be(0, 2) ~ str(name) ~ str(type) ~ cast(char)(d.passive | d.durable << 1 | d.internal << 3) ~ encode(d.args), 11);
     }
 
     void bind(string queue, string exchange, string key = "", Table args = null)

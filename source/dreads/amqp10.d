@@ -19,7 +19,7 @@ import dreads.mem : ByteBuffer;
 import dreads.config : gConfig;
 import dreads.dict : fmtLong;
 import dreads.amqpdry : Dry;
-import dreads.amqp : argForm, Line, QUEUE_ARGS, QUEUE_ARGS_ANY, queueArgs, queueMaxPrio, sameArgs, dryEnd, dryOf;
+import dreads.amqp : argForm, isExchange, Line, reserved, QUEUE_ARGS, QUEUE_ARGS_ANY, queueArgs, queueMaxPrio, sameArgs, dryEnd, dryOf;
 
 // ---------------------------------------------------------------------------
 // Wire constants
@@ -518,6 +518,8 @@ enum ulong DESC_ERROR = 0x1D;
 // ---------------------------------------------------------------------------
 // Connection state
 
+private enum ubyte NO_MODE = 255;
+
 private struct A10Link
 {
     string name;
@@ -525,8 +527,13 @@ private struct A10Link
     bool clientSender; // role=false in the client's attach: it SENDS to us
     string exchange; // resolved target ("" = default exchange)
     string rkey; // resolved routing key (queue name for direct addresses)
-    ulong deliveryCount; // sender's count at attach + settled transfers
+    uint deliveryCount; // the sender's, from what it was at the attach on (it wraps)
     uint creditGranted;
+    uint taken; // transfers since the last credit
+    ubyte sndMode = NO_MODE, rcvMode = NO_MODE; // as asked for
+    const(ubyte)[] srcRaw, tgtRaw; // its source and target as they came (while it attaches only)
+
+    bool settles() const @nogc nothrow { return sndMode == 1; } // what is sent needs no answer
     ubyte[] pending; // more=true transfer fragments accumulate here (GC array)
     bool pendingActive;
     ulong pendingDeliveryId;
@@ -561,34 +568,186 @@ private struct A10Link
     bool bloomPass; // cached: does the current chunk pass the value filter?
 }
 
-/// Address grammar shared by attach targets/sources and per-message `to`.
-private void a10ResolveAddress(scope const(char)[] address,
+/// Address grammar shared by attach targets/sources and per-message `to`. False: it is none.
+private bool a10ResolveAddress(scope const(char)[] address,
         return scope char[] exBuf, return scope char[] rkBuf,
         out const(char)[] exch, out const(char)[] rk) @nogc nothrow
 {
+    static bool starts(scope const(char)[] a, string with_) { return a.length >= with_.length && a[0 .. with_.length] == with_; }
+    static size_t slash(scope const(char)[] a)
+    {
+        foreach (k, ch; a)
+            if (ch == '/')
+                return k;
+        return a.length;
+    }
+    static bool encoded(scope const(char)[] a) // one segment, as it should be written
+    {
+        static bool hex(char h) { return h >= '0' && h <= '9' || (h | 32) >= 'a' && (h | 32) <= 'f'; }
+        foreach (k, ch; a)
+            if (ch == '/' || ch == '%' && !(k + 2 < a.length && hex(a[k + 1]) && hex(a[k + 2])))
+                return false;
+        return true;
+    }
+
     exch = "";
     rk = address;
-    enum QP = "/queues/";
-    if (address.length > QP.length && address[0 .. QP.length] == QP)
+    if (address.length == 0)
+        return false;
+    if (address[0] != '/')
+        return true; // a bare name: a queue
+    enum QP = "/queues/", XP = "/exchanges/";
+    if (starts(address, QP))
     {
-        rk = a10UriDecode(address[QP.length .. $], rkBuf);
-        return;
+        auto q = address[QP.length .. $];
+        rk = a10UriDecode(q, rkBuf);
+        return q.length && encoded(q);
     }
-    foreach (pfx; ["/exchanges/", "/exchange/"])
-        if (address.length > pfx.length && address[0 .. pfx.length] == pfx)
+    if (starts(address, XP))
+    {
+        auto rest = address[XP.length .. $];
+        immutable at = slash(rest);
+        auto key = at < rest.length ? rest[at + 1 .. $] : "";
+        exch = a10UriDecode(rest[0 .. at], exBuf);
+        rk = a10UriDecode(key, rkBuf);
+        return at > 0 && encoded(rest[0 .. at]) && encoded(key);
+    }
+    // the addresses of RabbitMQ 3
+    foreach (pfx; ["/queue/", "/amq/queue/"])
+        if (starts(address, pfx))
         {
-            auto rest = address[pfx.length .. $];
-            size_t slash = rest.length;
-            foreach (k, ch3; rest)
-                if (ch3 == '/')
-                {
-                    slash = k;
-                    break;
-                }
-            exch = a10UriDecode(rest[0 .. slash], exBuf);
-            rk = slash < rest.length ? a10UriDecode(rest[slash + 1 .. $], rkBuf) : "";
-            return;
+            rk = a10UriDecode(address[pfx.length .. $], rkBuf);
+            return rk.length > 0;
         }
+    if (starts(address, "/topic/"))
+    {
+        exch = "amq.topic";
+        rk = a10UriDecode(address["/topic/".length .. $], rkBuf);
+        return true;
+    }
+    if (starts(address, "/exchange/"))
+    {
+        auto rest = address["/exchange/".length .. $];
+        immutable at = slash(rest);
+        exch = a10UriDecode(rest[0 .. at], exBuf);
+        rk = at < rest.length ? a10UriDecode(rest[at + 1 .. $], rkBuf) : "";
+        return at > 0;
+    }
+    return false;
+}
+
+/// Pieces, put together in `t`.
+private const(char)[] say(return ref ByteBuffer t, scope const(char)[][] parts...) nothrow
+{
+    t.clear();
+    foreach (p; parts)
+        t.append(p);
+    return cast(const(char)[]) t.data;
+}
+
+private const(char)[] noQueue(return ref ByteBuffer t, scope const(char)[] q) nothrow
+{
+    return say(t, "no queue '", q, "' in vhost '/'");
+}
+
+private const(char)[] noExchange(return ref ByteBuffer t, scope const(char)[] x) nothrow
+{
+    return say(t, "no exchange '", x, "' in vhost '/'");
+}
+
+private const(char)[] locked(return ref ByteBuffer t, scope const(char)[] q) nothrow
+{
+    return say(t, "cannot obtain exclusive access to locked queue '", q, "' in vhost '/'");
+}
+
+private void errorOf(ref ByteBuffer o, scope const(char)[] condition, scope const(char)[] text) nothrow
+{
+    auto el = a10OpenPerf(o, cast(ubyte) DESC_ERROR);
+    a10Sym(o, condition);
+    a10Str(o, text);
+    el.n = 2;
+    a10Close(o, el);
+}
+
+/// The end of a session (`code` END) or of the connection (CLOSE), with what was wrong.
+private void a10SendEnd(A10Conn c, ushort fchan, ulong code, scope const(char)[] condition = null,
+        scope const(char)[] text = null) nothrow
+{
+    ByteBuffer o;
+    auto f = a10FrameStart(o, FRAME_TYPE_AMQP, fchan);
+    auto l = a10OpenPerf(o, cast(ubyte) code);
+    if (condition.length)
+    {
+        errorOf(o, condition, text);
+        l.n++;
+    }
+    a10Close(o, l);
+    a10FrameFinish(o, f);
+    a10Send(c, cast(const(ubyte)[]) o.data);
+}
+
+/// The session is over: what it held goes back to its queues. False: there is none.
+private bool a10DropSession(A10Conn c, ushort fchan) nothrow
+{
+    auto ps = fchan in c.sessions;
+    if (ps is null)
+        return false;
+    foreach (ref l; ps.links)
+    {
+        l.detached = true; // (or they would take again what is given back)
+        if (l.pendingActive)
+            c.pendingBytes -= l.pending.length <= c.pendingBytes ? l.pending.length : c.pendingBytes;
+    }
+    wakeLinks(c);
+    a10RequeueUnsettled(c, fchan, uint.max);
+    try
+        c.sessions.remove(fchan);
+    catch (Exception)
+    {
+    }
+    return true;
+}
+
+/// The client did in a session what cannot be done.
+private void a10Fail(A10Conn c, ushort fchan, scope const(char)[] condition, scope const(char)[] text) nothrow
+{
+    if (a10DropSession(c, fchan))
+        a10SendEnd(c, fchan, PERF_END, condition, text);
+}
+
+/// Our side of a session, and of one of its links.
+private void a10SendFlow(A10Conn c, ushort fchan, A10Session* ps, A10Link* l, bool drained = false, bool empty = false) nothrow
+{
+    ByteBuffer o;
+    auto f = a10FrameStart(o, FRAME_TYPE_AMQP, fchan);
+    auto p = a10OpenPerf(o, cast(ubyte) PERF_FLOW);
+    ps.arrived = 0;
+    a10UInt(o, ps.nextIncomingId);
+    a10UInt(o, A10_WINDOW);
+    a10UInt(o, ps.nextTransferId);
+    a10UInt(o, A10_WINDOW);
+    p.n = 4;
+    if (l !is null)
+    {
+        a10UInt(o, l.handle);
+        a10UInt(o, l.deliveryCount);
+        if (l.clientSender)
+            l.taken = 0;
+        a10UInt(o, l.clientSender ? l.creditGranted : l.outCredit);
+        p.n = 7;
+        if (!l.clientSender)
+        {
+            if (empty)
+                a10UInt(o, 0); // available
+            else
+                a10Null(o);
+            a10Bool(o, drained);
+            p.n = 9;
+        }
+    }
+    a10Close(o, p);
+    a10FrameFinish(o, f);
+    a10Send(c, cast(const(ubyte)[]) o.data);
 }
 
 /// One in-flight (unsettled) delivery we sent on a receiver link.
@@ -605,8 +764,10 @@ private struct A10Session
 {
     ushort remoteCh; // the client's channel for this session
     uint nextIncomingId; // next transfer-id we expect
-    uint incomingWindow = 2048;
+    uint arrived; // transfers since we last told our window
     uint nextOutgoingId; // delivery-id source for OUR transfers
+    uint nextTransferId; // frames of them sent (a big message is several)
+    uint window; // so many more may be sent
     uint mgmtRecvHandle = uint.max; // the client's management RECEIVER link
     A10Link[uint] links; // keyed by the client's handle
     A10Out[ulong] unsettled; // delivery-id -> in-flight delivery (we sent)
@@ -624,6 +785,10 @@ private final class A10Conn
     long lastReadMs; // MonoTime ms (dead-peer, 0-9-1 lesson: never gClock)
     bool hbStarted;
     ulong connId; // exclusivity token (shared generator with 0-9-1 conns)
+    uint maxFrame = uint.max; // the largest its client takes
+    ushort maxChannel = A10_MAX_CHANNEL;
+    string user = "guest"; // who it is
+    string bad; // what was wrong with the last frame
     A10Session[ushort] sessions; // keyed by the CLIENT channel
     ulong[] dispScratch; // disposition settle-id snapshot (read fiber only)
     size_t pendingBytes; // aggregate multi-frame fragment bytes in flight
@@ -632,6 +797,10 @@ private final class A10Conn
     // NOT be a thread-shared static (a sibling's a10ReadFrame would refill it
     // during the park -> this conn parses the sibling's frame bytes).
     TaskMutex wlock; // two writers (read-loop replies + delivery fibers)
+    ByteBuffer output; // frames to be written (see a10Send)
+    ByteBuffer going; // those that are being written
+    uint acked, ackFirst; // so many transfers accepted, from this one on: one disposition for all
+    ushort ackChannel;
 
     this(TCPConnection c) nothrow
     {
@@ -681,6 +850,8 @@ private void closeQuiet(TCPConnection tcp) nothrow
 
 enum uint A10_OUR_IDLE_MS = 30_000; // what we advertise in open
 enum uint A10_MAX_FRAME = 1 << 20;
+enum uint A10_WINDOW = 2048; // transfers we take until the next flow
+enum ushort A10_MAX_CHANNEL = 1024;
 /// Per-connection link cap: each attach inserts ps.links[handle] for any u32
 /// and (for receivers) spawns a delivery fiber able to buffer a 16MiB fragment.
 /// Bound the total so one connection can't exhaust memory/fibers.
@@ -704,13 +875,69 @@ private long monoMs10() nothrow @trusted
         return 0;
 }
 
+/// Frames for the client. They are written together: by who reads, when nothing more has come, and by
+/// who delivers, when there is nothing more to deliver (or BATCH of them, whoever it is).
 private void a10Send(A10Conn c, scope const(ubyte)[] bytes) nothrow
 {
+    a10PutAcks(c);
+    c.output.append(cast(const(char)[]) bytes);
+    if (c.output.length >= BATCH)
+        a10Flush(c);
+}
+
+private enum BATCH = 16 * 1024;
+
+/// A transfer is accepted.
+private void a10Accept(A10Conn c, ushort fchan, uint id) nothrow
+{
+    if (c.acked && (c.ackChannel != fchan || c.ackFirst + c.acked != id))
+        a10PutAcks(c);
+    if (c.acked++ == 0)
+    {
+        c.ackChannel = fchan;
+        c.ackFirst = id;
+    }
+    if (c.acked >= 256)
+        a10Flush(c);
+}
+
+private void a10PutAcks(A10Conn c) nothrow
+{
+    if (c.acked == 0)
+        return;
+    immutable n = c.acked;
+    c.acked = 0;
+    a10PutSettle(c.output, c.ackChannel, true, c.ackFirst, c.ackFirst + n - 1, 0x24);
+}
+
+private void a10Flush(A10Conn c) nothrow
+{
+    import std.algorithm.mutation : swap;
+
+    a10PutAcks(c);
+    if (c.output.empty)
+        return;
     try
     {
         c.wlock.lock();
         scope (exit)
             c.wlock.unlock();
+        if (c.output.empty) // (while we waited)
+            return;
+        c.going.clear();
+        swap(c.output, c.going);
+        a10Write(c, cast(const(ubyte)[]) c.going.data);
+        c.going.trim(4 * BATCH);
+    }
+    catch (Exception)
+        c.closing = true;
+}
+
+// (whoever calls it has the lock)
+private void a10Write(A10Conn c, scope const(ubyte)[] bytes) nothrow
+{
+    try
+    {
         if (c.tlsLeg !is null)
         {
             if (!legSend(c.tlsLeg, c.tcp, bytes))
@@ -727,14 +954,15 @@ private void a10Send(A10Conn c, scope const(ubyte)[] bytes) nothrow
 // SASL layer
 
 /// PLAIN initial-response: authzid NUL authcid NUL passwd (same as 0-9-1).
-private bool a10SaslCheck(scope const(ubyte)[] mech, scope const(ubyte)[] resp) nothrow @trusted
+private bool a10SaslCheck(scope const(ubyte)[] mech, scope const(ubyte)[] resp, ref string user) nothrow @trusted
 {
     import dreads.acl : aclUser, aclCheckPassword, aclUserCount;
 
-    if (aclUserCount() <= 1)
-        return true; // legacy accept-any (same gate as every other skin)
+    immutable any = aclUserCount() <= 1; // legacy accept-any (same gate as every other skin)
     if (mech == cast(const(ubyte)[]) "ANONYMOUS")
-        return false; // ACL configured: anonymous is refused
+        return any; // ACL configured: anonymous is refused
+    if (mech != cast(const(ubyte)[]) "PLAIN")
+        return false;
     const(char)[] auser, apass;
     auto sr = cast(const(char)[]) resp;
     size_t z1 = sr.length, z2 = sr.length;
@@ -749,11 +977,16 @@ private bool a10SaslCheck(scope const(ubyte)[] mech, scope const(ubyte)[] resp) 
                 break;
             }
         }
-    if (z1 < sr.length && z2 < sr.length)
-    {
-        auser = sr[z1 + 1 .. z2];
-        apass = sr[z2 + 1 .. $];
-    }
+    if (z1 == sr.length || z2 == sr.length)
+        return false;
+    auser = sr[z1 + 1 .. z2];
+    apass = sr[z2 + 1 .. $];
+    try
+        user = auser.idup;
+    catch (Exception)
+        return false;
+    if (any)
+        return true;
     auto au = aclUser(auser.length ? auser : "default");
     return au !is null && au.enabled && aclCheckPassword(au, apass);
 }
@@ -773,6 +1006,7 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
     c.connId = a10NewConnId();
     scope (exit)
     {
+        a10Flush(c);
         c.closing = true;
         wakeLinks(c);
         a10TeardownRequeue(c);
@@ -838,7 +1072,7 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
                     resp = r2.bytes;
             }
             immutable pass = mech.kind == A10Val.Kind.str
-                && a10SaslCheck(mech.bytes, resp);
+                && a10SaslCheck(mech.bytes, resp, c.user);
             outb.clear();
             {
                 auto f = a10FrameStart(outb, FRAME_TYPE_SASL, 0);
@@ -890,8 +1124,18 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
         ubyte ftype;
         ushort fchan;
         if (!a10ReadFrame(c, body_, ftype, fchan))
+        {
+            if (opened && c.bad.length)
+                a10SendEnd(c, 0, PERF_CLOSE, "amqp:connection:framing-error", c.bad);
             return;
+        }
         c.lastReadMs = monoMs10();
+        if (opened && (ftype != FRAME_TYPE_AMQP || fchan > c.maxChannel))
+        {
+            a10SendEnd(c, 0, PERF_CLOSE, "amqp:connection:framing-error",
+                    ftype != FRAME_TYPE_AMQP ? "not a frame of AMQP" : "channel number over the maximum");
+            return;
+        }
         if (body_.length == 0)
             continue; // empty frame = keepalive
         A10Dec fields;
@@ -903,14 +1147,27 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
             {
                 // fields: container-id, hostname, max-frame-size, channel-max,
                 // idle-time-out, ...
+                if (opened)
+                {
+                    a10SendEnd(c, 0, PERF_CLOSE, "amqp:illegal-state", "the connection is open");
+                    return;
+                }
                 if (nf >= 1)
                     fields.skipValue(); // container-id
                 if (nf >= 2)
                     fields.skipValue(); // hostname
                 if (nf >= 3)
-                    fields.skipValue(); // max-frame-size
+                {
+                    auto v = fields.readValue(); // max-frame-size
+                    if (v.kind == A10Val.Kind.u64)
+                        c.maxFrame = v.u < 512 ? 512 : cast(uint) v.u; // [2.7.1: none takes less]
+                }
                 if (nf >= 4)
-                    fields.skipValue(); // channel-max
+                {
+                    auto v = fields.readValue(); // channel-max
+                    if (v.kind == A10Val.Kind.u64 && v.u < c.maxChannel)
+                        c.maxChannel = cast(ushort) v.u;
+                }
                 if (nf >= 5)
                 {
                     auto it = fields.readValue();
@@ -928,7 +1185,7 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
                     outb.appendByte(0x70); // max-frame-size uint
                     a10PutU32(outb, A10_MAX_FRAME);
                     l.n++;
-                    a10UShort(outb, 1024); // channel-max
+                    a10UShort(outb, A10_MAX_CHANNEL); // channel-max
                     l.n++;
                     outb.appendByte(0x70); // idle-time-out
                     a10PutU32(outb, A10_OUR_IDLE_MS);
@@ -979,22 +1236,19 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
                 break;
             }
         case PERF_CLOSE:
-            {
-                outb.clear();
-                {
-                    auto f = a10FrameStart(outb, FRAME_TYPE_AMQP, 0);
-                    auto l = a10OpenPerf(outb, cast(ubyte) PERF_CLOSE);
-                    a10Close(outb, l);
-                    a10FrameFinish(outb, f);
-                }
-                a10Send(c, cast(const(ubyte)[]) outb.data);
-                return;
-            }
+            a10SendEnd(c, 0, PERF_CLOSE);
+            return;
         case PERF_BEGIN:
             {
                 if (!opened)
                     return;
+                if (fchan in c.sessions)
+                {
+                    a10Fail(c, fchan, "amqp:illegal-state", "the session is there already");
+                    break;
+                }
                 A10Session sess;
+                sess.window = A10_WINDOW;
                 sess.remoteCh = fchan;
                 if (nf >= 2)
                 {
@@ -1002,6 +1256,12 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
                     auto noid = fields.readValue(); // next-outgoing-id
                     if (noid.kind == A10Val.Kind.u64)
                         sess.nextIncomingId = cast(uint) noid.u;
+                }
+                if (nf >= 3)
+                {
+                    auto w = fields.readValue(); // incoming-window
+                    if (w.kind == A10Val.Kind.u64)
+                        sess.window = cast(uint) w.u;
                 }
                 try
                     c.sessions[fchan] = sess;
@@ -1016,9 +1276,9 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
                     l.n++;
                     a10UInt(outb, 0); // next-outgoing-id
                     l.n++;
-                    a10UInt(outb, 2048); // incoming-window
+                    a10UInt(outb, A10_WINDOW); // incoming-window
                     l.n++;
-                    a10UInt(outb, 2048); // outgoing-window
+                    a10UInt(outb, A10_WINDOW); // outgoing-window
                     l.n++;
                     a10Close(outb, l);
                     a10FrameFinish(outb, f);
@@ -1027,27 +1287,9 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
                 break;
             }
         case PERF_END:
-            {
-                if (auto ps = fchan in c.sessions)
-                    foreach (ref l; ps.links)
-                        l.detached = true; // (or they would take again what is given back)
-                wakeLinks(c);
-                a10RequeueUnsettled(c, fchan, uint.max);
-                try
-                    c.sessions.remove(fchan);
-                catch (Exception)
-                {
-                }
-                outb.clear();
-                {
-                    auto f = a10FrameStart(outb, FRAME_TYPE_AMQP, fchan);
-                    auto l = a10OpenPerf(outb, cast(ubyte) PERF_END);
-                    a10Close(outb, l);
-                    a10FrameFinish(outb, f);
-                }
-                a10Send(c, cast(const(ubyte)[]) outb.data);
-                break;
-            }
+            if (a10DropSession(c, fchan)) // (or we said so first: that was the answer)
+                a10SendEnd(c, fchan, PERF_END);
+            break;
         case PERF_ATTACH:
             a10HandleAttach(c, fchan, fields, nf, outb);
             break;
@@ -1055,49 +1297,8 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
             a10HandleTransfer(c, fchan, fields, nf, body_, outb);
             break;
         case PERF_FLOW:
-            {
-                // fields: next-incoming-id(0) incoming-window(1)
-                // next-outgoing-id(2) outgoing-window(3) handle(4)
-                // delivery-count(5) link-credit(6) ... drain(9)
-                if (auto psf = fchan in c.sessions)
-                {
-                    foreach (k4; 0 .. 4)
-                        if (nf > k4)
-                            fields.skipValue();
-                    uint handle = uint.max;
-                    if (nf >= 5)
-                    {
-                        auto h4 = fields.readValue();
-                        if (h4.kind == A10Val.Kind.u64)
-                            handle = cast(uint) h4.u;
-                    }
-                    if (nf >= 6)
-                        fields.skipValue(); // delivery-count (their view)
-                    uint credit = 0;
-                    if (nf >= 7)
-                    {
-                        auto cr = fields.readValue();
-                        if (cr.kind == A10Val.Kind.u64)
-                            credit = cast(uint) cr.u;
-                    }
-                    if (nf >= 8)
-                        fields.skipValue(); // available
-                    bool drain = false;
-                    if (nf >= 9)
-                    {
-                        auto dr = fields.readValue();
-                        drain = dr.kind == A10Val.Kind.boolean && dr.b;
-                    }
-                    if (handle != uint.max)
-                        if (auto plf = handle in psf.links)
-                        {
-                            plf.outCredit = credit;
-                            plf.drain = drain;
-                            wakeLinks(c);
-                        }
-                }
-                break;
-            }
+            a10HandleFlow(c, fchan, fields, nf);
+            break;
         case PERF_DISPOSITION:
             a10HandleDisposition(c, fchan, fields, nf);
             break;
@@ -1115,10 +1316,16 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
                     if (h2.kind == A10Val.Kind.u64)
                         handle = cast(uint) h2.u;
                 }
+                bool closed = false;
+                if (nf >= 2)
+                {
+                    auto v = fields.readValue();
+                    closed = v.kind == A10Val.Kind.boolean && v.b;
+                }
                 if (handle == uint.max)
                     break; // detach with no handle: ignore (don't tear down link 0
                 // or mass-requeue via the uint.max "all handles" sentinel)
-                bool weAlreadyDetached = false;
+                bool weAlreadyDetached = true; // (or it never was)
                 if (auto ps = fchan in c.sessions)
                 {
                     if (auto pl4 = handle in ps.links)
@@ -1153,7 +1360,7 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
                     auto l = a10OpenPerf(outb, cast(ubyte) PERF_DETACH);
                     a10UInt(outb, handle);
                     l.n++;
-                    a10Bool(outb, true); // closed
+                    a10Bool(outb, closed);
                     l.n++;
                     a10Close(outb, l);
                     a10FrameFinish(outb, f);
@@ -1164,24 +1371,60 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
         default:
             if (!opened)
                 return;
-            outb.clear();
-            {
-                auto f = a10FrameStart(outb, FRAME_TYPE_AMQP, 0);
-                auto l = a10OpenPerf(outb, cast(ubyte) PERF_CLOSE);
-                auto el = a10OpenPerf(outb, cast(ubyte) DESC_ERROR);
-                a10Sym(outb, "amqp:not-implemented");
-                el.n++;
-                a10Str(outb, "M2 speaks open/begin/attach/transfer/detach/end/close");
-                el.n++;
-                a10Close(outb, el);
-                l.n++;
-                a10Close(outb, l);
-                a10FrameFinish(outb, f);
-            }
-            a10Send(c, cast(const(ubyte)[]) outb.data);
+            a10SendEnd(c, 0, PERF_CLOSE, "amqp:decode-error", "what came is nothing of AMQP 1.0");
             return;
         }
     }
+}
+
+/// flow: how much we may send, in all and on a link.
+private void a10HandleFlow(A10Conn c, ushort fchan, ref A10Dec fields, uint nf) nothrow
+{
+    // next-incoming-id(0) incoming-window(1) next-outgoing-id(2) outgoing-window(3) handle(4)
+    // delivery-count(5) link-credit(6) available(7) drain(8) echo(9)
+    A10Val[10] f;
+    foreach (i, ref v; f)
+        if (nf > i)
+            v = fields.readValue();
+    static uint num(ref const A10Val v) @nogc nothrow { return v.kind == A10Val.Kind.u64 ? cast(uint) v.u : 0; }
+    static bool yes(ref const A10Val v) @nogc nothrow { return v.kind == A10Val.Kind.boolean && v.b; }
+
+    auto ps = fchan in c.sessions;
+    if (ps is null)
+        return;
+    if (f[1].kind == A10Val.Kind.u64)
+    {
+        immutable w = num(f[1]), under = ps.nextTransferId - num(f[0]); // (on their way when it said so)
+        ps.window = w > under ? w - under : 0;
+    }
+    immutable echo = yes(f[9]);
+    if (f[4].kind != A10Val.Kind.u64)
+    {
+        if (echo)
+            a10SendFlow(c, fchan, ps, null);
+        return;
+    }
+    auto l = num(f[4]) in ps.links;
+    if (l is null || l.detached)
+        return; // (credit sent with an attach we refused)
+    bool now = echo;
+    if (!l.clientSender)
+    {
+        immutable ahead = cast(int)(l.deliveryCount - num(f[5])); // sent since it counted
+        immutable credit = num(f[6]);
+        l.outCredit = ahead <= 0 ? credit : credit > ahead ? credit - ahead : 0;
+        l.drain = yes(f[8]);
+        if (l.drain && l.outCredit == 0)
+        {
+            l.drain = false;
+            a10SendFlow(c, fchan, ps, l, true);
+            return;
+        }
+        now &= !l.drain; // (or it is answered when there is nothing more)
+    }
+    if (now)
+        a10SendFlow(c, fchan, ps, l);
+    wakeLinks(c);
 }
 
 /// attach: the client-sender case (role=false) — resolve the target address,
@@ -1234,87 +1477,90 @@ private void a10HandleAttach(A10Conn c, ushort fchan, ref A10Dec fields,
             return;
         }
     }
-    if (nf >= 4)
-        fields.skipValue(); // snd-settle-mode
-    if (nf >= 5)
-        fields.skipValue(); // rcv-settle-mode
-    const(char)[] address;
-    char[512] addrBuf = void;
-    size_t addrLen = 0;
-    // client-sender: the address is the TARGET (field 6); client-receiver:
-    // it is the SOURCE (field 5). Both are described lists with the address
-    // string at field 0.
-    static bool grabAddr(ref A10Dec fs, ref char[512] buf, ref size_t blen) nothrow
+    if (auto old = lk.handle in ps.links)
+        if (!old.detached)
+        {
+            char[24] n = void;
+            ByteBuffer t;
+            a10Fail(c, fchan, "amqp:session:handle-in-use", say(t, "handle ", fmtLong(lk.handle, n[]), " is already associated with a link"));
+            return;
+        }
+    static ubyte mode(A10Val v, ubyte most) @nogc nothrow
     {
-        auto tgt = fs.readValue();
-        if (tgt.kind != A10Val.Kind.described)
-            return false;
-        auto inner = fs.readValue();
-        if (inner.kind != A10Val.Kind.list || inner.count < 1)
-            return false;
-        auto td = A10Dec(inner.bytes);
-        auto av = td.readValue();
-        if (av.kind != A10Val.Kind.str || av.bytes.length > buf.length)
-            return false;
-        buf[0 .. av.bytes.length] = cast(const(char)[]) av.bytes;
-        blen = av.bytes.length;
-        return true;
+        return v.kind == A10Val.Kind.u64 && v.u <= most ? cast(ubyte) v.u : NO_MODE;
     }
 
-    if (nf >= 6)
+    if (nf >= 4)
+        lk.sndMode = mode(fields.readValue(), 2);
+    if (nf >= 5)
+        lk.rcvMode = mode(fields.readValue(), 1);
+
+    /// A source or a target: its address (0), whether it is to be made (4), the filters of a source (7).
+    static struct End
     {
-        if (!lk.clientSender)
+        const(ubyte)[] raw;
+        ulong code;
+        const(char)[] address;
+        bool dynamic;
+        const(ubyte)[] filter;
+    }
+
+    static End end(ref A10Dec fs) @nogc nothrow
+    {
+        End e;
+        immutable at = fs.i;
+        auto t = fs.readValue();
+        if (t.kind != A10Val.Kind.described)
+            return e;
+        e.code = t.u;
+        auto inner = fs.readValue();
+        if (!fs.ok)
+            return End.init;
+        e.raw = fs.p[at .. fs.i];
+        if (inner.kind != A10Val.Kind.list)
+            return e;
+        auto d = A10Dec(inner.bytes);
+        foreach (k; 0 .. inner.count)
         {
-            // source: address (0) + FILTER set (7) — parse both
-            auto tgt = fields.readValue();
-            if (tgt.kind == A10Val.Kind.described)
-            {
-                auto inner = fields.readValue();
-                if (inner.kind == A10Val.Kind.list && inner.count >= 1)
-                {
-                    auto td = A10Dec(inner.bytes);
-                    auto av = td.readValue();
-                    if (av.kind == A10Val.Kind.str && av.bytes.length <= addrBuf.length)
-                    {
-                        addrBuf[0 .. av.bytes.length] = cast(const(char)[]) av.bytes;
-                        addrLen = av.bytes.length;
-                        address = addrBuf[0 .. addrLen];
-                    }
-                    // skip fields 1..6, capture field 7 (filter) RAW
-                    foreach (fi3; 1 .. 7)
-                        if (inner.count > fi3)
-                            td.skipValue();
-                    if (inner.count >= 8)
-                    {
-                        immutable fAt = td.i;
-                        td.skipValue();
-                        if (td.ok && td.i > fAt)
-                            try
-                                lk.srcFilterRaw = inner.bytes[fAt .. td.i].idup;
-                            catch (Exception)
-                            {
-                            }
-                    }
-                }
-            }
+            immutable a = d.i;
+            auto v = d.readValue();
+            if (v.kind == A10Val.Kind.described)
+                cast(void) d.readValue();
+            if (!d.ok)
+                break;
+            if (k == 0 && v.kind == A10Val.Kind.str)
+                e.address = cast(const(char)[]) v.bytes;
+            else if (k == 4)
+                e.dynamic = v.kind == A10Val.Kind.boolean && v.b;
+            else if (k == 7)
+                e.filter = inner.bytes[a .. d.i];
         }
-        else
-            fields.skipValue(); // source unused for a client sender
+        return e;
     }
-    if (nf >= 7 && lk.clientSender)
+
+    End src, tgt;
+    if (nf >= 6)
+        src = end(fields);
+    if (nf >= 7)
+        tgt = end(fields);
+    // (what came stays where it is until this fiber reads the next frame)
+    lk.srcRaw = src.raw;
+    lk.tgtRaw = tgt.raw;
+    foreach (fi2; 7 .. 9)
+        if (nf > fi2)
+            fields.skipValue();
+    if (nf >= 10)
     {
-        if (grabAddr(fields, addrBuf, addrLen))
-            address = addrBuf[0 .. addrLen];
+        auto v = fields.readValue(); // initial-delivery-count
+        if (v.kind == A10Val.Kind.u64 && lk.clientSender)
+            lk.deliveryCount = cast(uint) v.u;
     }
-    else if (nf >= 7)
-        fields.skipValue(); // the target of one that receives
-    // fields 7..12 skipped; field 13 = link properties (rabbitmq:priority)
-    foreach (fi2; 7 .. 13)
+    foreach (fi2; 10 .. 13)
         if (nf > fi2)
             fields.skipValue();
     if (nf >= 14)
     {
-        auto lp = fields.readValue();
+        auto lp = fields.readValue(); // link properties
         if (lp.kind == A10Val.Kind.map)
         {
             auto pv2 = a10MapGet(lp.bytes, lp.count, "rabbitmq:priority");
@@ -1324,15 +1570,35 @@ private void a10HandleAttach(A10Conn c, ushort fchan, ref A10Dec fields,
                 lk.prio = cast(int) pv2.i;
         }
     }
+    auto theirs = lk.clientSender ? tgt : src;
+    ByteBuffer said;
+    if (theirs.dynamic || lk.clientSender && tgt.code == 0x30)
+    {
+        a10RefuseAttach(c, fchan, lk, "amqp:not-implemented",
+                theirs.dynamic ? "dynamic nodes are not supported" : "transactions are not supported");
+        return;
+    }
     // resolve address -> (exchange, rkey): "/queues/N" is a queue,
     // "/exchanges/X[/RK]" routes through X, a plain name is a queue on the
-    // default exchange, and an EMPTY sender target is the anonymous relay
+    // default exchange, and a sender's target without one is the anonymous relay
     // (each message routes by its own properties.to)
+    auto address = theirs.address;
     char[512] exBuf = void, rkBuf = void;
     const(char)[] exch, rk;
-    a10ResolveAddress(address, exBuf, rkBuf, exch, rk);
-    if (lk.clientSender && addrLen == 0)
+    if (lk.clientSender && address.length == 0)
         lk.anonymous = true;
+    else if (address != "/management" && (address.length > 512 || !a10ResolveAddress(address, exBuf, rkBuf, exch, rk)
+            || !lk.clientSender && exch.length)) // (messages are in queues only)
+    {
+        a10RefuseAttach(c, fchan, lk, "amqp:invalid-field", say(said, "bad address: '", address.length > 512 ? "(too long)" : address, "'"));
+        return;
+    }
+    if (!lk.clientSender && src.filter.length)
+        try
+            lk.srcFilterRaw = src.filter.idup;
+        catch (Exception)
+        {
+        }
     try
     {
         lk.exchange = exch.idup;
@@ -1365,7 +1631,7 @@ private void a10HandleAttach(A10Conn c, ushort fchan, ref A10Dec fields,
 
         if (!a10QueueExists(lk.rkey))
         {
-            a10RefuseAttach(c, fchan, lk, "amqp:not-found", lk.rkey);
+            a10RefuseAttach(c, fchan, lk, "amqp:not-found", noQueue(said, lk.rkey));
             return;
         }
     }
@@ -1375,14 +1641,37 @@ private void a10HandleAttach(A10Conn c, ushort fchan, ref A10Dec fields,
 
         if (!a10ExchangeExists(lk.exchange))
         {
-            a10RefuseAttach(c, fchan, lk, "amqp:not-found", lk.exchange);
+            a10RefuseAttach(c, fchan, lk, "amqp:not-found", noExchange(said, lk.exchange));
+            return;
+        }
+        import dreads.amqp : a10ExchangeFlags;
+
+        if (a10ExchangeFlags(lk.exchange) & 8)
+        {
+            a10RefuseAttach(c, fchan, lk, "amqp:unauthorized-access",
+                    say(said, "forbidden to publish to internal exchange '", lk.exchange, "' in vhost '/'"));
             return;
         }
     }
     else if (lk.exchange.length == 0 && lk.rkey.length)
         a10EnsureQueue(lk.rkey); // BARE-name address keeps the declare-on-attach
+    if (!lk.clientSender && !lk.isMgmt)
+    {
+        import dreads.amqp : a10ExclusiveOwner;
+
+        immutable owner = a10ExclusiveOwner(lk.rkey);
+        if (owner != 0 && owner != c.connId)
+        {
+            a10RefuseAttach(c, fchan, lk, "amqp:resource-locked", locked(said, lk.rkey));
+            return;
+        }
+    }
     try
-        ps.links[lk.handle] = lk;
+    {
+        auto kept = lk;
+        kept.srcRaw = kept.tgtRaw = null;
+        ps.links[lk.handle] = kept;
+    }
     catch (Exception)
     {
     }
@@ -1398,12 +1687,17 @@ private void a10HandleAttach(A10Conn c, ushort fchan, ref A10Dec fields,
         l.n++;
         a10Bool(outb, lk.clientSender); // true=receiver iff the client sends
         l.n++;
-        a10Null(outb); // snd-settle-mode
+        a10Mode(outb, lk.clientSender ? lk.sndMode : lk.settles ? 1 : 0);
         l.n++;
-        a10Null(outb); // rcv-settle-mode
+        a10Mode(outb, lk.clientSender ? 0 : lk.rcvMode); // (we settle first)
         l.n++;
         if (lk.clientSender)
-            a10Null(outb); // source
+        {
+            if (lk.srcRaw.length)
+                outb.append(cast(const(char)[]) lk.srcRaw);
+            else
+                a10Null(outb);
+        }
         else
         {
             auto sl = a10OpenPerf(outb, 0x28); // source (we deliver FROM it)
@@ -1424,13 +1718,21 @@ private void a10HandleAttach(A10Conn c, ushort fchan, ref A10Dec fields,
         }
         l.n++;
         {
-            auto tl = a10OpenPerf(outb, 0x29); // target
-            if (lk.clientSender)
+            if (!lk.clientSender && lk.tgtRaw.length)
+                outb.append(cast(const(char)[]) lk.tgtRaw);
+            else
             {
-                a10Str(outb, address);
-                tl.n++;
+                auto tl = a10OpenPerf(outb, 0x29); // target
+                if (lk.clientSender)
+                {
+                    if (address.length)
+                        a10Str(outb, address);
+                    else
+                        a10Null(outb);
+                    tl.n++;
+                }
+                a10Close(outb, tl);
             }
-            a10Close(outb, tl);
         }
         l.n++;
         if (!lk.clientSender)
@@ -1468,14 +1770,7 @@ private void a10HandleAttach(A10Conn c, ushort fchan, ref A10Dec fields,
         // non-destructively by position; the source filter-set carries the
         // offset spec + bloom/expression filters (parsed once here)
         {
-            const(char)[] qt;
-            try
-                if (auto pt = (cast(string) lk.rkey) in gA10QueueType)
-                    qt = *pt;
-            catch (Exception)
-            {
-            }
-            if (qt == "stream")
+            if (a10QueueType(lk.rkey) == "stream")
             {
                 auto plk = (){ auto ps9 = fchan in c.sessions; return ps9 !is null
                         ? lk.handle in ps9.links : null; }();
@@ -1555,6 +1850,8 @@ private void a10HandleAttach(A10Conn c, ushort fchan, ref A10Dec fields,
                     a10ParseFilters(plk2);
             }
         }
+        ulong number;
+        Line line; // (none for a stream: what one reads the others read too)
         if (auto ps9 = fchan in c.sessions)
             if (auto me = lk.handle in ps9.links)
                 if (!me.stream)
@@ -1565,39 +1862,68 @@ private void a10HandleAttach(A10Conn c, ushort fchan, ref A10Dec fields,
                     if (me.number == 0)
                     {
                         me.detached = true;
-                        a10SendDetachError(c, fchan, lk.handle, "amqp:resource-locked", lk.rkey, &outb);
+                        a10SendDetachError(c, fchan, lk.handle, "amqp:resource-locked", locked(said, lk.rkey), &outb);
                         return;
                     }
+                    number = me.number;
+                    line = me.line;
                 }
         a10ConsumerInc(lk.rkey); // replicated count: queue-info + x-expires
-        a10StartDelivery(c, fchan, lk.handle);
-    }
-    // grant link-credit to the client sender via flow
-    if (lk.clientSender)
-    {
-        auto ps2 = fchan in c.sessions;
-        auto f2 = a10FrameStart(outb, FRAME_TYPE_AMQP, fchan);
-        auto l2 = a10OpenPerf(outb, cast(ubyte) PERF_FLOW);
-        a10UInt(outb, ps2 !is null ? ps2.nextIncomingId : 0); // next-incoming-id
-        l2.n++;
-        a10UInt(outb, 2048); // incoming-window
-        l2.n++;
-        a10UInt(outb, 0); // next-outgoing-id
-        l2.n++;
-        a10UInt(outb, 2048); // outgoing-window
-        l2.n++;
-        a10UInt(outb, lk.handle); // handle
-        l2.n++;
-        a10UInt(outb, lk.deliveryCount); // delivery-count
-        l2.n++;
-        a10UInt(outb, 1000); // link-credit
-        l2.n++;
-        a10Close(outb, l2);
-        a10FrameFinish(outb, f2);
-        if (auto plk = lk.handle in ps.links)
-            plk.creditGranted = 1000;
+        a10StartDelivery(c, fchan, lk.handle, lk.rkey, lk.prio, number, line);
     }
     a10Send(c, cast(const(ubyte)[]) outb.data);
+    if (lk.clientSender) // and link-credit to who sends
+        if (auto ps2 = fchan in c.sessions)
+            if (auto plk = lk.handle in ps2.links)
+            {
+                plk.creditGranted = 1000;
+                a10SendFlow(c, fchan, ps2, plk);
+            }
+}
+
+private void a10Mode(ref ByteBuffer o, ubyte mode) @nogc nothrow
+{
+    if (mode == NO_MODE)
+        return a10Null(o);
+    o.appendByte(0x50);
+    o.appendByte(cast(char) mode);
+}
+
+/// What became of a transfer (or of several).
+private void a10Settle(A10Conn c, ushort fchan, bool receiver, ulong first, ulong last, ulong state,
+        scope const(char)[] condition = null, scope const(char)[] text = null, scope const(ubyte)[] raw = null) nothrow
+{
+    if (state == 0x24 && receiver && first == last && raw.length == 0)
+        return a10Accept(c, fchan, cast(uint) first);
+    ByteBuffer o;
+    a10PutSettle(o, fchan, receiver, first, last, state, condition, text, raw);
+    a10Send(c, cast(const(ubyte)[]) o.data);
+}
+
+private void a10PutSettle(ref ByteBuffer o, ushort fchan, bool receiver, ulong first, ulong last, ulong state,
+        scope const(char)[] condition = null, scope const(char)[] text = null, scope const(ubyte)[] raw = null) nothrow
+{
+    auto f = a10FrameStart(o, FRAME_TYPE_AMQP, fchan);
+    auto l = a10OpenPerf(o, cast(ubyte) PERF_DISPOSITION);
+    a10Bool(o, receiver);
+    a10UInt(o, first);
+    a10UInt(o, last);
+    a10Bool(o, true); // settled
+    l.n = 5;
+    if (raw.length)
+        o.append(cast(const(char)[]) raw);
+    else
+    {
+        auto st = a10OpenPerf(o, cast(ubyte) state);
+        if (condition.length)
+        {
+            errorOf(o, condition, text);
+            st.n = 1;
+        }
+        a10Close(o, st);
+    }
+    a10Close(o, l);
+    a10FrameFinish(o, f);
 }
 
 /// transfer: decode the bare message, map to a 0-9-1 record, route, settle.
@@ -1610,8 +1936,8 @@ private void a10HandleTransfer(A10Conn c, ushort fchan, ref A10Dec fields,
     if (ps is null)
         return;
     uint handle;
-    ulong deliveryId;
-    bool settled = false;
+    ulong deliveryId = ulong.max; // (none)
+    A10Val settledAs;
     bool more = false;
     if (nf >= 1)
     {
@@ -1631,17 +1957,69 @@ private void a10HandleTransfer(A10Conn c, ushort fchan, ref A10Dec fields,
         fields.skipValue(); // message-format
     if (nf >= 5)
     {
-        auto st = fields.readValue();
-        settled = st.kind == A10Val.Kind.boolean && st.b;
+        settledAs = fields.readValue();
     }
     if (nf >= 6)
     {
         auto mo = fields.readValue();
         more = mo.kind == A10Val.Kind.boolean && mo.b;
     }
+    foreach (fi; 6 .. 9)
+        if (nf > fi)
+            fields.skipValue(); // rcv-settle-mode, state, resume
+    bool aborted = false;
+    if (nf >= 10)
+    {
+        auto v = fields.readValue();
+        aborted = v.kind == A10Val.Kind.boolean && v.b;
+    }
+    ByteBuffer said;
+    ps.nextIncomingId++;
+    if (++ps.arrived >= A10_WINDOW / 2)
+        a10SendFlow(c, fchan, ps, null); // (or who sends on many links would run out of window)
     auto plk = handle in ps.links;
-    if (plk is null)
+    if (plk is null || !plk.clientSender)
+    {
+        char[24] n = void;
+        a10Fail(c, fchan, "amqp:session:unattached-handle", say(said, "unknown link handle: ", fmtLong(handle, n[])));
         return;
+    }
+    if (plk.detached)
+        return; // on its way when we ended the link
+    void drop() nothrow // what came of it so far
+    {
+        c.pendingBytes -= plk.pending.length <= c.pendingBytes ? plk.pending.length : c.pendingBytes;
+        plk.pendingActive = false;
+        plk.pending = null;
+    }
+
+    void refuse(string condition, scope const(char)[] text) nothrow // and the link with it
+    {
+        if (plk.pendingActive)
+            drop();
+        plk.detached = true;
+        a10SendDetachError(c, fchan, handle, condition, text);
+    }
+
+    if (aborted)
+    {
+        // [2.6.14] as if it had never been sent, and settled
+        if (plk.pendingActive)
+            drop();
+        plk.deliveryCount++;
+        return;
+    }
+    if (!plk.pendingActive && deliveryId == ulong.max)
+    {
+        a10Fail(c, fchan, "amqp:invalid-field", "a transfer without delivery-id");
+        return;
+    }
+    if (plk.pendingActive && deliveryId != ulong.max && deliveryId != plk.pendingDeliveryId)
+        return refuse("amqp:invalid-field", "the delivery-id is not that of the transfer it continues");
+    bool settled = settledAs.kind == A10Val.Kind.boolean ? settledAs.b : plk.sndMode == 1;
+    if (settledAs.kind == A10Val.Kind.boolean && plk.sndMode <= 1 && settled != (plk.sndMode == 1) && !plk.pendingActive)
+        return refuse("amqp:invalid-field", settled ? "sender settle mode is 'unsettled' but the transfer is settled"
+                : "sender settle mode is 'settled' but the transfer is not");
     // the message payload = frame body AFTER the performative's list (the
     // fields decoder is a window over the list CONTENTS; its end marks where
     // the bare message begins)
@@ -1649,7 +2027,6 @@ private void a10HandleTransfer(A10Conn c, ushort fchan, ref A10Dec fields,
     if (msgOff > body_.length)
         return;
     auto msg = body_[msgOff .. $];
-    ps.nextIncomingId++;
     if (more || plk.pendingActive)
     {
         // accumulate fragments until more=false
@@ -1664,28 +2041,14 @@ private void a10HandleTransfer(A10Conn c, ushort fchan, ref A10Dec fields,
         {
             // RabbitMQ's default max message size: refuse with the 1.0
             // link error the client maps to a size exception
-            c.pendingBytes = c.pendingBytes >= plk.pending.length
-                ? c.pendingBytes - plk.pending.length : 0;
-            plk.pendingActive = false;
-            plk.pending = null;
-            a10SendDetachError(c, fchan, handle,
-                    "amqp:link:message-size-exceeded", plk.rkey);
-            plk.detached = true;
-            return;
+            return refuse("amqp:link:message-size-exceeded", "a message may have 16777216 bytes");
         }
         // Per-connection aggregate budget: a client could open A10_MAX_LINKS_PER_CONN
         // links and hold a near-16MiB fragment on each (~64GiB) by never sending the
         // final (more=false) frame. Bound the concurrently-accumulating total.
         if (c.pendingBytes + msg.length > A10_MAX_PENDING_BYTES_PER_CONN)
         {
-            c.pendingBytes = c.pendingBytes >= plk.pending.length
-                ? c.pendingBytes - plk.pending.length : 0;
-            plk.pendingActive = false;
-            plk.pending = null;
-            a10SendDetachError(c, fchan, handle,
-                    "amqp:resource-limit-exceeded", plk.rkey);
-            plk.detached = true;
-            return;
+            return refuse("amqp:resource-limit-exceeded", "too much of unfinished messages");
         }
         try
             plk.pending ~= msg;
@@ -1708,6 +2071,7 @@ private void a10HandleTransfer(A10Conn c, ushort fchan, ref A10Dec fields,
         plk.pendingActive = false;
     }
     plk.deliveryCount++;
+    plk.taken++;
     // decode sections -> 0-9-1 props + body
     int transferRouted = plk.isMgmt ? 1 : 0; // mgmt "routes" by definition
     if (plk.isMgmt)
@@ -1728,37 +2092,17 @@ private void a10HandleTransfer(A10Conn c, ushort fchan, ref A10Dec fields,
 
             if (!a10QueueExists(plk.rkey))
             {
-                a10SendDetachError(c, fchan, handle, "amqp:resource-deleted",
-                        plk.rkey);
-                plk.detached = true;
-                return;
+                return refuse("amqp:resource-deleted", noQueue(said, plk.rkey));
             }
             if (a10QueueFull(plk.rkey))
             {
                 // x-max-length reached: REJECT the publish (1.0 semantics —
                 // the classic head-drop stays for the 0-9-1 path)
                 if (!settled)
-                {
-                    ByteBuffer or;
-                    auto fr = a10FrameStart(or, FRAME_TYPE_AMQP, fchan);
-                    auto lr = a10OpenPerf(or, cast(ubyte) PERF_DISPOSITION);
-                    a10Bool(or, true); // role: receiver
-                    lr.n++;
-                    a10UInt(or, deliveryId);
-                    lr.n++;
-                    a10UInt(or, deliveryId);
-                    lr.n++;
-                    a10Bool(or, true); // settled
-                    lr.n++;
-                    {
-                        auto sr = a10OpenPerf(or, 0x25); // rejected
-                        a10Close(or, sr);
-                    }
-                    lr.n++;
-                    a10Close(or, lr);
-                    a10FrameFinish(or, fr);
-                    a10Send(c, cast(const(ubyte)[]) or.data);
-                }
+                    a10Settle(c, fchan, true, deliveryId, deliveryId, 0x25, "amqp:resource-limit-exceeded",
+                            say(said, "queue '", plk.rkey, "' in vhost '/' exceeded maximum length"));
+                else if (plk.taken >= 500)
+                    a10SendFlow(c, fchan, ps, plk);
                 return;
             }
         }
@@ -1768,21 +2112,50 @@ private void a10HandleTransfer(A10Conn c, ushort fchan, ref A10Dec fields,
 
             if (!a10ExchangeExists(plk.exchange))
             {
-                a10SendDetachError(c, fchan, handle, "amqp:not-found",
-                        plk.exchange);
-                plk.detached = true;
-                return;
+                return refuse("amqp:not-found", noExchange(said, plk.exchange));
             }
         }
         static ByteBuffer props; // TLS: consumed by a10Publish before any yield
         static ByteBuffer bodyBuf; // TLS
         const(char)[] msgTo;
-        a10MapMessage(msg, props, bodyBuf, msgTo);
+        const(ubyte)[] userId;
+        if (auto wrong = a10MapMessage(msg, props, bodyBuf, msgTo, userId))
+            return refuse("amqp:decode-error", say(said, "failed to parse message: ", wrong));
+        if (userId.length && userId != cast(const(ubyte)[]) c.user)
+            return refuse("amqp:unauthorized-access", say(said, "user_id property set to '", cast(const(char)[]) userId,
+                    "' but authenticated user was '", c.user, "'"));
         auto exch = cast(const(char)[]) plk.exchange;
         auto rkey = cast(const(char)[]) plk.rkey;
         char[512] exB = void, rkB = void;
-        if (plk.anonymous && msgTo.length)
-            a10ResolveAddress(msgTo, exB, rkB, exch, rkey); // anonymous relay
+        if (plk.anonymous) // each says where it goes
+        {
+            import dreads.amqp : a10ExchangeExists, a10ExchangeFlags;
+
+            string condition;
+            if (msgTo.length > 512 || !a10ResolveAddress(msgTo, exB, rkB, exch, rkey))
+            {
+                condition = "amqp:precondition-failed";
+                cast(void) say(said, msgTo.length ? "bad 'to' address: '" : "without a target 'to' has to be set", msgTo.length > 512 ? "" : msgTo,
+                        msgTo.length ? "'" : "");
+            }
+            else if (exch.length && !a10ExchangeExists(exch))
+            {
+                condition = "amqp:not-found";
+                cast(void) noExchange(said, exch);
+            }
+            else if (exch.length && a10ExchangeFlags(exch) & 8)
+            {
+                condition = "amqp:unauthorized-access";
+                cast(void) say(said, "forbidden to publish to internal exchange '", exch, "' in vhost '/'");
+            }
+            if (condition.length)
+            {
+                if (settled)
+                    return refuse(condition, cast(const(char)[]) said.data);
+                a10Settle(c, fchan, true, deliveryId, deliveryId, 0x25, condition, cast(const(char)[]) said.data);
+                return;
+            }
+        }
         transferRouted = a10Publish(exch, rkey,
                 cast(const(ubyte)[]) props.data, cast(const(ubyte)[]) bodyBuf.data);
     }
@@ -1795,60 +2168,25 @@ private void a10HandleTransfer(A10Conn c, ushort fchan, ref A10Dec fields,
     // settle back (rcv-settle-mode first): ACCEPTED when routed, RELEASED
     // when the message matched no queue (RabbitMQ's unroutable signal)
     if (!settled)
-    {
-        outb.clear();
-        auto f = a10FrameStart(outb, FRAME_TYPE_AMQP, fchan);
-        auto l = a10OpenPerf(outb, cast(ubyte) PERF_DISPOSITION);
-        a10Bool(outb, true); // role: receiver
-        l.n++;
-        a10UInt(outb, deliveryId); // first
-        l.n++;
-        a10UInt(outb, deliveryId); // last
-        l.n++;
-        a10Bool(outb, true); // settled
-        l.n++;
-        {
-            auto st2 = a10OpenPerf(outb,
-                    transferRouted > 0 ? cast(ubyte) STATE_ACCEPTED : 0x26);
-            a10Close(outb, st2);
-        }
-        l.n++;
-        a10Close(outb, l);
-        a10FrameFinish(outb, f);
-        a10Send(c, cast(const(ubyte)[]) outb.data);
-    }
-    // replenish credit when half-consumed
-    if (plk.creditGranted && plk.deliveryCount % 500 == 0)
-    {
-        outb.clear();
-        auto f2 = a10FrameStart(outb, FRAME_TYPE_AMQP, fchan);
-        auto l2 = a10OpenPerf(outb, cast(ubyte) PERF_FLOW);
-        a10UInt(outb, ps.nextIncomingId);
-        l2.n++;
-        a10UInt(outb, 2048);
-        l2.n++;
-        a10UInt(outb, 0);
-        l2.n++;
-        a10UInt(outb, 2048);
-        l2.n++;
-        a10UInt(outb, handle);
-        l2.n++;
-        a10UInt(outb, plk.deliveryCount);
-        l2.n++;
-        a10UInt(outb, 1000);
-        l2.n++;
-        a10Close(outb, l2);
-        a10FrameFinish(outb, f2);
-        a10Send(c, cast(const(ubyte)[]) outb.data);
-    }
+        a10Settle(c, fchan, true, deliveryId, deliveryId, transferRouted > 0 ? STATE_ACCEPTED : 0x26);
+    // replenish credit when half-consumed (the hops above yield: it may be gone)
+    if (auto ps2 = fchan in c.sessions)
+        if (auto l2 = handle in ps2.links)
+            if (l2.taken >= 500 && !l2.detached)
+                a10SendFlow(c, fchan, ps2, l2);
 }
+
+/// Of a message whose body is not one data section, this header of ours tells it: 's' a value that is
+/// a string (the body is its text), 'd' data sections (their lengths follow), 'r' all as it was encoded.
+private enum BODY_AS = "x-a10-body";
 
 /// Map a 1.0 bare message onto 0-9-1 (props table + body): header.durable ->
 /// delivery-mode, header.priority/ttl, properties -> content-type/
 /// correlation-id/reply-to, application-properties -> headers table,
 /// data/amqp-value -> body. Sections we don't map are skipped whole.
-private void a10MapMessage(scope const(ubyte)[] msg, ref ByteBuffer props,
-        ref ByteBuffer bodyBuf, out const(char)[] msgTo) nothrow @trusted
+/// Returns what is wrong with it, or null.
+private string a10MapMessage(scope const(ubyte)[] msg, ref ByteBuffer props,
+        ref ByteBuffer bodyBuf, out const(char)[] msgTo, out const(ubyte)[] userId) nothrow @trusted
 {
     props.clear();
     bodyBuf.clear();
@@ -1863,23 +2201,31 @@ private void a10MapMessage(scope const(ubyte)[] msg, ref ByteBuffer props,
     hdrTbl.clear();
 
     auto d = A10Dec(msg);
-    while (d.ok && d.i < d.p.length)
+    static ByteBuffer pieces; // TLS: the lengths of the data sections, when there are more
+    pieces.clear();
+    uint nData;
+    size_t bodyAt;
+    char how = 0; // the body is one data section, or else: see BODY_AS
+    ulong before;
+    while (d.i < d.p.length)
     {
+        immutable secAt = d.i;
         auto sec = d.readValue();
-        if (!d.ok || sec.kind != A10Val.Kind.described)
-            break;
+        if (!d.ok || sec.kind != A10Val.Kind.described || sec.u < SEC_HEADER || sec.u > SEC_FOOTER)
+            return "not a section of a message";
         immutable code = sec.u;
+        immutable inBody = code >= SEC_DATA && code <= SEC_AMQP_VALUE;
+        if (code < before || code == before && code != SEC_DATA && code != SEC_AMQP_SEQUENCE
+                || inBody && before >= SEC_DATA && code != before)
+            return "a section out of place";
+        if (inBody && before < SEC_DATA)
+            bodyAt = secAt;
+        before = code;
         immutable valAt = d.i; // raw section VALUE start (with constructor)
         auto val = d.readValue();
         if (!d.ok)
-            break;
-        immutable(ubyte)[] secRaw;
-        if (code == SEC_PROPERTIES)
-            try
-                secRaw = msg[valAt .. d.i].idup;
-            catch (Exception)
-            {
-            }
+            return "a section that cannot be decoded";
+        auto secRaw = msg[valAt .. d.i];
         switch (code)
         {
         case SEC_HEADER:
@@ -1901,7 +2247,7 @@ private void a10MapMessage(scope const(ubyte)[] msg, ref ByteBuffer props,
                 if (val.count >= 3)
                 {
                     auto ttl = hd.readValue();
-                    if (ttl.kind == A10Val.Kind.u64 && ttl.u > 0)
+                    if (ttl.kind == A10Val.Kind.u64)
                     {
                         // decimal ms, 0-9-1 expiration-property style
                         size_t ep = expBuf.length;
@@ -1961,6 +2307,8 @@ private void a10MapMessage(scope const(ubyte)[] msg, ref ByteBuffer props,
                         a10PutU32(hdrTbl, cast(uint) v2.bytes.length);
                         hdrTbl.append(cast(const(char)[]) v2.bytes);
                     }
+                    else if (fi == 1 && v2.kind == A10Val.Kind.str)
+                        userId = v2.bytes;
                     else if (fi == 2 && v2.kind == A10Val.Kind.str)
                         msgTo = cast(const(char)[]) v2.bytes;
                     else if (fi == 4 && v2.kind == A10Val.Kind.str)
@@ -2054,19 +2402,59 @@ private void a10MapMessage(scope const(ubyte)[] msg, ref ByteBuffer props,
             // published annotations round-trip to 1.0 consumers: convert into
             // x-* header entries (raw 'x' for list/map/array/uuid values)
             if (val.kind == A10Val.Kind.map)
+            {
+                auto md = A10Dec(val.bytes);
+                foreach (_; 0 .. val.count / 2)
+                {
+                    auto name = md.readValue();
+                    md.skipValue();
+                    if (name.kind != A10Val.Kind.str || name.bytes.length < 2 || name.bytes[0 .. 2] != cast(const(ubyte)[]) "x-")
+                        return "an annotation that does not start with x- (the others are reserved)"; // [3.2.10]
+                }
                 a10MapToTable(val.bytes, val.count, hdrTbl);
+            }
             break;
         case SEC_DATA:
-            if (val.kind == A10Val.Kind.str) // vbin slice
-                bodyBuf.append(cast(const(char)[]) val.bytes);
+            if (val.kind != A10Val.Kind.str)
+                return "data that are not binary";
+            bodyBuf.append(cast(const(char)[]) val.bytes);
+            a10PutU32(pieces, cast(uint) val.bytes.length);
+            nData++;
             break;
         case SEC_AMQP_VALUE:
-            if (val.kind == A10Val.Kind.str)
+            if (secRaw[0] == 0xA1 || secRaw[0] == 0xB1)
+            {
+                how = 's';
                 bodyBuf.append(cast(const(char)[]) val.bytes);
+            }
+            else
+                how = 'r';
+            break;
+        case SEC_AMQP_SEQUENCE, SEC_FOOTER:
+            how = 'r';
             break;
         default:
-            break; // delivery/message annotations, footer, sequence: skipped
+            break; // delivery annotations: they were for us
         }
+    }
+    if (before < SEC_DATA || bodyAt == 0 && before == SEC_FOOTER && nData == 0 && !how)
+        return "without a body";
+    if (how == 'r')
+    {
+        bodyBuf.clear();
+        bodyBuf.append(cast(const(char)[]) msg[bodyAt .. $]);
+    }
+    else if (nData > 1)
+        how = 'd';
+    if (how)
+    {
+        hdrTbl.appendByte(cast(char) BODY_AS.length);
+        hdrTbl.append(BODY_AS);
+        hdrTbl.appendByte('x');
+        a10PutU32(hdrTbl, cast(uint)(1 + (how == 'd' ? pieces.length : 0)));
+        hdrTbl.appendByte(how);
+        if (how == 'd')
+            hdrTbl.append(cast(const(char)[]) pieces.data);
     }
 
     if (contentType.length)
@@ -2119,6 +2507,7 @@ private void a10MapMessage(scope const(ubyte)[] msg, ref ByteBuffer props,
         props.appendByte(cast(char) expiration.length);
         props.append(expiration);
     }
+    return null;
 }
 
 /// Requeue every unsettled delivery of `handle` (uint.max = all handles) on
@@ -2188,26 +2577,38 @@ private void a10HandleDisposition(A10Conn c, ushort fchan, ref A10Dec fields,
             last = l2.u;
         // null last = just `first`
     }
+    bool settled = false;
     if (nf >= 4)
-        fields.skipValue(); // settled
-    ulong state = STATE_ACCEPTED;
+    {
+        auto v = fields.readValue();
+        settled = v.kind == A10Val.Kind.boolean && v.b;
+    }
+    ulong state = 0; // (it said none)
+    ByteBuffer stateRaw; // (kept: what follows yields)
+    bool failed;
     const(ubyte)[] modAnnBytes;
     uint modAnnCount;
     bool modUndeliverable;
     if (nf >= 5)
     {
+        immutable stAt = fields.i;
         auto st = fields.readValue();
         if (st.kind == A10Val.Kind.described && st.u != ulong.max)
         {
             state = st.u;
             auto stv = fields.readValue(); // the state's field list
+            if (!settled)
+                stateRaw.append(cast(const(char)[]) fields.p[stAt .. fields.i]);
             if (state == 0x27 && stv.kind == A10Val.Kind.list)
             {
                 // modified: delivery-failed(0) undeliverable-here(1)
                 // message-annotations(2)
                 auto sd = A10Dec(stv.bytes);
                 if (stv.count >= 1)
-                    sd.skipValue();
+                {
+                    auto v = sd.readValue();
+                    failed = v.kind == A10Val.Kind.boolean && v.b;
+                }
                 if (stv.count >= 2)
                 {
                     auto uh = sd.readValue();
@@ -2250,12 +2651,35 @@ private void a10HandleDisposition(A10Conn c, ushort fchan, ref A10Dec fields,
     try
     {
         foreach (uid, ref uo; ps.unsettled)
-            if (uid >= first && uid <= last)
+            if (cast(int)(cast(uint) uid - cast(uint) first) >= 0 && cast(int)(cast(uint) last - cast(uint) uid) >= 0) // (they wrap)
                 c.dispScratch ~= uid;
     }
     catch (Exception)
     {
     }
+    if (c.dispScratch.length == 0)
+        return;
+    if (state < STATE_ACCEPTED || state > 0x27)
+    {
+        // Received so far, or nothing said. Not settled it means nothing yet; settled we would not
+        // know whether the message was of use: back it goes, as in RabbitMQ.
+        if (settled)
+            a10Fail(c, fchan, "amqp:invalid-field", "a disposition that settles has to say accepted, rejected, released or modified");
+        return;
+    }
+    if (state != STATE_ACCEPTED && c.dispScratch.length > 1)
+    {
+        import std.algorithm.sorting : sort;
+
+        // each goes to the front of its queue, the last one first; dead letters in their order
+        if (state == 0x25 || modUndeliverable)
+            sort!((a, b) => cast(int)(cast(uint) a - cast(uint) b) < 0)(c.dispScratch);
+        else
+            sort!((a, b) => cast(int)(cast(uint) a - cast(uint) b) > 0)(c.dispScratch);
+    }
+    scope (exit)
+        if (!settled) // it waits for us to settle
+            a10Settle(c, fchan, false, first, last, state, null, null, cast(const(ubyte)[]) stateRaw.data);
     import dreads.amqp : DoneBatch;
 
     DoneBatch done;
@@ -2324,17 +2748,21 @@ private void a10HandleDisposition(A10Conn c, ushort fchan, ref A10Dec fields,
                         annTbl.append(cast(const(char)[]) raw6);
                     }
                 }
-                // modified deliveries count: splice the reserved marker so
-                // the redelivery carries delivery-count=1 (released doesn't)
-                annTbl.appendByte(cast(char) 8);
-                annTbl.append("x-a10-dc");
-                annTbl.appendByte('t');
-                annTbl.appendByte(1);
+                // those that failed count: the reserved marker, once for each
+                if (failed)
+                {
+                    annTbl.appendByte(cast(char) 8);
+                    annTbl.append("x-a10-dc");
+                    annTbl.appendByte('t');
+                    annTbl.appendByte(1);
+                }
                 a10RequeueAnn(po.queue, po.blob, cast(const(ubyte)[]) annTbl.data,
                         !modUndeliverable, po.keptId);
             }
             else if (modUndeliverable)
                 a10Reject(po.queue, po.blob, po.keptId); // undeliverable-here: dead-letter
+            else if (!failed)
+                a10Requeue(po.queue, po.blob, po.keptId);
             else
             {
                 import dreads.amqp : a10RequeueAnn;
@@ -2374,10 +2802,25 @@ private void a10HandleDisposition(A10Conn c, ushort fchan, ref A10Dec fields,
 // message-id as correlation-id with subject = the HTTP status code.
 
 /// The type and the arguments of a queue, as this shard was told.
-private string[string] gA10QueueType; // TLS
-private immutable(ubyte)[][string] gA10ArgsRaw; // TLS: declared args map CONTENTS
-private uint[string] gA10ArgsCount; // TLS: element count of that map
+/// The type of a queue, from the arguments it was declared with (by either protocol).
+private const(char)[] a10QueueType(scope const(char)[] q) nothrow
+{
+    const(char)[] type = "classic";
+    a10EachArg(q, (scope const(char)[] name, char kind, return scope const(char)[] v) nothrow {
+        if (name == "x-queue-type")
+            type = v == "quorum" ? "quorum" : v == "stream" ? "stream" : "classic";
+    });
+    return type;
+}
 
+private void a10EachArg(scope const(char)[] q, scope void delegate(scope const(char)[], char, return scope const(char)[]) nothrow f) nothrow
+{
+    const(ubyte)[] has;
+    cast(void) queueArgs(q, has);
+    for (; has.length >= 3 && has.length >= 3 + has[2]; has = has[3 + has[2] .. $])
+        if (has[0] < QUEUE_ARGS.length)
+            f(QUEUE_ARGS[has[0]], has[1], cast(const(char)[]) has[3 .. 3 + has[2]]);
+}
 
 /// %XX-decode one path segment into `buf`; returns the decoded slice.
 private const(char)[] a10UriDecode(scope const(char)[] src, return scope char[] buf) @nogc nothrow
@@ -2561,6 +3004,9 @@ private void a10MgmtRespond(A10Conn c, ushort fchan, scope const(char)[] code,
         return;
     ByteBuffer o;
     immutable did = ps.nextOutgoingId++;
+    ps.nextTransferId++;
+    if (ps.window)
+        ps.window--;
     auto f = a10FrameStart(o, FRAME_TYPE_AMQP, fchan);
     auto l = a10OpenPerf(o, cast(ubyte) PERF_TRANSFER);
     a10UInt(o, ps.mgmtRecvHandle);
@@ -2602,6 +3048,21 @@ private void a10MgmtRespond(A10Conn c, ushort fchan, scope const(char)[] code,
         pl.n++;
         a10Close(o, pl);
     }
+    {
+        o.appendByte(0x00);
+        a10SmallUlong(o, cast(ubyte) SEC_APP_PROPERTIES);
+        o.appendByte(0xC1); // map8
+        o.appendByte(1 + 2 + 13 + 2 + 3);
+        o.appendByte(2);
+        a10Str(o, "http:response");
+        a10Str(o, "1.1");
+    }
+    if (bodyKind == 0)
+    {
+        o.appendByte(0x00);
+        a10SmallUlong(o, cast(ubyte) SEC_AMQP_VALUE);
+        a10Null(o); // (a message has a body)
+    }
     if (bodyKind == 1)
     {
         o.appendByte(0x00);
@@ -2642,44 +3103,53 @@ private void a10QueueInfoMap(ref ByteBuffer o, scope const(char)[] name,
     n2 += 2;
     a10Str(o, "type");
     {
-        const(char)[] qt = "classic";
-        try
-            if (auto pt2 = (cast(string) name) in gA10QueueType)
-                qt = *pt2;
-        catch (Exception)
-        {
-        }
-        a10Str(o, qt);
+        a10Str(o, a10QueueType(name));
     }
     n2 += 2;
     a10Str(o, "arguments");
     {
-        const(ubyte)[] raw9;
-        uint cnt9;
-        try
+        o.appendByte(0xD1);
+        immutable argsAt = o.length;
+        a10PutU32(o, 0);
+        immutable manyAt = o.length;
+        a10PutU32(o, 0);
+        uint many;
+        bool typed;
+        a10EachArg(name, (scope const(char)[] arg, char kind, return scope const(char)[] v) nothrow {
+            typed |= arg == "x-queue-type";
+            a10Str(o, arg);
+            if (kind == 'S')
+                a10Str(o, v);
+            else if (kind == 't')
+                a10Bool(o, v == "true");
+            else
+            {
+                import std.conv : to;
+
+                long x;
+                try
+                    x = v.to!long;
+                catch (Exception)
+                {
+                }
+                o.appendByte(0x81);
+                foreach (k; 0 .. 8)
+                    o.appendByte(cast(char)(x >> ((7 - k) * 8)));
+            }
+            many += 2;
+        });
+        if (!typed)
         {
-            if (auto pr9 = (cast(string) name) in gA10ArgsRaw)
-                raw9 = *pr9;
-            if (auto pc9 = (cast(string) name) in gA10ArgsCount)
-                cnt9 = *pc9;
+            a10Str(o, "x-queue-type");
+            a10Str(o, "classic");
+            many += 2;
         }
-        catch (Exception)
-        {
-        }
-        if (raw9.length)
-        {
-            o.appendByte(0xD1); // map32: declared args echoed verbatim
-            a10PutU32(o, cast(uint)(raw9.length + 4));
-            a10PutU32(o, cnt9);
-            o.append(cast(const(char)[]) raw9);
-        }
-        else
-        {
-            o.appendByte(0xC1); // empty map8
-            o.appendByte(1);
-            o.appendByte(0);
-        }
+        a10PatchU32(o, argsAt, cast(uint)(o.length - manyAt));
+        a10PatchU32(o, manyAt, many);
     }
+    n2 += 2;
+    a10Str(o, "vhost");
+    a10Str(o, "/");
     n2 += 2;
     a10Str(o, "leader");
     a10Str(o, "dreads-0");
@@ -2755,7 +3225,18 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
     }
 
     char[512] nb = void;
-    ByteBuffer bodyOut;
+    ByteBuffer bodyOut, said;
+    void no(string code, scope const(char)[] text) nothrow { a10MgmtRespond(c, fchan, code, corrRaw, 2, null, text); }
+    bool lockedOut(scope const(char)[] q) nothrow
+    {
+        import dreads.amqp : a10ExclusiveOwner;
+
+        immutable owner = a10ExclusiveOwner(q);
+        if (owner == 0 || owner == c.connId)
+            return false;
+        no("400", locked(said, q));
+        return true;
+    }
 
     static const(char)[] strOf(A10Val v) @nogc nothrow
     {
@@ -2770,6 +3251,8 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
     // ---- /queues/{name} ----
     enum QPFX = "/queues/";
     enum XPFX = "/exchanges/";
+    if (subject == "PUT" && (to == QPFX || to == XPFX))
+        return no("400", "a name is missing");
     if (to.length > QPFX.length && to[0 .. QPFX.length] == QPFX)
     {
         auto rest = to[QPFX.length .. $];
@@ -2784,9 +3267,12 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
         auto qn = a10UriDecode(rest, nb);
         if (subject == "PUT" && !purge)
         {
-            ubyte flags = 0;
+            ubyte flags = 2; // durable, unless it says no
             if (bodyIsMap)
             {
+                auto durable = a10MapGet(bodyMapBytes, bodyMapCount, "durable");
+                if (durable.kind == A10Val.Kind.boolean && !durable.b)
+                    flags = 0;
                 if (boolOf(a10MapGet(bodyMapBytes, bodyMapCount, "exclusive")))
                     flags |= 4;
                 if (boolOf(a10MapGet(bodyMapBytes, bodyMapCount, "auto_delete")))
@@ -2814,6 +3300,9 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
                             auto tv = cast(const(char)[]) v8.bytes;
                             if (v8.kind == A10Val.Kind.str && tv.length)
                                 qType = tv;
+                            if (qType != "classic" && qType != "quorum" && qType != "stream")
+                                return no("409", say(said, "invalid arg 'x-queue-type' for queue '", qn,
+                                        "' in vhost '/': \"unsupported queue type '", qType, "'\""));
                         }
                         else if (kn8.length >= 2 && kn8[0] == 'x' && kn8[1] == '-'
                                 && kn8 != "x-message-ttl" && kn8 != "x-expires"
@@ -2846,6 +3335,22 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
                                 badArg = kn9;
                         }
                     }
+                    foreach (name; ["x-expires", "x-message-ttl", "x-max-length", "x-max-length-bytes", "x-delivery-limit"])
+                    {
+                        auto v = a10MapGet(args.bytes, args.count, name);
+                        char[24] nt = void;
+                        const(char)[] wrong;
+                        if (v.kind == A10Val.Kind.null_)
+                            continue;
+                        if (v.kind != A10Val.Kind.u64 && v.kind != A10Val.Kind.i64)
+                            wrong = v.kind == A10Val.Kind.str ? "\"expected integer, got longstr\"" : "\"expected integer\"";
+                        else if (v.kind == A10Val.Kind.i64 && v.i < (name == "x-delivery-limit" ? -1 : 0))
+                            wrong = "a negative number";
+                        else if (name == "x-expires" && v.u == 0 && v.i == 0)
+                            wrong = "zero";
+                        if (wrong.length)
+                            return no("409", say(said, "invalid arg '", name, "' for queue '", qn, "' in vhost '/': ", wrong));
+                    }
                     immutable classic = qType == "classic";
                     foreach (n, name; QUEUE_ARGS[0 .. classic ? QUEUE_ARGS_ANY - 1 : $])
                     {
@@ -2874,32 +3379,29 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
                     }
                 }
             }
-            // exclusive queues belong to ONE connection: a second create of
-            // the same name from another conn is a 405 RESOURCE_LOCKED
-            if (a10QueueExists(qn))
-            {
-                import dreads.amqp : a10ExclusiveOwner;
-
-                immutable owner = a10ExclusiveOwner(qn);
-                if (owner != 0 && owner != c.connId)
-                {
-                    a10MgmtRespond(c, fchan, "405", corrRaw, 2, null,
-                            "cannot obtain exclusive access to locked queue - "
-                            ~ "the exclusive property value does not match that "
-                            ~ "of the original declaration");
-                    return;
-                }
-            }
+            immutable there = a10QueueExists(qn);
+            if (there && lockedOut(qn))
+                return;
+            if (!there && reserved(qn))
+                return no("403", say(said, "queue '", qn, "' in vhost '/' starts with reserved prefix 'amq.'"));
             // redeclare with DIFFERENT flags/args is a 409 conflict (the
             // client-named retry flow depends on it)
-            if (a10QueueExists(qn))
+            if (there)
             {
+                immutable was = a10QueueFlags(qn);
+                static immutable ubyte[3] BITS = [2, 8, 4];
+                static immutable string[3] NAMES = ["durable", "auto_delete", "exclusive"];
+                foreach (n, bit; BITS)
+                    if ((was ^ flags) & bit)
+                        return no("409", say(said, "inequivalent arg '", NAMES[n], "' for queue '", qn, "' in vhost '/': received '",
+                                flags & bit ? "true" : "false", "' but current is '", was & bit ? "true" : "false", "'"));
                 const(ubyte)[] has;
                 ByteBuffer why;
-                if (a10QueueFlags(qn) != (flags & 0x0E) || queueArgs(qn, has) && !sameArgs(qn, form.data, has, why))
+                if (queueArgs(qn, has) && !sameArgs(qn, form.data, has, why))
                 {
-                    a10MgmtRespond(c, fchan, "409", corrRaw, 2, null, "inequivalent arguments");
-                    return;
+                    enum PF = "PRECONDITION_FAILED - ";
+                    auto w = cast(const(char)[]) why.data;
+                    return no("409", w.length > PF.length ? w[PF.length .. $] : w);
                 }
             }
             immutable created = a10DeclareQueue(qn, flags, form.data);
@@ -2909,20 +3411,6 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
 
                 a10ClaimExclusive(qn, c.connId); // op-10, like 0-9-1 declares
             }
-            try
-            {
-                auto qk9 = cast(string) qn.idup;
-                gA10QueueType[qk9] = cast(string) qType.idup;
-                auto args9 = a10MapGet(bodyMapBytes, bodyMapCount, "arguments");
-                if (args9.kind == A10Val.Kind.map)
-                {
-                    gA10ArgsRaw[qk9] = args9.bytes.idup;
-                    gA10ArgsCount[qk9] = args9.count;
-                }
-            }
-            catch (Exception)
-            {
-            }
             bodyOut.clear();
             a10QueueInfoMap(bodyOut, qn, flags, a10QueueLen(qn));
             a10MgmtRespond(c, fchan, created ? "201" : "200", corrRaw, 1,
@@ -2931,7 +3419,12 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
         }
         if (subject == "DELETE")
         {
-            if (!a10QueueExists(qn))
+            if (lockedOut(qn))
+                return;
+            if (!purge || a10QueueExists(qn))
+            {
+            } // (what is not there is deleted already)
+            else
             {
                 char[600] eb2 = void;
                 import core.stdc.stdio : snprintf;
@@ -2942,10 +3435,10 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
                         eb2[0 .. a10ClampN(en2, eb2.length)]);
                 return;
             }
-            immutable n3 = a10QueueLen(qn);
+            immutable n3 = a10QueueExists(qn) ? a10QueueLen(qn) : 0;
             if (purge)
                 a10PurgeQueue(qn);
-            else
+            else if (a10QueueExists(qn))
                 a10DeleteQueue(qn);
             bodyOut.clear();
             {
@@ -3006,16 +3499,23 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
                 if (boolOf(a10MapGet(bodyMapBytes, bodyMapCount, "internal")))
                     flags |= 8;
             }
+            if (bodyIsMap)
             {
-                import dreads.amqp : a10ExchangeExists, a10ExchangeType;
-
-                if (a10ExchangeExists(xn) && a10ExchangeType(xn) != typ)
-                {
-                    a10MgmtRespond(c, fchan, "409", corrRaw, 2, null,
-                            "inequivalent arguments");
-                    return;
-                }
+                auto durable = a10MapGet(bodyMapBytes, bodyMapCount, "durable");
+                if (durable.kind != A10Val.Kind.boolean)
+                    flags |= 2; // unless it says no
             }
+            if (typ != "direct" && typ != "fanout" && typ != "topic" && typ != "headers")
+                return no("400", say(said, "unknown exchange type '", typ, "'"));
+            if (a10ExchangeExists(xn))
+            {
+                if (!isExchange(xn, typ, flags, "", bodyOut))
+                    return no("409", cast(const(char)[]) bodyOut.data);
+                a10MgmtRespond(c, fchan, "204", corrRaw, 0, null, "");
+                return;
+            }
+            if (reserved(xn))
+                return no("403", say(said, "exchange '", xn, "' in vhost '/' starts with reserved prefix 'amq.'"));
             a10DeclareExchange(xn, typ, flags, "");
             a10MgmtRespond(c, fchan, "204", corrRaw, 0, null, "");
             return;
@@ -3027,7 +3527,10 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
                 import core.stdc.stdio : fprintf, stderr;
                 fprintf(stderr, "A10 MGMT DELETE-X '%.*s'\n", cast(int) xn.length, xn.ptr);
             }
-            a10DeleteExchange(xn);
+            if (reserved(xn))
+                return no("403", say(said, "exchange '", xn, "' in vhost '/' starts with reserved prefix 'amq.'"));
+            if (a10ExchangeExists(xn))
+                a10DeleteExchange(xn);
             a10MgmtRespond(c, fchan, "204", corrRaw, 0, null, "");
             return;
         }
@@ -3046,8 +3549,13 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
             if (am.kind == A10Val.Kind.map && am.count)
                 a10MapToTable(am.bytes, am.count, bArgs);
         }
-        if (src.length && (dq.length || dx.length))
-            a10Bind(src, dq.length ? dq : dx, key, dx.length != 0,
+        if (src.length == 0 || dq.length == 0 && dx.length == 0)
+            return no("403", "operation not permitted on the default exchange");
+        if (!a10ExchangeExists(src) || dq.length == 0 && !a10ExchangeExists(dx))
+            return no("400", noExchange(said, a10ExchangeExists(src) ? dx : src));
+        if (dq.length && !a10QueueExists(dq))
+            return no("400", noQueue(said, dq));
+        a10Bind(src, dq.length ? dq : dx, key, dx.length != 0,
                     cast(const(ubyte)[]) bArgs.data);
         a10MgmtRespond(c, fchan, "204", corrRaw, 0, null, "");
         return;
@@ -3119,6 +3627,10 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
                 a10PutU32(bodyOut, 0);
                 immutable mcntAt = bodyOut.length;
                 a10PutU32(bodyOut, 0);
+                a10Str(bodyOut, "source");
+                a10Str(bodyOut, srcD);
+                a10Str(bodyOut, dstIsX ? "destination_exchange" : "destination_queue");
+                a10Str(bodyOut, dstD);
                 a10Str(bodyOut, "binding_key");
                 a10Str(bodyOut, bkey);
                 a10Str(bodyOut, "arguments");
@@ -3137,7 +3649,7 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
                     a10Str(bodyOut, loc[0 .. a10ClampN(lnn, loc.length)]);
                 }
                 a10PatchU32(bodyOut, mszAt, cast(uint)(bodyOut.length - mcntAt));
-                a10PatchU32(bodyOut, mcntAt, 6);
+                a10PatchU32(bodyOut, mcntAt, 10);
                 ln2++;
             });
         }
@@ -3220,6 +3732,7 @@ private void a10BuildMessage(scope const(ubyte)[] blob, ref ByteBuffer o,
     size_t i = 2;
     const(char)[] contentType, correlationId, replyTo;
     ubyte deliveryMode = 0, priority = 0;
+    ulong ttl = ulong.max;
     if (props.length >= 2)
     {
         flags = cast(ushort)((props[0] << 8) | props[1]);
@@ -3253,29 +3766,49 @@ private void a10BuildMessage(scope const(ubyte)[] blob, ref ByteBuffer o,
             correlationId = ss(props, i);
         if (flags & 0x0200)
             replyTo = ss(props, i);
+        if (flags & 0x0100)
+            foreach (n, ch; ss(props, i))
+            {
+                if (ch < '0' || ch > '9' || n > 9)
+                {
+                    ttl = ulong.max;
+                    break;
+                }
+                ttl = (n ? ttl * 10 : 0) + (ch - '0');
+            }
     }
 
-    // delivery-count rule: released requeues do NOT bump it; modified
-    // requeues (x-a10-dc marker) and dead-letter hops (deaths>0) do
-    int hdrDeliveryCount0 = 0;
-    {
-        import dreads.amqp : splitRecord;
+    // what of the headers is ours, and what goes where
+    import dreads.amqp : recordExchange, recordRedelivered;
 
-        long pmh;
-        int dh;
-        const(char)[] rkh;
-        const(ubyte)[] ph, bh;
-        splitRecord(blob, pmh, dh, rkh, ph, bh);
-        if (dh > 0)
-            hdrDeliveryCount0 = 1; // ONLY dead-letter hops count in the header
-    }
-    // header section (delivery-count: the 1.0 client asserts it on the DLQ
-    // side and on modified redeliveries)
+    immutable redelivered = recordRedelivered(blob) || deaths > 0;
+    const(ubyte)[] propsRaw, midRaw, how;
+    const(char)[] subj;
+    bool anyApp;
+    uint failed; // times it was given back as `modified`, having failed
+    auto hdrs = propsHeaders(props);
+    if (hdrs.length)
+        cast(void) tableWalk(hdrs, (scope const(char)[] k, char ty, return scope const(ubyte)[] v) nothrow {
+            if (k.length < 2 || k[0] != 'x' || k[1] != '-')
+                anyApp = true;
+            else if (!ours(k))
+            {
+            }
+            else if (k == "x-a10-props" && ty == 'x')
+                propsRaw = propsRaw.length ? propsRaw : v;
+            else if (k == "x-a10-mid" && ty == 'x')
+                midRaw = midRaw.length ? midRaw : v;
+            else if (k == "x-a10-subj" && ty == 'S')
+                subj = subj.length ? subj : cast(const(char)[]) v;
+            else if (k == BODY_AS && ty == 'x')
+                how = v;
+            else if (k == "x-a10-dc")
+                failed++;
+            return true;
+        });
     {
-        immutable hdrDeliveryCount = hdrDeliveryCount0;
         auto hl = a10OpenPerf(o, cast(ubyte) SEC_HEADER);
         a10Bool(o, deliveryMode == 2); // durable
-        hl.n++;
         if (priority)
         {
             o.appendByte(0x50); // ubyte
@@ -3283,69 +3816,91 @@ private void a10BuildMessage(scope const(ubyte)[] blob, ref ByteBuffer o,
         }
         else
             a10Null(o);
-        hl.n++;
-        if (hdrDeliveryCount)
-        {
-            a10Null(o); // ttl
-            hl.n++;
-            a10Null(o); // first-acquirer
-            hl.n++;
-            a10UInt(o, cast(uint) hdrDeliveryCount);
-            hl.n++;
-        }
+        if (ttl == ulong.max)
+            a10Null(o);
+        else
+            a10UInt(o, ttl);
+        a10Bool(o, !redelivered); // first-acquirer
+        a10UInt(o, failed ? failed : deaths > 0); // delivery-count (a dead letter failed once)
+        hl.n = 5;
         a10Close(o, hl);
     }
-    // (x-delivery-count joins the single annotations section below — two
-    // message-annotations sections are invalid and the client keeps the last)
-    // The ANNOTATION appears on ANY redelivery (released included); the
-    // header delivery-count above counts only modified requeues + DLX hops.
-    bool redelivered;
+    // x-* headers re-emit as MESSAGE ANNOTATIONS (1.0 convention: annotation
+    // keys are x-prefixed symbols); everything else is application-properties
     {
-        import dreads.amqp : recordRedelivered;
-
-        redelivered = recordRedelivered(blob) || hdrDeliveryCount0 > 0;
+        {
+            o.appendByte(0x00);
+            a10SmallUlong(o, cast(ubyte) SEC_MESSAGE_ANN);
+            o.appendByte(0xD1); // map32
+            immutable szX = o.length;
+            a10PutU32(o, 0);
+            immutable cntX = o.length;
+            a10PutU32(o, 0);
+            uint nx = 4;
+            a10Sym(o, "x-exchange");
+            a10Str(o, recordExchange(blob));
+            a10Sym(o, "x-routing-key");
+            a10Str(o, rk);
+            if (streamOff >= 0)
+            {
+                a10Sym(o, "x-stream-offset");
+                o.appendByte(0x81); // long
+                foreach (k9b; 0 .. 8)
+                    o.appendByte(cast(char)(streamOff >> ((7 - k9b) * 8)));
+                nx += 2;
+            }
+            if (redelivered)
+            {
+                a10Sym(o, "x-delivery-count");
+                o.appendByte(0x55); // smalllong: the client asserts a Long
+                o.appendByte(1);
+                nx += 2;
+            }
+            if (hdrs !is null && hdrs.length)
+            cast(void) tableWalk(hdrs, (scope const(char)[] k, char ty,
+                    scope const(ubyte)[] v) nothrow {
+                if (!(k.length >= 2 && k[0] == 'x' && k[1] == '-') || k == "x-death"
+                        || ours(k) || k == "x-exchange" || k == "x-routing-key")
+                    return true;
+                if (ty == 'S')
+                {
+                    a10Sym(o, k);
+                    a10Str(o, cast(const(char)[]) v);
+                    nx += 2;
+                }
+                else if ((ty == 'l' || ty == 'T') && v.length == 8)
+                {
+                    long lv = 0;
+                    foreach (b3; v)
+                        lv = (lv << 8) | b3;
+                    a10Sym(o, k);
+                    o.appendByte(0x81);
+                    foreach (k3; 0 .. 8)
+                        o.appendByte(cast(char)(lv >> ((7 - k3) * 8)));
+                    nx += 2;
+                }
+                else if (ty == 't' && v.length == 1)
+                {
+                    a10Sym(o, k);
+                    a10Bool(o, v[0] != 0);
+                    nx += 2;
+                }
+                else if (ty == 'x')
+                {
+                    a10Sym(o, k);
+                    o.append(cast(const(char)[]) v); // raw 1.0 value re-emit
+                    nx += 2;
+                }
+                return true;
+            });
+            a10PatchU32(o, szX, cast(uint)(o.length - cntX));
+            a10PatchU32(o, cntX, nx);
+        }
     }
     // properties section: when the message was published via 1.0, the WHOLE
     // original section rides the reserved x-a10-props header — replay it
     // VERBATIM (lossless: numeric correlation-ids, user-id, timestamps,
     // group-* all survive; the filter expressions depend on it)
-    const(ubyte)[] propsRaw;
-    {
-        auto hdrsP = propsHeaders(props);
-        if (hdrsP !is null && hdrsP.length)
-            cast(void) tableWalk(hdrsP, (scope const(char)[] k, char ty,
-                    scope const(ubyte)[] v) nothrow {
-                if (k == "x-a10-props" && ty == 'x')
-                {
-                    propsRaw = v;
-                    return false;
-                }
-                return true;
-            });
-    }
-    const(ubyte)[] midRaw;
-    auto hdrs0 = propsHeaders(props);
-    if (hdrs0 !is null && hdrs0.length)
-        cast(void) tableWalk(hdrs0, (scope const(char)[] k, char ty,
-                scope const(ubyte)[] v) nothrow {
-            if (k == "x-a10-mid" && ty == 'x')
-            {
-                midRaw = v;
-                return false;
-            }
-            return true;
-        });
-    const(char)[] subj;
-    if (hdrs0 !is null && hdrs0.length)
-        cast(void) tableWalk(hdrs0, (scope const(char)[] k, char ty,
-                scope const(ubyte)[] v) nothrow {
-            if (k == "x-a10-subj" && ty == 'S')
-            {
-                subj = cast(const(char)[]) v;
-                return false;
-            }
-            return true;
-        });
     if (propsRaw.length)
     {
         o.appendByte(0x00);
@@ -3387,86 +3942,7 @@ private void a10BuildMessage(scope const(ubyte)[] blob, ref ByteBuffer o,
         pl.n++;
         a10Close(o, pl);
     }
-    // x-* headers re-emit as MESSAGE ANNOTATIONS (1.0 convention: annotation
-    // keys are x-prefixed symbols); everything else is application-properties
-    auto hdrs = propsHeaders(props);
-    {
-        bool anyX = redelivered;
-        if (hdrs !is null && hdrs.length)
-            cast(void) tableWalk(hdrs, (scope const(char)[] k, char ty,
-                    scope const(ubyte)[] v) nothrow {
-                if (k.length >= 2 && k[0] == 'x' && k[1] == '-' && k != "x-death")
-                    anyX = true;
-                return true;
-            });
-        if (anyX || streamOff >= 0)
-        {
-            o.appendByte(0x00);
-            a10SmallUlong(o, cast(ubyte) SEC_MESSAGE_ANN);
-            o.appendByte(0xD1); // map32
-            immutable szX = o.length;
-            a10PutU32(o, 0);
-            immutable cntX = o.length;
-            a10PutU32(o, 0);
-            uint nx = 0;
-            if (streamOff >= 0)
-            {
-                a10Sym(o, "x-stream-offset");
-                o.appendByte(0x81); // long
-                foreach (k9b; 0 .. 8)
-                    o.appendByte(cast(char)(streamOff >> ((7 - k9b) * 8)));
-                nx += 2;
-            }
-            if (redelivered)
-            {
-                a10Sym(o, "x-delivery-count");
-                o.appendByte(0x55); // smalllong: the client asserts a Long
-                o.appendByte(1);
-                nx += 2;
-            }
-            if (hdrs !is null && hdrs.length)
-            cast(void) tableWalk(hdrs, (scope const(char)[] k, char ty,
-                    scope const(ubyte)[] v) nothrow {
-                if (!(k.length >= 2 && k[0] == 'x' && k[1] == '-') || k == "x-death"
-                        || k == "x-a10-mid" || k == "x-a10-subj" || k == "x-a10-dc"
-                        || k == "x-a10-props")
-                    return true;
-                if (ty == 'S')
-                {
-                    a10Sym(o, k);
-                    a10Str(o, cast(const(char)[]) v);
-                    nx += 2;
-                }
-                else if ((ty == 'l' || ty == 'T') && v.length == 8)
-                {
-                    long lv = 0;
-                    foreach (b3; v)
-                        lv = (lv << 8) | b3;
-                    a10Sym(o, k);
-                    o.appendByte(0x81);
-                    foreach (k3; 0 .. 8)
-                        o.appendByte(cast(char)(lv >> ((7 - k3) * 8)));
-                    nx += 2;
-                }
-                else if (ty == 't' && v.length == 1)
-                {
-                    a10Sym(o, k);
-                    a10Bool(o, v[0] != 0);
-                    nx += 2;
-                }
-                else if (ty == 'x')
-                {
-                    a10Sym(o, k);
-                    o.append(cast(const(char)[]) v); // raw 1.0 value re-emit
-                    nx += 2;
-                }
-                return true;
-            });
-            a10PatchU32(o, szX, cast(uint)(o.length - cntX));
-            a10PatchU32(o, cntX, nx);
-        }
-    }
-    if (hdrs !is null && hdrs.length)
+    if (anyApp)
     {
         o.appendByte(0x00);
         a10SmallUlong(o, cast(ubyte) SEC_APP_PROPERTIES);
@@ -3525,24 +4001,54 @@ private void a10BuildMessage(scope const(ubyte)[] blob, ref ByteBuffer o,
                 a10Bool(o, v[0] != 0);
                 n2 += 2;
             }
+            else if (ty == 'V')
+            {
+                a10Str(o, k);
+                a10Null(o);
+                n2 += 2;
+            }
             return true;
         });
         a10PatchU32(o, szAt, cast(uint)(o.length - cntAt));
         a10PatchU32(o, cntAt, n2);
     }
-    // data section
+    // the body, as it came
+    if (how.length && how[0] == 'r')
+        o.append(cast(const(char)[]) body_);
+    else if (how.length && how[0] == 's')
     {
         o.appendByte(0x00);
-        a10SmallUlong(o, cast(ubyte) SEC_DATA);
-        a10Bin(o, body_);
+        a10SmallUlong(o, cast(ubyte) SEC_AMQP_VALUE);
+        a10Str(o, cast(const(char)[]) body_);
     }
+    else
+    {
+        auto left = body_;
+        for (auto n = how.length ? how[1 .. $] : null;; n = n[4 .. $])
+        {
+            immutable many = n.length < 4 ? left.length : n[0] << 24 | n[1] << 16 | n[2] << 8 | n[3];
+            auto piece = left[0 .. many < left.length ? many : left.length];
+            left = left[piece.length .. $];
+            o.appendByte(0x00);
+            a10SmallUlong(o, cast(ubyte) SEC_DATA);
+            a10Bin(o, piece);
+            if (n.length < 8)
+                break;
+        }
+    }
+}
+
+/// A header that is only for ourselves.
+private bool ours(scope const(char)[] k) @nogc nothrow pure @safe
+{
+    return k.length > 6 && k[0 .. 6] == "x-a10-";
 }
 
 /// Refuse an attach: echo it with NULL terminus, then detach(closed) with an
 /// error condition — the 1.0 not-found pattern the java client maps to
 /// AmqpEntityDoesNotExistException.
 private void a10RefuseAttach(A10Conn c, ushort fchan, ref A10Link lk,
-        scope const(char)[] condition, scope const(char)[] entity) nothrow
+        scope const(char)[] condition, scope const(char)[] text) nothrow
 {
     ByteBuffer o;
     {
@@ -3554,13 +4060,20 @@ private void a10RefuseAttach(A10Conn c, ushort fchan, ref A10Link lk,
         l.n++;
         a10Bool(o, lk.clientSender);
         l.n++;
-        a10Null(o); // snd
+        a10Mode(o, lk.sndMode);
         l.n++;
-        a10Null(o); // rcv
+        a10Mode(o, lk.rcvMode);
         l.n++;
-        a10Null(o); // source: NULL = not granted
+        // ours of the two: NULL = not granted
+        if (lk.clientSender && lk.srcRaw.length)
+            o.append(cast(const(char)[]) lk.srcRaw);
+        else
+            a10Null(o);
         l.n++;
-        a10Null(o); // target
+        if (!lk.clientSender && lk.tgtRaw.length)
+            o.append(cast(const(char)[]) lk.tgtRaw);
+        else
+            a10Null(o);
         l.n++;
         if (!lk.clientSender)
         {
@@ -3576,12 +4089,12 @@ private void a10RefuseAttach(A10Conn c, ushort fchan, ref A10Link lk,
         a10Close(o, l);
         a10FrameFinish(o, f);
     }
-    a10SendDetachError(c, fchan, lk.handle, condition, entity, &o);
+    a10SendDetachError(c, fchan, lk.handle, condition, text, &o);
     a10Send(c, cast(const(ubyte)[]) o.data);
 }
 
 private void a10SendDetachError(A10Conn c, ushort fchan, uint handle,
-        scope const(char)[] condition, scope const(char)[] entity,
+        scope const(char)[] condition, scope const(char)[] text,
         ByteBuffer* stage = null) nothrow
 {
     debug (a10wire)
@@ -3589,7 +4102,7 @@ private void a10SendDetachError(A10Conn c, ushort fchan, uint handle,
         import core.stdc.stdio : fprintf, stderr;
         fprintf(stderr, "A10 DETACH-ERR ch=%u h=%u cond='%.*s' ent='%.*s'\n",
                 cast(uint) fchan, handle, cast(int) condition.length, condition.ptr,
-                cast(int) entity.length, entity.ptr);
+                cast(int) text.length, text.ptr);
     }
     ByteBuffer local;
     ByteBuffer* o = stage !is null ? stage : &local;
@@ -3604,13 +4117,7 @@ private void a10SendDetachError(A10Conn c, ushort fchan, uint handle,
             auto el = a10OpenPerf(*o, cast(ubyte) DESC_ERROR);
             a10Sym(*o, condition);
             el.n++;
-            char[600] eb = void;
-            import core.stdc.stdio : snprintf;
-
-            immutable en = snprintf(eb.ptr, eb.length,
-                    "no queue '%.*s' in vhost '/'", cast(int) entity.length,
-                    entity.ptr);
-            a10Str(*o, eb[0 .. en]);
+            a10Str(*o, text);
             el.n++;
             a10Close(*o, el);
         }
@@ -3940,10 +4447,11 @@ private bool a10ExprMatch(scope const(ubyte)[] msg, A10Link* lk) nothrow @truste
     return true;
 }
 
-private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
+/// (of the link itself nothing is sure: the client may have ended it before this starts)
+private void a10StartDelivery(A10Conn c, ushort fchan, uint handle, string rkey, int prio, ulong number, Line line) nothrow
 {
     try
-        cast(void) runTask((A10Conn cc, ushort ch5, uint h5) nothrow {
+        cast(void) runTask((A10Conn cc, ushort ch5, uint h5, string queue, int prio, ulong number, Line line) nothrow {
             import dreads.amqp : a10Pop, tAmqpLive;
 
             tAmqpLive++;
@@ -3953,20 +4461,9 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
             ByteBuffer pay;
             ByteBuffer outd;
             ByteBuffer msg;
-            // (kept here: when the client detaches, the link is gone before we know)
-            string queue;
-            int prio;
-            ulong number;
-            Line line; // (none for a stream: what one reads the others read too)
             bool told; // that we have no credit
-            if (auto ps = ch5 in cc.sessions)
-                if (auto l = h5 in ps.links)
-                {
-                    queue = l.rkey;
-                    prio = l.prio;
-                    number = l.number;
-                    line = l.line;
-                }
+            scope (exit)
+                a10Flush(cc);
             scope (exit)
             {
                 import dreads.amqp : a10ConsumerDec, consumerLeave;
@@ -4007,13 +4504,12 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
                     if (!a10QueueExists(pl5.rkey))
                     {
                         // v2 semantics: a deleted source closes the link
-                        a10SendDetachError(cc, ch5, h5, "amqp:resource-deleted",
-                                pl5.rkey);
                         pl5.detached = true;
+                        a10SendDetachError(cc, ch5, h5, "amqp:resource-deleted", noQueue(pay, queue));
                         return;
                     }
                 }
-                if (pl5.outCredit == 0)
+                if (pl5.outCredit == 0 || ps5.window == 0)
                 {
                     debug (a10wire)
                     {
@@ -4022,13 +4518,16 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
                         if (thr++ % 4000 == 0)
                             fprintf(stderr, "A10 FIBER h=%u nocredit\n", h5);
                     }
-                    if (pl5.drain)
+                    if (pl5.drain && pl5.outCredit == 0)
                     {
-                        // drain with nothing to send: burn the credit and echo
+                        // all that it wanted was there: it waits to be told
                         pl5.drain = false;
+                        a10SendFlow(cc, ch5, ps5, pl5, true);
+                        continue;
                     }
                     if (line !is null)
                         line.room(number, false, told);
+                    a10Flush(cc);
                     try
                         sleep(1.msecs);
                     catch (Exception)
@@ -4044,6 +4543,7 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
                 {
                     if (line !is null)
                         line.room(number, false, told);
+                    a10Flush(cc);
                     try
                         sleep(1.msecs);
                     catch (Exception)
@@ -4055,6 +4555,7 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
                     line.room(number, true, told);
                     if (!line.mine(number, prio))
                     {
+                        a10Flush(cc);
                         line.wait(number, prio);
                         continue;
                     }
@@ -4202,27 +4703,10 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
                         pl5.deliveryCount += pl5.outCredit;
                         pl5.outCredit = 0;
                         pl5.drain = false;
-                        outd.clear();
-                        auto fD = a10FrameStart(outd, FRAME_TYPE_AMQP, ch5);
-                        auto lD = a10OpenPerf(outd, cast(ubyte) PERF_FLOW);
-                        a10UInt(outd, ps5.nextIncomingId);
-                        lD.n++;
-                        a10UInt(outd, 2048);
-                        lD.n++;
-                        a10UInt(outd, ps5.nextOutgoingId);
-                        lD.n++;
-                        a10UInt(outd, 2048);
-                        lD.n++;
-                        a10UInt(outd, h5);
-                        lD.n++;
-                        a10UInt(outd, pl5.deliveryCount);
-                        lD.n++;
-                        a10UInt(outd, 0); // link-credit exhausted
-                        lD.n++;
-                        a10Close(outd, lD);
-                        a10FrameFinish(outd, fD);
-                        a10Send(cc, cast(const(ubyte)[]) outd.data);
+                        a10SendFlow(cc, ch5, ps5, pl5, true, true);
+                        continue;
                     }
+                    a10Flush(cc);
                     try
                         if (dry is null || vain)
                         {
@@ -4246,6 +4730,8 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
                 immutable did = ps5.nextOutgoingId++;
                 pl5.deliveryCount++;
                 pl5.outCredit--;
+                immutable settled = pl5.settles;
+                if (!settled)
                 try
                     ps5.unsettled[did] = A10Out(pl5.rkey,
                             (cast(const(ubyte)[]) pay.data).idup, h5, pl5.stream, keptId);
@@ -4270,8 +4756,9 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
                 lT.n++;
                 a10UInt(outd, 0); // message-format
                 lT.n++;
-                a10Bool(outd, false); // settled: client dispositions decide
+                a10Bool(outd, settled); // or client dispositions decide
                 lT.n++;
+                immutable moreAt = outd.length;
                 a10Bool(outd, false); // more
                 lT.n++;
                 a10Close(outd, lT);
@@ -4286,11 +4773,66 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
                         fprintf(stderr, "%02x", bx);
                     fprintf(stderr, "\n");
                 }
-                outd.append(cast(const(char)[]) msg.data);
-                a10FrameFinish(outd, fT);
-                a10Send(cc, cast(const(ubyte)[]) outd.data);
+                bool all = true;
+                auto left = cast(const(ubyte)[]) msg.data;
+                for (bool first = true;; first = false)
+                {
+                    if (!first)
+                    {
+                        outd.clear();
+                        fT = a10FrameStart(outd, FRAME_TYPE_AMQP, ch5);
+                        lT = a10OpenPerf(outd, cast(ubyte) PERF_TRANSFER);
+                        a10UInt(outd, h5);
+                        foreach (_; 1 .. 5)
+                            a10Null(outd);
+                        a10Bool(outd, false); // more
+                        lT.n = 6;
+                        a10Close(outd, lT);
+                    }
+                    // (the constructor of `more` in a frame that goes on is where the list ends)
+                    immutable size_t room = cc.maxFrame - outd.length;
+                    immutable more = left.length > room;
+                    if (more)
+                        (cast(ubyte[]) outd.data)[first ? moreAt : outd.length - 1] = 0x41;
+                    outd.append(cast(const(char)[]) left[0 .. more ? room : $]);
+                    left = left[more ? room : $ .. $];
+                    a10FrameFinish(outd, fT);
+                    ps5.nextTransferId++;
+                    ps5.window--;
+                    a10Send(cc, cast(const(ubyte)[]) outd.data);
+                    if (!more)
+                        break;
+                    for (;;) // the next one needs a place in the window, too
+                    {
+                        ps5 = ch5 in cc.sessions;
+                        pl5 = ps5 is null ? null : h5 in ps5.links;
+                        all = !cc.closing && pl5 !is null && !pl5.detached;
+                        if (!all || ps5.window)
+                            break;
+                        a10Flush(cc);
+                        try
+                            sleep(1.msecs);
+                        catch (Exception)
+                            return;
+                    }
+                    if (!all)
+                        break;
+                }
+                if (settled && !linkStream)
+                {
+                    import dreads.amqp : a10Requeue, DoneBatch;
+
+                    if (!all || cc.closing)
+                        a10Requeue(linkRkey, cast(const(ubyte)[]) pay.data, keptId);
+                    else if (keptId)
+                    {
+                        DoneBatch done;
+                        done.add(linkRkey, cast(const(ubyte)[]) pay.data, keptId);
+                        done.flush();
+                    }
+                }
             }
-        }, c, fchan, handle);
+        }, c, fchan, handle, rkey, prio, number, line);
     catch (Exception)
     {
     }
@@ -4326,6 +4868,7 @@ private void a10StartHeartbeat(A10Conn c) nothrow
                     return;
                 }
                 a10Send(cc, empty[]);
+                a10Flush(cc);
             }
         }, c);
     catch (Exception)
@@ -4343,16 +4886,27 @@ private bool a10ReadExact(A10Conn c, scope ubyte[] dst) nothrow
             got += legTake(c.tlsLeg, dst[got .. $]);
             if (got == dst.length)
                 break;
-            // a10Send(null) flushes handshake cipher under the wlock
+            a10Flush(c); // (the pump waits)
+            // writing nothing flushes handshake cipher under the wlock
             if (!legPump(c.tlsLeg, c.tcp))
                 return false;
-            a10Send(c, null);
+            try
+            {
+                c.wlock.lock();
+                scope (exit)
+                    c.wlock.unlock();
+                a10Write(c, null);
+            }
+            catch (Exception)
+                return false;
             if (c.closing)
                 return false;
             continue;
         }
         try
         {
+            if ((c.acked || !c.output.empty) && !c.tcp.dataAvailableForRead)
+                a10Flush(c);
             if (!c.tcp.waitForData())
                 return false;
             auto n = c.tcp.leastSize;
@@ -4383,7 +4937,11 @@ private bool a10ReadFrame(A10Conn c, out const(ubyte)[] body_, out ubyte ftype,
     ftype = h[5];
     fchan = cast(ushort)((h[6] << 8) | h[7]);
     if (size < 8 || doff < 2 || size > A10_MAX_FRAME || cast(size_t) doff * 4 > size)
+    {
+        c.bad = size < 8 ? "a frame has 8 bytes at least" : size > A10_MAX_FRAME ? "a frame larger than we said we take"
+            : "a data offset that cannot be";
         return false;
+    }
     // PER-CONNECTION buffer (c.frameBuf), NOT a thread-shared static: a10ReadExact
     // below parks at waitForData between partial reads when a frame spans TCP
     // segments, holding this slice live across the park. A shared static would be
