@@ -622,7 +622,7 @@ private uint recordPrio(scope const(char)[] q, scope const(ubyte)[] blob) nothro
 }
 
 /// x-max-priority for a queue, 0 when it is a plain FIFO queue.
-private uint queueMaxPrio(scope const(char)[] q) nothrow @trusted
+package uint queueMaxPrio(scope const(char)[] q) nothrow @trusted
 {
     try
         if (auto m = cast(string) q in gQueueMeta)
@@ -3953,6 +3953,34 @@ public void serveAmqpClient(TCPConnection tcp, bool tls = false) nothrow
         if (c.roomWaits)
             c.room.emit();
     }
+}
+
+/// What a consumer of `q` waits with when that is empty; `all` are those of its connection.
+package Dry dryOf(string q, uint maxPrio, ref Dry[] all) nothrow
+{
+    string[] keys;
+    foreach (lvl; 0 .. maxPrio + 1)
+    {
+        ByteBuffer k;
+        queueKeyPrio(q, lvl, k);
+        keys ~= k.data.asChars.idup;
+    }
+    auto d = new Dry(keys);
+    all ~= d;
+    return d;
+}
+
+/// ditto, the consumer ends
+package void dryEnd(Dry dry, ref Dry[] all) nothrow
+{
+    dry.end();
+    foreach (i, d; all)
+        if (d is dry)
+        {
+            all[i] = all[$ - 1];
+            all = all[0 .. $ - 1];
+            break;
+        }
 }
 
 /// Those that wait for their queue look at the connection and the channel again.
@@ -8406,26 +8434,9 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
             size_t batchPos = 0;
             int batchLeft = 0;
             immutable keep = gAmqpKeep && !na;
-            // (with priorities the queue is many lists: there it looks every 1 ms)
-            auto dry = cMaxPrio > 0 ? null : new Dry(kb.data.asChars.idup);
-            if (dry !is null)
-                try
-                    cc.dry ~= dry;
-                catch (Exception)
-                {
-                }
+            auto dry = dryOf(qq, cMaxPrio, cc.dry);
             scope (exit)
-                if (dry !is null)
-                {
-                    dry.end();
-                    foreach (i, d; cc.dry)
-                        if (d is dry)
-                        {
-                            cc.dry[i] = cc.dry[$ - 1];
-                            cc.dry = cc.dry[0 .. $ - 1];
-                            break;
-                        }
-                }
+                dryEnd(dry, cc.dry);
             bool vain; // the last one to be told found nothing: others are faster
             uint ran; // delivered since the queue was last empty
             enum STREAM = 16; // from here on it is worth to let more of them come together
@@ -8745,7 +8756,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                         ob.clear();
                     }
                     try
-                        if (dry is null || vain || ran >= STREAM)
+                        if (vain || ran >= STREAM)
                         {
                             sleep(1.msecs);
                             vain = false;
