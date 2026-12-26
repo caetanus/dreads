@@ -2154,6 +2154,9 @@ bool replyOff, replySkipNext, replyCmdExempt;
     // generation so a returned/re-blocking fiber's stale deque entries
     // self-invalidate (they carry the gen they were registered with); who is woken looks again.
     LocalManualEvent blockEvt;
+    ObjType waitsFor; // a list or a sorted set: what else comes to the key is not for it
+    bool popSent; // under raft: what it waits for is asked for
+    bool popAwaited; // another waits for that, to ask after it
     bool blockEvtInit;
     uint bwGen;
     // Last command name (lowercase) for CLIENT LIST's `cmd=` field. Fixed buffer:
@@ -3027,34 +3030,35 @@ private struct WaiterQ
         q.pushBack(BWEntry(c, gen));
     }
 
-    // Trim stale/dead entries off the front; return the live front conn or null.
-    Conn* front() nothrow @trusted
+    // Trim stale/dead entries off the front; is a live one left?
+    bool empty() nothrow @trusted
     {
         while (!q.empty)
         {
             auto e = q.front;
-            if (e.c is null || e.c.bwGen != e.gen || !connAlive(e.c))
-            {
-                q.popFront();
-                continue;
-            }
-            return e.c;
+            if (e.c !is null && e.c.bwGen == e.gen && connAlive(e.c))
+                return false;
+            q.popFront();
         }
-        return null;
+        return true;
     }
 
-    bool empty() nothrow @trusted
+    // The first live one that waits for a `kind`, or null.
+    Conn* front(ObjType kind) nothrow @trusted
     {
-        return front() is null;
+        Conn* got;
+        if (!empty)
+            first(1, kind, (Conn* w) nothrow { got = w; return false; });
+        return got;
     }
 
-    // Visit the first `n` live waiters in order, until `dg` says stop.
-    void first(size_t n, scope bool delegate(Conn*) nothrow dg) nothrow @trusted
+    // Visit the first `n` live waiters for a `kind` in order, until `dg` says stop.
+    void first(size_t n, ObjType kind, scope bool delegate(Conn*) nothrow dg) nothrow @trusted
     {
         foreach (i; 0 .. q.length)
         {
             auto e = q[i];
-            if (e.c is null || e.c.bwGen != e.gen || !connAlive(e.c))
+            if (e.c is null || e.c.bwGen != e.gen || e.c.waitsFor != kind || !connAlive(e.c))
                 continue;
             if (n-- == 0 || !dg(e.c))
                 return;
@@ -3220,8 +3224,9 @@ private WaiterQ* waitQ(int db, scope const(char)[] key, bool create) nothrow @tr
 // Register `c` as a waiter on each key (dedup) for a fresh block. Bumps the
 // connection's generation so any lingering entries from a previous block become
 // stale (trimmed lazily). Call once, at the start of blocking.
-private void waitRegister(int db, scope const(RVal)[] keys, Conn* c) nothrow @trusted
+private void waitRegister(int db, scope const(RVal)[] keys, ObjType kind, Conn* c) nothrow @trusted
 {
+    c.waitsFor = kind;
     c.bwGen++;
     foreach (i, ref k; keys)
     {
@@ -3286,12 +3291,12 @@ private void wakeAllBlockWaiters() nothrow @trusted
 
 // Wake the live front waiter of `key` (posts the wake; the fiber resumes in loop
 // context and re-verifies via lookup). Front-trims stale/dead first.
-private void signalKey(int db, scope const(char)[] key) nothrow @trusted
+private void signalKey(int db, scope const(char)[] key, ObjType kind) nothrow @trusted
 {
     auto p = gWaiters[db].get(key);
     if (p is null)
         return;
-    auto c = p.front();
+    auto c = p.front(kind);
     if (c is null)
         return;
     if (c.blockEvtInit)
@@ -3305,26 +3310,35 @@ private void signalKey(int db, scope const(char)[] key) nothrow @trusted
 // hasn't resumed between the two pipelined commands, and without this gate the
 // second command would steal the value it just pushed. The woken front waiter, by
 // contrast, IS the front (or the deque is empty), so it serves normally.
-private bool keyHeldByOther(int db, scope const(char)[] key, Conn* c) nothrow @trusted
+private bool keyHeldByOther(int db, scope const(char)[] key, ObjType kind, Conn* c) nothrow @trusted
 {
     auto p = gWaiters[db].get(key);
     if (p is null)
         return false;
-    auto f = p.front(); // trims stale/dead, returns live front or null
+    auto f = p.front(kind);
     return f !is null && f !is c;
 }
 
 // Under raft a pop takes a trip through the log, so one at a time would make a
 // queue as slow as the trip. As many waiters as there are items go at once; the
 // log keeps their order, and one that finds nothing waits again. This tells
-// whether `c` is among the first `items` waiters of `key`.
-private bool amongFirst(int db, scope const(char)[] key, Conn* c, size_t items) nothrow @trusted
+// whether `c` is among the first `items` waiters of `key` and those before it
+// have asked (one of them may come late: it was looking whether its peer is there).
+private bool mayAsk(int db, scope const(char)[] key, Conn* c, size_t items) nothrow @trusted
 {
     auto p = gWaiters[db].get(key);
     if (p is null)
         return true;
     bool mine = false;
-    p.first(items, (Conn* w) nothrow { mine = w is c; return !mine; });
+    p.first(items, c.waitsFor, (Conn* w) nothrow {
+        mine = w is c;
+        if (!mine && !w.popSent)
+        {
+            w.popAwaited = true;
+            return false;
+        }
+        return !mine;
+    });
     return mine;
 }
 
@@ -3393,9 +3407,9 @@ private void wakeKey(int db, ref Keyspace ks, scope const(char)[] key) nothrow @
     if (o !is null && o.type != ObjType.str && o.containerLen > 0)
     {
         if (gReplicator is null)
-            signalKey(db, key);
+            signalKey(db, key, o.type);
         else
-            p.first(o.containerLen, (Conn* w) nothrow {
+            p.first(o.containerLen, o.type, (Conn* w) nothrow {
                 if (w.blockEvtInit)
                     w.blockEvt.emit();
                 return true;
@@ -3409,6 +3423,7 @@ private void wakeKey(int db, ref Keyspace ks, scope const(char)[] key) nothrow @
 /// key it moved something to.
 private void waitOver(Conn* c, scope const(RVal)[] keys, scope const(char)[] moved = null) nothrow @trusted
 {
+    c.popAwaited = false;
     immutable db = c.dbp.db;
     waitFinish(c);
     foreach (ref k; keys)
@@ -14726,7 +14741,7 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
             if (!registered)
             {
                 ensureBlockEvt(&c);
-                waitRegister(db, keys, &c);
+                waitRegister(db, keys, type, &c);
                 registered = true;
             }
             ec = c.blockEvt.emitCount;
@@ -14769,7 +14784,7 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
                 }
                 if (obj is null || obj.containerLen == 0)
                     continue;
-                if ((anyKey || keys.length == 1) && !amongFirst(db, k.str, &c, obj.containerLen))
+                if ((anyKey || keys.length == 1) && !mayAsk(db, k.str, &c, obj.containerLen))
                 {
                     queued = true; // FIFO: earlier-blocked clients are served first
                     continue;
@@ -14808,7 +14823,15 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
                 foreach (ref a; cmd.arr)
                     repBulk(send, a.str);
             }
+            c.popSent = true;
+            if (c.popAwaited)
+            {
+                c.popAwaited = false;
+                foreach (ref k; keys)
+                    wakeKey(db, *c.dbp, k.str); // (they go on after this fiber has asked)
+            }
             raftServe(c, send.data, rep);
+            c.popSent = false;
             if (cast(const(char)[]) rep.data != nil)
             {
                 o.append(rep.data);
@@ -14917,7 +14940,7 @@ private void blockingPop(ref Conn c, const(RVal)[] args, bool fromLeft,
             }
             if (obj is null || obj.list.length == 0)
                 continue;
-            if (keyHeldByOther(db, k.str, &c))
+            if (keyHeldByOther(db, k.str, ObjType.list, &c))
                 continue; // FIFO: an earlier-blocked client serves this key first
             repArrayHeader(o, 2);
             repBulk(o, k.str);
@@ -14939,7 +14962,7 @@ private void blockingPop(ref Conn c, const(RVal)[] args, bool fromLeft,
         if (!registered)
         {
             ensureBlockEvt(&c);
-            waitRegister(db, keys, &c);
+            waitRegister(db, keys, ObjType.list, &c);
             registered = true;
         }
         flushBeforeBlock(c, o); // send replies to earlier pipelined cmds before parking
@@ -15017,7 +15040,7 @@ private void blockingZPop(ref Conn c, const(RVal)[] args, bool popMax,
             }
             if (obj is null || obj.zset.length == 0)
                 continue;
-            if (keyHeldByOther(db, k.str, &c))
+            if (keyHeldByOther(db, k.str, ObjType.zset, &c))
                 continue; // FIFO: an earlier-blocked client serves this key first
             const(char)[] victim;
             repArrayHeader(o, 3);
@@ -15042,7 +15065,7 @@ private void blockingZPop(ref Conn c, const(RVal)[] args, bool popMax,
         if (!registered)
         {
             ensureBlockEvt(&c);
-            waitRegister(db, keys, &c);
+            waitRegister(db, keys, ObjType.zset, &c);
             registered = true;
         }
         flushBeforeBlock(c, o); // send replies to earlier pipelined cmds before parking
@@ -15160,7 +15183,7 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
         // inline — queue behind it (see keyHeldByOther / blockingPop). Multi-key
         // BLMPOP/BZMPOP is left to dispatch's own first-with-data pick.
         immutable srcHeld = blockKeys.length == 1
-            && keyHeldByOther(db, blockKeys[0].str, &c);
+            && keyHeldByOther(db, blockKeys[0].str, srcType, &c);
         if ((firstPass || st == 1) && !srcHeld)
         {
             dispatch(cmd2, *c.dbp, attempt, arena);
@@ -15202,7 +15225,7 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
         {
             ensureBlockEvt(&c);
             if (blockKeys.length)
-                waitRegister(db, blockKeys, &c);
+                waitRegister(db, blockKeys, srcType, &c);
             registered = true;
         }
         flushBeforeBlock(c, o); // send replies to earlier pipelined cmds before parking

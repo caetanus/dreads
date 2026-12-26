@@ -12,7 +12,7 @@ private struct Way
     string name;
     string[][] fill; /// K is the key, S another of the same shard
     string[][] waits = [["BLPOP", "K", "0"]]; /// each by a client of its own, in this order
-    string[] want = ["x"]; /// is in what each gets
+    string[] want = ["x"]; /// is in what each gets; null: nothing yet
 }
 
 private Way[] WAYS()
@@ -28,6 +28,8 @@ private Way[] WAYS()
         Way("two of a key", [q("RPUSH", "K", "x", "y")], [q("BLPOP", "K", 0), q("BLPOP", "K", 0)], ["x", "y"]),
         Way("the second key", [q("RPUSH", "K", "x")], [q("BLPOP", "S", "K", 0)]), Way("blmpop", [q("RPUSH", "K", "x")], [q("BLMPOP", 0, 1, "K", "LEFT")]),
         Way("moved on", [q("RPUSH", "K", "x")], [q("BLMOVE", "K", "S", "LEFT", "LEFT", 0), q("BLPOP", "S", 0)], ["x", "x"]),
+        Way("another kind first", [q("RPUSH", "K", "x")], [q("BZPOPMIN", "K", 0), q("BLPOP", "K", 0)], [null, "x"]),
+        Way("a list first", [q("ZADD", "K", 1, "x")], [q("BLPOP", "K", 0), q("BZPOPMIN", "K", 0)], [null, "x"]),
         Way("zadd", [q("ZADD", "K", 1, "x")], pop), Way("zrangestore", [zset, q("ZRANGESTORE", "K", "S", 0, -1)], pop),
         Way("zunionstore", [zset, q("ZUNIONSTORE", "K", 1, "S")], pop), Way("geoadd", [q("GEOADD", "K", 1, 1, "x")], pop),
     ];
@@ -76,6 +78,7 @@ private void check(Report rep, string mode, ushort port, Server)
         if (!eventually(() => blocked == n))
             return rep.fail(format("%d wait, not %d, after some left", blocked, n));
         size_t[string] late;
+        string example;
         foreach (i; 0 .. MANY)
         {
             auto w = ways[i % $];
@@ -90,6 +93,8 @@ private void check(Report rep, string mode, ushort port, Server)
                 continue;
             foreach (j, c; cs[i])
             {
+                if (w.want[j] is null)
+                    continue;
                 string got;
                 try
                     got = c.read().toString;
@@ -98,13 +103,14 @@ private void check(Report rep, string mode, ushort port, Server)
                 if (!got.canFind(w.want[j]))
                 {
                     late[w.name]++;
+                    example = format("%s: %s", w.waits[j].on(k), got);
                     if (late.byValue.sum > 3)
-                        return rep.fail(format("not woken: %s", late));
+                        return rep.fail(format("not woken, or not in turn: %s, e.g. %s", late, example));
                 }
             }
         }
         if (late.length)
-            rep.fail(format("not woken: %s", late));
+            rep.fail(format("not woken, or not in turn: %s, e.g. %s", late, example));
         a("FLUSHALL");
         foreach (c; cs.join)
             c.close();
