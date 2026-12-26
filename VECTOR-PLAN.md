@@ -9,7 +9,7 @@ nem testes. Fontes permitidas: docs públicas do redis.io (semântica/sintaxe/
 respostas), paper do HNSW (Malkov & Yashunin 2016), literatura de quantização,
 e o `redis:8` como **caixa-preta** no wire (diferencial). Tudo inhouse.
 
-Critério de aceite já existe: `test/conformance/vector_conformance.py`
+Critério de aceite já existe: `test/d/checks/vector_conformance.d`
 (53 testes, 53/53 no redis 8.10.2, hoje 2/53 no dreads) e
 `bench/vector/vecbench.py` (Redis / pgvector / sqlite-vec / dreads).
 
@@ -127,7 +127,7 @@ Só campos de topo. `FILTER-EF` default `COUNT * 100`.
 - **V2 FEITO (2026-10-15)** — `vfilter.d`: JSON `@nogc` próprio (só os campos
   de topo citados, uma passada) + compilador recursive-descent → bytecode +
   avaliador de pilha. Semântica levantada no wire (caixa-preta) e travada por
-  `test/conformance/vfilter_diff.py` (151 expressões + 15 escapes, 0 diferenças
+  `test/d/checks/vfilter_diff.d` (151 expressões + 15 escapes, 0 diferenças
   vs redis:8). Peculiaridades seguidas (D1): sem `true`/`false` literais; `-`
   só em literal; expoente sem sinal; `not` uma vez só; `in`/comparações no mesmo
   nível; campo ausente ou objeto ⇒ falso sem curto-circuito; array vale 0 em
@@ -142,9 +142,9 @@ Só campos de topo. `FILTER-EF` default `COUNT * 100`.
   `DREADS.VADDRAW`, então um payload forjado não injeta comandos). DUMP de
   Redis real não cruza (lá é tipo de módulo opaco) — documentado. Lazyfree:
   `gatherBlocks` espelha `free()` (vectorset ≥512 elementos sai do loop);
-  `test/lazyfree_sharded.py` cobre vectorsets em s1/s4/s8 com memória
+  `test/d/checks/lazyfree_sharded.d` cobre vectorsets em s1/s4/s8 com memória
   voltando exatamente. **Conformance 53/53 em s1 e s4.**
-- **V4 FEITO (2026-10-15)** — `test/vector_raft_determinism.py`: cluster raft de
+- **V4 FEITO (2026-10-15)** — `test/d/checks/vector_raft_determinism.d`: cluster raft de
   3 nós, carga mista (q8/f32/bin/REDUCE, updates, VREM, VSETATTR) no líder; as
   3 réplicas ficam BYTE-IDÊNTICAS (linhas, VLINKS WITHSCORES, atributos, VSIM)
   em `--shards 1` e `4`, build debug (DMD) e release (LDC @fastmath).
@@ -215,6 +215,6 @@ além de cosseno (o Vector Sets do Redis só tem cosseno).
 
 ## Bateria
 
-`dub test` (incl. `source/tests/vectorset_tests.d`), `vector_conformance.py`
-contra dreads s1 e s4, `test/run-conformance.sh` (todas as skins), `diff.py`,
+`dub test` (incl. `source/tests/vectorset_tests.d`), `vector_conformance.d`
+contra dreads s1 e s4, `test/run-conformance.sh` (todas as skins), `resp_diff.d`,
 vecbench vs redis:8, A/B RESP intercalado (instr/op), `pkill -9 -x dreads`.

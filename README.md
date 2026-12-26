@@ -188,11 +188,10 @@ of them on the produce/consume data path. That re-run also carries **zero
 regressions** against `baseline-2026-08-24` (38 tests improved, none broke), which
 is what a re-run is for.
 
-Two suites are dreads' own rather than upstream: `test/conformance/sqs_conformance.py`
+Two suites are dreads' own rather than upstream: `test/d/checks/sqs_conformance.d`
 (19 checks, boto3-free) and the golib-derived Kafka invariants (14). And
-`test/run-conformance.sh` boots **one** dreads with every skin bound and runs the
-whole battery against it — the five faces are verified to coexist, not just to
-work one at a time.
+`test/run-conformance.sh` runs the whole battery against one dreads with every skin
+bound — the five faces are verified to coexist, not just to work one at a time.
 
 ## Origin
 
@@ -526,13 +525,13 @@ For the messaging faces there is a second battery:
 
 ```sh
 test/run-conformance.sh          # build + unit + every skin suite
-test/run-conformance.sh --quick  # skip build and unit, suites only
+test/run-conformance.sh --quick  # skip build and unit, checks only
 ```
 
-It boots **one** dreads with RESP, AMQP, MQTT, Kafka and SQS all bound, then runs
-each skin's suite against that single broker — so coexistence is proven, not
-assumed. A suite whose Python client isn't installed is skipped, not failed, so
-it degrades cleanly on a bare box. The heavyweight upstream suites (RabbitMQ's
+The checks ([test/d](test/d)) run side by side against one dreads with RESP, AMQP,
+MQTT, Kafka and SQS all bound, each in a database of its own — so coexistence is
+proven, not assumed. With `--redis` the replies are also compared with those of a stock
+Redis 8 (docker image `redis:8`). The heavyweight upstream suites (RabbitMQ's
 Erlang and Java suites, librdkafka) are driven separately from
 [conformance/](conformance/), which also holds their dated results and logs.
 

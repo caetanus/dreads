@@ -16,8 +16,8 @@ stock `redis:8` **on the wire** (black box). No Redis source was read.
 
 > Stated honestly. This page tells you what works and where it differs from
 > Redis 8. **When in doubt, the tests are the source of truth** —
-> `test/conformance/vector_conformance.py` (53 checks, the same 53/53 a stock
-> redis:8 passes) and `test/conformance/vfilter_diff.py` (the FILTER language,
+> `test/d/checks/vector_conformance.d` (53 checks, the same 53/53 a stock
+> redis:8 passes) and `test/d/checks/vfilter_diff.d` (the FILTER language,
 > diffed against redis:8).
 
 ## Enabling it
@@ -150,7 +150,7 @@ is not always what the docs suggest:
   deterministically (levels derived from the element, ties broken by id), so
   replicas are **byte-identical** — rows, links, attributes and `VSIM` answers —
   including a follower that catches up from a snapshot
-  (`test/vector_raft_determinism.py`). Replicas must run the same binary.
+  (`test/d/checks/vector_raft_determinism.d`). Replicas must run the same binary.
 - **Sharding**: one key lives on one shard; a set is never split. Use hashtags
   (`{t}a`, `{t}b`) for multi-key commands such as `RENAME`/`COPY`.
 
@@ -245,11 +245,11 @@ Where it differs from redis:8, on purpose:
   costs pick the side (`knnEval`).
 - `SVS-VAMANA` is refused ("not supported yet") — it is a later increment.
 
-Tests: `test/conformance/ft_vec_diff.py` diffs 2412 replies against redis:8 —
+Tests: `test/d/checks/ft_vec_diff.d` diffs 2412 replies against redis:8 —
 every type × metric × algorithm, KNN / range / hybrid / yields / SORTBY /
 paging, RESP2 and RESP3, the error texts, and the maintenance of a live index —
 **0 differences at `--shards 1` and `--shards 4`**.
-`test/ft_vec_persist.py` checks AOF restart / rewrite and raft (replicas,
+`test/d/checks/ft_vec_persist.d` checks AOF restart / rewrite and raft (replicas,
 snapshot install, cluster restart) with a vector index.
 
 ### Performance (`bench/vector/ftbench.py`)
