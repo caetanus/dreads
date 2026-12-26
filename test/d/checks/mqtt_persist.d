@@ -181,6 +181,44 @@ private void alone(Env e, string shards, ushort port, Report rep)
     }
 }
 
+/// Killed at once: the session that was acknowledged is there, with its subscriptions; one that was ended is not.
+private void atOnce(Env e, string shards, ushort port, Report rep)
+{
+    auto s = new Server(e.bin, format("%s/mqttk%s", e.dir, shards), port, "--appendonly", "yes", "--shards", shards, "--mqtt-port", (port + 10).to!string);
+    scope (exit) s.stop();
+    s.start(true).up;
+    immutable p = cast(ushort)(port + 10);
+    How keep = {keep: KEEP};
+    foreach (i; 0 .. 6)
+    {
+        immutable name = format("now%d", i);
+        auto c = new Mqtt(p, name, keep).sub("s/now", 1);
+        if (i % 2)
+            c.unsub("s/now");
+        if (!s.stop(9))
+            rep.fail("it does not stop");
+        c.cut();
+        s.start().up;
+        auto d = new Mqtt(p, name, keep);
+        rep.want(name ~ ", its session", d.present, true);
+        auto a = new Mqtt(p, "pub");
+        a.pub("s/now", "x", 1);
+        if (i % 2 == 0)
+            d.expect(1);
+        d.ping();
+        rep.want(name ~ ", its subscription", d.got.length, i % 2 ? 0 : 1);
+        d.cut();
+        new Mqtt(p, name).sub("s/other", 1); // (a clean start, without a session to keep)
+        s.stop(9);
+        s.start().up;
+        d = new Mqtt(p, name, keep);
+        rep.want(name ~ ", ended", d.present, false);
+        d.bye();
+        if (!rep.ok)
+            return;
+    }
+}
+
 private void raft(Env e, string shards, ushort port, Report rep)
 {
     auto r = new Raft(e, "mqttr", port, shards, 3, "--appendonly", "yes", "--mqtt-port", "+10");
@@ -195,7 +233,7 @@ private void raft(Env e, string shards, ushort port, Report rep)
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, mode; e.args.length ? e.args[0].split(",") : ["1", "4", "raft1", "raft4"])
+    foreach (i, mode; e.args.length ? e.args[0].split(",") : ["1", "4", "raft1", "raft4", "1now", "4now"])
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * i);
@@ -203,6 +241,8 @@ int run(Env e)
         {
             if (mode.startsWith("raft"))
                 raft(e, mode[4 .. $], port, rep);
+            else if (mode.endsWith("now"))
+                atOnce(e, mode[0 .. 1], port, rep);
             else
                 alone(e, mode, port, rep);
         }
