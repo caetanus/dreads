@@ -160,6 +160,13 @@ private void check(Report rep, ushort port, string mode, Server srv)
     }
     srv.stop(SIGTERM);
     srv.start.up;
+    // (the dashboard comes up after the server)
+    eventually({
+        try
+            return panel(port, "PING") == "+PONG|";
+        catch (Exception)
+            return false;
+    }, 3.seconds);
     written("after a restart");
 }
 

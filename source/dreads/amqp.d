@@ -1692,9 +1692,7 @@ private bool exclusiveDenied(AmqpConn c, ushort chan, ref ByteBuffer o,
     if (auto po = (cast(string) q) in gQueueOwner)
         if (*po != c.connId)
         {
-            channelClose(o, chan, 405, "RESOURCE_LOCKED - exclusive queue", cls, mth);
-            c.chans.remove(chan);
-            return true;
+            return locked(c, o, chan, q, cls, mth);
         }
     return false;
 }
@@ -3499,7 +3497,8 @@ private final class AmqpConn
     char[64] loginUser = void; // authenticated user (registry list)
     ubyte loginUserLen;
     long connectedMs; // wall time at connect (registry age)
-    bool[string] cancelledTags; // basic.cancel'ed consumer tags
+    bool over; // we have closed it: only the answer to that is looked at
+    bool[string] cancelledTags; // basic.cancel'ed consumer tags (see tagOn)
     DoneBatch done; // acked in this batch of frames
     UnackedMap unacked; // delivery-tag -> record (no_ack=false consumers)
     size_t unackedBytes; // running sum of unacked blob bytes (byte-cap the window)
@@ -3590,12 +3589,12 @@ private bool validExType(scope const(char)[] t) @nogc nothrow pure @safe
 /// Send a connection-level close (class 10, method 50) on channel 0 — the HARD
 /// error path: the client kills every channel and answers close-ok, which the
 /// serve loop turns into the socket close (case 51). The caller returns TRUE
-/// (keep reading for that close-ok); frames a pipelining client already sent
-/// after the offending one are still processed — acceptable for now, RabbitMQ
-/// discards them.
-private void connectionClose(ref ByteBuffer o, ushort code, scope const(char)[] text,
+/// (keep reading for that close-ok); what the client has sent after the offending
+/// frame is discarded.
+private void connectionClose(AmqpConn c, ref ByteBuffer o, ushort code, scope const(char)[] text,
         ushort cls, ushort mth) nothrow @trusted
 {
+    c.over = true;
     method(o, 0, 10, 50, (ref ByteBuffer b) @nogc nothrow {
         putU16(b, code);
         putShortStr(b, text);
@@ -3617,6 +3616,278 @@ private void channelClose(ref ByteBuffer o, ushort chan, ushort code,
         putU16(b, cls);
         putU16(b, mth);
     });
+}
+
+/// Close the channel with this text, and forget it. True, for the caller to return.
+private bool refuse(AmqpConn c, ref ByteBuffer o, ushort chan, ushort code, ushort cls, ushort mth,
+        scope const(char[])[] text...) nothrow @trusted
+{
+    ByteBuffer t;
+    foreach (x; text)
+        t.append(x);
+    channelClose(o, chan, code, t.data.asChars, cls, mth);
+    c.chans.remove(chan);
+    return true;
+}
+
+private bool noQueue(AmqpConn c, ref ByteBuffer o, ushort chan, scope const(char)[] q, ushort cls, ushort mth) nothrow
+{
+    return refuse(c, o, chan, 404, cls, mth, "NOT_FOUND - no queue '", q, "' in vhost '/'");
+}
+
+private bool locked(AmqpConn c, ref ByteBuffer o, ushort chan, scope const(char)[] q, ushort cls, ushort mth) nothrow
+{
+    return refuse(c, o, chan, 405, cls, mth, "RESOURCE_LOCKED - cannot obtain exclusive access to locked queue '", q,
+            "' in vhost '/'. It could be originally declared on another connection or the exclusive property value does not match that of the original declaration.");
+}
+
+private bool noExchange(AmqpConn c, ref ByteBuffer o, ushort chan, scope const(char)[] ex, ushort cls, ushort mth) nothrow
+{
+    return refuse(c, o, chan, 404, cls, mth, "NOT_FOUND - no exchange '", ex, "' in vhost '/'");
+}
+
+private bool noTag(AmqpConn c, ref ByteBuffer o, ushort chan, ulong tag, ushort mth) nothrow
+{
+    char[24] b = void;
+    return refuse(c, o, chan, 406, 60, mth, "PRECONDITION_FAILED - unknown delivery tag ", fmtUlong(tag, b[]));
+}
+
+private const(char)[] fmtUlong(ulong v, return scope char[] b) @nogc nothrow pure @safe
+{
+    size_t i = b.length;
+    do
+    {
+        b[--i] = cast(char)('0' + v % 10);
+        v /= 10;
+    }
+    while (v != 0);
+    return b[i .. $];
+}
+
+/// `q` when it is empty: the queue declared last on the channel. True: there is none, refused.
+private bool noCurrent(AmqpConn c, ref ByteBuffer o, ushort chan, ref const(char)[] q, ushort cls, ushort mth) nothrow
+{
+    if (q.length != 0)
+        return false;
+    if (auto ch = chan in c.chans)
+        q = ch.lastQueue;
+    return q.length == 0 && refuse(c, o, chan, 404, cls, mth, "NOT_FOUND - no previously declared queue");
+}
+
+/// The arguments of a method a client may send: h, l: 2 and 4 bytes, b: one, S, L: a short and a
+/// long string, T: a table. "!": one that only servers send. null: there is no such method. (Those
+/// of basic.publish, ack, reject and nack are looked at where they are read.)
+private string argsOf(ushort cls, ushort mth) @nogc nothrow pure @safe
+{
+    switch (cls << 8 | mth)
+    {
+    case 20 << 8 | 10: return "S";
+    case 20 << 8 | 20, 20 << 8 | 21: return "b";
+    case 20 << 8 | 40: return "hShh";
+    case 20 << 8 | 41: return "";
+    case 30 << 8 | 10: return "Sb";
+    case 40 << 8 | 10: return "hSSbT";
+    case 40 << 8 | 20: return "hSb";
+    case 40 << 8 | 30, 40 << 8 | 40: return "hSSSbT";
+    case 50 << 8 | 10: return "hSbT";
+    case 50 << 8 | 20: return "hSSSbT";
+    case 50 << 8 | 30, 50 << 8 | 40: return "hSb";
+    case 50 << 8 | 50: return "hSSST";
+    case 60 << 8 | 10: return "lhb";
+    case 60 << 8 | 20: return "hSSbT";
+    case 60 << 8 | 30: return "Sb";
+    case 60 << 8 | 31: return "S";
+    case 60 << 8 | 70: return "hSb";
+    case 60 << 8 | 100, 60 << 8 | 110: return "b";
+    case 85 << 8 | 10: return "b";
+    case 90 << 8 | 10, 90 << 8 | 20, 90 << 8 | 30: return "";
+    case 20 << 8 | 11, 30 << 8 | 11, 40 << 8 | 11, 40 << 8 | 21, 40 << 8 | 31, 40 << 8 | 51, 50 << 8 | 11, 50 << 8 | 21,
+        50 << 8 | 31, 50 << 8 | 41, 50 << 8 | 51, 60 << 8 | 11, 60 << 8 | 21, 60 << 8 | 50, 60 << 8 | 60,
+        60 << 8 | 71, 60 << 8 | 72, 60 << 8 | 111, 85 << 8 | 11, 90 << 8 | 11, 90 << 8 | 21, 90 << 8 | 31: return "!";
+    default: return null;
+    }
+}
+
+/// Are these the arguments, and nothing more?
+private bool areArgs(string kinds, scope const(ubyte)[] a) @nogc nothrow
+{
+    auto r = Rd(a);
+    foreach (k; kinds)
+        switch (k)
+        {
+        case 'h': cast(void) r.u16(); break;
+        case 'l': cast(void) r.u32(); break;
+        case 'b': cast(void) r.u8(); break;
+        case 'S': cast(void) r.shortStr(); break;
+        default: r.skipTable(); break;
+        }
+    return r.ok && r.i == a.length;
+}
+
+/// Bytes, as RabbitMQ shows them.
+private void showBytes(ref ByteBuffer t, scope const(ubyte)[] b, bool text) nothrow
+{
+    foreach (x; b)
+        text &= x >= ' ' && x < 127;
+    t.append("<<");
+    if (text && b.length)
+        t.append("\"");
+    foreach (i, x; b)
+        if (text)
+            t.appendByte(x);
+        else
+        {
+            char[24] n = void;
+            if (i)
+                t.append(",");
+            t.append(fmtUlong(x, n[]));
+        }
+    if (text && b.length)
+        t.append("\"");
+    t.append(">>");
+}
+
+private bool noArgs(AmqpConn c, ref ByteBuffer o, scope const(ubyte)[] p) nothrow @trusted
+{
+    ByteBuffer t;
+    t.append("FRAME_ERROR - cannot decode ");
+    showBytes(t, p[4 .. $], false);
+    connectionClose(c, o, 501, t.data.asChars, p[0] << 8 | p[1], p[2] << 8 | p[3]);
+    return true;
+}
+
+/// An argument of a new queue that is not possible. Where the queue exists, that it differs is said.
+private bool badArg(AmqpConn c, ref ByteBuffer o, ushort chan, scope const(char)[] q, scope const(ubyte)[] args,
+        scope const(char)[] name, scope const(char)[] what) nothrow
+{
+    const(ubyte)[] has;
+    if (queueExists(q) && queueArgs(q, has))
+    {
+        ByteBuffer form, why;
+        argsForm(args, form);
+        if (!sameArgs(q, form.data, has, why))
+            return refuse(c, o, chan, 406, 50, 10, why.data.asChars);
+    }
+    return refuse(c, o, chan, 406, 50, 10, "PRECONDITION_FAILED - invalid arg '", name, "' for queue '", q, "' in vhost '/': ", what);
+}
+
+/// The type of what a table has under that name, as RabbitMQ calls it; null: it has none.
+private string typeIn(scope const(ubyte)[] t, scope const(char)[] key) @nogc nothrow
+{
+    string n;
+    cast(void) tableWalk(t, (scope const(char)[] k, char ty, scope const(ubyte)[] v) @nogc nothrow {
+        if (k != key)
+            return true;
+        n = ty == 'S' ? "longstr" : ty == 'I' ? "signedint" : ty == 't' ? "bool" : ty == 'l' ? "long" : ty == 'F' ? "table"
+            : ty == 'A' ? "array" : ty == 'd' ? "double" : ty == 'f' ? "float" : ty == 'T' ? "timestamp" : ty == 'x' ? "binary"
+            : ty == 'V' ? "void" : ty == 's' ? "short" : ty == 'b' ? "byte" : "decimal";
+        return false;
+    });
+    return n;
+}
+
+/// Exchanges are declared again as they are. False: refused.
+private bool sameExchange(AmqpConn c, ref ByteBuffer o, ushort chan, scope const(char)[] ex, scope const(char)[] type,
+        ubyte flags, scope const(char)[] alternate) nothrow @trusted
+{
+    static immutable string[4] TYPES = ["direct", "fanout", "topic", "headers"];
+    bool differs(string arg, scope const(char)[] asked, scope const(char)[] has) nothrow
+    {
+        return !refuse(c, o, chan, 406, 40, 10, "PRECONDITION_FAILED - inequivalent arg '", arg, "' for exchange '", ex,
+                "' in vhost '/': received ", asked, " but current is ", has);
+    }
+
+    immutable is_ = TYPES[gExchanges[cast(string) ex]];
+    if (type != is_)
+    {
+        ByteBuffer a, b;
+        a.append("'"); a.append(type); a.append("'");
+        b.append("'"); b.append(is_); b.append("'");
+        return differs("type", a.data.asChars, b.data.asChars);
+    }
+    ubyte has = flags & 0x0E;
+    if (auto f = cast(string) ex in gExchFlags)
+        has = *f;
+    else if (ex.length > 4 && ex[0 .. 4] == "amq.")
+        has = 2;
+    static immutable ubyte[3] BITS = [2, 4, 8];
+    static immutable string[3] NAMES = ["durable", "auto_delete", "internal"];
+    foreach (i, bit; BITS)
+        if ((has ^ flags) & bit)
+            return differs(NAMES[i], flags & bit ? "'true'" : "'false'", has & bit ? "'true'" : "'false'");
+    const(char)[] old;
+    if (auto a = cast(string) ex in gExchangeAE)
+        old = *a;
+    if (old != alternate)
+    {
+        ByteBuffer a, b;
+        void said(ref ByteBuffer t, scope const(char)[] v, bool both) nothrow
+        {
+            t.append(v.length == 0 ? "none" : both ? "'" : "the value '");
+            if (v.length == 0)
+                return;
+            t.append(v);
+            t.append(both ? "'" : "' of type 'longstr'");
+        }
+
+        said(a, alternate, old.length && alternate.length);
+        said(b, old, old.length && alternate.length);
+        return differs("alternate-exchange", a.data.asChars, b.data.asChars);
+    }
+    return true;
+}
+
+private bool reserved(scope const(char)[] name) @nogc nothrow pure @safe
+{
+    return name.length >= 4 && name[0 .. 4] == "amq.";
+}
+
+/// A short string of a message's properties by its bit: 0x0100 the expiration, 0x0010 the user. False: none.
+private bool propsText(return scope const(ubyte)[] props, uint which, out const(ubyte)[] text) @nogc nothrow
+{
+    auto r = Rd(props);
+    immutable flags = r.u16();
+    if (!(flags & which))
+        return false;
+    for (uint bit = 0x8000; bit != 0; bit >>= 1) // (as they are in the message)
+    {
+        if (!(flags & bit))
+            continue;
+        if (bit == 0x2000)
+            r.skipTable(); // headers
+        else if (bit == 0x1000 || bit == 0x0800)
+            cast(void) r.u8(); // delivery-mode, priority
+        else if (bit == 0x0040)
+            cast(void) r.u64(); // timestamp
+        else
+        {
+            auto t = r.shortStr();
+            if (bit != which)
+                continue;
+            text = cast(const(ubyte)[]) t;
+            return r.ok;
+        }
+    }
+    return false;
+}
+
+/// A consumer's tag is its channel's: the key of `cancelledTags`.
+private string tagOn(ushort chan, scope const(char)[] tag) nothrow
+{
+    char[2 + 255] b = void;
+    b[0] = cast(char)(chan >> 8);
+    b[1] = cast(char) chan;
+    b[2 .. 2 + tag.length] = tag;
+    return b[0 .. 2 + tag.length].idup;
+}
+
+private bool consumes(AmqpConn c, ushort chan, scope const(char)[] tag) nothrow
+{
+    if (auto ch = chan in c.chans)
+        foreach (t; ch.rrOrder)
+            if (t == tag)
+                return true;
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -3933,7 +4204,7 @@ public void serveAmqpClient(TCPConnection tcp, bool tls = false) nothrow
                 // exceeds the NEGOTIATED frame-max (frame-max counts header +
                 // payload + end octet): connection-level 501 FRAME_ERROR, like
                 // RabbitMQ (rejectExceedingFrameMax pins the close code)
-                connectionClose(outb, 501, "FRAME_ERROR - frame too large", 0, 0);
+                connectionClose(c, outb, 501, "FRAME_ERROR - frame too large", 0, 0);
                 sendTo(c, outb.data);
                 try
                     sleep(100.msecs); // let the peer READ the close before the RST
@@ -4039,6 +4310,8 @@ private bool handleFrame(AmqpConn c, ubyte ftype, ushort chan,
 {
     // (class and method, when it is about the channel itself)
     immutable about = ftype == FRAME_METHOD && p.length >= 4 && p[0] == 0 && p[1] == 20 && p[2] == 0 ? p[3] : 0;
+    if (c.over && !(ftype == FRAME_METHOD && p.length >= 4 && p[0] == 0 && p[1] == 10 && p[2] == 0 && (p[3] == 50 || p[3] == 51)))
+        return true;
     try
     {
         if (c.shut.length && chan in c.shut)
@@ -4078,7 +4351,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
     {
         if (chan != 0)
         {
-            connectionClose(o, 505, "UNEXPECTED_FRAME - heartbeat on non-zero channel", 0, 0);
+            connectionClose(c, o, 505, "UNEXPECTED_FRAME - type 8, all octets = <<>>", 0, 0);
             return true;
         }
         return true;
@@ -4086,18 +4359,26 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
     if (ftype == FRAME_HEADER)
     {
         auto ch = chan in c.chans;
-        if (ch is null)
-            return true; // closed-channel content is discarded (spec)
-        if (!ch.pub.active)
+        if (ch is null || !ch.pub.active)
         {
-            connectionClose(o, 505, "UNEXPECTED_FRAME - content header without method", 60, 0);
+            connectionClose(c, o, 505, "UNEXPECTED_FRAME - expected method frame, got non method frame instead", 0, 0);
+            return true;
+        }
+        if (ch.pub.bodySize != 0)
+        {
+            connectionClose(c, o, 505, "UNEXPECTED_FRAME - expected content body, got non content body frame instead", 60, 40);
             return true;
         }
         Rd r = Rd(p);
         immutable hcls = r.u16(); // class: must echo the method's (basic = 60)
         if (hcls != 60)
         {
-            connectionClose(o, 505, "UNEXPECTED_FRAME - header class mismatch", 60, 0);
+            char[24] nb = void;
+            ByteBuffer t;
+            t.append("UNEXPECTED_FRAME - expected content header for class 60, got one for class ");
+            t.append(fmtUlong(hcls, nb[]));
+            t.append(" instead");
+            connectionClose(c, o, 505, t.data.asChars, 60, 40);
             ch.pub.active = false;
             return true;
         }
@@ -4115,12 +4396,20 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
     if (ftype == FRAME_BODY)
     {
         auto ch = chan in c.chans;
-        if (ch is null)
-            return true; // closed-channel content: discard
-        if (!ch.pub.active || ch.pub.bodySize == 0)
+        if (ch is null || !ch.pub.active)
         {
-            connectionClose(o, 505, "UNEXPECTED_FRAME - unexpected content body", 60, 0);
+            connectionClose(c, o, 505, "UNEXPECTED_FRAME - expected method frame, got non method frame instead", 0, 0);
+            return true;
+        }
+        if (ch.pub.bodySize == 0)
+        {
+            connectionClose(c, o, 505, "UNEXPECTED_FRAME - expected content header for class 60, got non content header frame instead", 60, 40);
             ch.pub.active = false;
+            return true;
+        }
+        if (p.length > ch.pub.bodySize - ch.pub.payload.length)
+        {
+            connectionClose(c, o, 501, "FRAME_ERROR - content body frame exceeds remaining content size", 60, 40);
             return true;
         }
         ch.pub.payload.append(p);
@@ -4131,7 +4420,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
         c.pendingBytes += p.length;
         if (c.pendingBytes > AMQP_MAX_PENDING_BYTES)
         {
-            connectionClose(o, 501, "FRAME_ERROR - staged publish bodies exceed the connection limit", 60, 40);
+            connectionClose(c, o, 501, "FRAME_ERROR - staged publish bodies exceed the connection limit", 60, 40);
             return false; // over budget: close the connection
         }
         if (ch.pub.payload.length >= ch.pub.bodySize)
@@ -4140,22 +4429,75 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
     }
     if (ftype != FRAME_METHOD)
     {
-        connectionClose(o, 501, "FRAME_ERROR - unknown frame type", 0, 0);
+        char[24] nb = void;
+        ByteBuffer t;
+        t.append("FRAME_ERROR - type ");
+        t.append(fmtUlong(ftype, nb[]));
+        t.append(", all octets = ");
+        showBytes(t, p[0 .. p.length < 64 ? $ : 64], true);
+        t.append(": unknown_frame");
+        connectionClose(c, o, 501, t.data.asChars, 0, 0);
         return true;
     }
 
     Rd r = Rd(p);
     immutable cls = r.u16();
-    if (cls != 10 && cls != 20)
-        if (auto mch = chan in c.chans)
-            if (mch.pub.active && mch.pub.bodySize > 0
-                    && mch.pub.payload.length < mch.pub.bodySize)
+    immutable mth = r.u16();
+    if (!r.ok)
+        return false;
+    Channel* mch; // (what has not waited since may use it)
+    if (cls == 10)
+    {
+        if (chan != 0)
+        {
+            connectionClose(c, o, 503, "COMMAND_INVALID - unimplemented method", cls, mth);
+            return true;
+        }
+    }
+    else
+    {
+        if (chan == 0)
+        {
+            connectionClose(c, o, 504, "CHANNEL_ERROR - unexpected method in connection state running", cls, mth);
+            return true;
+        }
+        mch = chan in c.chans;
+        if (cls == 20 && mth == 10)
+        {
+            if (mch !is null)
             {
-                connectionClose(o, 505, "UNEXPECTED_FRAME - incomplete content", cast(ushort) cls, 0);
-                mch.pub.active = false;
+                connectionClose(c, o, 504, "CHANNEL_ERROR - second 'channel.open' seen", 20, 10);
                 return true;
             }
-    immutable mth = r.u16();
+        }
+        else if (mch is null)
+        {
+            if (cls != 20 || mth != 41) // (an answer to a close of ours that came late)
+                connectionClose(c, o, 504, "CHANNEL_ERROR - expected 'channel.open'", cls, mth);
+            return true;
+        }
+        else if (mch.pub.active && cls != 20)
+        {
+            connectionClose(c, o, 505, mch.pub.bodySize != 0
+                    ? "UNEXPECTED_FRAME - expected content body, got non content body frame instead"
+                    : "UNEXPECTED_FRAME - expected content header for class 60, got non content header frame instead", 60, 40);
+            mch.pub.active = false;
+            return true;
+        }
+        if (cls != 60 || mth != 40 && mth != 80 && mth != 90 && mth != 120)
+        {
+            immutable kinds = argsOf(cls, mth);
+            if (kinds is null)
+                return false; // (RabbitMQ hangs up, too)
+            if (kinds == "!")
+            {
+                connectionClose(c, o, 503, "COMMAND_INVALID - unimplemented method", cls, mth);
+                return true;
+            }
+            if (!areArgs(kinds, p[4 .. $]))
+                return noArgs(c, o, p);
+        }
+    }
     // HANDSHAKE GATE: with an ACL configured (aclUserCount()>1), no class other
     // than connection (10) may be dispatched until connection.open-ok has been
     // sent. Legacy accept-any (aclUserCount()<=1) leaves the gate open (unchanged).
@@ -4165,7 +4507,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
 
         if (aclUserCount() > 1)
         {
-            connectionClose(o, 503, "COMMAND_INVALID - expected connection.open", cast(ushort) cls, 0);
+            connectionClose(c, o, 503, "COMMAND_INVALID - expected connection.open", cast(ushort) cls, 0);
             return true;
         }
     }
@@ -4249,7 +4591,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     });
                     if (!authFailClose)
                         return false; // abrupt close: no capability, no close-method
-                    connectionClose(o, 403,
+                    connectionClose(c, o, 403,
                             "ACCESS_REFUSED - Login was refused using authentication mechanism PLAIN. For details see the broker logfile.",
                             0, 0);
                     return true; // stay open for the client's close-ok
@@ -4301,7 +4643,11 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 // NOT_ALLOWED connection close, like RabbitMQ's vhost-not-found.
                 if (vhost.length && vhost != "/")
                 {
-                    connectionClose(o, 530, "NOT_ALLOWED - vhost not found", 10, 40);
+                    ByteBuffer t;
+                    t.append("NOT_ALLOWED - vhost ");
+                    t.append(vhost);
+                    t.append(" not found");
+                    connectionClose(c, o, 530, t.data.asChars, 10, 40);
                     return true; // stay open for close-ok
                 }
                 // vhost ACCESS: an authenticated user with no key grant and no
@@ -4314,7 +4660,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     if (aup !is null && !aup.root.allKeys && aup.root.keyPats.length == 0
                             && !aup.root.allChannels && aup.root.chanPats.length == 0)
                     {
-                        connectionClose(o, 530, "NOT_ALLOWED - access to vhost '/' refused", 10, 40);
+                        connectionClose(c, o, 530, "NOT_ALLOWED - access to vhost '/' refused", 10, 40);
                         return true;
                     }
                 }
@@ -4386,6 +4732,11 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
         case 20: // flow: we never throttle -> acknowledge, echoing the state
             {
                 immutable active = r.u8() & 1;
+                if (!active)
+                {
+                    connectionClose(c, o, 540, "NOT_IMPLEMENTED - active=false", 20, 20);
+                    return true;
+                }
                 method(o, chan, 20, 21, (ref ByteBuffer b) @nogc nothrow {
                     b.appendByte(cast(char) active); // flow-ok
                 });
@@ -4394,6 +4745,9 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
         default:
             return true;
         }
+    case 30: // access.request, of old clients: a ticket nobody looks at
+        method(o, chan, 30, 11, (ref ByteBuffer b) @nogc nothrow { putU16(b, 1); });
+        return true;
     case 40: // exchange
         if (mth == 10) // declare
         {
@@ -4412,65 +4766,33 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
             immutable passive = (flags & 0x01) != 0;
             if (passive)
             {
-                // existence probe: an unknown exchange is a channel 404
-                // NOT_FOUND. The default exchange ("") and the seeded amq.*
-                // always exist; a passive declare never creates or type-checks.
-                if (ex.length && (cast(string) ex !in gExchanges))
-                {
-                    channelClose(o, chan, 404, "NOT_FOUND - no exchange", 40, 10);
-                    c.chans.remove(chan);
-                    return true;
-                }
-                method(o, chan, 40, 11);
+                // existence probe: a passive declare never creates or type-checks
+                if (ex.length == 0)
+                    return refuse(c, o, chan, 403, 40, 10, "ACCESS_REFUSED - operation not permitted on the default exchange");
+                if (cast(string) ex !in gExchanges)
+                    return noExchange(c, o, chan, ex, 40, 10);
+                if (!(flags & 16))
+                    method(o, chan, 40, 11);
                 return true;
             }
             // [bug 22101] the default exchange cannot be (re)declared: 403
             if (ex.length == 0)
-            {
-                channelClose(o, chan, 403,
-                        "ACCESS_REFUSED - operation not permitted on the default exchange",
-                        40, 10);
-                c.chans.remove(chan);
-                return true;
-            }
-            // An unknown exchange type is a channel 406 PRECONDITION_FAILED (the
-            // connection survives), matching what RabbitMQ returns for a declare
-            // with a type no plugin provides. An empty type keeps the historical
-            // default-to-direct.
-            if (typ.length && !validExType(typ))
-            {
-                channelClose(o, chan, 406, "PRECONDITION_FAILED - invalid exchange type", 40, 10);
-                c.chans.remove(chan);
-                return true;
-            }
-            // equivalence: redeclaring an EXISTING exchange with a different
-            // type OR different durable/auto-delete/internal flags is a 406
-            // PRECONDITION_FAILED (RabbitMQ inequivalent-args)
-            if (typ.length)
-                if (auto pt = (cast(string) ex) in gExchanges)
-                {
-                    immutable ExType want = typ == "fanout" ? ExType.fanout
-                        : typ == "topic" ? ExType.topic
-                        : typ == "headers" ? ExType.headers : ExType.direct;
-                    if (*pt != want)
-                    {
-                        channelClose(o, chan, 406,
-                                "PRECONDITION_FAILED - inequivalent arg 'type'", 40, 10);
-                        c.chans.remove(chan);
-                        return true;
-                    }
-                    if (auto pfx = (cast(string) ex) in gExchFlags)
-                        if (*pfx != (flags & 0x0E))
-                        {
-                            channelClose(o, chan, 406,
-                                    "PRECONDITION_FAILED - inequivalent flags", 40, 10);
-                            c.chans.remove(chan);
-                            return true;
-                        }
-                }
-            char[1] xfb = [cast(char)(flags & 0x0E)];
+                return refuse(c, o, chan, 403, 40, 10, "ACCESS_REFUSED - operation not permitted on the default exchange");
+            if (!validExType(typ))
+                return refuse(c, o, chan, 406, 40, 10, "PRECONDITION_FAILED - ", typ.length ? "unknown" : "invalid", " exchange type '", typ, "'");
             auto exArgsTbl = r.tableRaw();
+            if (tableStrKind(exArgsTbl, "alternate-exchange") < 0)
+                return refuse(c, o, chan, 406, 40, 10, "PRECONDITION_FAILED - invalid type '", typeIn(exArgsTbl, "alternate-exchange"),
+                        "' for arg 'alternate-exchange' in exchange '", ex, "' in vhost '/'");
             auto aeName = tableGetStr(exArgsTbl, "alternate-exchange");
+            if (cast(string) ex in gExchanges)
+            {
+                if (!sameExchange(c, o, chan, ex, typ, flags, aeName))
+                    return true;
+            }
+            else if (reserved(ex))
+                return refuse(c, o, chan, 403, 40, 10, "ACCESS_REFUSED - exchange name '", ex, "' contains reserved prefix 'amq.*'");
+            char[1] xfb = [cast(char)(flags & 0x0E)];
             ctlBroadcast(1, ex, typ, xfb[], cast(const(ubyte)[]) aeName);
             if (!(flags & 16)) // nowait: the client forbade declare-ok — an
                 method(o, chan, 40, 11); // extra reply desyncs its RPC stream
@@ -4503,13 +4825,13 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     }
                 }
             }
+            if (reserved(ex))
+                return refuse(c, o, chan, 403, 40, 20, "ACCESS_REFUSED - deletion of system exchange '", ex, "' in vhost '/' not allowed");
             if ((dbits & 1) && exchangeHasLiveBindings(cast(string) ex))
             {
                 // if-unused: an exchange with live bindings is "in use" — the
                 // delete is a channel 406 PRECONDITION_FAILED (RabbitMQ)
-                channelClose(o, chan, 406, "PRECONDITION_FAILED - in use", 40, 20);
-                c.chans.remove(chan);
-                return true;
+                return refuse(c, o, chan, 406, 40, 20, "PRECONDITION_FAILED - exchange '", ex, "' in vhost '/' in use");
             }
             // e2e sources pointing AT this exchange lose a binding when it dies
             auto adSeeds = bindingSourcesTo(ex, true);
@@ -4527,6 +4849,11 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
             auto rk = r.shortStr();
             immutable ebnw = r.u8() & 1; // no-wait
             auto bindArgs = r.tableRaw();
+            if (dest.length == 0 || source.length == 0)
+                return refuse(c, o, chan, 403, 40, 30, "ACCESS_REFUSED - operation not permitted on the default exchange");
+            foreach (x; [source, dest])
+                if (cast(string) x !in gExchanges)
+                    return noExchange(c, o, chan, x, 40, 30);
             ctlBroadcast(6, source, dest, rk, bindArgs); // op 6: source -> dest exch
             if (!ebnw)
                 method(o, chan, 40, 31); // bind-ok (suppressed by nowait)
@@ -4540,6 +4867,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
             auto rk = r.shortStr();
             immutable eunw = r.u8() & 1; // no-wait
             cast(void) r.tableRaw();
+            if (dest.length == 0 || source.length == 0)
+                return refuse(c, o, chan, 403, 40, 40, "ACCESS_REFUSED - operation not permitted on the default exchange");
             ctlBroadcast(7, source, dest, rk); // op 7: drop the e2e binding
             try
                 autoDeleteExchangeSweep([cast(string) source.idup]);
@@ -4586,6 +4915,16 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                             qbuf[qn++] = qc;
                     qq = cast(const(char)[]) qbuf[0 .. qn];
                 }
+                if (passive && q.length == 0)
+                    return noQueue(c, o, chan, q, 50, 10);
+                if (!passive && qq == DIRECT_REPLY_Q) // (it is always there, and its consumer)
+                {
+                    if (!(qflags & 16))
+                        method(o, chan, 50, 11, (ref ByteBuffer b) @nogc nothrow { putShortStr(b, qq); putU32(b, 0); putU32(b, 1); });
+                    return true;
+                }
+                if (!passive && q.length != 0 && reserved(qq) && !queueExists(qq))
+                    return refuse(c, o, chan, 403, 50, 10, "ACCESS_REFUSED - queue name '", qq, "' contains reserved prefix 'amq.*'");
                 bool legacy; // it exists, and not all it was declared with is known
                 ByteBuffer meta; // operation 3's bytes: what the arguments ask for
                 const(char)[] dlx, dlrk;
@@ -4610,14 +4949,54 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     immutable rk2 = tableStrKind(argsTbl, "x-dead-letter-routing-key");
                     long mlV;
                     immutable mk = tableIntKind(argsTbl, "x-max-length", mlV);
-                    if (tk < 0 || (tk > 0 && ttlV < 0) || ek < 0 || (ek > 0 && expV <= 0)
-                            || mk < 0 || (mk > 0 && mlV < 0)
-                            || dk < 0 || rk2 < 0 || (rk2 > 0 && dk == 0))
+                    static struct Range { string name; long least = 0, most = long.max; }
+                    static immutable Range[6] RANGES = [Range("x-expires", 1), Range("x-message-ttl"), Range("x-max-length"),
+                        Range("x-max-length-bytes"), Range("x-max-priority", 0, 255), Range("x-delivery-limit", long.min)];
+                    foreach (ref const a; RANGES)
                     {
-                        channelClose(o, chan, 406,
-                                "PRECONDITION_FAILED - invalid arg", 50, 10);
-                        c.chans.remove(chan);
-                        return true;
+                        long v;
+                        char[24] nb = void;
+                        ByteBuffer t;
+                        immutable k = tableIntKind(argsTbl, a.name, v);
+                        if (k < 0)
+                        {
+                            t.append("\"expected integer, got ");
+                            t.append(typeIn(argsTbl, a.name));
+                            t.append("\"");
+                        }
+                        else if (k > 0 && (v < a.least || v > a.most))
+                        {
+                            t.append(v > a.most ? "{max_value_exceeded," : v < 0 ? "{value_negative," : "{value_zero,");
+                            t.append(fmtLong(v, nb[]));
+                            t.append("}");
+                        }
+                        if (!t.empty)
+                            return badArg(c, o, chan, qq, argsTbl, a.name, t.data.asChars);
+                    }
+                    if (rk2 > 0 && dk == 0)
+                        return badArg(c, o, chan, qq, argsTbl, "x-dead-letter-routing-key", "routing_key_but_no_dlx_defined");
+                    if (dk < 0)
+                        return refuse(c, o, chan, 406, 50, 10, "PRECONDITION_FAILED - invalid type '", typeIn(argsTbl, "x-dead-letter-exchange"),
+                                "' for arg 'x-dead-letter-exchange' in queue '", qq, "' in vhost '/'");
+                    foreach (name; ["x-dead-letter-routing-key", "x-overflow", "x-queue-type", "x-single-active-consumer"])
+                    {
+                        auto type = typeIn(argsTbl, name);
+                        if (type is null || type == (name == "x-single-active-consumer" ? "bool" : "longstr"))
+                            continue;
+                        ByteBuffer t;
+                        t.append("{unacceptable_type,");
+                        t.append(type);
+                        t.append("}");
+                        return badArg(c, o, chan, qq, argsTbl, name, t.data.asChars);
+                    }
+                    auto qtype = tableGetStr(argsTbl, "x-queue-type");
+                    if (qtype !is null && qtype != "classic" && qtype != "quorum" && qtype != "stream")
+                    {
+                        ByteBuffer t;
+                        t.append("\"unsupported queue type '");
+                        t.append(qtype);
+                        t.append("'\"");
+                        return badArg(c, o, chan, qq, argsTbl, "x-queue-type", t.data.asChars);
                     }
                     if (legacy)
                     {
@@ -4661,12 +5040,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                             if (ovs == "reject-publish")
                                 ovfEnc = 1;
                             else if (ovs != "drop-head")
-                            {
-                                channelClose(o, chan, 406,
-                                        "PRECONDITION_FAILED - invalid arg 'x-overflow'", 50, 10);
-                                c.chans.remove(chan);
-                                return true;
-                            }
+                                return badArg(c, o, chan, qq, argsTbl, "x-overflow", "invalid_overflow");
                         }
                     }
                     // ENCODED as value+1 on the wire and in the meta: maxlen 0
@@ -4675,34 +5049,13 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     immutable mlEnc = mlPresent ? mxl2 + 1 : 0;
                     long mbV;
                     immutable mbPresent = tableIntKind(argsTbl, "x-max-length-bytes", mbV) > 0;
-                    if (mbPresent && mbV < 0)
-                    {
-                        channelClose(o, chan, 406,
-                                "PRECONDITION_FAILED - invalid arg 'x-max-length-bytes'", 50, 10);
-                        c.chans.remove(chan);
-                        return true;
-                    }
                     immutable mbEnc = mbPresent ? mbV + 1 : 0;
                     long mpV;
                     immutable mpPresent = tableIntKind(argsTbl, "x-max-priority", mpV) > 0;
-                    if (mpPresent && (mpV < 0 || mpV > 255))
-                    {
-                        channelClose(o, chan, 406,
-                                "PRECONDITION_FAILED - invalid arg 'x-max-priority'", 50, 10);
-                        c.chans.remove(chan);
-                        return true;
-                    }
                     immutable mpEnc = mpPresent ? cast(ubyte) mpV : 0;
                     long dlV;
                     immutable dlPresent = tableIntKind(argsTbl, "x-delivery-limit", dlV) > 0;
-                    if (dlPresent && dlV < 0)
-                    {
-                        channelClose(o, chan, 406,
-                                "PRECONDITION_FAILED - invalid arg 'x-delivery-limit'", 50, 10);
-                        c.chans.remove(chan);
-                        return true;
-                    }
-                    immutable dlEnc = dlPresent ? dlV + 1 : 0;
+                    immutable dlEnc = dlPresent && dlV >= 0 ? dlV + 1 : 0; // (below 0: none)
                     immutable single = tableGetBool(argsTbl, "x-single-active-consumer");
                     ByteBuffer form;
                     argsForm(argsTbl, form);
@@ -4749,8 +5102,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                             // exclusive is a 405 RESOURCE_LOCKED (RabbitMQ);
                             // every other flag mismatch stays a 406
                             if ((qflags & 0x04) && !(*pf & 0x04))
-                                channelClose(o, chan, 405,
-                                        "RESOURCE_LOCKED - not exclusive", 50, 10);
+                                return locked(c, o, chan, qq, 50, 10);
                             else
                             {
                                 immutable durable = ((*pf ^ qflags) & 2) != 0;
@@ -4798,16 +5150,12 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                         drOk = drParse(qq, dcid, dch, dgen);
                         if (!drOk)
                         {
-                            channelClose(o, chan, 404, "NOT_FOUND - no queue", 50, 10);
-                            c.chans.remove(chan);
-                            return true;
+                            return noQueue(c, o, chan, qq, 50, 10);
                         }
                     }
                     if (!drOk && q.length && !queueExists(qq))
                     {
-                        channelClose(o, chan, 404, "NOT_FOUND - no queue", 50, 10);
-                        c.chans.remove(chan);
-                        return true;
+                        return noQueue(c, o, chan, qq, 50, 10);
                     }
                 }
                 else if (!queueExists(qq))
@@ -4856,7 +5204,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 {
                 }
                 immutable cnt = queueDepth(qq); // sums every priority level
-                immutable ccnt = consumersOf(qq);
+                immutable ccnt = qq == DIRECT_REPLY_Q ? 1 : consumersOf(qq);
                 if (!(qflags & 16)) // nowait: no declare-ok
                     method(o, chan, 50, 11, (ref ByteBuffer b) @nogc nothrow {
                         putShortStr(b, qq);
@@ -4892,22 +5240,14 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     c.chans.remove(chan);
                     return true;
                 }
-                // Binding an unknown queue — or a named unknown exchange — is a
-                // channel 404 NOT_FOUND, like RabbitMQ: bindings must reference
-                // objects that exist. An empty queue name keeps the historical
-                // pass-through (dreads does not track last-declared-per-channel).
-                if (q.length && !queueExists(q))
-                {
-                    channelClose(o, chan, 404, "NOT_FOUND - no queue", 50, 20);
-                    c.chans.remove(chan);
+                // Binding an unknown queue or exchange is a channel 404 NOT_FOUND, like
+                // RabbitMQ: bindings must reference objects that exist.
+                if (noCurrent(c, o, chan, q, 50, 20))
                     return true;
-                }
-                if (ex.length && (cast(string) ex !in gExchanges))
-                {
-                    channelClose(o, chan, 404, "NOT_FOUND - no exchange", 50, 20);
-                    c.chans.remove(chan);
-                    return true;
-                }
+                if (cast(string) ex !in gExchanges)
+                    return noExchange(c, o, chan, ex, 50, 20);
+                if (!queueExists(q))
+                    return noQueue(c, o, chan, q, 50, 20);
                 if (exclusiveDenied(c, chan, o, q, 50, 20))
                     return true;
                 {
@@ -4994,6 +5334,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 cast(void) r.u16();
                 auto q = r.shortStr();
                 immutable noAnswer = r.u8() & 1;
+                if (noCurrent(c, o, chan, q, 50, 30))
+                    return true;
                 if (exclusiveDenied(c, chan, o, q, 50, 30))
                     return true; // another connection's exclusive queue: 405
                 {
@@ -5019,15 +5361,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 purgeKeyStore[0 .. pklen] = cast(const(char)[]) pk.data[0 .. pklen];
                 auto purgeKey = cast(const(char)[]) purgeKeyStore[0 .. pklen];
                 if (!queueExists(q))
-                {
-                    ByteBuffer t;
-                    t.append("NOT_FOUND - no queue '");
-                    t.append(q);
-                    t.append("' in vhost '/'");
-                    channelClose(o, chan, 404, t.data.asChars, 50, 30);
-                    c.chans.remove(chan);
-                    return true;
-                }
+                    return noQueue(c, o, chan, q, 50, 30);
                 immutable n = queueDepth(q); // every priority level
                 if (gAmqpDelKey !is null)
                 {
@@ -5048,6 +5382,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 cast(void) r.u16();
                 auto q = r.shortStr();
                 immutable qdel = r.u8(); // if-unused(1)/if-empty(2)/no-wait(4)
+                if (noCurrent(c, o, chan, q, 50, 40))
+                    return true;
                 if (exclusiveDenied(c, chan, o, q, 50, 40))
                     return true;
                 {
@@ -5107,13 +5443,13 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
         {
         case 40: // publish
             {
-                auto ch = chan in c.chans;
-                if (ch is null)
-                    return true;
+                auto ch = mch;
                 cast(void) r.u16();
                 auto ex = r.shortStr();
                 auto rk = r.shortStr();
                 immutable pubBits = r.u8(); // mandatory bit 0, immediate bit 1
+                if (!r.ok || r.i != p.length)
+                    return noArgs(c, o, p);
                 try
                     if (auto pfx = (cast(string) ex) in gExchFlags)
                         if (*pfx & 8) // internal: only e2e routing may reach it
@@ -5130,7 +5466,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 {
                     // immediate=true was REMOVED in RabbitMQ 3.0: a hard
                     // connection-level 540 NOT_IMPLEMENTED, exactly like rabbit
-                    connectionClose(o, 540, "NOT_IMPLEMENTED - immediate=true", 60, 40);
+                    connectionClose(c, o, 540, "NOT_IMPLEMENTED - immediate=true", 60, 40);
                     return true;
                 }
                 try
@@ -5152,6 +5488,10 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 cast(void) r.u16();
                 auto q = r.shortStr();
                 immutable getNoAck = r.ok && r.i < p.length ? (p[r.i] & 1) != 0 : false;
+                if (noCurrent(c, o, chan, q, 60, 70))
+                    return true;
+                if (!queueExists(q))
+                    return noQueue(c, o, chan, q, 60, 70);
                 if (exclusiveDenied(c, chan, o, q, 60, 70))
                     return true; // another connection's exclusive queue: 405
                 {
@@ -5295,6 +5635,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     return true; // consume on an unopened channel: ignore
                 cast(void) r.u16();
                 auto q = r.shortStr();
+                if (noCurrent(c, o, chan, q, 60, 20))
+                    return true;
                 {
                     import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
 
@@ -5333,7 +5675,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                         c.chans.remove(chan);
                         return true;
                     }
-                    char[64] drtb = void;
+                    char[255] drtb = void;
                     const(char)[] drt;
                     if (dtag.length)
                     {
@@ -5365,12 +5707,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 }
                 // Consuming from a queue that was never declared is a channel
                 // 404 NOT_FOUND, like RabbitMQ. The connection survives.
-                if (q.length && !queueExists(q))
-                {
-                    channelClose(o, chan, 404, "NOT_FOUND - no queue", 60, 20);
-                    c.chans.remove(chan);
-                    return true;
-                }
+                if (!queueExists(q))
+                    return noQueue(c, o, chan, q, 60, 20);
                 if (exclusiveDenied(c, chan, o, q, 60, 20))
                     return true;
                 auto tag = r.shortStr();
@@ -5388,10 +5726,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                         immutable xpk = tableIntKind(cargs, "x-priority", xprio);
                         if (xpk < 0)
                         {
-                            channelClose(o, chan, 406,
-                                    "PRECONDITION_FAILED - invalid x-priority", 60, 20);
-                            c.chans.remove(chan);
-                            return true;
+                            return refuse(c, o, chan, 406, 60, 20, "PRECONDITION_FAILED - invalid arg 'x-priority' for queue '", q,
+                                    "' in vhost '/': \"expected integer, got ", typeIn(cargs, "x-priority"), "\"");
                         }
                         if (xpk > 0)
                             consumerPrio = cast(int) xprio;
@@ -5400,7 +5736,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 // STACK buffer, not TLS: the cancel-race wait below YIELDS, and
                 // a concurrent consume on this thread would clobber a shared
                 // static (the delKeyStore hazard all over this file).
-                char[128] tagbuf = void;
+                char[255] tagbuf = void;
                 const(char)[] tg;
                 if (tag.length == 0)
                 {
@@ -5410,7 +5746,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     import core.stdc.stdio : snprintf;
 
                     immutable n = snprintf(tagbuf.ptr, tagbuf.length,
-                            "ctag-%llu", cast(ulong) c.nextCtag++);
+                            "amq.ctag-%llu", cast(ulong) c.nextCtag++);
                     tg = cast(const(char)[]) tagbuf[0 .. n];
                 }
                 else
@@ -5428,8 +5764,21 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 try
                 {
                     int spins = 0;
-                    while ((tg in c.cancelledTags) !is null && spins++ < 200)
+                    immutable tk = tagOn(chan, tg);
+                    while ((tk in c.cancelledTags) !is null && spins++ < 200)
                         sleep(1.msecs);
+                    // (one whose queue is gone may be about to end)
+                    for (spins = 0; consumes(c, chan, tg) && spins < 20; spins++)
+                        sleep(1.msecs);
+                    if (consumes(c, chan, tg))
+                    {
+                        ByteBuffer t;
+                        t.append("NOT_ALLOWED - attempt to reuse consumer tag '");
+                        t.append(tg);
+                        t.append("'");
+                        connectionClose(c, o, 530, t.data.asChars, 60, 20);
+                        return true;
+                    }
                 }
                 catch (Exception)
                 {
@@ -5438,9 +5787,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 immutable number = consumerEnter(q, consumerPrio, (bits & 4) != 0, line);
                 if (number == 0)
                 {
-                    channelClose(o, chan, 403, "ACCESS_REFUSED - queue in exclusive use", 60, 20);
-                    c.chans.remove(chan);
-                    return true;
+                    return refuse(c, o, chan, 403, 60, 20, "ACCESS_REFUSED - queue '", q, "' in vhost '/' in exclusive use");
                 }
                 if (!subNoWait) // nowait: the client forbade consume-ok
                     method(o, chan, 60, 21, (ref ByteBuffer b) @nogc nothrow {
@@ -5452,23 +5799,19 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
         case 80: // ack: delivery-tag u64, multiple bit
             {
                 immutable tag = r.u64();
+                if (p.length != 13)
+                    return noArgs(c, o, p);
                 immutable multiple = r.ok && r.i < p.length ? (p[r.i] & 1) != 0 : false;
                 // ONE lookup for the whole settle: the check and the drop both
                 // take the slot instead of finding it again.
                 auto ackSlot = multiple ? null : (tag in c.unacked);
                 if (settleTagUnknown(c, chan, tag, multiple, ackSlot))
+                    return noTag(c, o, chan, tag, 80);
+                if (mch.txMode)
                 {
-                    channelClose(o, chan, 406,
-                            "PRECONDITION_FAILED - unknown delivery tag", 60, 80);
-                    c.chans.remove(chan);
-                    return true;
+                    txSettle(c, chan, *mch, tag, true, multiple, false);
+                    return true; // applied on tx.commit
                 }
-                if (auto tch = chan in c.chans)
-                    if (tch.txMode)
-                    {
-                        txSettle(c, chan, *tch, tag, true, multiple, false);
-                        return true; // applied on tx.commit
-                    }
                 try
                 {
                     if (multiple)
@@ -5501,14 +5844,11 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
         case 90: // reject: delivery-tag u64, requeue bit
             {
                 immutable tag = r.u64();
+                if (p.length != 13)
+                    return noArgs(c, o, p);
                 immutable requeue = r.ok && r.i < p.length ? (p[r.i] & 1) != 0 : false;
                 if (settleTagUnknown(c, chan, tag, false))
-                {
-                    channelClose(o, chan, 406,
-                            "PRECONDITION_FAILED - unknown delivery tag", 60, 90);
-                    c.chans.remove(chan);
-                    return true;
-                }
+                    return noTag(c, o, chan, tag, 90);
                 if (auto tch = chan in c.chans)
                     if (tch.txMode)
                     {
@@ -5521,16 +5861,13 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
         case 120: // nack: delivery-tag u64, multiple, requeue
             {
                 immutable tag = r.u64();
+                if (p.length != 13)
+                    return noArgs(c, o, p);
                 immutable bits2 = r.ok && r.i < p.length ? p[r.i] : 0;
                 immutable multiple = (bits2 & 1) != 0;
                 immutable requeue = (bits2 & 2) != 0;
                 if (settleTagUnknown(c, chan, tag, multiple))
-                {
-                    channelClose(o, chan, 406,
-                            "PRECONDITION_FAILED - unknown delivery tag", 60, 120);
-                    c.chans.remove(chan);
-                    return true;
-                }
+                    return noTag(c, o, chan, tag, 120);
                 if (auto tch = chan in c.chans)
                     if (tch.txMode)
                     {
@@ -5578,7 +5915,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 // consumer") was never implemented by RabbitMQ: hard 540
                 if (mth == 110 && !recRequeue)
                 {
-                    connectionClose(o, 540, "NOT_IMPLEMENTED - requeue=false", 60, 110);
+                    connectionClose(c, o, 540, "NOT_IMPLEMENTED - requeue=false", 60, 110);
                     return true;
                 }
                 try
@@ -5615,7 +5952,12 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 // connection-level 540 NOT_IMPLEMENTED that kills every channel.
                 if (psize != 0)
                 {
-                    connectionClose(o, 540, "NOT_IMPLEMENTED - prefetch_size!=0", 60, 10);
+                    char[24] nb = void;
+                    ByteBuffer t;
+                    t.append("NOT_IMPLEMENTED - prefetch_size!=0 (");
+                    t.append(fmtUlong(psize, nb[]));
+                    t.append(")");
+                    connectionClose(c, o, 540, t.data.asChars, 60, 10);
                     return true; // stay open for the client's close-ok
                 }
                 immutable pc = r.u16();
@@ -5645,7 +5987,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                         drch.drCtag = null;
                         if (!noWait)
                         {
-                            char[64] drtb2 = void;
+                            char[255] drtb2 = void;
                             auto dn2 = tag.length <= drtb2.length ? tag.length : drtb2.length;
                             drtb2[0 .. dn2] = tag[0 .. dn2];
                             auto drt2 = cast(const(char)[]) drtb2[0 .. dn2];
@@ -5655,21 +5997,18 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                         }
                         return true;
                     }
-                // cap the map: basic.cancel needs neither an open channel nor a
-                // completed handshake, so a flood of unique bogus tags would
-                // otherwise grow this per-conn AA without bound (RAM DoS). Legit
-                // pending cancels never exceed the live-consumer count (both
-                // capped at AMQP_MAX_CONSUMERS) and each is removed on the
-                // consumer's exit, so a healthy connection never hits the cap.
                 // stack copy FIRST: the wait below yields, and `tag` slices the
                 // conn read buffer another fiber could refill during the park
-                char[128] tb = void;
+                char[255] tb = void;
                 auto tn = tag.length <= tb.length ? tag.length : tb.length;
                 tb[0 .. tn] = tag[0 .. tn];
                 auto tg2 = cast(const(char)[]) tb[0 .. tn];
+                // (a tag nobody has is no error, and there is nothing to wait for)
+                immutable tk2 = tagOn(chan, tg2);
+                immutable known = consumes(c, chan, tg2);
                 try
-                    if (c.cancelledTags.length < AMQP_MAX_CONSUMERS)
-                        c.cancelledTags[tag.idup] = true;
+                    if (known)
+                        c.cancelledTags[tk2] = true;
                 catch (Exception)
                 {
                 }
@@ -5677,13 +6016,12 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 // its marker on exit): a burst staged during the cancel would
                 // otherwise hit the wire AFTER the cancel-ok — the java client
                 // treats a post-cancel-ok delivery as "Unsolicited delivery"
-                // and kills the whole connection. Bounded: an unknown tag has
-                // no fiber and just costs the full spin.
+                // and kills the whole connection.
                 try
                 {
                     int spins = 0;
                     wakeConsumers(c);
-                    while (((cast(string) tg2) in c.cancelledTags) !is null && spins++ < 200)
+                    while (known && (tk2 in c.cancelledTags) !is null && spins++ < 200)
                         sleep(1.msecs);
                 }
                 catch (Exception)
@@ -5705,11 +6043,13 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
             if (ch !is null)
             {
                 if (ch.txMode)
-                    return txConfirmConflict(c, chan, o);
+                    return refuse(c, o, chan, 406, 85, 10, "PRECONDITION_FAILED - cannot switch from tx to confirm mode");
+                if (!ch.confirmMode)
+                    ch.confirmSeq = 1;
                 ch.confirmMode = true;
-                ch.confirmSeq = 1;
             }
-            method(o, chan, 85, 11);
+            if (!(r.u8() & 1)) // no-wait
+                method(o, chan, 85, 11);
             return true;
         }
         return true;
@@ -5721,7 +6061,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
             if (mth == 10) // select
             {
                 if (ch.confirmMode)
-                    return txConfirmConflict(c, chan, o);
+                    return refuse(c, o, chan, 406, 90, 10, "PRECONDITION_FAILED - cannot switch from confirm to tx mode");
                 ch.txMode = true;
                 method(o, chan, 90, 11); // select-ok
             }
@@ -5760,25 +6100,6 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
     default:
         return true;
     }
-}
-
-/// confirm.select and tx.select are mutually exclusive (a tx buffers publishes
-/// and sends no confirm, so a confirm client would hang). Reject the second with
-/// a channel.close(406) and kill the channel — RabbitMQ's PRECONDITION_FAILED.
-private bool txConfirmConflict(AmqpConn c, ushort chan, ref ByteBuffer o) nothrow @trusted
-{
-    method(o, chan, 20, 40, (ref ByteBuffer b) @nogc nothrow {
-        putU16(b, 406); // PRECONDITION_FAILED
-        putShortStr(b, "confirm and tx are mutually exclusive");
-        putU16(b, 0); // class-id
-        putU16(b, 0); // method-id
-    });
-    try
-        c.chans.remove(chan); // channel is dead; its (tiny, just-selected) state goes
-    catch (Exception)
-    {
-    }
-    return true;
 }
 
 /// Apply a channel's buffered transaction (tx.commit): route the buffered
@@ -6233,7 +6554,11 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
     // not be touched afterwards (the callers return immediately — safe).
     if (ch.pub.exchange.length && (cast(string) ch.pub.exchange !in gExchanges))
     {
-        channelClose(o, chan, 404, "NOT_FOUND - no exchange", 60, 40);
+        ByteBuffer t;
+        t.append("NOT_FOUND - no exchange '");
+        t.append(ch.pub.exchange);
+        t.append("' in vhost '/'");
+        channelClose(o, chan, 404, t.data.asChars, 60, 40);
         requeueAndDropChannel(c, chan);
         return;
     }
@@ -6241,9 +6566,34 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
     // PRECONDITION_FAILED at publish (RabbitMQ), never stored.
     if (propsExpiration(ch.pub.props.data) == -2)
     {
-        channelClose(o, chan, 406, "PRECONDITION_FAILED - invalid expiration", 60, 40);
+        const(ubyte)[] said;
+        cast(void) propsText(ch.pub.props.data, 0x0100, said);
+        ByteBuffer t;
+        t.append("PRECONDITION_FAILED - invalid expiration '");
+        t.append(said.asChars);
+        t.append("': no_integer");
+        channelClose(o, chan, 406, t.data.asChars, 60, 40);
         requeueAndDropChannel(c, chan);
         return;
+    }
+    // who says of whom a message is says the truth
+    if (ch.pub.props.length > 2 && (ch.pub.props.data[1] & 0x10))
+    {
+        const(ubyte)[] said;
+        immutable there = propsText(ch.pub.props.data, 0x0010, said);
+        auto u = said.asChars;
+        if (there && c.loginUserLen != 0 && u != c.loginUser[0 .. c.loginUserLen])
+        {
+            ByteBuffer t;
+            t.append("PRECONDITION_FAILED - user_id property set to '");
+            t.append(u);
+            t.append("' but authenticated user was '");
+            t.append(c.loginUser[0 .. c.loginUserLen]);
+            t.append("'");
+            channelClose(o, chan, 406, t.data.asChars, 60, 40);
+            requeueAndDropChannel(c, chan);
+            return;
+        }
     }
     // Per-operation ACL (no-op unless an ACL is configured — fast global load +
     // predicted branch, identical in shape to the Kafka skin's gate). Authorize
@@ -8419,6 +8769,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
     try
         cast(void) runTask((AmqpConn cc, ushort chn, string qq, string tt, bool na, uint mg, int myPrio,
                 ulong number, Line line, ulong flushed) nothrow {
+            immutable tk = tagOn(chn, tt);
             tAmqpLive++;
             scope (exit)
                 tAmqpLive--;
@@ -8437,7 +8788,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                 // consume/cancel cycle (it's only needed until we've seen it).
                 // AA.remove on a string key is nothrow — no try/catch (which a
                 // scope(exit) can't contain anyway).
-                cc.cancelledTags.remove(tt);
+                cc.cancelledTags.remove(tk);
                 immutable ckx = (cast(ulong) chn) << 32 | mg;
                 if (auto pcn = ckx in cc.chanConsumers)
                 {
@@ -8505,7 +8856,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
             {
                 try
                 {
-                    if (tt in cc.cancelledTags)
+                    if (tk in cc.cancelledTags)
                         return;
                     // channel gone (closed) or REOPENED under a new generation
                     // (reused number): this fiber is the OLD instance -> exit. A
@@ -8729,7 +9080,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                         // The cancel handler holds its cancel-ok until this
                         // fiber exits, so no delivery can trail the cancel-ok
                         // ("Unsolicited delivery" kills the java client).
-                        gone = gone || (tt in cc.cancelledTags) !is null;
+                        gone = gone || (tk in cc.cancelledTags) !is null;
                     }
                     catch (Exception)
                     {
