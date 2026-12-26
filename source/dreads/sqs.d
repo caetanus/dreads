@@ -769,11 +769,13 @@ private void sendOne(scope const(char)[] name, scope const(char)[] body_,
 public void sqsVisibilitySweep() nothrow @trusted
 {
     import dreads.stream : nowMs;
-    import dreads.slots : keyToSlot;
-    import dreads.shard : shardOfSlot, tShard, sharded;
 
-    if (gSqsExec is null)
+    static bool running; // (it yields: it may take longer than until the next one)
+    if (gSqsExec is null || running)
         return;
+    running = true;
+    scope (exit)
+        running = false;
     immutable now = nowMs();
     static ByteBuffer rb, ifkey, qkey, names, val;
     const(char)[][2] la = ["smembers", Q_REGISTRY];
@@ -784,12 +786,10 @@ public void sqsVisibilitySweep() nothrow @trusted
     namesCopy.append(names.data);
 
     respEachBulk(cast(const(char)[]) namesCopy.data, (scope const(char)[] name) {
-        // only the shard that owns the in-flight hash sweeps it
+        // (one shard sweeps for all, on whichever they are)
         ifkey.clear();
         ifkey.append(IF_PREFIX);
         ifkey.append(name);
-        if (sharded() && shardOfSlot(keyToSlot(cast(const(char)[]) ifkey.data)) != tShard)
-            return;
         const(char)[][2] hg = ["hgetall", cast(const(char)[]) ifkey.data];
         exec(hg[], rb);
         // parse field/value pairs; collect expired handles + their records
