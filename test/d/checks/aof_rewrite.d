@@ -83,7 +83,10 @@ private string waiting(Client c, Writers w, Waits waits, Report rep)
     int counted, turns;
     // When the disk makes everybody wait nothing is learned about the server: that turn does not
     // count, and another is made. Three have to count; a wait in one of them is the server's.
-    for (immutable until = clock + 45; counted < 3 && clock < until; turns++)
+    static double until = 0; // (for all modes together: one that finds the disk calm leaves its time to the next)
+    if (until == 0)
+        until = clock + 105;
+    for (; counted < 3 && clock < until; turns++)
     {
         w.worst = 0;
         immutable t = clock;

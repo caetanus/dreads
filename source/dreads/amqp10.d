@@ -16,7 +16,8 @@ import vibe.core.core : runTask, sleep;
 import vibe.core.sync : TaskMutex;
 import core.time : msecs;
 import dreads.mem : ByteBuffer;
-import dreads.amqp : Line;
+import dreads.dict : fmtLong;
+import dreads.amqp : argForm, Line, QUEUE_ARGS, QUEUE_ARGS_ANY, queueArgs, sameArgs;
 
 // ---------------------------------------------------------------------------
 // Wire constants
@@ -2358,24 +2359,11 @@ private void a10HandleDisposition(A10Conn c, ushort fchan, ref A10Dec fields,
 // subject=GET|PUT|POST|DELETE} + an amqp-value map body; responses echo the
 // message-id as correlation-id with subject = the HTTP status code.
 
-/// Declared-arguments fingerprint + queue type per queue (shard-local: the
-/// managing connection's shard sees its own declares; cross-shard redeclare
-/// equivalence rides the replicated meta for the KNOWN args).
-private ulong[string] gA10ArgsHash; // TLS
+/// The type and the arguments of a queue, as this shard was told.
 private string[string] gA10QueueType; // TLS
 private immutable(ubyte)[][string] gA10ArgsRaw; // TLS: declared args map CONTENTS
 private uint[string] gA10ArgsCount; // TLS: element count of that map
 
-private ulong a10Fnv(scope const(ubyte)[] b) @nogc nothrow
-{
-    ulong h = 0xCBF29CE484222325;
-    foreach (x; b)
-    {
-        h ^= x;
-        h *= 0x100000001B3;
-    }
-    return h;
-}
 
 /// %XX-decode one path segment into `buf`; returns the decoded slice.
 private const(char)[] a10UriDecode(scope const(char)[] src, return scope char[] buf) @nogc nothrow
@@ -2783,63 +2771,21 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
         if (subject == "PUT" && !purge)
         {
             ubyte flags = 0;
-            bool ttlSet, expSet, mlSet, dlxSet, single;
-            long ttlV, expV, mlV;
-            const(char)[] dlx, dlrk;
-            {
-                // RabbitMQ 4 v2 queues are DURABLE BY DEFAULT: only an
-                // explicit durable=false clears the bit
-                auto dv = a10MapGet(bodyMapBytes, bodyMapCount, "durable");
-                if (!(dv.kind == A10Val.Kind.boolean && !dv.b))
-                    flags |= 2;
-            }
             if (bodyIsMap)
             {
                 if (boolOf(a10MapGet(bodyMapBytes, bodyMapCount, "exclusive")))
                     flags |= 4;
                 if (boolOf(a10MapGet(bodyMapBytes, bodyMapCount, "auto_delete")))
                     flags |= 8;
-                auto args = a10MapGet(bodyMapBytes, bodyMapCount, "arguments");
-                if (args.kind == A10Val.Kind.map)
-                {
-                    static bool numOf(A10Val v, out long outv) @nogc nothrow
-                    {
-                        if (v.kind == A10Val.Kind.u64)
-                        {
-                            outv = cast(long) v.u;
-                            return true;
-                        }
-                        if (v.kind == A10Val.Kind.i64)
-                        {
-                            outv = v.i;
-                            return true;
-                        }
-                        return false;
-                    }
-
-                    ttlSet = numOf(a10MapGet(args.bytes, args.count,
-                            "x-message-ttl"), ttlV);
-                    expSet = numOf(a10MapGet(args.bytes, args.count,
-                            "x-expires"), expV);
-                    mlSet = numOf(a10MapGet(args.bytes, args.count,
-                            "x-max-length"), mlV);
-                    dlx = strOf(a10MapGet(args.bytes, args.count,
-                            "x-dead-letter-exchange"));
-                    dlxSet = dlx !is null;
-                    single = boolOf(a10MapGet(args.bytes, args.count, "x-single-active-consumer"));
-                    dlrk = strOf(a10MapGet(args.bytes, args.count,
-                            "x-dead-letter-routing-key"));
-                }
             }
             // argument validation: unknown x-* argument names are refused
             // (RabbitMQ 4 validates them)
-            ulong argsHash = 0;
+            ByteBuffer form; // those that count when it is declared again
             const(char)[] qType = "classic";
             {
                 auto args = a10MapGet(bodyMapBytes, bodyMapCount, "arguments");
                 if (args.kind == A10Val.Kind.map)
                 {
-                    argsHash = a10Fnv(args.bytes);
                     const(char)[] badArg;
                     auto ad2 = A10Dec(args.bytes);
                     foreach (mi; 0 .. args.count / 2)
@@ -2886,6 +2832,20 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
                                 badArg = kn9;
                         }
                     }
+                    immutable classic = qType == "classic";
+                    foreach (n, name; QUEUE_ARGS[0 .. classic ? QUEUE_ARGS_ANY - 1 : $])
+                    {
+                        auto v = a10MapGet(args.bytes, args.count, name);
+                        if (v.kind == A10Val.Kind.str)
+                            argForm(form, n, 'S', cast(const(char)[]) v.bytes);
+                        else if (v.kind == A10Val.Kind.boolean)
+                            argForm(form, n, 't', v.b ? "true" : "false");
+                        else if (v.kind == A10Val.Kind.u64 || v.kind == A10Val.Kind.i64)
+                        {
+                            char[24] nt = void;
+                            argForm(form, n, 'l', fmtLong(v.kind == A10Val.Kind.u64 ? cast(long) v.u : v.i, nt[]));
+                        }
+                    }
                     if (badArg.length)
                     {
                         char[300] bb2 = void;
@@ -2920,42 +2880,15 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
             // client-named retry flow depends on it)
             if (a10QueueExists(qn))
             {
-                ulong prevHash = 0;
-                try
-                    if (auto ph = (cast(string) qn) in gA10ArgsHash)
-                        prevHash = *ph;
-                catch (Exception)
+                const(ubyte)[] has;
+                ByteBuffer why;
+                if (a10QueueFlags(qn) != (flags & 0x0E) || queueArgs(qn, has) && !sameArgs(qn, form.data, has, why))
                 {
-                }
-                if (prevHash != argsHash)
-                {
-                    a10MgmtRespond(c, fchan, "409", corrRaw, 2, null,
-                            "inequivalent arguments");
-                    return;
-                }
-                import dreads.amqp : a10QueueMetaGet;
-
-                bool sTtl, sExp, sDlx;
-                long sTtlV, sExpV, sMlEnc;
-                const(char)[] sDlxN, sDlrk;
-                a10QueueMetaGet(qn, sTtl, sTtlV, sExp, sExpV, sMlEnc, sDlx,
-                        sDlxN, sDlrk);
-                immutable mismatch = a10QueueFlags(qn) != (flags & 0x0E)
-                    || sTtl != ttlSet || (sTtl && sTtlV != ttlV)
-                    || sExp != expSet || (sExp && sExpV != expV)
-                    || sMlEnc != (mlSet ? mlV + 1 : 0)
-                    || sDlx != dlxSet || (sDlx && sDlxN != dlx)
-                    || sDlrk != (dlrk is null ? "" : dlrk);
-                if (mismatch)
-                {
-                    a10MgmtRespond(c, fchan, "409", corrRaw, 2, null,
-                            "inequivalent arguments");
+                    a10MgmtRespond(c, fchan, "409", corrRaw, 2, null, "inequivalent arguments");
                     return;
                 }
             }
-            immutable created = a10DeclareQueue(qn, flags, ttlSet, ttlV,
-                    expSet, expV, mlSet, mlV, dlx, dlxSet,
-                    dlrk is null ? "" : dlrk, single);
+            immutable created = a10DeclareQueue(qn, flags, form.data);
             if (created && (flags & 4))
             {
                 import dreads.amqp : a10ClaimExclusive;
@@ -2965,7 +2898,6 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
             try
             {
                 auto qk9 = cast(string) qn.idup;
-                gA10ArgsHash[qk9] = argsHash;
                 gA10QueueType[qk9] = cast(string) qType.idup;
                 auto args9 = a10MapGet(bodyMapBytes, bodyMapCount, "arguments");
                 if (args9.kind == A10Val.Kind.map)
