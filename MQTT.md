@@ -10,8 +10,9 @@ map a topic to a keyspace list. A subscription lives in a per-shard topic trie; 
 `PUBLISH` fans out to matching subscribers across shards over the SPSC fabric.
 What *is* persisted lands in the keyspace: retained messages (`mqtt.retained.<topic>`)
 and persistent sessions with their subscriptions (`mqtt.sess.<client id>`), written before
-the acknowledgement. With `appendonly yes` they survive a `kill -9` within the everysec
-window; under Raft the next leader has them. Every shard knows them before the first client
+the acknowledgement. With `appendonly yes` sessions survive a `kill -9`, and a power cut but for
+the last second (`appendfsync everysec`); retained messages survive both but for the last second;
+under Raft the next leader has them. Every shard knows them before the first client
 is served, and what is published before a client returns waits for it.
 
 **What waits for a client** — the QoS 1 and 2 messages queued for one that is away, and those it

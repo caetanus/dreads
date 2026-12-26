@@ -315,6 +315,7 @@ public final class MqttConn
     ulong connGen;
     bool cleanStart; // CONNECT clean-start/clean-session flag (flags & 0x02)
     uint sessionExpiry; // v5 session-expiry-interval (seconds; uint.max = never)
+    ulong recorded; // 1 + the sessionExpiry its record says, 0 = it wrote none
     // Last Will and Testament ([MQTT-3.1.2-8]): published if the connection
     // drops abnormally (TCP death, takeover, protocol error) but NOT on a clean
     // DISCONNECT, which clears it. willTopic empty = no will.
@@ -1325,6 +1326,22 @@ public __gshared void delegate(scope const(char)[] topic, scope const(char)[] pa
 /// keyspace and is reachable from whichever thread a client reconnects on
 /// (SO_REUSEPORT spreads reconnects across shards). Cross-shard hops YIELD.
 public __gshared void delegate(scope const(char)[][] args, ref ByteBuffer reply) nothrow gMqttExec;
+/// What this thread wrote with it is to go to the log's file now, not at the next turn of the clock.
+public __gshared void function() nothrow gMqttFlush;
+private bool tToFile; // a session was written since the last answer to a client
+
+/// Answer a client: its session is in the log's file by then, and outlives a `kill -9`. (Not so what
+/// is retained, which goes there within a second: 10 to 15% fewer messages a second if it did.)
+private bool answer(MqttConn c, scope const(ubyte)[] bytes) nothrow
+{
+    if (tToFile)
+    {
+        tToFile = false;
+        if (gMqttFlush !is null)
+            gMqttFlush();
+    }
+    return sendTo(c, bytes);
+}
 
 // A persistent MQTT session lives in the key `mqtt.sess.<clientId>` with a Redis
 // TTL = session-expiry-interval, so expiry is handled by the keyspace itself. A
@@ -1376,6 +1393,7 @@ pragma(inline, false) private void sessionWrite(MqttConn c, scope const(char)[][
     sessKey(c.clientId, kb);
     immutable meta = sessMeta(c);
     auto a = ["hset", cast(const(char)[]) kb.data, "", meta[]] ~ fields;
+    c.recorded = 1UL + c.sessionExpiry;
     gMqttExec(a, rb);
     if (rb.length > 6 && rb.data[0 .. 6] == "-WRONG") // a record of before there were fields
     {
@@ -1383,6 +1401,7 @@ pragma(inline, false) private void sessionWrite(MqttConn c, scope const(char)[][
         gMqttExec(d[], rb);
         gMqttExec(a, rb);
     }
+    tToFile = true;
 }
 
 private string subField(scope const(char)[] group, scope const(char)[] filter)
@@ -1428,6 +1447,7 @@ pragma(inline, false) private void sessionDrop(MqttConn c, scope const(char)[][]
     ByteBuffer kb, rb;
     sessKey(c.clientId, kb);
     gMqttExec(["hdel", cast(const(char)[]) kb.data] ~ fields, rb);
+    tToFile = true;
 }
 
 pragma(inline, false) private void mqttSessionRead(MqttConn c) nothrow @trusted
@@ -1449,13 +1469,16 @@ private void mqttSessionPut(MqttConn c) nothrow @trusted
     if (gMqttExec is null || c.clientId.length == 0)
         return;
     immutable expiry = c.sessionExpiry;
-    sessionWrite(c, null);
+    // (Not again: a client that is back through another shard, and starts clean, may have removed it.)
+    if (c.recorded != 1UL + expiry)
+        sessionWrite(c, null);
     ByteBuffer kb, rb;
     sessKey(c.clientId, kb);
     char[16] eb = void;
     immutable n = snprintf(eb.ptr, eb.length, "%u", expiry);
     const(char)[][3] a = [expiry == uint.max ? "persist" : "expire", cast(const(char)[]) kb.data, eb[0 .. n]];
     gMqttExec(a[0 .. expiry == uint.max ? 2 : 3], rb);
+    tToFile = true;
 }
 
 /// The client is back: the record stays for as long as it is connected.
@@ -1733,6 +1756,7 @@ private void mqttSessionDel(scope const(char)[] clientId) nothrow @trusted
     sessKey(clientId, kb);
     const(char)[][2] a = ["del", cast(const(char)[]) kb.data];
     gMqttExec(a[], rb);
+    tToFile = true;
 }
 public shared ulong gMqttMessages; // total publishes routed (INFO/debug)
 public shared long gMqttClientsConnected; // currently-connected clients ($SYS)
@@ -3064,6 +3088,8 @@ private void journalRun() nothrow
                 c.inJournal = false;
                 journalWrite(c, gMqttDurable);
             }
+            if (gMqttFlush !is null)
+                gMqttFlush(); // (another shard's log is written before it answers)
         }
         catch (Exception)
         {
@@ -4399,7 +4425,7 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
                 if (sentDisc)
                     mqttServerDisconnect(outb, c.discReason); // 0x82, or a handler's reason
                 if (!outb.empty) // flush any acks built before the close
-                    sendTo(c, outb.data);
+                    answer(c, outb.data);
                 // After a server DISCONNECT, LINGER: keep the read side open briefly
                 // so the peer can read the DISCONNECT (and its in-flight writes are
                 // drained, not RST) before we close [flow_control2 / Receive Maximum].
@@ -4424,7 +4450,7 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
         mqttFlushDirty();
         if (!outb.empty)
         {
-            sendTo(c, outb.data);
+            answer(c, outb.data);
             outb.trim(MQTT_OBOX_KEEP); // a retained-# replay can spike outb
         }
         inb.consume(pos);
