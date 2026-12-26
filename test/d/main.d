@@ -8,7 +8,7 @@ import std.stdio : stderr;
 /// (a check is a module here with `int run(Env)`, 0 when all is well)
 enum names = [
     "accept_burst", "acl_shards", "amqp_conformance", "amqp_ext_probe", "amqp_stop", "amqp_topology", "amqp_unacked",
-    "aof_acl_sharded", "aof_crash", "aof_flushall_sharded", "aof_relayout", "aof_relayout_crash", "aof_rewrite",
+    "aof_acl_sharded", "aof_crash", "aof_flushall_sharded", "aof_relayout", "aof_relayout_crash", "aof_rewrite", "blocking_many",
     "cluster", "conformance", "dash_shards", "effects", "forms", "ft_agg_diff", "ft_diff", "ft_explain_diff",
     "ft_geo_diff", "ft_hl_diff", "ft_hybcur_diff", "ft_hybrid_diff", "ft_json_diff", "ft_lang_diff", "ft_phon_diff",
     "ft_shape_diff", "ft_stem_diff", "ft_text_diff", "ft_vec_diff", "ft_vec_persist", "function_persist", "glob_diff",
