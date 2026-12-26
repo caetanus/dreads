@@ -127,6 +127,16 @@ Across a hard crash it holds with `--amqp-durable-unacked yes`
 - **No RDB / no classic queue mirroring** — persistence is the AOF (or the Raft
   log); redundancy is Raft, not HA-policy mirrors.
 
+- **Where RabbitMQ breaks down, we answer.** 315 questions, most of them wrong in some way, were put to
+  RabbitMQ 4 and to dreads; the check `amqp10_answers` holds both answers. What is left between them: a
+  frame that makes RabbitMQ end the session with `amqp:internal-error` gets a proper error here (or works);
+  the addresses of RabbitMQ 3 (`q`, `/queue/q`, `/exchange/x/k`, `/topic/k`) are still taken; settle mode
+  `second` is supported; a disposition that neither settles nor says an outcome is waited on, not an
+  error; an aborted transfer is dropped, as the specification says, and not enqueued; a delivery that
+  comes again has `x-delivery-count`, whatever sent it back.
+- **An expired message is counted until it is reached.** It is never delivered, but `message_count` still
+  has it while it waits behind others (or no consumer comes).
+
 ### Not done yet — gaps we will close
 
 - **No transactions** — the 1.0 transactional-messaging feature (coordinator,
