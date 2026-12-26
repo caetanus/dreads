@@ -1,0 +1,221 @@
+# Questions to an AMQP 0-9-1 server, each on a connection of its own with channel 1 open, and what RabbitMQ
+# 3.13 answers (4.3 does the same but for five of them); asked again with `dtest amqp_answers x x 1 =PORT`.
+# (Five or so differ from one time to the next there: its channels and connections do not wait for one another.)
+# A line: the question, the bytes to send (a comma: wait a little), the answer, and ours where it is another.
+# *setup, *hold and *close: a connection nobody looks at; one that stays open; its end.
+*setup	0100010000000a00320028000002617100ce0100010000000b0032002800000361713200ce0100010000000b0032002800000361717800ce0100010000001000320028000008616d712e6d696e6500ce
+*setup	0100020000000a00280014000002617800ce0100020000000b0028001400000361783200ce
+*setup	0100030000000e0032000a00000261710200000000ce010003000000150028000a0000026178066469726563740200000000ce
+exchange passive missing	010001000000160028000a0000036e6f78066469726563740100000000ce	ch.close 404 NOT_FOUND - no exchange 'nox' in vhost '/' ((40, 10))
+exchange other type	010001000000150028000a00000261780666616e6f75740200000000ce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'type' for exchange 'ax' in vhost '/': received 'fanout' but current is 'direct' ((40, 10))
+exchange other durable	010001000000150028000a0000026178066469726563740000000000ce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'durable' for exchange 'ax' in vhost '/': received 'false' but current is 'true' ((40, 10))
+exchange unknown type	010001000000180028000a000003617839086e6f6e73656e73650200000000ce	ch.close 406 PRECONDITION_FAILED - unknown exchange type 'nonsense' ((40, 10))
+exchange amq. name	0100010000001b0028000a000008616d712e6d696e65066469726563740200000000ce	ch.close 403 ACCESS_REFUSED - exchange name 'amq.mine' contains reserved prefix 'amq.*' ((40, 10))
+exchange amq.direct again	0100010000001d0028000a00000a616d712e646972656374066469726563740200000000ce	ex.declare-ok
+exchange amq.direct other type	0100010000001d0028000a00000a616d712e6469726563740666616e6f75740200000000ce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'type' for exchange 'amq.direct' in vhost '/': received 'fanout' but current is 'direct' ((40, 10))
+exchange default declare	010001000000130028000a000000066469726563740200000000ce	ch.close 403 ACCESS_REFUSED - operation not permitted on the default exchange ((40, 10))
+exchange default passive	010001000000130028000a000000066469726563740100000000ce	ch.close 403 ACCESS_REFUSED - operation not permitted on the default exchange ((40, 10))
+exchange passive there, other type	010001000000150028000a00000261780666616e6f75740100000000ce	ex.declare-ok
+exchange delete missing	0100010000000b002800140000036e6f7800ce	ex.delete-ok
+exchange delete amq.direct	010001000000120028001400000a616d712e64697265637400ce	ch.close 403 ACCESS_REFUSED - deletion of system exchange 'amq.direct' in vhost '/' not allowed ((40, 20))
+exchange delete default	010001000000080028001400000000ce	ch.close 403 ACCESS_REFUSED - operation not permitted on the default exchange ((40, 20))
+exchange declare no-wait	010001000000150028000a0000026178066469726563741200000000ce010001000000150028000a0000026178066469726563740100000000ce	ex.declare-ok
+exchange alternate, other	0100010000002e0028000a000002617806646972656374020000001912616c7465726e6174652d65786368616e6765530000000179ce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'alternate-exchange' for exchange 'ax' in vhost '/': received the value 'y' of type 'longstr' but current is none ((40, 10))
+queue passive missing	0100010000000f0032000a0000036e6f710100000000ce	ch.close 404 NOT_FOUND - no queue 'noq' in vhost '/' ((50, 10))
+queue amq. name	010001000000140032000a000008616d712e6d696e650200000000ce	ch.close 403 ACCESS_REFUSED - queue name 'amq.mine' contains reserved prefix 'amq.*' ((50, 10))
+queue amq. passive	010001000000140032000a000008616d712e6d696e650100000000ce	ch.close 404 NOT_FOUND - no queue 'amq.mine' in vhost '/' ((50, 10))
+queue bad ttl	010001000000220032000a00000361717802000000130d782d6d6573736167652d74746c49ffffffffce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-message-ttl' for queue 'aqx' in vhost '/': {value_negative,-1} ((50, 10))
+queue ttl string	010001000000230032000a00000361717802000000140d782d6d6573736167652d74746c530000000161ce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-message-ttl' for queue 'aqx' in vhost '/': "expected integer, got longstr" ((50, 10))
+queue expires 0	0100010000001e0032000a000003617178020000000f09782d657870697265734900000000ce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-expires' for queue 'aqx' in vhost '/': {value_zero,0} ((50, 10))
+queue max-length -1	010001000000210032000a00000361717802000000120c782d6d61782d6c656e67746849ffffffffce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-max-length' for queue 'aqx' in vhost '/': {value_negative,-1} ((50, 10))
+queue overflow bad	010001000000200032000a00000361717802000000110a782d6f766572666c6f7753000000017ace	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-overflow' for queue 'aqx' in vhost '/': invalid_overflow ((50, 10))
+queue priority 256	010001000000230032000a00000361717802000000140e782d6d61782d7072696f726974794900000100ce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-max-priority' for queue 'aqx' in vhost '/': {max_value_exceeded,256} ((50, 10))
+queue dlk without dlx	0100010000002f0032000a000003617178020000002019782d646561642d6c65747465722d726f7574696e672d6b657953000000016bce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-dead-letter-routing-key' for queue 'aqx' in vhost '/': routing_key_but_no_dlx_defined ((50, 10))
+queue dlx int	0100010000002b0032000a000003617178020000001c16782d646561642d6c65747465722d65786368616e67654900000001ce	ch.close 406 PRECONDITION_FAILED - invalid type 'signedint' for arg 'x-dead-letter-exchange' in queue 'aqx' in vhost '/' ((50, 10))
+queue type bad	010001000000220032000a00000361717802000000130c782d71756575652d7479706553000000017ace	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-queue-type' for queue 'aqx' in vhost '/': "unsupported queue type 'z'" ((50, 10))
+queue declare no-wait	0100010000000e0032000a00000261711200000000ce0100010000000e0032000a00000261710100000000ce	q.declare-ok (0, 0)
+bind no queue	01000100000013003200140000036e6f71026178000000000000ce	ch.close 404 NOT_FOUND - no queue 'noq' in vhost '/' ((50, 20))
+bind no exchange	01000100000013003200140000026171036e6f78000000000000ce	ch.close 404 NOT_FOUND - no exchange 'nox' in vhost '/' ((50, 20))
+bind neither	01000100000014003200140000036e6f71036e6f78000000000000ce	ch.close 404 NOT_FOUND - no exchange 'nox' in vhost '/' ((50, 20))
+bind default	0100010000001000320014000002617100000000000000ce	ch.close 403 ACCESS_REFUSED - operation not permitted on the default exchange ((50, 20))
+bind twice	01000100000013003200140000026171026178016b0000000000ce01000100000013003200140000026171026178016b0000000000ce0100010000000c003c00280000026178016b00ce0200010000000e003c000000000000000000010000ce0300010000000131ce,0100010000000a003c0046000002617101ce0100010000000a003c0046000002617101ce	q.bind-ok | q.bind-ok | get-ok 1 again=0 left=0 | header | body:1 | get-empty
+bind no-wait	01000100000013003200140000026171026178016b0100000000ce0100010000000e0032000a00000261710100000000ce	q.declare-ok (0, 0)
+unbind missing	01000100000013003200320000026171026178027a7a00000000ce	q.unbind-ok
+unbind no queue	01000100000012003200320000036e6f710261780000000000ce	q.unbind-ok
+unbind no exchange	01000100000012003200320000026171036e6f780000000000ce	q.unbind-ok
+unbind default	010001000000110032003200000261710002617100000000ce	ch.close 403 ACCESS_REFUSED - operation not permitted on the default exchange ((50, 50))
+unbind	01000100000012003200320000026171026178016b00000000ce	q.unbind-ok
+exbind no source	010001000000130028001e0000026178036e6f78000000000000ce	ch.close 404 NOT_FOUND - no exchange 'nox' in vhost '/' ((40, 30))
+exbind no destination	010001000000130028001e0000036e6f78026178000000000000ce	ch.close 404 NOT_FOUND - no exchange 'nox' in vhost '/' ((40, 30))
+exbind default	010001000000100028001e000002617800000000000000ce	ch.close 403 ACCESS_REFUSED - operation not permitted on the default exchange ((40, 30))
+publish no exchange	0100010000000d003c00280000036e6f78016b00ce0200010000000e003c000000000000000000010000ce0300010000000131ce0100010000000e0032000a00000261710100000000ce	ch.close 404 NOT_FOUND - no exchange 'nox' in vhost '/' ((60, 40))
+publish no exchange, confirms	010001000000050055000a00ce0100010000000d003c00280000036e6f78016b00ce0200010000000e003c000000000000000000010000ce0300010000000131ce	select-ok | ch.close 404 NOT_FOUND - no exchange 'nox' in vhost '/' ((60, 40))
+publish mandatory unroutable	0100010000000d003c00280000026178027a7a01ce0200010000000e003c000000000000000000010000ce0300010000000131ce	return 312 NO_ROUTE | header | body:1
+publish mandatory, confirms	010001000000050055000a00ce0100010000000d003c00280000026178027a7a01ce0200010000000e003c000000000000000000010000ce0300010000000131ce	select-ok | return 312 NO_ROUTE | header | body:1 | ack 1 0
+publish immediate	0100010000000b003c002800000002617102ce0200010000000e003c000000000000000000010000ce0300010000000131ce	conn.close 540 NOT_IMPLEMENTED - immediate=true ((60, 40))
+publish empty body	0100010000000b003c002800000002617100ce0200010000000e003c000000000000000000000000ce,0100010000000a003c0046000002617101ce	get-ok 1 again=0 left=0 | header
+publish expiration bad	0100010000000b003c002800000002617100ce02000100000012003c00000000000000000001010003616263ce0300010000000131ce0100010000000e0032000a00000261710100000000ce	ch.close 406 PRECONDITION_FAILED - invalid expiration 'abc': no_integer ((60, 40))
+publish user-id wrong	0100010000000b003c002800000002617100ce02000100000014003c000000000000000000010010056f74686572ce0300010000000131ce0100010000000e0032000a00000261710100000000ce	ch.close 406 PRECONDITION_FAILED - user_id property set to 'other' but authenticated user was 'guest' ((60, 40))
+(empty)	0100010000000a0032001e000002617100ce	purge-ok 0
+get no queue	0100010000000b003c00460000036e6f7100ce	ch.close 404 NOT_FOUND - no queue 'noq' in vhost '/' ((60, 70))
+get empty	0100010000000a003c0046000002617100ce	get-empty
+get, left	0100010000000b003c002800000002617100ce0200010000000e003c000000000000000000010000ce0300010000000131ce0100010000000b003c002800000002617100ce0200010000000e003c000000000000000000010000ce0300010000000132ce,0100010000000a003c0046000002617100ce	get-ok 1 again=0 left=1 | header | body:1
+get again	0100010000000a003c0046000002617101ce0100010000000a003c0046000002617101ce0100010000000a003c0046000002617101ce	get-ok 1 again=1 left=1 | header | body:1 | get-ok 2 again=0 left=0 | header | body:2 | get-empty
+consume no queue	01000100000010003c00140000036e6f71000000000000ce	ch.close 404 NOT_FOUND - no queue 'noq' in vhost '/' ((60, 20))
+consume same tag	01000100000010003c0014000002617101740000000000ce01000100000010003c0014000002617101740000000000ce	consume-ok t | conn.close 530 NOT_ALLOWED - attempt to reuse consumer tag 't' ((60, 20))
+consume no-wait	01000100000010003c0014000002617101740800000000ce0100010000000b003c000a00000000000100ce	qos-ok
+consume made tag	0100010000000f003c00140000026171000000000000ce	consume-ok (made)
+cancel unknown	01000100000008003c001e027a7a00ce	cancel-ok zz
+cancel no-wait	01000100000010003c0014000002617101740000000000ce01000100000007003c001e017401ce0100010000000e0032000a00000261710100000000ce	consume-ok t | q.declare-ok (0, 0)
+consume x-priority bad	01000100000021003c00140000026171017400000000110a782d7072696f72697479530000000161ce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-priority' for queue 'aq' in vhost '/': "expected integer, got longstr" ((60, 20))
+ack unknown	0100010000000d003c0050000000000000000900ce	ch.close 406 PRECONDITION_FAILED - unknown delivery tag 9 ((60, 80))
+ack 0 multiple, nothing	0100010000000d003c0050000000000000000001ce	
+ack 0 single	0100010000000d003c0050000000000000000000ce	ch.close 406 PRECONDITION_FAILED - unknown delivery tag 0 ((60, 80))
+ack twice	0100010000000b003c002800000002617100ce0200010000000e003c000000000000000000010000ce0300010000000131ce,0100010000000a003c0046000002617100ce0100010000000d003c0050000000000000000100ce0100010000000d003c0050000000000000000100ce	get-ok 1 again=0 left=0 | header | body:1 | ch.close 406 PRECONDITION_FAILED - unknown delivery tag 1 ((60, 80))
+nack unknown	0100010000000d003c0078000000000000000502ce	ch.close 406 PRECONDITION_FAILED - unknown delivery tag 5 ((60, 120))
+reject unknown	0100010000000d003c005a000000000000000501ce	ch.close 406 PRECONDITION_FAILED - unknown delivery tag 5 ((60, 90))
+ack of a no-ack get	0100010000000b003c002800000002617100ce0200010000000e003c000000000000000000010000ce0300010000000131ce,0100010000000a003c0046000002617101ce0100010000000d003c0050000000000000000100ce	get-ok 1 again=0 left=0 | header | body:1 | ch.close 406 PRECONDITION_FAILED - unknown delivery tag 1 ((60, 80))
+reject requeue, get	0100010000000b003c002800000002617100ce0200010000000e003c000000000000000000010000ce0300010000000131ce,0100010000000a003c0046000002617100ce0100010000000d003c005a000000000000000101ce,0100010000000a003c0046000002617101ce	get-ok 1 again=0 left=0 | header | body:1 | get-ok 2 again=1 left=0 | header | body:1
+recover	0100010000000b003c002800000002617100ce0200010000000e003c000000000000000000010000ce0300010000000131ce,0100010000000a003c0046000002617100ce01000100000005003c006e01ce,0100010000000a003c0046000002617101ce	get-ok 1 again=0 left=0 | header | body:1 | recover-ok | get-ok 2 again=1 left=0 | header | body:1
+recover no requeue	01000100000005003c006e00ce	conn.close 540 NOT_IMPLEMENTED - requeue=false ((60, 110))
+qos size	0100010000000b003c000a00000001000100ce	conn.close 540 NOT_IMPLEMENTED - prefetch_size!=0 (1) ((60, 10))
+qos	0100010000000b003c000a00000000000101ce	qos-ok
+confirm then tx	010001000000050055000a00ce01000100000004005a000ace	select-ok | ch.close 406 PRECONDITION_FAILED - cannot switch from confirm to tx mode ((90, 10))
+tx then confirm	01000100000004005a000ace010001000000050055000a00ce	tx.select-ok | ch.close 406 PRECONDITION_FAILED - cannot switch from tx to confirm mode ((85, 10))
+commit without select	01000100000004005a0014ce	ch.close 406 PRECONDITION_FAILED - channel is not transactional ((90, 20))
+rollback without select	01000100000004005a001ece	ch.close 406 PRECONDITION_FAILED - channel is not transactional ((90, 30))
+confirm twice	010001000000050055000a00ce010001000000050055000a00ce	select-ok | select-ok
+confirm no-wait	010001000000050055000a01ce0100010000000b003c002800000002617100ce0200010000000e003c000000000000000000010000ce0300010000000131ce	ack 1 0
+(empty)	0100010000000a0032001e000002617100ce	purge-ok 1
+flow	010001000000050014001401ce	flow-ok
+flow off	010001000000050014001400ce	conn.close 540 NOT_IMPLEMENTED - active=false ((20, 20))
+channel open twice	010001000000050014000a00ce	conn.close 504 CHANNEL_ERROR - second 'channel.open' seen ((20, 10))
+unknown class	010001000000040063000ace	GONE
+unknown method	0100010000000400320063ce	GONE
+access.request	01000100000007001e000a012f1fce	(30, 11)
+header without publish	0200010000000e003c000000000000000000010000ce	conn.close 505 UNEXPECTED_FRAME - expected method frame, got non method frame instead ((0, 0))
+body without publish	0300010000000178ce	conn.close 505 UNEXPECTED_FRAME - expected method frame, got non method frame instead ((0, 0))
+channel not open	01004d0000000e0032000a00000261710200000000ce	conn.close 504 CHANNEL_ERROR - expected 'channel.open' ((50, 10))
+heartbeat on a channel	08000100000000ce	conn.close 505 UNEXPECTED_FRAME - type 8, all octets = <<>> ((0, 0))
+frame type 9	0900010000000178ce	conn.close 501 FRAME_ERROR - type 9, all octets = <<"x">>: unknown_frame ((0, 0))
+connection method on a channel	01000100000008000a0028012f0000ce	conn.close 503 COMMAND_INVALID - unimplemented method ((10, 40))
+truncated method	010001000000090032000a0000206162ce	conn.close 501 FRAME_ERROR - cannot decode <<0,0,32,97,98>> ((50, 10))
+queue.declare on channel 0	0100000000000e0032000a00000261710200000000ce	conn.close 504 CHANNEL_ERROR - unexpected method in connection state running ((50, 10))
+empty name: consume, none declared	0100010000000d003c0014000000000000000000ce	ch.close 404 NOT_FOUND - no previously declared queue ((60, 20))
+empty name: get, none declared	01000100000008003c004600000000ce	ch.close 404 NOT_FOUND - no previously declared queue ((60, 70))
+empty name: purge, none declared	010001000000080032001e00000000ce	ch.close 404 NOT_FOUND - no previously declared queue ((50, 30))
+empty name: delete, none declared	010001000000080032002800000000ce	ch.close 404 NOT_FOUND - no previously declared queue ((50, 40))
+empty name: bind, none declared	0100010000001100320014000000026178016b0000000000ce	ch.close 404 NOT_FOUND - no previously declared queue ((50, 20))
+empty name: passive, none declared	0100010000000c0032000a0000000100000000ce	ch.close 404 NOT_FOUND - no queue '' in vhost '/' ((50, 10))
+empty name: get	0100010000000e0032000a00000261710100000000ce01000100000008003c004600000001ce	q.declare-ok (0, 0) | get-empty
+empty name: consume	0100010000000e0032000a00000261710100000000ce0100010000000e003c001400000001740000000000ce	q.declare-ok (0, 0) | consume-ok t
+empty name: purge	0100010000000e0032000a00000261710100000000ce010001000000080032001e00000000ce	q.declare-ok (0, 0) | purge-ok 0
+empty name: bind, unbind	0100010000000e0032000a00000261710100000000ce0100010000001100320014000000026178016b0000000000ce0100010000001000320032000000026178016b00000000ce	q.declare-ok (0, 0) | q.bind-ok | q.unbind-ok
+empty name: delete	0100010000000f0032000a0000036171320200000000ce010001000000080032002800000000ce0100010000000f0032000a0000036171320100000000ce	q.declare-ok (0, 0) | q.delete-ok 0 | ch.close 404 NOT_FOUND - no queue 'aq2' in vhost '/' ((50, 10))
+reply-to declare	010001000000210032000a000015616d712e7261626269746d712e7265706c792d746f0200000000ce	q.declare-ok (0, 1)
+reply-to passive	010001000000210032000a000015616d712e7261626269746d712e7265706c792d746f0100000000ce	q.declare-ok (0, 1)
+reply-to get	0100010000001d003c0046000015616d712e7261626269746d712e7265706c792d746f00ce	ch.close 404 NOT_FOUND - no queue 'amq.rabbitmq.reply-to' in vhost '/' ((60, 70))
+reply-to consume with acks	01000100000023003c0014000015616d712e7261626269746d712e7265706c792d746f01740000000000ce	ch.close 406 PRECONDITION_FAILED - reply consumer cannot acknowledge ((60, 20))
+reply-to purge	0100010000001d0032001e000015616d712e7261626269746d712e7265706c792d746f00ce	ch.close 404 NOT_FOUND - no queue 'amq.rabbitmq.reply-to' in vhost '/' ((50, 30))
+reply-to delete	0100010000001d00320028000015616d712e7261626269746d712e7265706c792d746f00ce	q.delete-ok 0
+exchange amq.direct other durable	0100010000001d0028000a00000a616d712e646972656374066469726563740000000000ce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'durable' for exchange 'amq.direct' in vhost '/': received 'false' but current is 'true' ((40, 10))
+exchange delete amq.nope	0100010000001000280014000008616d712e6e6f706500ce	ch.close 403 ACCESS_REFUSED - deletion of system exchange 'amq.nope' in vhost '/' not allowed ((40, 20))
+exchange other auto-delete	010001000000150028000a0000026178066469726563740600000000ce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'auto_delete' for exchange 'ax' in vhost '/': received 'true' but current is 'false' ((40, 10))
+exchange other internal	010001000000150028000a0000026178066469726563740a00000000ce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'internal' for exchange 'ax' in vhost '/': received 'true' but current is 'false' ((40, 10))
+exchange other type and flags	010001000000150028000a00000261780666616e6f75740000000000ce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'type' for exchange 'ax' in vhost '/': received 'fanout' but current is 'direct' ((40, 10))
+exchange empty type	010001000000100028000a000003617837000200000000ce	ch.close 406 PRECONDITION_FAILED - invalid exchange type '' ((40, 10))
+exchange empty type, exists	0100010000000f0028000a0000026178000200000000ce	ch.close 406 PRECONDITION_FAILED - invalid exchange type '' ((40, 10))
+exchange unknown argument	0100010000001d0028000a0000026178066469726563740200000008027a7a4900000001ce	ex.declare-ok
+exchange alternate int	0100010000002e0028000a00000361783606646972656374020000001812616c7465726e6174652d65786368616e67654900000001ce	ch.close 406 PRECONDITION_FAILED - invalid type 'signedint' for arg 'alternate-exchange' in exchange 'ax6' in vhost '/' ((40, 10))
+exchange alternate missing	010001000000310028000a00000361783606646972656374020000001b12616c7465726e6174652d65786368616e676553000000036e6f78ce	ex.declare-ok
+exchange alternate again	010001000000310028000a00000361783606646972656374020000001b12616c7465726e6174652d65786368616e676553000000036e6f78ce010001000000160028000a000003617836066469726563740200000000ce	ex.declare-ok | ch.close 406 PRECONDITION_FAILED - inequivalent arg 'alternate-exchange' for exchange 'ax6' in vhost '/': received none but current is the value 'nox' of type 'longstr' ((40, 10))
+exunbind missing	0100010000001a0028002800000261780a616d712e66616e6f7574000000000000ce	ex.unbind-ok
+exunbind no source	01000100000013002800280000026178036e6f78000000000000ce	ex.unbind-ok
+exunbind no destination	01000100000013002800280000036e6f78026178000000000000ce	ex.unbind-ok
+exunbind default	0100010000001000280028000002617800000000000000ce	ch.close 403 ACCESS_REFUSED - operation not permitted on the default exchange ((40, 40))
+exbind both missing	010001000000140028001e0000036e6f64036e6f78000000000000ce	ch.close 404 NOT_FOUND - no exchange 'nox' in vhost '/' ((40, 30))
+exbind	0100010000001a0028001e00000261780a616d712e66616e6f7574000000000000ce0100010000001a0028002800000261780a616d712e66616e6f7574000000000000ce	ex.bind-ok | ex.unbind-ok
+delete ax6	0100010000000b0028001400000361783600ce	ex.delete-ok
+delete ax7	0100010000000b0028001400000361783700ce	ex.delete-ok
+get by a server name	0100010000000c0032000a0000000400000000ce01000100000008003c004600000000ce	q.declare-ok (0, 0) | get-empty
+qos then close	0100010000000b003c000a00000000000100ce0100010000000b0014002800c80000000000ce	qos-ok | ch.close-ok
+close of a channel not open	01004d0000000b0014002800c80000000000ce	conn.close 504 CHANNEL_ERROR - expected 'channel.open' ((20, 40))
+header on a channel not open	02004d0000000e003c000000000000000000010000ce	conn.close 505 UNEXPECTED_FRAME - expected method frame, got non method frame instead ((0, 0))
+body on a channel not open	03004d0000000178ce	conn.close 505 UNEXPECTED_FRAME - expected method frame, got non method frame instead ((0, 0))
+flow on a channel not open	01004d000000050014001401ce	conn.close 504 CHANNEL_ERROR - expected 'channel.open' ((20, 20))
+after close: declare	0100010000000b0014002800c80000000000ce0100010000000e0032000a00000261710100000000ce	ch.close-ok | conn.close 504 CHANNEL_ERROR - expected 'channel.open' ((50, 10))
+after an error: more	0100010000000b003c00460000036e6f7100ce0100010000000e0032000a00000261710100000000ce0100010000000e0032000a00000261710100000000ce	ch.close 404 NOT_FOUND - no queue 'noq' in vhost '/' ((60, 70))
+after an error: close, open	0100010000000b003c00460000036e6f7100ce0100010000000b0014002800c80000000000ce0100010000000400140029ce010001000000050014000a00ce0100010000000e0032000a00000261710100000000ce	ch.close 404 NOT_FOUND - no queue 'noq' in vhost '/' ((60, 70)) | ch.close-ok | ch.open-ok | q.declare-ok (0, 0)
+same tag on two channels, one ends	010002000000050014000a00ce01000100000010003c0014000002617101740200000000ce01000200000010003c0014000002617101740200000000ce01000100000007003c001e017400ce,0100010000000b003c002800000002617100ce0200010000000e003c000000000000000000010000ce0300010000000131ce,01000200000007003c001e017400ce	ch.open-ok | consume-ok t | consume-ok t | conn.close 541 INTERNAL_ERROR ((0, 0))	ch.open-ok | consume-ok t | consume-ok t | cancel-ok t | deliver 1 again=0 | header | body:1 | cancel-ok t
+ack of another channel's	010002000000050014000a00ce0100010000000b003c002800000002617100ce0200010000000e003c000000000000000000010000ce0300010000000131ce,0100010000000a003c0046000002617100ce0100020000000d003c0050000000000000000100ce	ch.open-ok | get-ok 1 again=0 left=0 | header | body:1 | ch.close 406 PRECONDITION_FAILED - unknown delivery tag 1 ((60, 80))
+tags count by channel	010002000000050014000a00ce0100010000000b003c002800000002617100ce0200010000000e003c000000000000000000010000ce0300010000000132ce,0100010000000a003c0046000002617101ce0100020000000a003c0046000002617101ce	ch.open-ok | get-ok 1 again=1 left=1 | header | body:1 | get-ok 1 again=0 left=0 | header | body:2	ch.open-ok | get-ok 1 again=1 left=1 | header | body:1 | get-ok 2 again=0 left=0 | header | body:2
+(empty)	0100010000000a0032001e000002617100ce	purge-ok 0
+server method sent: deliver	01000100000011003c003c01740000000000000001000000ce		conn.close 503 COMMAND_INVALID - unimplemented method ((60, 60))
+server method sent: get-empty	01000100000005003c004800ce	conn.close 503 COMMAND_INVALID - unimplemented method ((60, 72))
+server method sent: declare-ok	0100010000000e0032000b01710000000000000001ce	conn.close 503 COMMAND_INVALID - unimplemented method ((50, 11))
+truncated ack	01000100000006003c00500000ce	conn.close 501 FRAME_ERROR - cannot decode <<0,0>> ((60, 80))
+truncated publish	01000100000008003c002800002061ce	conn.close 501 FRAME_ERROR - cannot decode <<0,0,32,97>> ((60, 40))
+trailing bytes	0100010000000d0032001e0000026171007a7a7ace	conn.close 501 FRAME_ERROR - cannot decode <<0,0,2,97,113,0,122,122,122>> ((50, 30))
+table broken	010001000000110032000a0000026171020000000301615ace	GONE	q.declare-ok (0, 0)
+tag of 200	010001000000d7003c00140000026171c874747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474740000000000ce	consume-ok tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt
+consume no-local	01000100000010003c0014000002617101740100000000ce	consume-ok t
+consume exclusive twice	01000100000010003c0014000002617101740400000000ce01000100000010003c0014000002617101750000000000ce	consume-ok t | ch.close 403 ACCESS_REFUSED - queue 'aq' in vhost '/' in exclusive use ((60, 20))
+consume unknown argument	01000100000018003c0014000002617101740000000008027a7a4900000001ce	consume-ok t
+get by header class 50	0100010000000b003c002800000002617100ce0200010000000e003c000000000000000000000000ce0100010000000b003c002800000002617100ce0200010000000e0032000000000000000000010000ce	conn.close 505 UNEXPECTED_FRAME - expected content header for class 60, got one for class 50 instead ((60, 40))
+two publishes, first incomplete	0100010000000b003c002800000002617100ce0100010000000e0032000a00000261710100000000ce	conn.close 505 UNEXPECTED_FRAME - expected content header for class 60, got non content header frame instead ((60, 40))
+more body than told	0100010000000b003c002800000002617100ce0200010000000e003c000000000000000000010000ce0300010000000378797ace0100010000000e0032000a00000261710100000000ce	conn.close 505 UNEXPECTED_FRAME - expected content body, got non content body frame instead ((60, 40))	conn.close 501 FRAME_ERROR - content body frame exceeds remaining content size ((60, 40))
+(empty)	0100010000000a0032001e000002617100ce	purge-ok 1
+queue limits: delivery-limit -1	0100010000003d0032000a000003617178020000002e10782d64656c69766572792d6c696d697449ffffffff0c782d71756575652d74797065530000000671756f72756dce	q.declare-ok (0, 0)
+queue bytes -1	010001000000270032000a000003617178020000001812782d6d61782d6c656e6774682d627974657349ffffffffce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'x-max-length-bytes' for queue 'aqx' in vhost '/': received the value '-1' of type 'signedint' but current is none ((50, 10))
+queue expires string	0100010000001f0032000a000003617178020000001009782d65787069726573530000000161ce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'x-expires' for queue 'aqx' in vhost '/': received the value 'a' of type 'longstr' but current is none ((50, 10))
+queue priority string	010001000000240032000a00000361717802000000150e782d6d61782d7072696f72697479530000000161ce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'x-queue-type' for queue 'aqx' in vhost '/': received none but current is the value 'quorum' of type 'longstr' ((50, 10))	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'x-max-priority' for queue 'aqx' in vhost '/': received the value 'a' of type 'longstr' but current is none ((50, 10))
+queue priority 0	010001000000230032000a00000361717802000000140e782d6d61782d7072696f726974794900000000ce0100010000000b0032002800000361717800ce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'x-queue-type' for queue 'aqx' in vhost '/': received none but current is the value 'quorum' of type 'longstr' ((50, 10))	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'x-max-priority' for queue 'aqx' in vhost '/': received the value '0' of type 'signedint' but current is none ((50, 10))
+queue single string	0100010000002e0032000a000003617178020000001f18782d73696e676c652d6163746976652d636f6e73756d6572530000000161ce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'x-single-active-consumer' for queue 'aqx' in vhost '/': received the value 'a' of type 'longstr' but current is none ((50, 10))
+queue dlk int	0100010000004a0032000a000003617178020000003b16782d646561642d6c65747465722d65786368616e6765530000000019782d646561642d6c65747465722d726f7574696e672d6b65794900000001ce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'x-dead-letter-exchange' for queue 'aqx' in vhost '/': received the value '' of type 'longstr' but current is none ((50, 10))
+queue type int	010001000000210032000a00000361717802000000120c782d71756575652d747970654900000001ce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'x-queue-type' for queue 'aqx' in vhost '/': received '1' but current is 'quorum' ((50, 10))	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'x-delivery-limit' for queue 'aqx' in vhost '/': received none but current is the value '-1' of type 'signedint' ((50, 10))
+queue overflow int	0100010000001f0032000a00000361717802000000100a782d6f766572666c6f774900000001ce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'x-overflow' for queue 'aqx' in vhost '/': received the value '1' of type 'signedint' but current is none ((50, 10))
+queue two bad	010001000000340032000a00000361717802000000250c782d6d61782d6c656e67746849ffffffff0d782d6d6573736167652d74746c49ffffffffce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'x-max-length' for queue 'aqx' in vhost '/': received the value '-1' of type 'signedint' but current is none ((50, 10))	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'x-message-ttl' for queue 'aqx' in vhost '/': received the value '-1' of type 'signedint' but current is none ((50, 10))
+queue bad and exists	010001000000210032000a000002617102000000130d782d6d6573736167652d74746c49ffffffffce	ch.close 406 PRECONDITION_FAILED - inequivalent arg 'x-message-ttl' for queue 'aq' in vhost '/': received the value '-1' of type 'signedint' but current is none ((50, 10))
+(gone)	0100010000000b0032002800000361717800ce	q.delete-ok 0
+new queue: delivery-limit -1	010001000000250032000a000003617178020000001610782d64656c69766572792d6c696d697449ffffffffce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-delivery-limit' for queue 'aqx' in vhost '/' of queue type rabbit_classic_queue ((50, 10))	q.declare-ok (0, 0)
+(gone)	0100010000000b0032002800000361717800ce	q.delete-ok 0
+new queue: bytes -1	010001000000270032000a000003617178020000001812782d6d61782d6c656e6774682d627974657349ffffffffce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-max-length-bytes' for queue 'aqx' in vhost '/': {value_negative,-1} ((50, 10))
+(gone)	0100010000000b0032002800000361717800ce	q.delete-ok 0
+new queue: expires string	0100010000001f0032000a000003617178020000001009782d65787069726573530000000161ce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-expires' for queue 'aqx' in vhost '/': "expected integer, got longstr" ((50, 10))
+(gone)	0100010000000b0032002800000361717800ce	q.delete-ok 0
+new queue: priority string	010001000000240032000a00000361717802000000150e782d6d61782d7072696f72697479530000000161ce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-max-priority' for queue 'aqx' in vhost '/': "expected integer, got longstr" ((50, 10))
+(gone)	0100010000000b0032002800000361717800ce	q.delete-ok 0
+new queue: priority 0	010001000000230032000a00000361717802000000140e782d6d61782d7072696f726974794900000000ce	q.declare-ok (0, 0)
+(gone)	0100010000000b0032002800000361717800ce	q.delete-ok 0
+new queue: priority -1	010001000000230032000a00000361717802000000140e782d6d61782d7072696f7269747949ffffffffce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-max-priority' for queue 'aqx' in vhost '/': {value_negative,-1} ((50, 10))
+(gone)	0100010000000b0032002800000361717800ce	q.delete-ok 0
+new queue: single string	0100010000002e0032000a000003617178020000001f18782d73696e676c652d6163746976652d636f6e73756d6572530000000161ce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-single-active-consumer' for queue 'aqx' in vhost '/': {unacceptable_type,longstr} ((50, 10))
+(gone)	0100010000000b0032002800000361717800ce	q.delete-ok 0
+new queue: dlk int	0100010000004a0032000a000003617178020000003b16782d646561642d6c65747465722d65786368616e6765530000000019782d646561642d6c65747465722d726f7574696e672d6b65794900000001ce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-dead-letter-routing-key' for queue 'aqx' in vhost '/': {unacceptable_type,signedint} ((50, 10))
+(gone)	0100010000000b0032002800000361717800ce	q.delete-ok 0
+new queue: type int	010001000000210032000a00000361717802000000120c782d71756575652d747970654900000001ce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-queue-type' for queue 'aqx' in vhost '/': {unacceptable_type,signedint} ((50, 10))
+(gone)	0100010000000b0032002800000361717800ce	q.delete-ok 0
+new queue: overflow int	0100010000001f0032000a00000361717802000000100a782d6f766572666c6f774900000001ce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-overflow' for queue 'aqx' in vhost '/': {unacceptable_type,signedint} ((50, 10))
+(gone)	0100010000000b0032002800000361717800ce	q.delete-ok 0
+new queue: two bad	010001000000340032000a00000361717802000000250c782d6d61782d6c656e67746849ffffffff0d782d6d6573736167652d74746c49ffffffffce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-message-ttl' for queue 'aqx' in vhost '/': {value_negative,-1} ((50, 10))
+(gone)	0100010000000b0032002800000361717800ce	q.delete-ok 0
+new queue: ttl bool	0100010000001f0032000a00000361717802000000100d782d6d6573736167652d74746c7401ce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-message-ttl' for queue 'aqx' in vhost '/': "expected integer, got bool" ((50, 10))
+(gone)	0100010000000b0032002800000361717800ce	q.delete-ok 0
+new queue: expires -1	0100010000001e0032000a000003617178020000000f09782d6578706972657349ffffffffce	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-expires' for queue 'aqx' in vhost '/': {value_negative,-1} ((50, 10))
+(gone)	0100010000000b0032002800000361717800ce	q.delete-ok 0
+new queue: overflow reject-publish-dlx	010001000000310032000a00000361717802000000220a782d6f766572666c6f77530000001272656a6563742d7075626c6973682d646c78ce	q.declare-ok (0, 0)	ch.close 406 PRECONDITION_FAILED - invalid arg 'x-overflow' for queue 'aqx' in vhost '/': invalid_overflow ((50, 10))
+(gone)	0100010000000b0032002800000361717800ce	q.delete-ok 0
+passive, no name, one declared	0100010000000e0032000a00000261710100000000ce0100010000000c0032000a0000000100000000ce	q.declare-ok (0, 0) | ch.close 404 NOT_FOUND - no queue '' in vhost '/' ((50, 10))
+exchange passive no-wait	010001000000150028000a0000026178066469726563741100000000ce0100010000000e0032000a00000261710100000000ce	q.declare-ok (0, 0)
+exchange delete in use	010001000000160028000a000003617838066469726563740200000000ce0100010000001400320014000002617103617838016b0000000000ce0100010000000b0028001400000361783801ce	ex.declare-ok | q.bind-ok | ch.close 406 PRECONDITION_FAILED - exchange 'ax8' in vhost '/' in use ((40, 20))
+exchange delete, used	0100010000000b0028001400000361783800ce	ex.delete-ok
+*hold	0100010000000f0032000a0000036171650400000000ce
+another's exclusive queue: declare	0100010000000f0032000a0000036171650400000000ce	ch.close 405 RESOURCE_LOCKED - cannot obtain exclusive access to locked queue 'aqe' in vhost '/'. It could be originally declared on another connection or the exclusive property value does not match that of the original declaration. ((50, 10))
+another's exclusive queue: passive	0100010000000f0032000a0000036171650100000000ce	ch.close 405 RESOURCE_LOCKED - cannot obtain exclusive access to locked queue 'aqe' in vhost '/'. It could be originally declared on another connection or the exclusive property value does not match that of the original declaration. ((50, 10))
+another's exclusive queue: get	0100010000000b003c004600000361716500ce	ch.close 405 RESOURCE_LOCKED - cannot obtain exclusive access to locked queue 'aqe' in vhost '/'. It could be originally declared on another connection or the exclusive property value does not match that of the original declaration. ((60, 70))
+another's exclusive queue: consume	01000100000011003c001400000361716501740000000000ce	ch.close 405 RESOURCE_LOCKED - cannot obtain exclusive access to locked queue 'aqe' in vhost '/'. It could be originally declared on another connection or the exclusive property value does not match that of the original declaration. ((60, 20))
+another's exclusive queue: purge	0100010000000b0032001e00000361716500ce	ch.close 405 RESOURCE_LOCKED - cannot obtain exclusive access to locked queue 'aqe' in vhost '/'. It could be originally declared on another connection or the exclusive property value does not match that of the original declaration. ((50, 30))
+another's exclusive queue: delete	0100010000000b0032002800000361716500ce	ch.close 405 RESOURCE_LOCKED - cannot obtain exclusive access to locked queue 'aqe' in vhost '/'. It could be originally declared on another connection or the exclusive property value does not match that of the original declaration. ((50, 40))
+another's exclusive queue: bind	0100010000001400320014000003617165026178016b0000000000ce	ch.close 405 RESOURCE_LOCKED - cannot obtain exclusive access to locked queue 'aqe' in vhost '/'. It could be originally declared on another connection or the exclusive property value does not match that of the original declaration. ((50, 20))
+exclusive now	0100010000000e0032000a00000261710600000000ce	ch.close 405 RESOURCE_LOCKED - cannot obtain exclusive access to locked queue 'aq' in vhost '/'. It could be originally declared on another connection or the exclusive property value does not match that of the original declaration. ((50, 10))
+*close
