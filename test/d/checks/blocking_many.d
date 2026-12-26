@@ -141,6 +141,11 @@ private void elsewhere(Report rep, string mode, ushort port)
         ways["COPY"] = [push, q("COPY", "l", "l", "DB", 1), q("DEL", "l")];
         ways["SWAPDB"] = [push, q("SWAPDB", 0, 1)];
     }
+    if (mode == "T4") // (no scripts there)
+    {
+        ways.remove("MOVE in a script");
+        ways.remove("a script that selects");
+    }
     foreach (name, cmds; ways)
     {
         b.post(q("BLPOP", "l", 0));
