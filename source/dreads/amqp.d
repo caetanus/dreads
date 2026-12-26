@@ -29,7 +29,7 @@ import core.atomic : atomicLoad, atomicOp, MemoryOrder;
 
 import vibe.core.core : runTask, sleep;
 import vibe.core.net : TCPConnection;
-import vibe.core.sync : TaskMutex;
+import vibe.core.sync : createManualEvent, LocalManualEvent, TaskMutex;
 import core.time : msecs;
 
 import dreads.mem : ByteBuffer;
@@ -3175,6 +3175,8 @@ private final class AmqpConn
     ulong flushSeq; // bumps after each serve-loop reply flush: a consumer's
     // FIRST delivery must wait for the flush carrying its consume-ok (a long
     // pipelined batch outlives the old fixed 1ms park -> "Unsolicited delivery")
+    LocalManualEvent room; // (made by the first to wait) frames came: maybe acks for a full window
+    uint roomWaits; // consumer fibers that wait for it
     uint hbSendMs; // heartbeat SEND interval in MS (0 = disabled): the
     // negotiated interval HALVED, like RabbitMQ — a full-interval cadence sits
     // exactly on the client's reader-idle boundary and gets dropped (hb=1)
@@ -3620,6 +3622,32 @@ public void serveAmqpClient(TCPConnection tcp, bool tls = false) nothrow
         }
         c.flushSeq++; // parked first-delivery fibers may proceed
         inb.consume(pos);
+        if (c.roomWaits)
+            c.room.emit();
+    }
+}
+
+/// A consumer's window is full: until acks have opened half of it, or 1 ms is over (a client
+/// that acks one by one would have us send as many small writes).
+private void waitRoom(AmqpConn c, const(CuCell)* cu, ushort chn, uint limit) @trusted
+{
+    import core.time : Duration, MonoTime;
+
+    if (!c.room)
+        c.room = createManualEvent();
+    c.roomWaits++;
+    scope (exit)
+        c.roomWaits--;
+    immutable end = MonoTime.currTime + 1.msecs;
+    for (auto seen = c.room.emitCount; !c.closing;)
+    {
+        auto ch = chn in c.chans; // (they may have come while the last ones were sent)
+        if (ch is null || (cu !is null ? cu.count : ch.unackedN) <= limit / 2 && c.unackedBytes <= AMQP_MAX_UNACKED_BYTES / 2)
+            return;
+        immutable left = end - MonoTime.currTime;
+        if (left <= Duration.zero)
+            return;
+        seen = c.room.wait(left, seen);
     }
 }
 
@@ -8106,6 +8134,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                 uint chanN = 0;
                 bool windowFull = false;
                 bool perConsumer = false;
+                bool turn = false; // it is another consumer's turn
                 try
                 {
                     auto wch = chn in cc.chans; // refetched: prior loop yielded
@@ -8136,7 +8165,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                         if (designated != tt && graceTicks < 2)
                         {
                             graceTicks++;
-                            windowFull = true; // one 1ms back-off tick
+                            windowFull = turn = true; // one 1ms back-off tick
                         }
                     }
                 }
@@ -8157,7 +8186,10 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                         ob.clear();
                     }
                     try
-                        sleep(1.msecs);
+                        if (turn)
+                            sleep(1.msecs);
+                        else
+                            waitRoom(cc, perConsumer ? cu : null, chn, limit);
                     catch (Exception)
                         return;
                     continue;
