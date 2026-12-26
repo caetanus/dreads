@@ -17,7 +17,7 @@ TimeSeries — bundled in the Redis 8 image) are out of scope entirely.
 
 | Family | Missing | Why |
 |---|---|---|
-| **cluster (2)** | clusterscan asking | No slot migration, so there is never an ASK. The rest is there with `--cluster-nodes`: `CLUSTER SLOTS/SHARDS/NODES/INFO/MYID/KEYSLOT`, `MOVED`, `CROSSSLOT` (test/cluster.py) |
+| **cluster (2)** | clusterscan asking | No slot migration, so there is never an ASK. The rest is there with `--cluster-nodes`: `CLUSTER SLOTS/SHARDS/NODES/INFO/MYID/KEYSLOT`, `MOVED`, `CROSSSLOT` (test/d/checks/cluster.d) |
 | **replication (6)** | replicaof slaveof failover psync sync replconf | Replication is the Raft roadmap (`vendor/raft`), not the legacy wire protocol |
 | **hll debug (2)** | pfdebug pfselftest | Internal debug commands |
 | **sentinel (1)** | sentinel | Sentinel HA is out of scope (Raft handles failover) |

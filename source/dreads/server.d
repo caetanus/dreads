@@ -1346,6 +1346,40 @@ private enum ulong PAUSE_POLL_MS = 100;
 private extern (C) int flock(int fd, int operation) nothrow @nogc;
 private __gshared int gPortLockFd = -1;
 
+/// Until nobody listens on `port`, for at most a second. The kernel takes some milliseconds to
+/// close what a killed process had in an io_uring, its listeners too: with SO_REUSEPORT some of
+/// our first clients would be given to them, and cut off.
+private void awaitPort(ushort port) @trusted nothrow
+{
+    version (linux)
+    {
+        import core.sys.posix.arpa.inet : htons;
+        import core.sys.posix.netinet.in_ : sockaddr_in, AF_INET;
+        import core.sys.posix.sys.socket : bind, setsockopt, sockaddr, socket, SOCK_STREAM, SOL_SOCKET, SO_REUSEADDR;
+        import core.sys.posix.unistd : close, usleep;
+        import core.stdc.errno : errno, EADDRINUSE;
+
+        if (port == 0)
+            return;
+        foreach (_; 0 .. 1000)
+        {
+            immutable s = socket(AF_INET, SOCK_STREAM, 0);
+            if (s < 0)
+                return;
+            int one = 1;
+            cast(void) setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, one.sizeof); // (but for one that listens)
+            sockaddr_in a;
+            a.sin_family = AF_INET;
+            a.sin_port = htons(port);
+            immutable taken = bind(s, cast(sockaddr*)&a, a.sizeof) != 0 && errno == EADDRINUSE;
+            close(s);
+            if (!taken)
+                return;
+            usleep(1000);
+        }
+    }
+}
+
 /// Refuse to start if a LIVE dreads already holds this port. SO_REUSEPORT would
 /// otherwise let a second instance silently co-bind and split client traffic —
 /// a whole class of "phantom" benchmark/test bugs (a subscribe lands on one, the
@@ -1392,6 +1426,7 @@ private bool acquirePortLock(ushort port, scope const(char)[] lockPath) @trusted
         return false; // another live instance holds this port
     }
     gPortLockFd = fd; // held for the process lifetime (auto-unlocks on exit)
+    awaitPort(port);
     return true;
     }
     else
@@ -1762,8 +1797,9 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
                 skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, true, true); }); // MQTT over WebSocket over TLS
             }, listenOpts);
         gMqttFanout = (scope const(char)[] topic, scope const(char)[] payload,
-                bool retain, ulong seq, ubyte pubQos, scope const(char)[] props) nothrow {
-            shardMqttFanout(topic, payload, retain, seq, pubQos, props);
+                bool retain, ulong seq, ubyte pubQos, scope const(char)[] props,
+                scope const(ubyte)[] picks, ubyte hops, int only) nothrow {
+            shardMqttFanout(topic, payload, retain, seq, pubQos, props, picks, hops, only);
         };
         gMqttConnBcast = (scope const(char)[] clientId, ulong gen) nothrow {
             shardMqttConnBcast(clientId, gen);
@@ -4534,7 +4570,8 @@ private void shardDrainLoop() nothrow
             // cross-shard reconnect handshake: freeze our parked session for this id
             import dreads.mqtt : mqttResumeSignal;
 
-            mqttResumeSignal(cast(const(char)[]) p[0 .. $]);
+            if (p.length)
+                mqttResumeSignal(cast(const(char)[]) p[1 .. $], p[0]);
         }
         else if (cast(ShardMsg) kind == ShardMsg.mqttPub)
         {
@@ -4548,17 +4585,22 @@ private void shardDrainLoop() nothrow
                 foreach (k; 0 .. 8)
                     seq = (seq << 8) | p[2 + k];
                 immutable size_t tl = (cast(size_t) p[10] << 8) | p[11];
-                // [topic][propsLen u32][props][payload]
+                // [topic][propsLen u32][props][picksLen u16][picks][payload]
                 if (12 + tl + 4 <= p.length)
                 {
                     size_t po = 12 + tl;
                     immutable size_t pl = (cast(size_t) p[po] << 24) | (cast(size_t) p[po + 1] << 16)
                         | (cast(size_t) p[po + 2] << 8) | p[po + 3];
                     po += 4;
-                    if (po + pl <= p.length)
-                        mqttDeliverLocal(cast(const(char)[]) p[12 .. 12 + tl],
-                                cast(const(char)[]) p[po + pl .. $], p[0] != 0, seq,
-                                pubQos, null, cast(const(char)[]) p[po .. po + pl]);
+                    immutable size_t ks = po + pl + 2; // the picks
+                    if (ks <= p.length)
+                    {
+                        immutable size_t kl = (cast(size_t) p[ks - 2] << 8) | p[ks - 1];
+                        if (ks + kl <= p.length)
+                            mqttDeliverLocal(cast(const(char)[]) p[12 .. 12 + tl],
+                                    cast(const(char)[]) p[ks + kl .. $], (p[0] & 1) != 0, seq,
+                                    pubQos, null, cast(const(char)[]) p[po .. po + pl], p[ks .. ks + kl], p[0] >> 1);
+                    }
                 }
             }
         }
@@ -5621,6 +5663,7 @@ private void amqpInstallHooks() nothrow
         i += 2;
         if (i + n > d.length)
             return false;
+        outPayload.clear(); // (the hop yielded: others may have filled it meanwhile)
         outPayload.append(d[i .. i + n]);
         return true;
     };
@@ -5738,6 +5781,7 @@ private void amqpInstallHooks() nothrow
         i += 2;
         if (i + n > d.length)
             return false;
+        outHead.clear(); // (as above)
         outHead.append(d[i .. i + n]);
         return true;
     };
@@ -5761,6 +5805,7 @@ private void amqpInstallHooks() nothrow
         i += 2;
         if (i + n > d.length)
             return false;
+        outPayload.clear(); // (the hop yielded: others may have filled it meanwhile)
         outPayload.append(d[i .. i + n]);
         return true;
     };
@@ -5826,17 +5871,15 @@ private void shardMqttResume(uint dstShard, scope const(char)[] clientId) nothro
     if (!sharded())
         return;
     ByteBuffer mb;
-    auto raw = mb.freeSpace(clientId.length);
-    if (raw.length < clientId.length)
-        return;
-    raw[0 .. clientId.length] = cast(const(ubyte)[]) clientId[];
-    mb.grow(clientId.length);
+    mb.appendByte(cast(char) tShard); // where it goes
+    mb.append(clientId);
     shardEnqueue(dstShard, mb.data, null, tShard, ShardMsg.mqttResume);
     shardWake(dstShard);
 }
 
 private void shardMqttFanout(scope const(char)[] topic, scope const(char)[] msg,
-        bool retain, ulong seq, ubyte pubQos, scope const(char)[] props) nothrow
+        bool retain, ulong seq, ubyte pubQos, scope const(char)[] props,
+        scope const(ubyte)[] picks, ubyte hops, int only) nothrow
 {
     import core.atomic : atomicLoad, MemoryOrder;
 
@@ -5866,19 +5909,21 @@ private void shardMqttFanout(scope const(char)[] topic, scope const(char)[] msg,
             mbBusy = false;
     buf.clear();
     // wire: [retain u8][pubQos u8][seq u64 BE][topicLen u16][topic]
-    //       [propsLen u32][props (v5 forwarded properties)][payload]
+    //       [propsLen u32][props (v5 forwarded properties)]
+    //       [picksLen u16][picks (see mqtt.d, sharePicks)][payload]
+    // (the first byte also has `hops`, from bit 1)
     // propsLen is u32 (not u16): v5 PUBLISH properties (many/large user-props) can
     // exceed 64KB — bounded only by MQTT_MAX_PACKET. A u16 here silently TRUNCATED
     // >64KB props mid-property, so cross-shard subscribers got a corrupt PUBLISH
     // (dropped) while same-shard subscribers got the full block — inconsistent,
     // silent loss. u32 carries the whole block, matching local delivery.
     immutable size_t plen = props.length;
-    immutable size_t len = 12 + topic.length + 4 + plen + msg.length;
+    immutable size_t len = 12 + topic.length + 4 + plen + 2 + picks.length + msg.length;
     auto raw = buf.freeSpace(len);
     if (raw.length < len)
         return; // OOM: drop the fanout, keep the broker up
     auto space = raw[0 .. len];
-    space[0] = retain ? 1 : 0;
+    space[0] = cast(ubyte)((retain ? 1 : 0) | hops << 1);
     space[1] = pubQos;
     foreach (k; 0 .. 8)
         space[2 + k] = cast(ubyte)(seq >> ((7 - k) * 8));
@@ -5893,10 +5938,15 @@ private void shardMqttFanout(scope const(char)[] topic, scope const(char)[] msg,
     w += 4;
     space[w .. w + plen] = (cast(const(ubyte)[]) props)[0 .. plen];
     w += plen;
+    space[w] = cast(ubyte)(picks.length >> 8);
+    space[w + 1] = cast(ubyte)(picks.length & 0xFF);
+    w += 2;
+    space[w .. w + picks.length] = picks[];
+    w += picks.length;
     space[w .. $] = cast(const(ubyte)[]) msg[];
     buf.grow(len);
     foreach (uint s2; 0 .. gShardCount)
-        if (s2 != tShard)
+        if (s2 != tShard && (only < 0 || only == s2))
         {
             shardEnqueue(s2, buf.data, null, tShard, ShardMsg.mqttPub);
             shardWake(s2);
@@ -6144,9 +6194,14 @@ private void raftDispatch(const ref RVal cmd, uint db, ref ByteBuffer reply, ref
             raftMakeRoom();
     if (!part && !isRaftUnit(cmd))
     {
+        import dreads.aclcat : cmdIx;
+
+        immutable opcode = opcodeOf(cmd);
         gApplying = true;
-        cast(void) dispatchWrite(cmd, *ks, reply, arena, clock, opcodeOf(cmd));
+        cast(void) dispatchWrite(cmd, *ks, reply, arena, clock, opcode);
         gApplying = false;
+        if (opcode == cmdIx!"exists" && cmd.arr.length == 2) // see expireReap
+            reapAnswered(cmd.arr[1].str, cast(ubyte) db);
         if (appliedNothing(cmd, reply.data))
             propagationOverride.clear();
         else
@@ -7559,6 +7614,7 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
                 }
             }
         }
+        gRespProto = c.resp3 ? 3 : 2; // other connections ran meanwhile; the merge frames in it
     }
 
     // a text FT.SEARCH scores against the whole corpus: phase 1 gathers every
@@ -11916,7 +11972,7 @@ private bool multiQueueable(int opcode, scope const(char)[] uname, scope const(c
         // dreads-native top-level commands that are not in the Valkey table
         if (uname == "RAFT" || uname == "TAP")
             return true;
-        unknownCmd(o, name);
+        unknownCmd(o, name, cmd.arr[1 .. $]);
         return false;
     }
     if (gFormChecked[opcode] && refusedForm(opcode, lname, cmd.arr, gConfig.clusterEnabled, true, o))
@@ -11924,7 +11980,7 @@ private bool multiQueueable(int opcode, scope const(char)[] uname, scope const(c
     immutable a = gCmdArity[opcode];
     if (a == UNIMPL)
     {
-        unknownCmd(o, name);
+        unknownCmd(o, name, cmd.arr[1 .. $]);
         return false;
     }
     if ((a > 0 && argc != a) || (a < 0 && argc < -a))
@@ -14834,19 +14890,34 @@ private bool expireReap(scope const(char)[] key, ubyte db) @nogc nothrow
     return false; // reads as nil meanwhile; a follower waits for the leader
 }
 
-// The log is asked once per key and second, however often it is read meanwhile.
+// The log is asked once per key and second, however often it is read meanwhile; and again
+// once it has answered: a key made anew may run out within that second too, and who
+// watches it must be told.
 private ulong[256] tReapAsked; // TLS: [hash and db : 44][second : 20]
 private uint tReapLast;
 
 private bool reapAsked(scope const(char)[] key, ubyte db) @nogc nothrow
 {
-    immutable h = plainHash(key) ^ (ulong(db) * 0x9E37_79B9_7F4A_7C15UL);
+    immutable h = reapHash(key, db);
     immutable mark = (h & ~0xF_FFFFUL) | ((nowMs() >> 10) & 0xF_FFFF);
     tReapLast = cast(uint)(h >> 20) & 255;
     if (tReapAsked[tReapLast] == mark)
         return true;
     tReapAsked[tReapLast] = mark;
     return false;
+}
+
+private void reapAnswered(scope const(char)[] key, ubyte db) @nogc nothrow
+{
+    immutable h = reapHash(key, db);
+    immutable at = cast(uint)(h >> 20) & 255;
+    if (((tReapAsked[at] ^ h) & ~0xF_FFFFUL) == 0)
+        tReapAsked[at] = 0;
+}
+
+private ulong reapHash(scope const(char)[] key, ubyte db) @nogc nothrow
+{
+    return plainHash(key) ^ (ulong(db) * 0x9E37_79B9_7F4A_7C15UL);
 }
 
 // Into the raft log, from any thread, without yielding. False: no room.

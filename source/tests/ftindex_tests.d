@@ -3,7 +3,7 @@ module tests.ftindex_tests;
 // Query Engine F0 (ftindex.d): index maintenance through the keyspace-event
 // hook, TAG / NUMERIC queries, the dialect precedence rule, SORTBY, the AOF
 // rewrite form and DROPINDEX DD. The wire contract lives in
-// test/conformance/ft_diff.py (diffed against redis:8).
+// test/d/checks/ft_diff.d (diffed against redis:8).
 
 version (unittest)
 {
@@ -145,7 +145,7 @@ version (unittest)
     unittest
     {
         // F1: VECTOR fields — KNN (HNSW / FLAT), VECTOR_RANGE, yields, the
-        // blob-size failure; replies as test/conformance/ft_vec_diff.py pins them
+        // blob-size failure; replies as test/d/checks/ft_vec_diff.d pins them
         hooks();
         auto ks = &db0();
         scope (exit)
@@ -204,7 +204,7 @@ version (unittest)
     {
         // F2: TEXT fields — BM25STD scores to the last bit, stem expansion,
         // weights, phrases, FT.EXPLAIN (values pinned against redis:8; the
-        // wire contract lives in test/conformance/ft_text_diff.py)
+        // wire contract lives in test/d/checks/ft_text_diff.d)
         hooks();
         auto ks = &db0();
         scope (exit)
@@ -248,7 +248,7 @@ version (unittest)
         // evaluation error lets through, the expression language's
         // precedences and number format, GROUPBY / SORTBY / LIMIT, cursors
         // (values pinned against redis:8; the wire contract lives in
-        // test/conformance/ft_agg_diff.py)
+        // test/d/checks/ft_agg_diff.d)
         hooks();
         auto ks = &db0();
         scope (exit)

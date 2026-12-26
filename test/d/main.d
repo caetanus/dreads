@@ -6,11 +6,26 @@ import lib;
 import std.stdio : stderr;
 
 /// (a check is a module here with `int run(Env)`, 0 when all is well)
-enum names = ["raft_history", "raft_powerloss", "raft_spop", "raft_streams", "raft_tx"];
+enum names = [
+    "accept_burst", "acl_shards", "amqp_conformance", "amqp_ext_probe", "amqp_stop", "amqp_topology", "amqp_unacked",
+    "aof_acl_sharded", "aof_crash", "aof_flushall_sharded", "aof_relayout", "aof_relayout_crash", "aof_rewrite",
+    "cluster", "conformance", "dash_shards", "effects", "forms", "ft_agg_diff", "ft_diff", "ft_explain_diff",
+    "ft_geo_diff", "ft_hl_diff", "ft_hybcur_diff", "ft_hybrid_diff", "ft_json_diff", "ft_lang_diff", "ft_phon_diff",
+    "ft_shape_diff", "ft_stem_diff", "ft_text_diff", "ft_vec_diff", "ft_vec_persist", "function_persist", "glob_diff",
+    "json_diff", "kafka_diff", "kafka_flex_fuzz", "kafka_fuzz", "kafka_golib_conformance", "kafka_v2_fuzz",
+    "lazyfree_sharded", "maxmemory_sharded", "mqtt_conformance", "mqtt_moves", "mqtt_persist", "mqtt_queue",
+    "multi_queue", "net_stream", "raft_bigwrites", "raft_blocking", "raft_election", "raft_expiry", "raft_failover",
+    "raft_history", "raft_maxmemory", "raft_pipeline", "raft_powerloss", "raft_replay", "raft_script", "raft_skins",
+    "raft_slowdisk", "raft_snapdel", "raft_snapshot", "raft_spop", "raft_streams", "raft_tx", "reply_suppress",
+    "resp3", "resp_diff", "restore_from", "script_atomic", "script_sharded", "shard_big_replies", "shard_memory",
+    "sqs_conformance", "stream_pending", "term_under_load", "threads_policy", "threads_tls", "tls_stream", "tracking",
+    "vector_conformance", "vector_raft_determinism", "vfilter_diff", "watch", "while_script"
+];
 
 int main(string[] a)
 {
     import std.path : absolutePath;
+    import std.process : environment;
     import vibe.core.core : exitEventLoop, runEventLoop, runTask;
 
     if (a.length < 5 || !names.canFind(a[1]))
@@ -19,6 +34,7 @@ int main(string[] a)
         return 2;
     }
     auto e = Env(a[2].absolutePath, a[3].absolutePath, a[4].to!ushort, a[5 .. $]);
+    Shared.read(environment.get("DTEST_SHARED"));
     int rc = 1;
     runTask(() nothrow {
         try

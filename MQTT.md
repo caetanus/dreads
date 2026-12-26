@@ -95,7 +95,8 @@ Client-id **takeover** ([MQTT-3.1.4-2]) is coordinated across shards.
 - **Properties** on every packet, **reason codes** on CONNACK / SUBACK / PUBACK /
   DISCONNECT.
 - **Shared subscriptions** — `$share/<group>/<filter>`: one member of the group
-  receives each message (round-robin). *(Cross-shard caveat below.)*
+  receives each message. With several shards the publisher's shard picks the member's
+  shard, in proportion to the members on each; within a shard it is round-robin.
 - **Subscription identifiers** — echoed on every matching PUBLISH.
 - **Topic aliases** — inbound and outbound.
 - **Flow control** — v5 **receive-maximum** in both directions; QoS 1/2 deliveries
@@ -146,14 +147,6 @@ differences below are the exceptions.
 
 ### Not done yet — gaps we will close
 
-- **Cross-shard shared subscriptions can double-deliver.** ⚠️ The one real
-  correctness gap: a `$share/<group>` whose members are spread across **different
-  shards** gets **one delivery per shard-with-members** (a duplicate, never a
-  loss). A group whose members all live on **one shard** is exact round-robin.
-  Exactly-once across shards needs replicated per-(group, filter, shard) member
-  counts + a global sequence — a deliberate, un-shipped design. **If you rely on
-  shared-subscription load-balancing, keep a group's members on one shard (or one
-  `--shards 1` node) until this lands.**
 - **No enhanced authentication (`AUTH` packet).** A v5 client that starts an
   `AUTH` exchange is closed; only username/password (against the ACL) is honored.
 - **`PUBACK`/`PUBREC` never report `0x10` (no matching subscribers).** An inbound

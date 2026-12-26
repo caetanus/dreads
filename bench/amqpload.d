@@ -138,7 +138,7 @@ int main(string[] args)
 {
     if (args.length < 6)
     {
-        printf("usage: amqpload pub|sub|suback host port queue n [payloadLen] [window]\n");
+        printf("usage: amqpload pub|sub|suback host port queue n [payloadLen] [window]\n       amqpload suback host port queue n [prefetch]\n");
         return 2;
     }
     auto mode = args[1];
@@ -239,6 +239,15 @@ int main(string[] args)
         // throughput on a path it never ran.
         immutable doAck = mode == "suback";
         ubyte[] a;
+        if (args.length > 6) // basic.qos: the consumer's window
+        {
+            putU32(a, 0);
+            putU16(a, args[6].to!ushort);
+            a ~= 0;
+            gs.send(methodFrame(1, 60, 10, a));
+            awaitMethod(60, 11);
+            a = null;
+        }
         putU16(a, 0);
         putShort(a, queue);
         putShort(a, "lt");

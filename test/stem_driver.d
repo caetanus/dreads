@@ -1,6 +1,6 @@
 // Stem stdin's words (one per line) in a LANGUAGE: the stemmers alone,
-// without a server (test/conformance/ft_stem_diff.py compares them to
-// redis:8). Build: see ft_stem_diff.py.
+// without a server (test/d/checks/ft_stem_diff.d compares them to
+// redis:8). Build: see test/d/checks/ft_stem_diff.d.
 import std.stdio : stdin, writeln;
 import dreads.ftstem : parseLang, stemFor, Lang;
 
