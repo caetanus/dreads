@@ -27,10 +27,15 @@ final class Reference
     Reference start()
     {
         stop();
+        static int started;
+        name = format("dtest-ref-%d-%d", port, ++started); // (the name of one that is just being removed is taken)
+        // (it crashes on a few commands: without a core written and its memory tested first that is
+        // seen at once, and not when the disk has the time)
         auto r = execute(["docker", "run", "-d", "--rm", "--pull", "never", "--name", name, "--network", "host", "--memory", "4g",
+            "--ulimit", "core=0",
             image, "timeout", "300", "docker-entrypoint.sh", "redis-server", "--bind", "127.0.0.1", "--port", port.to!string, "--save", "",
             // (to have deleted documents leave its statistics when we say so)
-            "--enable-debug-command", "yes", "--search-fork-gc-clean-threshold", "0"]);
+            "--enable-debug-command", "yes", "--crash-memcheck-enabled", "no", "--search-fork-gc-clean-threshold", "0"]);
         enforce(r.status == 0, "docker: " ~ r.output);
         enforce(eventually(() => ask(port, q("PING"))[0] == "PONG", 30.seconds, 20.msecs), "the reference does not come up");
         return this;
