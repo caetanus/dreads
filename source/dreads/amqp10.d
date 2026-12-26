@@ -799,6 +799,7 @@ private final class A10Conn
     TaskMutex wlock; // two writers (read-loop replies + delivery fibers)
     ByteBuffer output; // frames to be written (see a10Send)
     ByteBuffer going; // those that are being written
+    bool owes; // it says of a transfer what became of it: the log is written first
     uint acked, ackFirst; // so many transfers accepted, from this one on: one disposition for all
     ushort ackChannel;
 
@@ -907,6 +908,7 @@ private void a10PutAcks(A10Conn c) nothrow
         return;
     immutable n = c.acked;
     c.acked = 0;
+    c.owes = true;
     a10PutSettle(c.output, c.ackChannel, true, c.ackFirst, c.ackFirst + n - 1, 0x24);
 }
 
@@ -922,6 +924,14 @@ private void a10Flush(A10Conn c) nothrow
         c.wlock.lock();
         scope (exit)
             c.wlock.unlock();
+        while (c.owes) // (more of them may come while the log is written)
+        {
+            import dreads.amqp : gAmqpAofFlush;
+
+            c.owes = false;
+            if (gAmqpAofFlush !is null)
+                gAmqpAofFlush();
+        }
         if (c.output.empty) // (while we waited)
             return;
         c.going.clear();
@@ -1897,6 +1907,7 @@ private void a10Settle(A10Conn c, ushort fchan, bool receiver, ulong first, ulon
         return a10Accept(c, fchan, cast(uint) first);
     ByteBuffer o;
     a10PutSettle(o, fchan, receiver, first, last, state, condition, text, raw);
+    c.owes = true;
     a10Send(c, cast(const(ubyte)[]) o.data);
 }
 
@@ -2999,6 +3010,7 @@ private void a10MgmtRespond(A10Conn c, ushort fchan, scope const(char)[] code,
         scope const(ubyte)[] corrRaw, int bodyKind,
         scope const(ubyte)[] bodyMap, scope const(char)[] bodyStr) nothrow
 {
+    c.owes = true; // (what was declared or deleted is in the log before it is said)
     auto ps = fchan in c.sessions;
     if (ps is null || ps.mgmtRecvHandle == uint.max)
         return;
