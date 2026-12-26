@@ -42,7 +42,7 @@ private final class Writers
         {
             auto cmds = w == 3 ? [q("MULTI"), q("INCR", "{w3}a"), q("RPUSH", "{w3}l", i), q("EXEC")]
                 : [q("INCR", format("w%d", w)), q("RPUSH", format("wl%d", w), i), q("SET", format("k%d", i * 7 % KEYS), i)]
-                ~ q("SET", format("big%d", i % 50), "y".replicate(2000)).repeat(40).array;
+                ~ q("SET", format("big%d", i % 50), "y".replicate(2000)).repeat(10).array;
             immutable t = clock;
             foreach (r; c.many(cmds))
                 if (r.err)

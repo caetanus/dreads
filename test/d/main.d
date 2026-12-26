@@ -22,8 +22,25 @@ enum names = [
     "vector_conformance", "vector_raft_determinism", "vfilter_diff", "watch", "while_script"
 ];
 
+private extern (C) void late(int) nothrow @nogc @system
+{
+    import core.sys.linux.execinfo : backtrace, backtrace_symbols_fd;
+    import core.sys.posix.unistd : _exit, write;
+
+    enum text = "FAIL not over in time; it was here, ";
+    write(1, text.ptr, text.length);
+    write(1, doing.ptr, doing.length);
+    write(1, "\n".ptr, 1);
+    void*[40] at;
+    backtrace_symbols_fd(at.ptr, backtrace(at.ptr, 40), 1);
+    _exit(1);
+}
+
+/// With DTEST_LIMIT=SECONDS in its environment a check that takes longer ends, and says where it was.
 int main(string[] a)
 {
+    import core.sys.posix.signal : SIGALRM, signal;
+    import core.sys.posix.unistd : alarm;
     import std.path : absolutePath;
     import std.process : environment;
     import vibe.core.core : exitEventLoop, runEventLoop, runTask;
@@ -35,6 +52,8 @@ int main(string[] a)
     }
     auto e = Env(a[2].absolutePath, a[3].absolutePath, a[4].to!ushort, a[5 .. $]);
     Shared.read(environment.get("DTEST_SHARED"));
+    signal(SIGALRM, &late);
+    alarm(environment.get("DTEST_LIMIT", "0").to!uint);
     int rc = 1;
     runTask(() nothrow {
         try
@@ -51,6 +70,7 @@ int main(string[] a)
         exitEventLoop();
     });
     runEventLoop();
+    Server.letGo();
     return rc;
 }
 
