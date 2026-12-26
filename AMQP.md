@@ -109,6 +109,9 @@ puts the message back at the **front** of the queue.
   the reply straight to the requesting channel's live fast-reply consumer (the
   dominant RPC pattern).
 - **Exclusive** and **passive** queues, **durable** / **auto-delete** flags.
+- **Errors** — code, text and what is closed (the channel or the connection) are
+  RabbitMQ's: 211 questions, most of them wrong in some way, are kept with its answers
+  in `test/d/data/amqp_answers.txt`, and those where dreads does otherwise are marked.
 - **Declaring again** — as in RabbitMQ, who declares a queue that exists must ask for
   what it is: the same flags and the same arguments, there or not there. Otherwise
   the channel is closed (406; 409 in AMQP 1.0), and the text names the argument. A value
@@ -221,6 +224,12 @@ migrating an app that leans on RabbitMQ's exact semantics.
 - **A queue is a single list on one shard.** It cannot be split across shards, so
   one hot queue does not get faster with `--shards`; scale by using **many**
   queues. This is the Redis-Cluster slot model, applied to queues.
+- **Delivery tags count per connection**, not per channel: on each channel they are
+  unique and only grow, as the specification asks, but a second channel does not
+  start at 1.
+- **`x-delivery-limit` works on classic queues too**, where RabbitMQ refuses it, and
+  `x-overflow=reject-publish-dlx` is refused (RabbitMQ takes it).
+- **Any password will do until users are configured** (`ACL SETUSER`).
 - **No RDB / no classic mirrored-queue replication.** Persistence is the AOF (and,
   under `--raft`, the committed log); there is no `.rdb`-style snapshot and no
   RabbitMQ HA-policy mirroring. Redundancy comes from Raft, not queue mirrors.
