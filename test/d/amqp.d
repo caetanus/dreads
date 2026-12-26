@@ -247,6 +247,8 @@ final class Amqp
     /// Publish without waiting; `settle` does.
     void post(string exchange, string key, string body_, Props p = Props.init, bool mandatory = false)
     {
+        if (closed !is null) // (what is sent after we have said that we know is an error of ours)
+            throw closed;
         published++;
         string head = be(60, 2) ~ be(0, 2) ~ be(body_.length, 8) ~ be((p.headers.length ? 1 << 13 : 0) | (p.priority >= 0 ? 1 << 11 : 0), 2);
         if (p.headers.length)
@@ -319,6 +321,11 @@ final class Amqp
         Decl d = {passive: true};
         exchange("amq.direct", "direct", d);
     }
+
+    /// Transactions.
+    void select() { call(90, 10, "", 11); }
+    void commit() { call(90, 20, "", 21); }
+    void rollback() { call(90, 30, "", 31); }
 
     /// Say goodbye.
     void bye()

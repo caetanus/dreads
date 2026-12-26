@@ -77,7 +77,9 @@ an unroutable message to a fallback exchange.
 `queue.declare` (durable / exclusive / auto-delete / passive), `queue.bind`,
 `basic.publish`, `basic.get`, `basic.consume` / `basic.cancel`, `basic.ack` /
 `basic.nack` / `basic.reject`, `confirm.select` (publisher confirms), `tx.select`
-/ `tx.commit` / `tx.rollback`.
+/ `tx.commit` / `tx.rollback`. A transaction holds up to 256 MB of
+  publications; one that asks for more has its channel closed (406), and nothing of it
+  is done.
 
 **Publisher confirms** (`confirm.select`) — every publish is acked with a
 `basic.ack` (or returned via `basic.return` for a mandatory unroutable one). See
