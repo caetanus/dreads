@@ -255,7 +255,8 @@ public final class MqttConn
     int movedTo = -1; // a redirect: to that shard
     ulong[] had; // a redirect: tLastPub when it let go
     Moving moving; // it has come from another shard just now
-    ubyte discReason = 0x82; // v5 server-DISCONNECT reason on a protocol-error close
+    ubyte discReason = 0x82; // v5 reason (DISCONNECT, or CONNACK) on a protocol-error close
+    bool bye; // it said DISCONNECT, and well
     // (default 0x82 Protocol Error; a handler may set e.g. 0x93 Receive Maximum)
     uint willDelay; // v5 will-delay-interval (seconds): 0 = fire will immediately on drop
     // Publication-expiry: while offline, a queued PUBLISH carrying a message-
@@ -1210,15 +1211,60 @@ package bool mqttFilterMatches(scope const(char)[] filter, scope const(char)[] t
     }
 }
 
-/// [MQTT-3.3.2-2] a PUBLISH topic NAME: non-empty, no wildcards, no NUL.
+/// [MQTT-1.5.4-1/2] what MQTT calls a string: UTF-8 (no surrogates, nothing longer than it need
+/// be), without NUL. Who sends another is hung up on: passed on, it would be the others who are.
+package bool mqttText(scope const(char)[] s) @nogc nothrow pure @safe
+{
+    size_t i = 0;
+    while (i < s.length)
+    {
+        immutable uint b = s[i++];
+        if (b < 0x80)
+        {
+            if (b == 0)
+                return false;
+            continue;
+        }
+        immutable more = b >= 0xF0 ? 3 : b >= 0xE0 ? 2 : 1;
+        if (b < 0xC2 || b > 0xF4 || s.length - i < more)
+            return false;
+        uint x = b & (0x3F >> more);
+        foreach (k; 0 .. more)
+        {
+            immutable uint t = s[i++];
+            if ((t & 0xC0) != 0x80)
+                return false;
+            x = x << 6 | (t & 0x3F);
+        }
+        if (more == 2 && (x < 0x800 || (x >= 0xD800 && x < 0xE000)) || more == 3 && (x < 0x10000 || x > 0x10FFFF))
+            return false;
+    }
+    return true;
+}
+
+unittest
+{
+    foreach (t; ["", "a", "a/b/ção/日本/😀", "\x7f", "\u0080", "\u07ff", "\u0800", "\ud7ff", "\ue000", "\U00010000", "\U0010ffff"])
+        assert(mqttText(t));
+    static immutable ubyte[][] bad = [[0], [0x80], [0xC0, 0x80], [0xC1, 0xBF], [0xC3], [0xC3, 0x41], [0xE0, 0x9F, 0xBF],
+        [0xED, 0xA0, 0x80], [0xE2, 0x82], [0xF0, 0x8F, 0xBF, 0xBF], [0xF4, 0x90, 0x80, 0x80], [0xF5, 0x80, 0x80, 0x80], [0xFF]];
+    foreach (t; bad)
+        assert(!mqttText(cast(const(char)[]) t) && !mqttText("ab" ~ cast(const(char)[]) t ~ "c"));
+}
+
+/// [MQTT-3.3.2-2] a PUBLISH topic NAME: non-empty, no wildcards, no NUL, UTF-8.
 package bool mqttValidTopicName(scope const(char)[] t) @nogc nothrow
 {
     if (t.length == 0)
         return false;
+    uint all = 0;
     foreach (ch; t)
+    {
         if (ch == '+' || ch == '#' || ch == '\0')
             return false;
-    return true;
+        all |= ch;
+    }
+    return all < 0x80 || mqttText(t);
 }
 
 /// [MQTT-4.7.1] a topic FILTER: non-empty, no NUL; '+' and '#' only as whole
@@ -4420,10 +4466,14 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
                 // infer a bare TCP reset. A clean client DISCONNECT (which also
                 // returns false) needs none; a failed/absent CONNECT is answered
                 // by CONNACK (c.connected is still false there), not DISCONNECT.
-                immutable cleanDisc = (h >> 4) == PT_DISCONNECT;
+                immutable cleanDisc = c.bye;
+                c.bye = false;
                 immutable sentDisc = c.connected && c.protoVer == 5 && !cleanDisc;
                 if (sentDisc)
                     mqttServerDisconnect(outb, c.discReason); // 0x82, or a handler's reason
+                else if (!c.connected && c.protoVer == 5 && outb.empty)
+                    mqttConnack(outb, 5, false, c.discReason); // [MQTT-4.13.1-1]
+                c.discReason = PROTOCOL;
                 if (!outb.empty) // flush any acks built before the close
                     answer(c, outb.data);
                 // After a server DISCONNECT, LINGER: keep the read side open briefly
@@ -4459,6 +4509,34 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
     }
 }
 
+/// Refuses what came: the connection ends, and in v5 its client is told why.
+private bool bad(MqttConn c, ubyte reason) @nogc nothrow
+{
+    c.discReason = reason;
+    return false;
+}
+
+private enum ubyte MALFORMED = 0x81, PROTOCOL = 0x82, NOT_ALLOWED = 0x87, BAD_AUTH = 0x8C, BAD_FILTER = 0x8F, BAD_ALIAS = 0x94, QUOTA = 0x97;
+
+/// The answer to a PUBLISH, in one go; `refused` (v5 only): it was not allowed.
+private void acked(ref ByteBuffer o, ubyte type, ushort pid, bool refused) @nogc nothrow
+{
+    immutable char[5] b = [cast(char)(type << 4), refused ? 3 : 2, cast(char)(pid >> 8), cast(char) pid, NOT_ALLOWED];
+    if (refused)
+        o.append(b[]);
+    else
+        o.append(b[0 .. 4]);
+}
+
+/// Most properties may come only once.
+private bool again(ref ulong seen, ubyte id) @nogc nothrow pure @safe
+{
+    immutable bit = id < 64 ? 1UL << id : 0;
+    immutable was = (seen & bit) != 0;
+    seen |= bit;
+    return was;
+}
+
 // Skip an MQTT 5 property block at p[i]: a varint length then that many bytes.
 // Used where we don't (yet) consume any property (CONNECT/will/SUBSCRIBE/
 // UNSUBSCRIBE). Returns false on a malformed/truncated block.
@@ -4476,26 +4554,29 @@ private bool mqttSkipProps(scope const(ubyte)[] p, ref size_t i) @nogc nothrow
 // Extract the session-expiry-interval (0x11, u32) from a v5 DISCONNECT payload,
 // which may OVERRIDE the CONNECT value [MQTT-3.1.2-23]. p = [reason?][proplen]
 // [props]. Returns false on malformation; hasSei=true when 0x11 was present.
-private bool mqttDisconnectSEI(scope const(ubyte)[] p, out uint sei, out bool hasSei) @nogc nothrow
+private ubyte mqttDisconnectSEI(scope const(ubyte)[] p, out uint sei, out bool hasSei) @nogc nothrow
 {
     hasSei = false;
     if (p.length <= 1)
-        return true; // no reason+props (or reason only): SEI unchanged
+        return 0; // no reason+props (or reason only): SEI unchanged
     size_t i = 1; // skip reason code
     uint plen;
     if (!decodeVarint(p, i, plen))
-        return false;
+        return MALFORMED;
     immutable end = i + plen;
     if (end > p.length)
-        return false;
+        return MALFORMED;
+    ulong seen;
     while (i < end)
     {
         immutable id = p[i++];
+        if (id != 0x26 && again(seen, id))
+            return PROTOCOL;
         switch (id)
         {
         case 0x11: // session-expiry-interval u32
             if (i + 4 > end)
-                return false;
+                return MALFORMED;
             sei = (cast(uint) p[i] << 24) | (cast(uint) p[i + 1] << 16)
                 | (cast(uint) p[i + 2] << 8) | p[i + 3];
             hasSei = true;
@@ -4503,56 +4584,63 @@ private bool mqttDisconnectSEI(scope const(ubyte)[] p, out uint sei, out bool ha
             break;
         case 0x1F, 0x1C: // reason-string / server-reference: utf8 string
             if (i + 2 > end)
-                return false;
+                return MALFORMED;
             immutable n = (cast(size_t) p[i] << 8) | p[i + 1];
             i += 2;
             if (i + n > end)
-                return false;
+                return MALFORMED;
             i += n;
             break;
         case 0x26: // user-property: two utf8 strings
             foreach (_; 0 .. 2)
             {
                 if (i + 2 > end)
-                    return false;
+                    return MALFORMED;
                 immutable n = (cast(size_t) p[i] << 8) | p[i + 1];
                 i += 2;
                 if (i + n > end)
-                    return false;
+                    return MALFORMED;
+                if (!mqttText(cast(const(char)[]) p[i .. i + n]))
+                    return MALFORMED;
                 i += n;
             }
             break;
         default:
-            return false; // unknown DISCONNECT property
+            return MALFORMED; // unknown DISCONNECT property
         }
     }
-    return true;
+    return 0;
 }
 
 // Parse a v5 CONNECT property block at p[i], extracting receive-maximum (0x21)
 // and correctly skipping every other CONNECT property by type. Advances i to the
 // end; every read is bounded by `end` (<= p.length) so a malformed block can't
 // read OOB. recvMax stays 0 if absent (caller treats 0 as "no client limit").
-private bool mqttParseConnectProps(scope const(ubyte)[] p, ref size_t i,
+private ubyte mqttParseConnectProps(scope const(ubyte)[] p, ref size_t i,
         out ushort recvMax, out uint maxPkt, out ushort aliasMax,
         out uint sessionExpiry) @nogc nothrow
 {
     uint plen;
     if (!decodeVarint(p, i, plen))
-        return false;
+        return MALFORMED;
     immutable end = i + plen;
     if (end > p.length)
-        return false;
+        return MALFORMED;
+    ulong seen;
     while (i < end)
     {
         immutable id = p[i++];
+        if (id != 0x26 && again(seen, id))
+            return PROTOCOL;
         switch (id)
         {
         case 0x11, 0x27: // session-expiry-interval u32, maximum-packet-size u32
             if (i + 4 > end)
-                return false;
+                return MALFORMED;
             immutable u32 = (cast(uint) p[i] << 24) | (cast(uint) p[i + 1] << 16)
                 | (cast(uint) p[i + 2] << 8) | p[i + 3];
+            if (id == 0x27 && u32 == 0)
+                return PROTOCOL;
             if (id == 0x27) // maximum-packet-size: cap our outbound to this client
                 maxPkt = u32;
             else // 0x11 session-expiry-interval (0xFFFFFFFF = never expire)
@@ -4561,60 +4649,68 @@ private bool mqttParseConnectProps(scope const(ubyte)[] p, ref size_t i,
             break;
         case 0x21, 0x22: // receive-maximum u16, topic-alias-maximum u16
             if (i + 2 > end)
-                return false;
+                return MALFORMED;
             if (id == 0x21)
                 recvMax = cast(ushort)((p[i] << 8) | p[i + 1]);
             else // 0x22: how many outbound aliases this client will accept
                 aliasMax = cast(ushort)((p[i] << 8) | p[i + 1]);
+            if (id == 0x21 && recvMax == 0)
+                return PROTOCOL;
             i += 2;
             break;
         case 0x17, 0x19: // request-problem-info, request-response-info: 1 byte
             if (i + 1 > end)
-                return false;
+                return MALFORMED;
+            if (p[i] > 1)
+                return PROTOCOL;
             i += 1;
             break;
         case 0x15, 0x16: // authentication-method string, authentication-data binary
             if (i + 2 > end)
-                return false;
+                return MALFORMED;
             immutable n = (cast(size_t) p[i] << 8) | p[i + 1];
             i += 2;
             if (i + n > end)
-                return false;
+                return MALFORMED;
             i += n;
             break;
         case 0x26: // user-property: two length-prefixed strings
             foreach (_; 0 .. 2)
             {
                 if (i + 2 > end)
-                    return false;
+                    return MALFORMED;
                 immutable n = (cast(size_t) p[i] << 8) | p[i + 1];
                 i += 2;
                 if (i + n > end)
-                    return false;
+                    return MALFORMED;
+                if (!mqttText(cast(const(char)[]) p[i .. i + n]))
+                    return MALFORMED;
                 i += n;
             }
             break;
         default:
-            return false; // unknown CONNECT property id: malformed
+            return MALFORMED; // unknown CONNECT property id: malformed
         }
     }
+    if (seen & (1UL << 0x15 | 1UL << 0x16)) // there is no method we know; data alone are of none
+        return seen & 1UL << 0x15 ? BAD_AUTH : PROTOCOL;
     i = end;
-    return true;
+    return 0;
 }
 
 // Parse a v5 SUBSCRIBE property block at p[i], extracting the subscription-
 // identifier (0x0B) and skipping user-property (0x26) — the only two properties
 // valid on SUBSCRIBE. A subscription-identifier of 0 is a protocol error
 // [MQTT-3.8.2.1-2]; any other property id is malformed. Bounded by `end`.
-private bool mqttParseSubProps(scope const(ubyte)[] p, ref size_t i, out uint subId) @nogc nothrow
+private ubyte mqttParseSubProps(scope const(ubyte)[] p, ref size_t i, out uint subId) @nogc nothrow
 {
     subId = 0;
     uint plen;
     if (!decodeVarint(p, i, plen))
-        return false;
+        return MALFORMED;
     immutable end = i + plen;
     if (end > p.length)
-        return false;
+        return MALFORMED;
     while (i < end)
     {
         immutable id = p[i++];
@@ -4622,32 +4718,34 @@ private bool mqttParseSubProps(scope const(ubyte)[] p, ref size_t i, out uint su
         {
         case 0x0B: // subscription-identifier: varint 1..268435455
             if (subId != 0)
-                return false; // [MQTT-3.8.2.1-2] more than one is a protocol error
+                return PROTOCOL; // [MQTT-3.8.2.1-2] more than one is a protocol error
             uint v;
             if (!decodeVarint(p, i, v) || i > end)
-                return false;
+                return MALFORMED;
             if (v == 0)
-                return false; // [MQTT-3.8.2.1-2] a 0 identifier is a protocol error
+                return PROTOCOL; // [MQTT-3.8.2.1-2] a 0 identifier is a protocol error
             subId = v;
             break;
         case 0x26: // user-property: two length-prefixed strings
             foreach (_; 0 .. 2)
             {
                 if (i + 2 > end)
-                    return false;
+                    return MALFORMED;
                 immutable n = (cast(size_t) p[i] << 8) | p[i + 1];
                 i += 2;
                 if (i + n > end)
-                    return false;
+                    return MALFORMED;
+                if (!mqttText(cast(const(char)[]) p[i .. i + n]))
+                    return MALFORMED;
                 i += n;
             }
             break;
         default:
-            return false; // only subscription-identifier + user-property are legal
+            return MALFORMED; // only subscription-identifier + user-property are legal
         }
     }
     i = end;
-    return true;
+    return 0;
 }
 
 // The v5 PUBLISH properties we consume (the rest are correctly skipped by type).
@@ -4666,31 +4764,36 @@ private struct PubProps
 // correlation-data / user-property / payload-format to the subscriber. Advances
 // i to the end of the block; every read is bounded by `end` (itself <= p.length)
 // so a malformed block can't read OOB.
-private bool mqttParsePubProps(scope const(ubyte)[] p, ref size_t i, out PubProps pp,
+private ubyte mqttParsePubProps(scope const(ubyte)[] p, ref size_t i, out PubProps pp,
         ref ByteBuffer fwd) @nogc nothrow
 {
     fwd.clear();
     uint plen;
     if (!decodeVarint(p, i, plen))
-        return false;
+        return MALFORMED;
     immutable end = i + plen;
     if (end > p.length)
-        return false;
+        return MALFORMED;
+    ulong seen;
     while (i < end)
     {
         immutable propStart = i; // the id byte, for a verbatim forward copy
         immutable id = p[i++];
+        if (id != 0x26 && again(seen, id))
+            return PROTOCOL;
         bool forward = true;
         switch (id)
         {
         case 0x01: // payload-format-indicator: 1 byte
             if (i + 1 > end)
-                return false;
+                return MALFORMED;
+            if (p[i] > 1)
+                return PROTOCOL;
             i += 1;
             break;
         case 0x02: // message-expiry-interval: u32 seconds
             if (i + 4 > end)
-                return false;
+                return MALFORMED;
             pp.msgExpiry = (cast(uint) p[i] << 24) | (cast(uint) p[i + 1] << 16)
                 | (cast(uint) p[i + 2] << 8) | p[i + 3];
             pp.hasExpiry = true;
@@ -4698,7 +4801,7 @@ private bool mqttParsePubProps(scope const(ubyte)[] p, ref size_t i, out PubProp
             break;
         case 0x23: // topic-alias: u16 — per-hop, NOT forwarded
             if (i + 2 > end)
-                return false;
+                return MALFORMED;
             pp.topicAlias = cast(ushort)((p[i] << 8) | p[i + 1]);
             pp.hasAlias = true;
             i += 2;
@@ -4707,39 +4810,42 @@ private bool mqttParsePubProps(scope const(ubyte)[] p, ref size_t i, out PubProp
         case 0x03, 0x08, 0x09: // content-type / response-topic / correlation-data:
             // a 2-byte length prefix then that many bytes
             if (i + 2 > end)
-                return false;
+                return MALFORMED;
             immutable n = (cast(size_t) p[i] << 8) | p[i + 1];
             i += 2;
             if (i + n > end)
-                return false;
+                return MALFORMED;
+            auto v = cast(const(char)[]) p[i .. i + n];
+            if (id != 0x09 && !mqttText(v))
+                return MALFORMED;
+            if (id == 0x08 && mqttHasWildcard(v))
+                return PROTOCOL; // [MQTT-3.3.2-14]
             i += n;
             break;
-        case 0x0B: // subscription-identifier: varint — broker-assigned, NOT forwarded
-            uint sv;
-            if (!decodeVarint(p, i, sv) || i > end)
-                return false;
-            forward = false;
-            break;
+        case 0x0B: // subscription-identifier: only the server sends it [MQTT-3.3.4-6]
+            return PROTOCOL;
         case 0x26: // user-property: two length-prefixed strings
             foreach (_; 0 .. 2)
             {
                 if (i + 2 > end)
-                    return false;
+                    return MALFORMED;
                 immutable n = (cast(size_t) p[i] << 8) | p[i + 1];
                 i += 2;
                 if (i + n > end)
-                    return false;
+                    return MALFORMED;
+                if (!mqttText(cast(const(char)[]) p[i .. i + n]))
+                    return MALFORMED;
                 i += n;
             }
             break;
         default:
-            return false; // unknown property id in a PUBLISH: malformed
+            return MALFORMED; // unknown property id in a PUBLISH: malformed
         }
         if (forward)
             fwd.append(cast(const(char)[]) p[propStart .. i]);
     }
     i = end;
-    return true;
+    return 0;
 }
 
 // Parse a v5 will property block at p[i], building `fwd` = the FORWARDABLE will
@@ -4748,32 +4854,37 @@ private bool mqttParsePubProps(scope const(ubyte)[] p, ref size_t i, out PubProp
 // response-topic / correlation-data / payload-format / message-expiry to
 // subscribers. Advances i to the block end; every read is bounded by `end`
 // (<= p.length), so a malformed CONNECT can't read OOB.
-private bool mqttParseWillProps(scope const(ubyte)[] p, ref size_t i,
+private ubyte mqttParseWillProps(scope const(ubyte)[] p, ref size_t i,
         ref ByteBuffer fwd, out uint willDelay) @nogc nothrow
 {
     fwd.clear();
     willDelay = 0;
     uint plen;
     if (!decodeVarint(p, i, plen))
-        return false;
+        return MALFORMED;
     immutable end = i + plen;
     if (end > p.length)
-        return false;
+        return MALFORMED;
+    ulong seen;
     while (i < end)
     {
         immutable propStart = i;
         immutable id = p[i++];
+        if (id != 0x26 && again(seen, id))
+            return PROTOCOL;
         bool forward = true;
         switch (id)
         {
         case 0x01: // payload-format-indicator: 1 byte
             if (i + 1 > end)
-                return false;
+                return MALFORMED;
+            if (p[i] > 1)
+                return PROTOCOL;
             i += 1;
             break;
         case 0x02, 0x18: // message-expiry-interval (fwd) / will-delay-interval (not): u32
             if (i + 4 > end)
-                return false;
+                return MALFORMED;
             if (id == 0x18)
             {
                 forward = false; // will-delay is consumed by the broker, not sent
@@ -4784,33 +4895,40 @@ private bool mqttParseWillProps(scope const(ubyte)[] p, ref size_t i,
             break;
         case 0x03, 0x08, 0x09: // content-type / response-topic / correlation-data
             if (i + 2 > end)
-                return false;
+                return MALFORMED;
             immutable n = (cast(size_t) p[i] << 8) | p[i + 1];
             i += 2;
             if (i + n > end)
-                return false;
+                return MALFORMED;
+            auto v = cast(const(char)[]) p[i .. i + n];
+            if (id != 0x09 && !mqttText(v))
+                return MALFORMED;
+            if (id == 0x08 && mqttHasWildcard(v))
+                return PROTOCOL; // [MQTT-3.3.2-14]
             i += n;
             break;
         case 0x26: // user-property: two length-prefixed strings
             foreach (_; 0 .. 2)
             {
                 if (i + 2 > end)
-                    return false;
+                    return MALFORMED;
                 immutable n = (cast(size_t) p[i] << 8) | p[i + 1];
                 i += 2;
                 if (i + n > end)
-                    return false;
+                    return MALFORMED;
+                if (!mqttText(cast(const(char)[]) p[i .. i + n]))
+                    return MALFORMED;
                 i += n;
             }
             break;
         default:
-            return false; // unknown will property id: malformed
+            return MALFORMED; // unknown will property id: malformed
         }
         if (forward)
             fwd.append(cast(const(char)[]) p[propStart .. i]);
     }
     i = end;
-    return true;
+    return 0;
 }
 
 // Copy a (broker-built, well-formed) PUBLISH property block into `out_` omitting
@@ -5035,20 +5153,20 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             if (okPair && level == 5)
                 c.protoVer = 5;
             if (i >= p.length)
-                return false;
+                return bad(c, MALFORMED);
             immutable flags = p[i++];
             if (flags & 0x01)
-                return false; // [MQTT-3.1.2-3] reserved flag MUST be 0
+                return bad(c, MALFORMED); // [MQTT-3.1.2-3] reserved flag MUST be 0
             immutable willQos = (flags >> 3) & 0x3;
             if (willQos == 3)
-                return false; // [MQTT-3.1.2-14]
+                return bad(c, MALFORMED); // [MQTT-3.1.2-14]
             if (!(flags & 0x04) && (flags & 0x38))
-                return false; // [MQTT-3.1.2-11/13/15] will qos/retain w/o will
+                return bad(c, MALFORMED); // [MQTT-3.1.2-11/13/15] will qos/retain w/o will
             if (c.protoVer < 5 && (flags & 0x40) && !(flags & 0x80))
                 return false; // [MQTT-3.1.2-22] v3.1.1 only: password requires username (v5 removed this)
             // keepalive seconds: enforce 1.5x as the read deadline [MQTT-3.1.2-24]
             if (i + 2 > p.length)
-                return false; // truncated CONNECT: no keepalive field (a body
+                return bad(c, MALFORMED); // truncated CONNECT: no keepalive field (a body
             // ending at/after the flags byte would otherwise read 1-2 bytes
             // past the packet — an unchecked OOB in a -release build, i.e. a
             // shard crash from one unauthenticated malformed CONNECT)
@@ -5072,14 +5190,13 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             // v5 CONNECT properties (session-expiry, receive-max, ...) follow the
             // keepalive. We extract receive-maximum (flow control on how many
             // QoS1/2 we may hold in flight toward this client) and correctly skip
-            // the rest by type. A present receive-maximum of 0 is a protocol error
-            // per [MQTT-3.3.4-9]; we treat it leniently as "no client limit".
+            // the rest by type.
             if (c.protoVer == 5)
             {
                 ushort recvMax, aliasMax;
                 uint maxPkt, sessExp;
-                if (!mqttParseConnectProps(p, i, recvMax, maxPkt, aliasMax, sessExp))
-                    return false;
+                if (immutable why = mqttParseConnectProps(p, i, recvMax, maxPkt, aliasMax, sessExp))
+                    return bad(c, why);
                 c.sessionExpiry = sessExp; // v5: 0 = discard on disconnect
                 if (recvMax != 0)
                     c.sendMax = recvMax;
@@ -5091,7 +5208,9 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             }
             const(char)[] clientId;
             if (!rdStr(p, i, clientId))
-                return false;
+                return bad(c, MALFORMED);
+            if (!mqttText(clientId))
+                return bad(c, 0x85);
             // [MQTT-3.1.3-4/-9] the server MAY reject an unacceptable ClientId
             // with CONNACK 0x02. Cap the length (spec suggests 1-23): a huge
             // ClientId would otherwise be idup'd AND broadcast to every shard on
@@ -5102,12 +5221,16 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                 mqttConnack(o, c.protoVer, false, c.protoVer == 5 ? 0x85 : 2);
                 return false;
             }
-            // [MQTT-3.1.3-8] empty ClientId REQUIRES CleanSession=1: refuse
-            // (we run clean-only, but the refusal is still mandated)
-            if (clientId.length == 0 && !(flags & 0x02))
+            // [MQTT-3.1.3-8] v3: an empty ClientId REQUIRES CleanSession=1. In v5 it is given
+            // one [MQTT-3.1.3-6], and of that one there can be no session.
+            if (clientId.length == 0 && !c.cleanStart)
             {
-                mqttConnack(o, c.protoVer, false, c.protoVer == 5 ? 0x85 : 2);
-                return false;
+                if (c.protoVer < 5)
+                {
+                    mqttConnack(o, c.protoVer, false, 2);
+                    return false;
+                }
+                c.cleanStart = true;
             }
             // will topic/message, then username/password per flags
             if (flags & 0x04)
@@ -5117,16 +5240,17 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                 // so the will PUBLISH carries content-type/user-props/etc.
                 static ByteBuffer wpBuf;
                 uint wDelay = 0;
-                if (c.protoVer == 5 && !mqttParseWillProps(p, i, wpBuf, wDelay))
-                    return false;
+                if (c.protoVer == 5)
+                    if (immutable why = mqttParseWillProps(p, i, wpBuf, wDelay))
+                        return bad(c, why);
                 c.willDelay = wDelay;
                 const(char)[] wt, wm;
                 if (!rdStr(p, i, wt) || !rdStr(p, i, wm))
-                    return false;
+                    return bad(c, MALFORMED);
                 if (!mqttValidTopicName(wt))
-                    return false;
+                    return bad(c, 0x90); // topic name invalid
                 if (wt.length != 0 && wt[0] == '$')
-                    return false; // [MQTT reserved] a client will can't target $SYS/*
+                    return bad(c, 0x90); // [MQTT reserved] a client will can't target $SYS/*
                 // stored for publish on abnormal disconnect; will-QoS (bits
                 // 3-4) is delivered at QoS 0 like every other delivery, will
                 // -retain (bit 5) is honored
@@ -5146,15 +5270,17 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             const(char)[] username;
             if (flags & 0x80)
             {
-                if (!rdStr(p, i, username))
-                    return false;
+                if (!rdStr(p, i, username) || !mqttText(username))
+                    return bad(c, MALFORMED);
             }
             const(char)[] password;
             if (flags & 0x40)
             {
                 if (!rdStr(p, i, password))
-                    return false;
+                    return bad(c, MALFORMED);
             }
+            if (okPair && i != p.length)
+                return bad(c, MALFORMED); // more than was told
             // ACL authentication: resolve the user (the `default` user when the
             // CONNECT carries no username) and verify the password. On failure,
             // CONNACK bad-user-name-or-password (v5 0x86 / v3 0x04) and drop —
@@ -5194,20 +5320,22 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                 atomicOp!"+="(gMqttClientsConnected, 1);
             }
             // [MQTT-3.1.3-6] empty ClientId on v5: the server assigns a unique one
-            // and MUST return it (Assigned Client Identifier in the CONNACK). The
-            // global gen counter makes it unique across shards; registered locally
-            // for INFO/teardown, but with NO takeover broadcast — a fresh unique id
-            // can never collide with an existing session.
+            // and MUST return it (Assigned Client Identifier in the CONNACK). Random,
+            // so that it is not that of a session kept from before a restart, nor to be
+            // guessed; registered locally for INFO/teardown, with NO takeover broadcast.
             const(char)[] assignedId;
             if (c.protoVer == 5 && okPair && clientId.length == 0)
             {
+                import std.random : unpredictableSeed;
+
                 immutable g = atomicOp!"+="(gMqttConnGen, 1);
                 c.connGen = g;
+                immutable id = unpredictableSeed!ulong;
                 char[21] buf = void;
                 static immutable string hexd = "0123456789abcdef";
                 buf[0 .. 5] = "auto-";
                 foreach (k; 0 .. 16)
-                    buf[5 + k] = hexd[(g >> ((15 - k) * 4)) & 0xF];
+                    buf[5 + k] = hexd[(id >> ((15 - k) * 4)) & 0xF];
                 try
                     c.clientId = buf[0 .. 21].idup;
                 catch (Exception)
@@ -5324,13 +5452,15 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
         {
             immutable qos = (h >> 1) & 0x3;
             if (qos == 3)
-                return false; // [MQTT-3.3.1-4] both QoS bits set: close
+                return bad(c, MALFORMED); // [MQTT-3.3.1-4] both QoS bits set: close
+            if (qos == 0 && (h & 8))
+                return bad(c, MALFORMED); // [MQTT-3.3.1-2] nothing to be a duplicate of
             immutable retain = (h & 1) != 0;
             immutable v5 = c.protoVer == 5;
             size_t i = 0;
             const(char)[] topic;
             if (!rdStr(p, i, topic))
-                return false;
+                return bad(c, MALFORMED);
             // v3 validates the topic now; v5 defers — an aliased PUBLISH may
             // carry an EMPTY topic (resolved from the alias below).
             if (!v5 && !mqttValidTopicName(topic))
@@ -5339,7 +5469,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             if (qos > 0)
             {
                 if (i + 2 > p.length)
-                    return false;
+                    return bad(c, MALFORMED);
                 pid = cast(ushort)((p[i] << 8) | p[i + 1]);
                 i += 2;
                 if (pid == 0)
@@ -5350,13 +5480,13 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             {
                 PubProps pp;
                 static ByteBuffer fwdProps; // TLS: consumed by deliver+fanout (no yield)
-                if (!mqttParsePubProps(p, i, pp, fwdProps))
-                    return false;
+                if (immutable why = mqttParsePubProps(p, i, pp, fwdProps))
+                    return bad(c, why);
                 props = cast(const(char)[]) fwdProps.data;
                 if (pp.hasAlias)
                 {
                     if (pp.topicAlias == 0 || pp.topicAlias > MQTT_TOPIC_ALIAS_MAX)
-                        return false; // [MQTT-3.3.2-4] alias out of range
+                        return bad(c, BAD_ALIAS); // [MQTT-3.3.2-8/9] out of range
                     if (topic.length != 0)
                     {
                         // first use: register alias -> topic (validate the topic).
@@ -5365,7 +5495,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                         // aliases (a per-conn RAM DoS). On overwrite, discount the
                         // old topic's bytes first.
                         if (!mqttValidTopicName(topic))
-                            return false;
+                            return bad(c, MALFORMED);
                         try
                         {
                             size_t oldLen = 0;
@@ -5401,12 +5531,12 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                     }
                 }
                 if (!mqttValidTopicName(topic))
-                    return false; // the (resolved) topic must be valid
+                    return bad(c, topic.length ? MALFORMED : PROTOCOL); // the (resolved) topic must be valid
             }
             auto payload = cast(const(char)[]) p[i .. $];
             // [MQTT reserved] $-topics belong to the broker: a CLIENT publish to
             // one (e.g. spoofing $SYS/broker/messages) is dropped — not delivered,
-            // fanned, or retained — but still acked so the client isn't confused.
+            // fanned, or retained — but still acked; v5 says in the ack that it was not allowed.
             // ACL: a publish to a channel the user can't access is dropped the same
             // way (drop-but-ack) so an unauthorized device can't inject messages.
             immutable clientReserved = (topic.length != 0 && topic[0] == '$')
@@ -5422,7 +5552,8 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                         dup = true;
                         break;
                     }
-                if (!dup)
+                immutable refused = v5 && clientReserved && !dup;
+                if (!dup && !refused)
                 {
                     // Receive Maximum [MQTT-4.9]: at most MQTT_SERVER_RECEIVE_MAX
                     // concurrent unacked inbound QoS2. The (max+1)th is a protocol
@@ -5447,10 +5578,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                     catch (Exception)
                         return false;
                 }
-                o.appendByte(cast(char)(PT_PUBREC << 4));
-                o.appendByte(cast(char) 2);
-                o.appendByte(cast(char)(pid >> 8));
-                o.appendByte(cast(char)(pid & 0xFF));
+                acked(o, PT_PUBREC, pid, refused);
                 return true;
             }
             if (!clientReserved)
@@ -5464,16 +5592,14 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             }
             if (qos == 1)
             {
-                o.appendByte(cast(char)(PT_PUBACK << 4));
-                o.appendByte(cast(char) 2);
-                o.appendByte(cast(char)(pid >> 8));
-                o.appendByte(cast(char)(pid & 0xFF));
+                acked(o, PT_PUBACK, pid, clientReserved && v5);
             }
             return true;
         }
     case PT_PUBACK:
         // the subscriber acking one of OUR QoS1 deliveries -> release the id
-        if (p.length >= 2)
+        if (fl != 0 || p.length < 2)
+            return bad(c, MALFORMED); // [MQTT-2.1.3-1]
         {
             immutable pid = cast(ushort)((p[0] << 8) | p[1]);
             try
@@ -5491,9 +5617,24 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
         // phase 1 ack of one of OUR QoS2 deliveries -> advance the handshake and
         // send PUBREL [MQTT-4.3.3]. Lenient on an unknown pid (still PUBREL, so a
         // lost outQos2 entry can't strand the peer) but never close.
-        if (p.length >= 2)
+        if (fl != 0 || p.length < 2)
+            return bad(c, MALFORMED); // [MQTT-2.1.3-1]
         {
             immutable pid = cast(ushort)((p[0] << 8) | p[1]);
+            if (p.length > 2 && p[2] >= 0x80 && c.protoVer == 5)
+            {
+                // [MQTT-4.3.3-4] it will not have it: that was all, and the id is free
+                try
+                {
+                    c.outQos2.remove(pid);
+                    landed(c, pid);
+                }
+                catch (Exception)
+                {
+                }
+                mqttReleaseHeld(c);
+                return true;
+            }
             try
             {
                 if ((pid in c.outQos2) !is null)
@@ -5512,7 +5653,8 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
         return true;
     case PT_PUBCOMP:
         // the subscriber completing one of OUR QoS2 deliveries -> release the id
-        if (p.length >= 2)
+        if (fl != 0 || p.length < 2)
+            return bad(c, MALFORMED); // [MQTT-2.1.3-1]
         {
             immutable pid = cast(ushort)((p[0] << 8) | p[1]);
             try
@@ -5530,7 +5672,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
         {
             // completes the qos2 receive handshake
             if (fl != 0x02 || p.length < 2)
-                return false; // [MQTT-3.6.1-1]
+                return bad(c, MALFORMED); // [MQTT-3.6.1-1]
             immutable pid = cast(ushort)((p[0] << 8) | p[1]);
             size_t w = 0;
             foreach (q; c.q2pids)
@@ -5546,9 +5688,9 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
     case PT_SUBSCRIBE:
         {
             if (fl != 0x02)
-                return false; // [MQTT-3.8.1-1]
+                return bad(c, MALFORMED); // [MQTT-3.8.1-1]
             if (p.length < 2)
-                return false;
+                return bad(c, MALFORMED);
             immutable pid = cast(ushort)((p[0] << 8) | p[1]);
             if (pid == 0)
                 return false; // [MQTT-2.3.1-1]
@@ -5559,8 +5701,9 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             // PUBLISH this SUBSCRIBE's filters deliver, so the client can tell
             // which subscription matched.
             uint subId = 0;
-            if (v5 && !mqttParseSubProps(p, i, subId))
-                return false;
+            if (v5)
+                if (immutable why = mqttParseSubProps(p, i, subId))
+                    return bad(c, why);
             // NO-YIELD window: these TLS scratch arrays are filled and
             // consumed without any suspension point in between
             static ubyte[64] granted = void;
@@ -5573,23 +5716,24 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                 if (ng >= granted.length)
                     return false; // >64 filters in one packet: refuse
                 const(char)[] filter;
-                if (!rdStr(p, i, filter) || i >= p.length)
-                    return false;
+                if (!rdStr(p, i, filter) || i >= p.length || !mqttText(filter))
+                    return bad(c, MALFORMED);
                 immutable optByte = p[i++];
                 // v5 subscription options: bits 0-1 QoS, 2 no-local, 3 retain-as-
                 // published, 4-5 retain-handling, 6-7 reserved (MUST be 0). v3:
                 // the whole byte is the requested QoS. (no-local/RAP/retain-
                 // handling honored incrementally.)
                 if (v5 && (optByte & 0xC0))
-                    return false; // [MQTT-3.8.3-4] reserved bits set
+                    return bad(c, MALFORMED); // [MQTT-3.8.3-5] reserved bits set
+                if (v5 && (optByte & 0x30) == 0x30)
+                    return false; // there is no such retain handling
                 immutable reqQos = cast(ubyte)(v5 ? (optByte & 0x03) : optByte);
                 if (reqQos > 2)
                     return false; // [MQTT-3.8.3-4]
-                // v5 shared subscription: $share/<group>/<actual-filter> — the
+                // shared subscription (in v3 too, as other brokers have it): $share/<group>/<actual-filter> — the
                 // trie stores the ACTUAL filter, the entry carries the group.
                 const(char)[] actualFilter = filter;
                 const(char)[] shareGroup;
-                if (v5)
                 {
                     const(char)[] g, a;
                     bool malformed;
@@ -5597,28 +5741,21 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                     {
                         if (malformed)
                         {
-                            granted[ng] = 0x80;
+                            granted[ng] = v5 ? BAD_FILTER : 0x80;
                             retainOk[ng] = false;
                             filters[ng++] = null;
                             continue;
                         }
                         actualFilter = a;
                         shareGroup = g;
-                        // [MQTT-3.8.3-4] no-local (bit 2) on a SHARED subscription
-                        // is a Protocol Error — reject this filter (the round-robin
-                        // also falls through an ineligible member as a safety net).
                         if (optByte & 0x04)
-                        {
-                            granted[ng] = 0x80;
-                            retainOk[ng] = false;
-                            filters[ng++] = null;
-                            continue;
-                        }
+                            return false; // [MQTT-3.8.3-4] no-local on a SHARED subscription
                     }
                 }
                 if (!mqttValidFilter(actualFilter) || c.filters.length >= MQTT_MAX_SUBS)
                 {
-                    granted[ng] = 0x80; // unusable filter / sub-cap: failure
+                    // unusable filter / sub-cap: failure
+                    granted[ng] = !v5 ? 0x80 : c.filters.length >= MQTT_MAX_SUBS ? QUOTA : BAD_FILTER;
                     retainOk[ng] = false;
                     filters[ng++] = null;
                     continue;
@@ -5810,43 +5947,53 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
     case PT_UNSUBSCRIBE:
         {
             if (fl != 0x02)
-                return false; // [MQTT-3.10.1-1]
+                return bad(c, MALFORMED); // [MQTT-3.10.1-1]
             if (p.length < 2)
-                return false;
+                return bad(c, MALFORMED);
             immutable pid = cast(ushort)((p[0] << 8) | p[1]);
             if (pid == 0)
                 return false;
             size_t i = 2;
             immutable v5 = c.protoVer == 5;
             if (v5 && !mqttSkipProps(p, i)) // v5 UNSUBSCRIBE properties (user-props)
-                return false;
+                return bad(c, MALFORMED);
             size_t nf = 0;
+            static ByteBuffer codes; // TLS: no yield until they are out
+            codes.clear();
             const(char)[][] gone; // from the session's record
             while (i < p.length)
             {
                 const(char)[] filter;
-                if (!rdStr(p, i, filter))
-                    return false;
+                if (!rdStr(p, i, filter) || !mqttText(filter))
+                    return bad(c, MALFORMED);
                 nf++;
+                ubyte code = 0x11; // no such subscription
+                scope (exit)
+                    codes.appendByte(cast(char) code);
                 // a $share/<group>/<filter> unsubscribe removes only THAT shared
                 // subscription; a normal filter removes only the normal one
                 // (group ""). Both are group-specific (matchGroup=true).
                 const(char)[] actualFilter = filter;
                 string group;
-                if (v5)
                 {
                     const(char)[] g, a;
                     bool malformed;
                     if (mqttParseShare(filter, g, a, malformed))
                     {
                         if (malformed)
-                            continue; // ack it, ignore
+                        {
+                            code = BAD_FILTER;
+                            continue;
+                        }
                         actualFilter = a;
                         group = cast(string) g;
                     }
                 }
                 if (!mqttValidFilter(actualFilter))
+                {
+                    code = BAD_FILTER;
                     continue; // ack it, but never trie-walk a malformed filter
+                }
                 trieUnsubscribe(actualFilter, c, true, group);
                 if (c.sessionExpiry != 0)
                     dropSub(gone, group, actualFilter);
@@ -5855,6 +6002,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                 foreach (idx, f; c.filters)
                     if (f == actualFilter && (idx >= c.subInfo.length || c.subInfo[idx].shareGroup == group))
                     {
+                        code = 0;
                         c.filters[idx] = c.filters[$ - 1];
                         c.filters.length = c.filters.length - 1;
                         if (idx < c.subInfo.length) // keep subInfo index-aligned
@@ -5875,8 +6023,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                 o.appendByte(cast(char)(pid >> 8));
                 o.appendByte(cast(char)(pid & 0xFF));
                 o.appendByte(0); // property length 0
-                foreach (_; 0 .. nf)
-                    o.appendByte(0); // 0x00 = success
+                o.append(codes.data);
             }
             else
             {
@@ -5889,12 +6036,28 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             return true;
         }
     case PT_PINGREQ:
-        if (fl != 0)
-            return false;
+        if (fl != 0 || p.length)
+            return bad(c, MALFORMED);
         o.appendByte(cast(char)(PT_PINGRESP << 4));
         o.appendByte(cast(char) 0);
         return true;
     case PT_DISCONNECT:
+        if (fl != 0)
+            return bad(c, MALFORMED); // [MQTT-3.14.1-1] (and the will goes out)
+        // A v5 DISCONNECT may override the session-expiry-interval, changing how
+        // long the persistent session is kept [MQTT-3.1.2-23]. The cleanup path
+        // reads c.sessionExpiry to persist/discard the session record.
+        if (c.protoVer == 5)
+        {
+            uint sei;
+            bool hasSei;
+            if (immutable why = mqttDisconnectSEI(p, sei, hasSei))
+                return bad(c, why);
+            if (hasSei && sei != 0 && c.sessionExpiry == 0)
+                return false; // [MQTT-3.14.2-2] there was to be no session
+            if (hasSei)
+                c.sessionExpiry = sei;
+        }
         // [MQTT-3.14.4-3] a clean DISCONNECT drops the will. v5 adds a reason
         // code: 0x04 = "disconnect with will message" KEEPS it (teardown fires
         // it); any other reason (and all of v3) clears it.
@@ -5903,16 +6066,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             c.willTopic = null;
             c.willPayload = null;
         }
-        // A v5 DISCONNECT may override the session-expiry-interval, changing how
-        // long the persistent session is kept [MQTT-3.1.2-23]. The cleanup path
-        // reads c.sessionExpiry to persist/discard the session record.
-        if (c.protoVer == 5)
-        {
-            uint sei;
-            bool hasSei;
-            if (mqttDisconnectSEI(p, sei, hasSei) && hasSei)
-                c.sessionExpiry = sei;
-        }
+        c.bye = true;
         return false;
     default:
         // types 0 and 15 are reserved; CONNACK/SUBACK/UNSUBACK/PINGRESP are
@@ -5972,6 +6126,7 @@ unittest // topic-name and filter validation
     assert(!mqttValidTopicName("a/+/c"));
     assert(!mqttValidTopicName("a/#"));
     assert(!mqttValidTopicName("a\0b"));
+    assert(mqttValidTopicName("ção") && !mqttValidTopicName("a\xff"));
     assert(mqttValidFilter("a/+/c"));
     assert(mqttValidFilter("a/#"));
     assert(mqttValidFilter("#"));
