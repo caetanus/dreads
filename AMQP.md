@@ -209,10 +209,9 @@ the same box is ~264K msg/s.
 
 Everything on the wire — method framing, error codes, property tables, content
 headers — targets RabbitMQ byte-for-byte (the `pika` suite is the yardstick). The
-differences below are the exceptions, split the way the [README](README.md#compatibility-stated-honestly)
-splits them: **divergent by design** (permanent, an architectural choice) vs.
-**not done yet** (a gap that will close). Read them before migrating an app that
-leans on RabbitMQ's exact semantics.
+differences below are the exceptions (what the [README](README.md#compatibility-stated-honestly)
+calls **divergent by design**: permanent, an architectural choice). Read them before
+migrating an app that leans on RabbitMQ's exact semantics.
 
 ### Divergent by design — these will stay
 
@@ -222,18 +221,9 @@ leans on RabbitMQ's exact semantics.
 - **A queue is a single list on one shard.** It cannot be split across shards, so
   one hot queue does not get faster with `--shards`; scale by using **many**
   queues. This is the Redis-Cluster slot model, applied to queues.
-- **`queue.declare-ok` `consumer_count` is shard-local** — it reports this shard's
-  consumers, not a cluster-wide sum.
 - **No RDB / no classic mirrored-queue replication.** Persistence is the AOF (and,
   under `--raft`, the committed log); there is no `.rdb`-style snapshot and no
   RabbitMQ HA-policy mirroring. Redundancy comes from Raft, not queue mirrors.
-
-### Not done yet — gaps we will close
-
-- **No heartbeat enforcement.** Heartbeats are negotiated but a dead peer is
-  detected by read timeout, not by missed heartbeats.
-- **No `basic.qos` prefetch windows.** Consumers poll; a prefetch cap is accepted
-  but does not throttle delivery.
 
 ## Interop
 
