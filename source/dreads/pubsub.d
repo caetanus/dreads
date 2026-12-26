@@ -385,16 +385,16 @@ public shared long gSubTotal;
 // disarmed (gTapArmed). The frontend polls PUBSUB TAP every ~1-2s: each poll rearms
 // the deadline and drains the ring, so the tap self-expires when polling stops (the
 // 1s server cron disarms + frees the ring). Bounded ring drops the oldest message.
-// Owned copies via KeyspaceAllocator (StrVal) — no raw malloc, freed by the Deque.
-import dreads.dict : StrVal;
-import dreads.alloc : KeyspaceAllocator;
+// Its memory is malloc's and not the keyspace's: it is no data, and where threads share the
+// partitions the keyspace's belongs to who holds one (the ring grew in another's, and it crashed).
+import dreads.mem : freeSlice, mallocDup;
 import emplace.deque : Deque;
 
 private struct TapMsg
 {
-    StrVal ch;
-    StrVal msg;
-    void free() @nogc nothrow @trusted { ch.free(); msg.free(); }
+    const(char)[] ch;
+    const(char)[] msg;
+    void free() @nogc nothrow { freeSlice(ch); freeSlice(msg); }
 }
 
 private enum size_t TAP_CAP = 1024; // ring capacity; oldest dropped past this
@@ -402,7 +402,7 @@ private enum size_t TAP_CAP = 1024; // ring capacity; oldest dropped past this
 // subscriber: without any, a publish stays where it was sent.
 public bool gTapArmed;
 private long gTapDeadlineMs;
-private Deque!(TapMsg, KeyspaceAllocator) gTapRing;
+private Deque!TapMsg gTapRing;
 
 /// Arm/refresh the tap for `windowMs` from `nowMs` (called by each PUBSUB TAP poll).
 void pubsubTapArm(long nowMs, long windowMs = 12_000) @nogc nothrow @trusted
@@ -416,7 +416,7 @@ void pubsubTapArm(long nowMs, long windowMs = 12_000) @nogc nothrow @trusted
 /// Capture one published message. Called on the publish path ONLY when armed.
 void pubsubTapNote(scope const(char)[] channel, scope const(char)[] payload) @nogc nothrow @trusted
 {
-    gTapRing.pushBack(TapMsg(StrVal.ofRaw(channel), StrVal.ofRaw(payload)));
+    gTapRing.pushBack(TapMsg(mallocDup(channel), mallocDup(payload)));
     while (gTapRing.length > TAP_CAP)
         gTapRing.popFront(); // disposes the oldest via TapMsg.free()
 }
@@ -428,7 +428,7 @@ size_t pubsubTapPending() @nogc nothrow @trusted { return gTapRing.length; }
 void pubsubTapDrain(scope void delegate(const(char)[] ch, const(char)[] msg) @nogc nothrow emit) @nogc nothrow @trusted
 {
     foreach (i; 0 .. gTapRing.length)
-        emit(gTapRing[i].ch.rawView(), gTapRing[i].msg.rawView());
+        emit(gTapRing[i].ch, gTapRing[i].msg);
     gTapRing.clear(); // disposes each TapMsg via .free()
 }
 

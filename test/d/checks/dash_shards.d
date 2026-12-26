@@ -179,6 +179,17 @@ private void tapping(ushort port, Client[] cs, Report rep)
             c.many(cmds);
     }
 
+    // Values of the size of the messages, and of the ring they are in: that is not to be the keyspace's
+    // memory, which with threads belongs to who holds the partition.
+    void write(int i)
+    {
+        auto c = new Client(port);
+        auto cmds = 200.iota.map!(j => q("SET", format("w%d:%d", i, j), 'x'.repeat(j % 8 ? 20 + j : 4000 + 150 * j).to!string)).array
+            ~ 200.iota.map!(j => q("DEL", format("w%d:%d", i, j))).array;
+        while (clock < end)
+            c.many(cmds);
+    }
+
     void poll()
     {
         while (clock < end)
@@ -201,7 +212,7 @@ private void tapping(ushort port, Client[] cs, Report rep)
 
     void delegate()[] jobs = [&poll];
     foreach (i; 0 .. 8)
-        (int i) { jobs ~= { listen(i); }; jobs ~= { publish(i); }; }(i);
+        (int i) { jobs ~= { listen(i); }; jobs ~= { publish(i); }; if (i < 4) jobs ~= { write(i); }; }(i);
     together(rep, jobs);
 }
 
