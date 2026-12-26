@@ -6,6 +6,7 @@
 module checks.amqp_solo;
 
 import lib, amqp, amqp10;
+import raw : spread;
 
 private enum N = 6;
 
@@ -173,7 +174,7 @@ int run(Env e)
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * i), at = cast(ushort)(port + 10);
-        auto s = new Server(e.bin, format("%s/amqp_solo%s", e.dir, shards), port, "--shards", shards, "--amqp-port", at.to!string, "--appendonly", "yes");
+        auto s = new Server(e.bin, format("%s/amqp_solo%s", e.dir, shards), port, spread(shards) ~ ["--amqp-port", at.to!string, "--appendonly", "yes"]);
         scope (exit) s.stop();
         s.start(true).up;
         static foreach (f; [&check, &alone, &whole, &gone])

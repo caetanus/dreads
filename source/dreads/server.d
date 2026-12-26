@@ -1532,11 +1532,11 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         {
             // threads policy: slot partitions without shard threads or rings
             if (gConfig.raftNodeId != 0 || gConfig.maxmemory != 0
-                    || gConfig.mqttPort != 0 || gConfig.amqpPort != 0
+                    || gConfig.mqttPort != 0
                     || gConfig.kafkaPort != 0 || gConfig.sqsPort != 0)
             {
                 printf("dreads: threads > 1 (experimental) does not support"
-                        ~ " raft, maxmemory or a skin port\n");
+                        ~ " raft, maxmemory or a skin port but AMQP's\n");
                 return 1;
             }
             gThreadsPolicy = true;
@@ -1997,7 +1997,7 @@ private void amqpStopTick() nothrow @trusted
     static uint ticks;
     static bool done;
     static ubyte mqtt; // how far: its clients are being sent away, are out, were a tick ago, all written
-    immutable all = sharded() ? gShardCount : 1;
+    immutable all = sharded() ? trackSides() : 1;
     if (ticks++ == 0)
     {
         if (gConfig.amqpPort != 0)
@@ -5341,6 +5341,11 @@ private void amqpDataExec(scope const(char)[][] args, ref ByteBuffer reply,
     }
     immutable owner = sharded() ? cast(int) shardOfSlot(keyToSlot(cmd.arr[1].str)) : cast(int) tShard;
     reply.clear();
+    if (gThreadsPolicy) // (every partition is here)
+        partBegin(owner);
+    scope (exit)
+        if (gThreadsPolicy)
+            partEndKeep(owner, reply);
     if (!sharded() || cast(uint) owner == tShard)
     {
         gRespProto = 2;
@@ -5522,6 +5527,14 @@ private void amqpPushStage(scope const(char)[][] args, int db = -1) nothrow @tru
         return skinStage(cmd.data, cast(uint) db);
     }
     immutable owner = sharded() ? cast(int) shardOfSlot(keyToSlot(key)) : cast(int) tShard;
+    if (gThreadsPolicy)
+    {
+        partBegin(owner);
+        amqpApplyRpush(db, key, record);
+        partEnd(owner);
+        aofAnnounce();
+        return;
+    }
     if (!sharded() || cast(uint) owner == tShard)
     {
         amqpApplyRpush(db, key, record); // local: direct RVal apply, no synthesis
@@ -5853,6 +5866,8 @@ private void amqpInstallHooks() nothrow
     gAmqpAofFlush = () nothrow {
         if (gReplicator !is null)
             skinFlush();
+        else if (gThreadsPolicy)
+            aofBeforeReply();
         else
             myAof().flush();
     };
@@ -5904,14 +5919,55 @@ private void amqpInstallHooks() nothrow
         import dreads.shard : tShard, shardOfSlot, sharded;
         import dreads.slots : keyToSlot;
 
+        if (gThreadsPolicy)
+            return partHome(cast(uint) shardOfSlot(keyToSlot(key))) == tThread;
         return !sharded() || cast(uint) shardOfSlot(keyToSlot(key)) == tShard;
     };
+    if (gThreadsPolicy)
+    {
+        import dreads.amqp : gAmqpAlone;
+        import dreads.amqpdry : dryInParts, gDryAsk, gDryTell;
+
+        dryInParts(); // (the main thread; the others in amqpListenHere)
+        gAmqpAlone = (scope const(char)[] key, bool on) nothrow {
+            import dreads.shard : shardOfSlot;
+            import dreads.slots : keyToSlot;
+
+            if (on)
+                partOuterLock(1UL << cast(uint) shardOfSlot(keyToSlot(key)));
+            else
+                partOuterUnlock();
+        };
+        gDryAsk = (scope const(char)[] key, scope void delegate() nothrow fn) nothrow {
+            import dreads.shard : shardOfSlot;
+            import dreads.slots : keyToSlot;
+
+            immutable p = cast(uint) shardOfSlot(keyToSlot(key));
+            partBegin(p);
+            fn();
+            partEnd(p);
+        };
+        gDryTell = (uint dst, scope const(char)[] key, ulong meta) nothrow {
+            auto inb = gThreadIn[dst];
+            if (!inb.lanes[tThread].push(cast(const(ubyte)[]) key, null, meta, TMsg.amqpDry))
+                return false;
+            inb.wake();
+            return true;
+        };
+    }
     gAmqpCtlFanout = (scope const(ubyte)[] ctl) nothrow {
         import dreads.shard : gShardCount, tShard, shardEnqueue, shardWake,
             ShardMsg, sharded;
 
         if (!sharded())
             return;
+        if (gThreadsPolicy)
+        {
+            foreach (uint t; 0 .. gConfig.threads)
+                if (t != tThread)
+                    threadSend(t, ctl, null, 0, TMsg.amqpCtl);
+            return;
+        }
         foreach (uint s2; 0 .. gShardCount)
             if (s2 != tShard)
             {
@@ -9023,24 +9079,7 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
         {
         }
     }
-    if (gConfig.amqpPort != 0)
-    {
-        import dreads.amqp : serveAmqpClient;
-
-        try
-        {
-            cast(void) listenTCP(gConfig.amqpPort, delegate(TCPConnection conn) @trusted nothrow {
-                skinServe(conn, () nothrow { if (amqpBackWait()) serveAmqpClient(conn); });
-            }, sopts);
-            if (gConfig.amqpTlsPort != 0)
-                cast(void) listenTCP(gConfig.amqpTlsPort, delegate(TCPConnection conn) @trusted nothrow {
-                    skinServe(conn, () nothrow { if (amqpBackWait()) serveAmqpClient(conn, true); });
-                }, sopts);
-        }
-        catch (Exception)
-        {
-        }
-    }
+    amqpListenHere(sopts);
     if (gConfig.kafkaPort != 0)
     {
         import dreads.kafka : serveKafkaClient;
@@ -9297,6 +9336,17 @@ pragma(inline, true) private void aofBeforeReply() nothrow @nogc @trusted
         aofCommit();
 }
 
+// What this thread did is in the next collection, whoever makes it. For a skin, whose clients are
+// not answered each time: a message that moves (to the dead letters...) would else be missed where it
+// went, and gone from where it was, if the server is killed between.
+pragma(inline, true) private void aofAnnounce() nothrow @nogc @trusted
+{
+    import core.atomic : atomicOp;
+
+    if (gAofGroup && (tAofMask & ~atomicLoad!(MemoryOrder.raw)(gAofDirty)) != 0)
+        cast(void) atomicOp!"|="(gAofDirty, tAofMask);
+}
+
 // The 1s tick: records nobody replied for (an expired key's DEL) get written.
 private void aofWriteAll() nothrow @nogc @trusted
 {
@@ -9474,6 +9524,32 @@ pragma(inline, true) private void partBumpEpoch(uint p) @trusted nothrow @nogc
 
 private void partEnd(uint p) @trusted nothrow
 {
+    partClose(p);
+    if (tOuter == 0)
+        trackAfterPart();
+    if ((tKickMask != 0 || tPubStage.length != 0) && tOuter == 0)
+        partDeferred();
+}
+
+/// partEnd for who holds an answer in a buffer that this thread's other fibers use as well:
+/// what is sent now may wait, and then they run.
+private void partEndKeep(uint p, ref ByteBuffer answer) @trusted nothrow
+{
+    partClose(p);
+    aofAnnounce();
+    if (tOuter != 0 || !(tTrackPend || tKickMask != 0 || tPubStage.length != 0))
+        return;
+    ByteBuffer own;
+    own.append(answer.data);
+    trackAfterPart();
+    if (tKickMask != 0 || tPubStage.length != 0)
+        partDeferred();
+    answer.clear();
+    answer.append(own.data);
+}
+
+pragma(inline, true) private void partClose(uint p) @trusted nothrow
+{
     import dreads.shard : tShard;
 
     if (gWriteEpoch != tPartEpoch0) // this section wrote
@@ -9493,10 +9569,6 @@ private void partEnd(uint p) @trusted nothrow
     tInPart = false;
     if (!(tOuter & (1UL << p)))
         partUnlock(p);
-    if (tOuter == 0)
-        trackAfterPart();
-    if ((tKickMask != 0 || tPubStage.length != 0) && tOuter == 0)
-        partDeferred();
 }
 
 // Lock several partitions, lowest first (the one order everybody uses).
@@ -9560,7 +9632,9 @@ private enum TMsg : uint
     aclRun, // as in ShardMsg
     track, // ditto (see trackReceive)
     aclSet,
-    aclLog
+    aclLog,
+    amqpCtl, // ditto
+    amqpDry // a queue has something again (amqpdry.d)
 }
 
 private __gshared ShardInboundT[] gThreadIn;
@@ -9713,6 +9787,18 @@ private void threadMsg(scope const(ubyte)[] p, void* tag, ulong meta, TMsg k) no
         return aclMsg(ShardMsg.aclSet, p, tag, meta);
     case TMsg.aclLog:
         return aclMsg(ShardMsg.aclLog, p, tag, meta);
+    case TMsg.amqpCtl:
+        {
+            import dreads.amqp : amqpApplyCtl;
+
+            return amqpApplyCtl(p);
+        }
+    case TMsg.amqpDry:
+        {
+            import dreads.amqpdry : dryMsg;
+
+            return dryMsg(p, meta);
+        }
     case TMsg.block:
     case TMsg.cmd:
         break;
@@ -10089,6 +10175,33 @@ private void pinPolicyThread(uint i) @trusted nothrow @nogc
     }
 }
 
+/// The AMQP ports of a shard, or a thread, that is not the main one.
+private void amqpListenHere(TCPListenOptions sopts) nothrow
+{
+    import dreads.amqpdry : dryInParts;
+
+    if (gThreadsPolicy && gConfig.amqpPort != 0)
+        dryInParts();
+    if (gConfig.amqpPort != 0)
+    {
+        import dreads.amqp : serveAmqpClient;
+
+        try
+        {
+            cast(void) listenTCP(gConfig.amqpPort, delegate(TCPConnection conn) @trusted nothrow {
+                skinServe(conn, () nothrow { if (amqpBackWait()) serveAmqpClient(conn); });
+            }, sopts);
+            if (gConfig.amqpTlsPort != 0)
+                cast(void) listenTCP(gConfig.amqpTlsPort, delegate(TCPConnection conn) @trusted nothrow {
+                    skinServe(conn, () nothrow { if (amqpBackWait()) serveAmqpClient(conn, true); });
+                }, sopts);
+        }
+        catch (Exception)
+        {
+        }
+    }
+}
+
 private void policyThreadEntry(uint i, ushort port) nothrow
 {
     import dreads.alloc : gAllocShard, setAllocShard;
@@ -10124,6 +10237,9 @@ private void policyThreadEntry(uint i, ushort port) nothrow
             cast(void) listenTCP(gConfig.tlsPort, delegate(TCPConnection conn) @trusted nothrow {
                 serveClient(conn, true);
             }, TCPListenOptions.reuseAddress | TCPListenOptions.reusePort);
+        amqpListenHere(TCPListenOptions.reuseAddress | TCPListenOptions.reusePort);
+        if (gConfig.amqpPort != 0)
+            cast(void) setTimer(50.msecs, () @trusted nothrow { amqpTtlTick(); }, true);
         cast(void) setTimer(1.seconds, () nothrow { pubsubTapExpire(nowMs()); }, true);
         version (DreadsDashboard)
             dashShardTimer();
@@ -15346,6 +15462,8 @@ private bool amqpHasTopo() nothrow
     import dreads.shard : shardOfSlot, tShard;
     import dreads.slots : keyToSlot;
 
+    if (gThreadsPolicy)
+        return tThread == 0;
     return !sharded() || shardOfSlot(keyToSlot(TOPO_KEY)) == tShard;
 }
 
@@ -15412,14 +15530,30 @@ private bool amqpPutBack() nothrow @trusted
             amqpTopoLoad(fields);
         }
         ByteBuffer names; // each after its length
-        foreach (k, ref v; *(sharded() ? myKeyspace(gConfig.amqpDb) : &gDbs[gConfig.amqpDb]))
+        void look() nothrow
         {
-            if (keptQueue(k) is null && (k.length < 4 || k[$ - 4] != '\x1f'))
-                continue;
-            uint n = cast(uint) k.length;
-            names.append((cast(const(char)*)&n)[0 .. 4]);
-            names.append(k);
+            foreach (k, ref v; *(sharded() ? myKeyspace(gConfig.amqpDb) : &gDbs[gConfig.amqpDb]))
+            {
+                if (keptQueue(k) is null && (k.length < 4 || k[$ - 4] != '\x1f'))
+                    continue;
+                uint n = cast(uint) k.length;
+                names.append((cast(const(char)*)&n)[0 .. 4]);
+                names.append(k);
+            }
         }
+
+        if (gThreadsPolicy)
+        {
+            foreach (uint p; 0 .. T_PARTS)
+                if (partHome(p) == tThread)
+                {
+                    partBegin(p);
+                    look();
+                    partEnd(p);
+                }
+        }
+        else
+            look();
         for (size_t at = 0; at < names.length;)
         {
             immutable n = *cast(const(uint)*) names.data[at .. at + 4].ptr;
@@ -15450,7 +15584,7 @@ private bool amqpBackWait() nothrow
 
     foreach (_; 0 .. 5000)
     {
-        if (amqpTopoReady && atomicLoad!(MemoryOrder.raw)(gAmqpBackShards) >= (sharded() ? gShardCount : 1))
+        if (amqpTopoReady && atomicLoad!(MemoryOrder.raw)(gAmqpBackShards) >= (sharded() ? trackSides() : 1))
             return true;
         try
             sleep(2.msecs);

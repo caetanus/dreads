@@ -3,6 +3,7 @@
 module checks.amqp_idle;
 
 import lib, amqp, amqp10;
+import raw : spread;
 import std.file : readText;
 
 private enum N = 200; // consumers of a kind
@@ -108,7 +109,7 @@ int run(Env e)
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * i), at = cast(ushort)(port + 10);
-        auto s = new Server(e.bin, format("%s/amqp_idle%s", e.dir, shards), port, "--shards", shards, "--amqp-port", at.to!string);
+        auto s = new Server(e.bin, format("%s/amqp_idle%s", e.dir, shards), port, spread(shards) ~ ["--amqp-port", at.to!string]);
         scope (exit) s.stop();
         s.start(true).up;
         try

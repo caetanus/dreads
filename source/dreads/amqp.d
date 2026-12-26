@@ -274,6 +274,8 @@ public __gshared bool delegate(scope const(char)[] key) nothrow gAmqpOwns;
 /// serve loop flushes per batch. Without it, skin writes sat in the in-memory
 /// pending buffer until the everysec tick, so a kill -9 lost up to a second of
 /// ALREADY-ACKED messages.
+/// Threads policy (else null): between `on` and its end only this thread touches the queue. No waits.
+public __gshared void function(scope const(char)[] key, bool on) nothrow gAmqpAlone;
 public __gshared void delegate() nothrow gAmqpAofFlush;
 public __gshared void delegate(scope const(ubyte)[] ctl) nothrow gAmqpCtlFanout;
 
@@ -8677,6 +8679,12 @@ public void amqpTtlSweep() nothrow @trusted
             int reaped = 0;
             while (reaped < 4096) // bound the work per queue per tick
             {
+                if (gAmqpAlone !is null)
+                    gAmqpAlone(key, true);
+                bool alone = gAmqpAlone !is null;
+                scope (exit)
+                    if (alone)
+                        gAmqpAlone(key, false);
                 head.clear();
                 if (!gAmqpPeekHead(key, head))
                     break; // empty queue
@@ -8697,7 +8705,14 @@ public void amqpTtlSweep() nothrow @trusted
                         gAmqpPushFront(key, popped.data.asChars);
                     break;
                 }
-                deadLetter(q, popped.data, "expired"); // DLX route or drop (no DLX)
+                ByteBuffer dead; // (what others may fill meanwhile is not for a call that waits)
+                dead.append(popped.data);
+                if (alone)
+                {
+                    alone = false;
+                    gAmqpAlone(key, false);
+                }
+                deadLetter(q, dead.data, "expired"); // DLX route or drop (no DLX)
                 reaped++;
             }
         }
