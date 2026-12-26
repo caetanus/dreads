@@ -4536,6 +4536,12 @@ private void shardDrainLoop() nothrow
                             cast(const(char)[]) p[4 + klen .. $]);
             }
         }
+        else if (cast(ShardMsg) kind == ShardMsg.amqpDry)
+        {
+            import dreads.amqpdry : dryMsg;
+
+            dryMsg(p, meta);
+        }
         else if (cast(ShardMsg) kind == ShardMsg.amqpCtl)
         {
             // AMQP skin control plane: replicate the declare/bind locally
