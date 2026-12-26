@@ -1677,8 +1677,9 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
                 skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, true, true); }); // MQTT over WebSocket over TLS
             }, listenOpts);
         gMqttFanout = (scope const(char)[] topic, scope const(char)[] payload,
-                bool retain, ulong seq, ubyte pubQos, scope const(char)[] props) nothrow {
-            shardMqttFanout(topic, payload, retain, seq, pubQos, props);
+                bool retain, ulong seq, ubyte pubQos, scope const(char)[] props,
+                scope const(ubyte)[] picks, ubyte hops, int only) nothrow {
+            shardMqttFanout(topic, payload, retain, seq, pubQos, props, picks, hops, only);
         };
         gMqttConnBcast = (scope const(char)[] clientId, ulong gen) nothrow {
             shardMqttConnBcast(clientId, gen);
@@ -4295,7 +4296,8 @@ private void shardDrainLoop() nothrow
             // cross-shard reconnect handshake: freeze our parked session for this id
             import dreads.mqtt : mqttResumeSignal;
 
-            mqttResumeSignal(cast(const(char)[]) p[0 .. $]);
+            if (p.length)
+                mqttResumeSignal(cast(const(char)[]) p[1 .. $], p[0]);
         }
         else if (cast(ShardMsg) kind == ShardMsg.mqttPub)
         {
@@ -4309,17 +4311,22 @@ private void shardDrainLoop() nothrow
                 foreach (k; 0 .. 8)
                     seq = (seq << 8) | p[2 + k];
                 immutable size_t tl = (cast(size_t) p[10] << 8) | p[11];
-                // [topic][propsLen u32][props][payload]
+                // [topic][propsLen u32][props][picksLen u16][picks][payload]
                 if (12 + tl + 4 <= p.length)
                 {
                     size_t po = 12 + tl;
                     immutable size_t pl = (cast(size_t) p[po] << 24) | (cast(size_t) p[po + 1] << 16)
                         | (cast(size_t) p[po + 2] << 8) | p[po + 3];
                     po += 4;
-                    if (po + pl <= p.length)
-                        mqttDeliverLocal(cast(const(char)[]) p[12 .. 12 + tl],
-                                cast(const(char)[]) p[po + pl .. $], p[0] != 0, seq,
-                                pubQos, null, cast(const(char)[]) p[po .. po + pl]);
+                    immutable size_t ks = po + pl + 2; // the picks
+                    if (ks <= p.length)
+                    {
+                        immutable size_t kl = (cast(size_t) p[ks - 2] << 8) | p[ks - 1];
+                        if (ks + kl <= p.length)
+                            mqttDeliverLocal(cast(const(char)[]) p[12 .. 12 + tl],
+                                    cast(const(char)[]) p[ks + kl .. $], (p[0] & 1) != 0, seq,
+                                    pubQos, null, cast(const(char)[]) p[po .. po + pl], p[ks .. ks + kl], p[0] >> 1);
+                    }
                 }
             }
         }
@@ -5573,17 +5580,15 @@ private void shardMqttResume(uint dstShard, scope const(char)[] clientId) nothro
     if (!sharded())
         return;
     ByteBuffer mb;
-    auto raw = mb.freeSpace(clientId.length);
-    if (raw.length < clientId.length)
-        return;
-    raw[0 .. clientId.length] = cast(const(ubyte)[]) clientId[];
-    mb.grow(clientId.length);
+    mb.appendByte(cast(char) tShard); // where it goes
+    mb.append(clientId);
     shardEnqueue(dstShard, mb.data, null, tShard, ShardMsg.mqttResume);
     shardWake(dstShard);
 }
 
 private void shardMqttFanout(scope const(char)[] topic, scope const(char)[] msg,
-        bool retain, ulong seq, ubyte pubQos, scope const(char)[] props) nothrow
+        bool retain, ulong seq, ubyte pubQos, scope const(char)[] props,
+        scope const(ubyte)[] picks, ubyte hops, int only) nothrow
 {
     import core.atomic : atomicLoad, MemoryOrder;
 
@@ -5613,19 +5618,21 @@ private void shardMqttFanout(scope const(char)[] topic, scope const(char)[] msg,
             mbBusy = false;
     buf.clear();
     // wire: [retain u8][pubQos u8][seq u64 BE][topicLen u16][topic]
-    //       [propsLen u32][props (v5 forwarded properties)][payload]
+    //       [propsLen u32][props (v5 forwarded properties)]
+    //       [picksLen u16][picks (see mqtt.d, sharePicks)][payload]
+    // (the first byte also has `hops`, from bit 1)
     // propsLen is u32 (not u16): v5 PUBLISH properties (many/large user-props) can
     // exceed 64KB — bounded only by MQTT_MAX_PACKET. A u16 here silently TRUNCATED
     // >64KB props mid-property, so cross-shard subscribers got a corrupt PUBLISH
     // (dropped) while same-shard subscribers got the full block — inconsistent,
     // silent loss. u32 carries the whole block, matching local delivery.
     immutable size_t plen = props.length;
-    immutable size_t len = 12 + topic.length + 4 + plen + msg.length;
+    immutable size_t len = 12 + topic.length + 4 + plen + 2 + picks.length + msg.length;
     auto raw = buf.freeSpace(len);
     if (raw.length < len)
         return; // OOM: drop the fanout, keep the broker up
     auto space = raw[0 .. len];
-    space[0] = retain ? 1 : 0;
+    space[0] = cast(ubyte)((retain ? 1 : 0) | hops << 1);
     space[1] = pubQos;
     foreach (k; 0 .. 8)
         space[2 + k] = cast(ubyte)(seq >> ((7 - k) * 8));
@@ -5640,10 +5647,15 @@ private void shardMqttFanout(scope const(char)[] topic, scope const(char)[] msg,
     w += 4;
     space[w .. w + plen] = (cast(const(ubyte)[]) props)[0 .. plen];
     w += plen;
+    space[w] = cast(ubyte)(picks.length >> 8);
+    space[w + 1] = cast(ubyte)(picks.length & 0xFF);
+    w += 2;
+    space[w .. w + picks.length] = picks[];
+    w += picks.length;
     space[w .. $] = cast(const(ubyte)[]) msg[];
     buf.grow(len);
     foreach (uint s2; 0 .. gShardCount)
-        if (s2 != tShard)
+        if (s2 != tShard && (only < 0 || only == s2))
         {
             shardEnqueue(s2, buf.data, null, tShard, ShardMsg.mqttPub);
             shardWake(s2);

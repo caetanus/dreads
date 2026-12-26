@@ -103,7 +103,12 @@ private void parkedPoolPut(MqttConn c) nothrow @trusted
     scope (exit)
         parkedUnlock();
     try
+    {
+        if (auto p = c.clientId in gParkedPool)
+            if ((*p).connGen > c.connGen)
+                return; // its client is back already
         gParkedPool[c.clientId] = c;
+    }
     catch (Exception)
     {
     }
@@ -140,7 +145,7 @@ public __gshared void delegate(uint dstShard, scope const(char)[] clientId) noth
 /// flag it to freeze and wake its parked fiber (same thread => LocalManualEvent
 /// works). The fiber then sets `redirect`+`frozen` so the reconnecting shard can
 /// adopt the now-stable state.
-public void mqttResumeSignal(scope const(char)[] clientId) nothrow @trusted
+public void mqttResumeSignal(scope const(char)[] clientId, int to) nothrow @trusted
 {
     try
         if (auto pc = clientId in gLocalClients)
@@ -149,6 +154,7 @@ public void mqttResumeSignal(scope const(char)[] clientId) nothrow @trusted
             if (s !is null)
             {
                 s.freezeReq = true;
+                s.movedTo = to;
                 if (!s.offline) // still connected: it parks as if the client had gone, and freezes
                 {
                     if (s.protoVer == 5 && s.wlock.tryLock()) // (as in takeoverLocal)
@@ -244,7 +250,11 @@ public final class MqttConn
     uint shardId; // the shard that owns this conn (set at accept)
     bool freezeReq; // owner-shard fiber: a cross-shard reconnect asked us to freeze
     shared bool frozen; // set by the owner once frozen — the reconnecting shard waits on it
-    shared bool redirect; // hot-path flag: this parked conn is now a short-lived redirect
+    shared bool redirect; // this parked conn is now a short-lived redirect
+    ubyte apart; // hot-path flag: 1 = a redirect, 2 = `moving` counts
+    int movedTo = -1; // a redirect: to that shard
+    ulong[] had; // a redirect: tLastPub when it let go
+    Moving moving; // it has come from another shard just now
     ubyte discReason = 0x82; // v5 server-DISCONNECT reason on a protocol-error close
     // (default 0x82 Protocol Error; a handler may set e.g. 0x93 Receive Maximum)
     uint willDelay; // v5 will-delay-interval (seconds): 0 = fire will immediately on drop
@@ -467,18 +477,21 @@ private TrieNode trieRoot() nothrow @trusted
 // Shared subscriptions across shards. Each shard has its own trie and delivers
 // only to its own conns, and every PUBLISH reaches every shard — so a per-shard
 // round-robin delivered ONE COPY PER SHARD holding a member (a group split over
-// two shards got every message twice). The fix: a GLOBAL registry counting each
-// shared subscription's (group, filter) members PER SHARD. For a message, every
-// shard computes the SAME weighted pick of one shard from (message id, slot) and
-// only that shard delivers (its local round-robin + fall-through, unchanged).
-// The id travels in the cross-shard mqttPub frame (the `seq` field, which only
-// retained publishes used). Counts only change on SUBSCRIBE / UNSUBSCRIBE /
-// teardown, so shards agree except inside a membership change in flight.
+// two shards got every message twice). So there is a GLOBAL registry counting each
+// shared subscription's (group, filter) members PER SHARD, and the shard of the PUBLISHER
+// picks, by those counts and once, the shard that delivers the message for each group
+// it matches (sharePicks). The picks travel with it in the cross-shard mqttPub frame, and
+// the shard picked chooses among its members (round-robin + fall-through). One whose
+// members have left meanwhile hands it to a shard that still has some (shareHandOver).
+// (Each shard used to work the pick out by itself, from the counts as they were when the
+// message got to it: with a member leaving, two delivered it, or none.)
 
 private final class ShareSlot
 {
     string key; // group ~ '\0' ~ filter (local mode: just the group)
     string group; // the $share group name (subscription identity)
+    string filter;
+    uint id; // its name in the picks
     bool local; // registry was full: not registered, per-shard round-robin
     ulong h; // hash of key, mixed with the message id for the pick
     shared uint[MAX_SHARDS] n; // live member entries per shard
@@ -487,6 +500,8 @@ private final class ShareSlot
 
 private __gshared ShareSlot[string] gShareSlots; // guarded by gShareLock
 private shared bool gShareLock;
+private shared uint gShareGen; // counts the changes of gShareSlots (not of the members)
+private __gshared uint gShareIds;
 /// Global bound on distinct (group, filter) slots. Past it a new shared sub is
 /// served in LOCAL mode (per-shard round-robin, the old behaviour) rather than
 /// refused — attacker-churned names can't grow the registry without bound.
@@ -535,6 +550,8 @@ private ShareSlot shareAcquire(string group, scope const(char)[] filter) @truste
             s = new ShareSlot;
             s.key = key;
             s.group = group;
+            s.filter = filter.idup;
+            s.id = ++gShareIds;
             ulong h = 1469598103934665603UL; // FNV-1a
             foreach (ch; key)
                 h = (h ^ cast(ubyte) ch) * 1099511628211UL;
@@ -550,7 +567,8 @@ private ShareSlot shareAcquire(string group, scope const(char)[] filter) @truste
             return s;
         }
         atomicOp!"+="(s.n[tShard], 1);
-        s.total++;
+        if (s.total++ == 0)
+            atomicOp!"+="(gShareGen, 1); // (it has its member by now)
     }
     catch (Exception)
         return null;
@@ -571,39 +589,154 @@ private void shareRelease(ShareSlot s) @trusted nothrow
     atomicOp!"-="(s.n[tShard], 1);
     if (--s.total == 0)
         try
+        {
             gShareSlots.remove(s.key);
+            atomicOp!"+="(gShareGen, 1);
+        }
         catch (Exception)
         {
         }
 }
 
-/// Is THIS shard the one that delivers message `msgId` to shared slot `s`?
-/// Every shard evaluates the same function over the same counts, so exactly one
-/// answers true. msgId 0 (shard-local publishes, e.g. $SYS) or a single shard
-/// => local mode (true).
-private bool shareOwnsDelivery(ShareSlot s, ulong msgId) @trusted nothrow @nogc
+/// A shard for message `msgId`, by the number of members of `s` on each, but for `not`. -1: none.
+private int sharePick(ShareSlot s, ulong msgId, int not = -1) @trusted nothrow @nogc
+{
+    import dreads.shard : gShardCount;
+
+    ulong total = 0;
+    uint[MAX_SHARDS] snap = void;
+    foreach (i; 0 .. gShardCount)
+    {
+        snap[i] = i == not ? 0 : atomicLoad!(MemoryOrder.acq)(s.n[i]);
+        total += snap[i];
+    }
+    if (total == 0)
+        return -1;
+    ulong pick = mix64(msgId ^ s.h) % total;
+    foreach (i; 0 .. gShardCount)
+    {
+        if (pick < snap[i])
+            return i;
+        pick -= snap[i];
+    }
+    return -1;
+}
+
+// This thread's copy of the registry, by filter: exact ones apart from those with wildcards.
+private uint tShareGen; // of when it is
+private ShareSlot[][string] tShareExact;
+private ShareSlot[] tShareWild;
+
+private void shareCopy() @trusted nothrow
+{
+    import std.algorithm.searching : canFind;
+
+    shareLock();
+    scope (exit)
+        shareUnlock();
+    tShareGen = atomicLoad!(MemoryOrder.acq)(gShareGen);
+    tShareExact = null;
+    tShareWild = null;
+    try
+        foreach (s; gShareSlots.byValue)
+            if (s.filter.canFind('+') || s.filter.canFind('#'))
+                tShareWild ~= s;
+            else
+                tShareExact.require(s.filter, null) ~= s;
+    catch (Exception)
+    {
+    }
+}
+
+private enum PICK = 5; // slot id u32, shard u8
+
+/// Who delivers message `msgId` to each shared subscription that `topic` matches.
+private void sharePicks(scope const(char)[] topic, ulong msgId, ref ByteBuffer picks) @trusted nothrow
+{
+    import dreads.shard : gShardCount;
+
+    if (msgId == 0 || gShardCount <= 1 || atomicLoad!(MemoryOrder.acq)(gShareGen) == 0)
+        return;
+    if (atomicLoad!(MemoryOrder.acq)(gShareGen) != tShareGen)
+        shareCopy();
+    void add(ShareSlot s) nothrow
+    {
+        immutable to = sharePick(s, msgId);
+        if (to >= 0 && picks.length < MQTT_MAX_SHARE_GROUPS * PICK)
+            pickAdd(picks, s.id, to);
+    }
+
+    try
+        if (auto l = cast(string) topic in tShareExact)
+            foreach (s; *l)
+                add(s);
+    catch (Exception)
+    {
+    }
+    foreach (s; tShareWild)
+        if (mqttFilterMatches(s.filter, topic))
+            add(s);
+}
+
+private void pickAdd(ref ByteBuffer picks, uint id, int to) @trusted nothrow
+{
+    foreach (k; 0 .. 4)
+        picks.appendByte(cast(char)(id >> (8 * k)));
+    picks.appendByte(cast(char) to);
+}
+
+private uint pickId(scope const(ubyte)[] p) @safe pure nothrow @nogc
+{
+    return p[0] | p[1] << 8 | p[2] << 16 | p[3] << 24;
+}
+
+/// Is THIS shard the one that delivers message `msgId` to shared slot `s`? One not among the
+/// picks was made after the message. (msgId 0, shard-local publishes such as $SYS, or a single
+/// shard: yes.)
+private bool shareOwnsDelivery(ShareSlot s, ulong msgId, scope const(ubyte)[] picks) @trusted nothrow @nogc
 {
     import dreads.shard : tShard, gShardCount;
 
     if (s is null || s.local || msgId == 0 || gShardCount <= 1)
         return true;
-    ulong total = 0;
-    uint[MAX_SHARDS] snap = void;
-    foreach (i; 0 .. gShardCount)
+    for (; picks.length >= PICK; picks = picks[PICK .. $])
+        if (pickId(picks) == s.id)
+            return picks[4] == tShard;
+    return false;
+}
+
+/// This shard was picked for a group that has nobody here any more: a shard that has gets it.
+private void shareHandOver(scope const(ubyte)[] picks, scope const(char)[] topic, scope const(char)[] payload,
+        bool retain, ulong seq, ubyte pubQos, scope const(char)[] props, ubyte hops) @trusted nothrow
+{
+    import dreads.shard : tShard;
+
+    if (gMqttFanout is null || hops >= 8)
+        return;
+    for (; picks.length >= PICK; picks = picks[PICK .. $])
     {
-        snap[i] = atomicLoad!(MemoryOrder.acq)(s.n[i]);
-        total += snap[i];
+        int to = -1;
+        {
+            shareLock();
+            scope (exit)
+                shareUnlock();
+            try
+                foreach (s; gShareSlots.byValue)
+                    if (s.id == pickId(picks))
+                    {
+                        to = sharePick(s, seq, tShard);
+                        break;
+                    }
+            catch (Exception)
+            {
+            }
+        }
+        if (to < 0)
+            continue; // nobody is left in the group
+        ByteBuffer one;
+        pickAdd(one, pickId(picks), to);
+        gMqttFanout(topic, payload, retain, seq, pubQos, props, one.data, cast(ubyte)(hops + 1), to);
     }
-    if (total == 0)
-        return true;
-    ulong pick = mix64(msgId ^ s.h) % total;
-    foreach (i; 0 .. gShardCount)
-    {
-        if (pick < snap[i])
-            return i == tShard;
-        pick -= snap[i];
-    }
-    return true;
 }
 
 /// Per-shard publish id (never 0, unique across shards: shard in the top bits).
@@ -775,6 +908,78 @@ private struct OExpiry // a queued offline PUBLISH with a message-expiry-interva
 {
     size_t start; // byte offset of the PUBLISH within the conn's obox
     MonoTime deadline; // absolute time the message expires (queue time + interval)
+}
+
+/// A session on its way from another shard, and for a moment after. A message goes to both by lanes of
+/// their own: this shard may have had it before the session came, and the other after it had gone; or both
+/// while they had it. So the other sends on what still gets there, and says how far it was; here each
+/// goes in once.
+private final class Moving
+{
+    static struct Early // it is not here yet
+    {
+        char[] topic, payload, props;
+        ubyte[] who;
+        ulong seq;
+        ubyte pubQos;
+        bool retain;
+    }
+
+    bool here;
+    MonoTime until;
+    ulong[] had; // it has all from each shard up to this one: the other shard says so
+    ulong[] at; // the last that had got to this shard when it came
+    bool[ulong][2] seen; // what it has had since, by the message's id: of now, and of a while ago
+    MonoTime turned; // when `seen` was
+    Early[] early;
+}
+
+/// Up to where a session that leaves this shard has all from each shard. What got here before it did
+/// may still be on its way to it from the shard it came from: that does not count yet.
+private ulong[] movedHad(MqttConn c) nothrow
+{
+    try
+    {
+        auto r = tLastPub[0 .. gShardCount].dup;
+        if (c.apart == 2 && MonoTime.currTime <= c.moving.until)
+            foreach (i, ref x; r)
+                if (i >= c.moving.had.length || c.moving.at[i] > c.moving.had[i])
+                    x = i < c.moving.had.length ? c.moving.had[i] : 0;
+        return r;
+    }
+    catch (Exception)
+        return null;
+}
+
+private ulong[MAX_SHARDS] tLastPub; // the last id (nextPubId) that got here from each shard
+
+private MqttConn[string] tMoving; // those that are not here yet, by client id
+private enum ubyte HOPS_MOVED = 127; // the `hops` of a message sent on to one session; `picks` says which
+
+/// For whom a message is sent on: QoS, retain-as-published and (from bit 1) how often it was sent on,
+/// its subscription ids, the client id.
+private ubyte[] movedWho(ref Match m, scope const(uint)[] subIds, int hops) nothrow
+{
+    try
+    {
+        ubyte[] r = [m.qos, cast(ubyte)(m.rap | hops << 1), 0];
+        void one(uint id)
+        {
+            if (id == 0 || r[2] == 255)
+                return;
+            foreach (k; 0 .. 4)
+                r ~= cast(ubyte)(id >> (8 * k));
+            r[2]++;
+        }
+
+        foreach (id; subIds)
+            one(id);
+        if (subIds.length == 0)
+            one(m.subId);
+        return r ~ cast(const(ubyte)[]) m.c.clientId;
+    }
+    catch (Exception)
+        return null;
 }
 
 private struct HeldPub // a QoS1/2 delivery that waits: for room in the send window, or for its client
@@ -1112,7 +1317,8 @@ private bool rdStr(scope const(ubyte)[] p, ref size_t i, out const(char)[] s) @n
 // Hooks installed by server.d (avoids a server import cycle): fan a publish
 // out to the other shards / count stats.
 public __gshared void delegate(scope const(char)[] topic, scope const(char)[] payload,
-        bool retain, ulong seq, ubyte pubQos, scope const(char)[] props) nothrow gMqttFanout;
+        bool retain, ulong seq, ubyte pubQos, scope const(char)[] props,
+        scope const(ubyte)[] picks, ubyte hops, int only) nothrow gMqttFanout;
 
 /// Generic RESP-over-data-plane exec (installed by server.d = amqpDataExec):
 /// hops to the owning shard, so persistent-session state survives in the Redis
@@ -1473,7 +1679,7 @@ public void mqttRetainedLoad(scope const(char)[] topic, scope const(char)[] v) n
     immutable q = cast(ubyte)(v[1] | RETAIN_LOAD);
     mqttDeliverLocal(topic, v[14 + pl .. $], true, seq, q, null, cast(const(char)[]) props.data);
     if (gMqttFanout !is null)
-        gMqttFanout(topic, v[14 + pl .. $], true, seq, q, cast(const(char)[]) props.data);
+        gMqttFanout(topic, v[14 + pl .. $], true, seq, q, cast(const(char)[]) props.data, null, 0, -1);
 }
 
 private ulong tLoad; // the load this thread's memory is of
@@ -1510,7 +1716,7 @@ public void mqttLoadEnd(ulong load) nothrow @trusted
 {
     mqttDeliverLocal("", "", true, load, RETAIN_END);
     if (gMqttFanout !is null)
-        gMqttFanout("", "", true, load, RETAIN_END, null);
+        gMqttFanout("", "", true, load, RETAIN_END, null, null, 0, -1);
 }
 
 public bool mqttLoaded(ulong load, uint threads) nothrow @nogc
@@ -1864,18 +2070,158 @@ pragma(inline, false) private bool retainedStore(scope const(char)[] topic, scop
     return !loading;
 }
 
+/// Deliver a message that was published on THIS thread, on every shard.
+pragma(inline, true)
+private void mqttDeliver(scope const(char)[] topic, scope const(char)[] payload, bool retain, ulong seq,
+        ubyte pubQos, MqttConn publisher, scope const(char)[] props) nothrow @trusted
+{
+    immutable alone = gShardCount <= 1;
+    if (!alone && atomicLoad!(MemoryOrder.acq)(gShareGen) != 0)
+        return deliverPicked(topic, payload, retain, seq, pubQos, publisher, props);
+    mqttDeliverLocal(topic, payload, retain, seq, pubQos, publisher, props);
+    if (!alone && gMqttFanout !is null)
+        gMqttFanout(topic, payload, retain, seq, pubQos, props, null, 0, -1);
+}
+
+pragma(inline, false) private void deliverPicked(scope const(char)[] topic, scope const(char)[] payload, bool retain,
+        ulong seq, ubyte pubQos, MqttConn publisher, scope const(char)[] props) nothrow @trusted
+{
+    ByteBuffer picks; // (on the stack: the fan-out may yield)
+    sharePicks(topic, seq, picks);
+    mqttDeliverLocal(topic, payload, retain, seq, pubQos, publisher, props, picks.data);
+    if (gMqttFanout !is null)
+        gMqttFanout(topic, payload, retain, seq, pubQos, props, picks.data, 0, -1);
+}
+
+/// For whom a message was sent on (HOPS_MOVED, see movedWho). False: nobody here, or it waits for the session.
+pragma(inline, false) private bool movedFind(scope const(char)[] topic, scope const(char)[] payload, bool retain,
+        ulong seq, ubyte pubQos, scope const(char)[] props, scope const(ubyte)[] picks,
+        ref Match m, ref uint[] ids, ref int hops) nothrow @trusted
+{
+    if (picks.length < 3 || picks.length < 3 + 4 * picks[2])
+        return false;
+    auto id = cast(const(char)[]) picks[3 + 4 * picks[2] .. $];
+    try
+    {
+        if (auto p = id in tMoving)
+        {
+            if (!(*p).moving.here)
+            {
+                (*p).moving.early ~= Moving.Early(topic.dup, payload.dup, props.dup, picks.dup, seq, pubQos, retain);
+                return false;
+            }
+            m.c = *p;
+        }
+        else if (auto p = id in gLocalClients)
+            m.c = *p;
+        foreach (k; 0 .. picks[2])
+            ids ~= pickId(picks[3 + 4 * k .. $]);
+    }
+    catch (Exception)
+    {
+    }
+    m.qos = picks[0];
+    m.rap = (picks[1] & 1) != 0;
+    hops = picks[1] >> 1;
+    return m.c !is null;
+}
+
+/// The groups this shard was picked for and has nobody of (among the matches): others get them. True: it may have yielded.
+pragma(inline, false) private bool picksGone(scope const(ubyte)[] picks, scope const(char)[] topic,
+        scope const(char)[] payload, bool retain, ulong seq, ubyte pubQos, scope const(char)[] props, ubyte hops) nothrow @trusted
+{
+    import dreads.shard : tShard;
+
+    ByteBuffer gone;
+    for (auto p = picks; p.length >= PICK; p = p[PICK .. $])
+        if (p[4] == tShard)
+        {
+            bool here;
+            foreach (ref m; tMatchBuf[0 .. tMatchLen])
+                if (m.slot !is null && m.slot.id == pickId(p))
+                {
+                    here = true;
+                    break;
+                }
+            if (!here)
+                gone.append(p[0 .. PICK]);
+        }
+    if (gone.length == 0)
+        return false;
+    shareHandOver(gone.data, topic, payload, retain, seq, pubQos, props, hops);
+    return true;
+}
+
+private struct On // a message to be sent on to where a session has moved
+{
+    ubyte[] who;
+    int to;
+}
+
+private On[] tOn; // once all is delivered here: that may yield
+
+pragma(inline, false) private void sendOn(scope const(char)[] topic, scope const(char)[] payload, bool retain,
+        ulong seq, ubyte pubQos, scope const(char)[] props) nothrow @trusted
+{
+    auto on = tOn;
+    tOn = null;
+    foreach (ref x; on)
+        gMqttFanout(topic, payload, retain, seq, pubQos, props, x.who, HOPS_MOVED, x.to);
+}
+
+/// `s` moves between shards (see Moving). True: this message is not for it here, or it has had it.
+pragma(inline, false) private bool apartTakes(MqttConn s, ref Match m, ulong seq, ubyte pubQos, MqttConn publisher,
+        bool sentOn, int hops, scope const(uint)[] subIds) nothrow @trusted
+{
+    immutable counts = seq != 0 && pubQos != 0 && m.qos != 0;
+    if (s.apart == 1)
+    {
+        // (only the last one of its client here: an earlier one's messages it has too)
+        if (counts && s.movedTo >= 0 && gMqttFanout !is null && !(m.noLocal && s is publisher) && hops < 16)
+            try
+            {
+                if (auto p = s.clientId in gLocalClients)
+                    if (*p is s)
+                        tOn ~= On(movedWho(m, subIds, hops + 1), s.movedTo);
+            }
+            catch (Exception)
+            {
+            }
+        return true;
+    }
+    if (MonoTime.currTime > s.moving.until)
+    {
+        s.apart = 0;
+        s.moving = null;
+    }
+    else if (counts)
+        try
+        {
+            immutable from = cast(size_t)(seq >> 52) - 1; // (a retained message's is from no shard)
+            if (!sentOn && from < s.moving.had.length && seq <= s.moving.had[from])
+                return true; // the other shard had it, or sends it on
+            if (seq in s.moving.seen[0] || seq in s.moving.seen[1])
+                return true;
+            s.moving.seen[0][seq] = true;
+        }
+        catch (Exception)
+        {
+        }
+    return false;
+}
+
 /// Deliver `topic`/`payload` to THIS thread's matching subscribers, and update
 /// this thread's retained map when asked. Called for local publishes AND for
 /// fan-in from other shards (the drain's mqttPub case).
 /// `seq` is the message's cross-shard id: the retained sequence for a retained
-/// publish, else a per-shard publish id (nextPubId) — every shard sees the same
-/// value, which is what lets them agree on ONE shard per shared subscription.
+/// publish, else a per-shard publish id (nextPubId).
 /// 0 = shard-local publish (no fan-out): shared subs use local round-robin.
+/// `picks`: see sharePicks. `hops` > 0: handed over to this shard for those alone.
 public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payload,
         bool retain, ulong seq, ubyte pubQos = 0, MqttConn publisher = null,
-        scope const(char)[] props = null) nothrow @trusted
+        scope const(char)[] props = null, scope const(ubyte)[] picks = null, ubyte hops = 0) nothrow @trusted
 {
-    if (retain)
+    if (retain && !hops)
     {
         if (!retainedStore(topic, payload, seq, pubQos, props))
             return;
@@ -1883,7 +2229,27 @@ public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payl
     if (atomicLoad!(MemoryOrder.raw)(gMqttSubTotal) == 0)
         return;
     tMatchLen = 0;
-    trieMatch(gTrieRoot, topic, 0);
+    Match moved = void; // sent on to one session
+    uint[] movedIds;
+    int movedHops;
+    if (hops == HOPS_MOVED)
+    {
+        moved = Match.init;
+        if (!movedFind(topic, payload, retain, seq, pubQos, props, picks, moved, movedIds, movedHops))
+            return;
+        tMatchLen = 1; // (only for the count below)
+    }
+    else
+    {
+        if (immutable from = seq >> 52)
+            tLastPub[from - 1] = seq;
+        trieMatch(gTrieRoot, topic, 0);
+        if (picks.length && picksGone(picks, topic, payload, retain, seq, pubQos, props, hops))
+        {
+            tMatchLen = 0;
+            trieMatch(gTrieRoot, topic, 0);
+        }
+    }
     if (tMatchLen == 0)
         return;
     {
@@ -1904,6 +2270,9 @@ public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payl
     // client has several overlapping subscriptions matching this topic, all of
     // their ids ride ONE PUBLISH (deliverTo reads this; empty => use m.subId).
     const(uint)[] coSubIds = null;
+    scope (exit)
+        if (tOn.length)
+            sendOn(topic, payload, retain, seq, pubQos, props);
     // Deliver one message to one matched subscriber (QoS/no-local/RAP-aware).
     // Returns TRUE iff the message was actually queued to the subscriber — a
     // shared-subscription round-robin uses this to FALL THROUGH to the next group
@@ -1918,10 +2287,10 @@ public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payl
             return false;
         // Cross-shard resume: a session FROZEN for a reconnect on another shard
         // is a short-lived redirect — its obox is being adopted there, so don't
-        // pile into it. `expect(..., false)`: never true on the delivery hot path
-        // except during the ~1s redirect window of a rare cross-shard reconnect.
-        if (expect(atomicLoad!(MemoryOrder.acq)(s.redirect), false))
-            return true; // dropped here; it reaches the session via its new shard
+        // pile into it, but send it on (see Moving). `expect(..., false)`: never true on
+        // the delivery hot path except for a second about a rare cross-shard reconnect.
+        if (expect(s.apart != 0, false) && apartTakes(s, m, seq, pubQos, publisher, hops == HOPS_MOVED, movedHops, coSubIds))
+            return true;
         if (m.noLocal && s is publisher)
             return false; // v5 no-local: don't echo the publisher's own message back
         immutable v5 = s.protoVer == 5;
@@ -2135,6 +2504,13 @@ public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payl
         return true; // queued to the subscriber
     }
 
+    if (hops == HOPS_MOVED)
+    {
+        coSubIds = movedIds;
+        cast(void) deliverTo(moved);
+        return;
+    }
+
     // Pass 1: deliver to every NORMAL subscriber; collect shared members per group
     // (their indices into tMatchBuf, in match order) for the round-robin below.
     static size_t[][string] groupIdx; // TLS, reused: group -> member indices
@@ -2178,6 +2554,8 @@ public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payl
             }
             continue;
         }
+        if (hops)
+            continue; // (they have had it)
         // Non-shared: COALESCE a client's overlapping subscriptions into ONE
         // PUBLISH carrying ALL their subscription-identifiers [MQTT-3.3.4-4] at
         // the HIGHEST matching QoS [MQTT-3.3.4-2]. Deliver once, on the FIRST
@@ -2242,7 +2620,7 @@ public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payl
                 if (cnt == 0)
                     continue;
                 // cross-shard: only the shard picked for this message delivers
-                if (!shareOwnsDelivery(tMatchBuf[idxs[0]].slot, seq))
+                if (!shareOwnsDelivery(tMatchBuf[idxs[0]].slot, seq, picks))
                     continue;
                 immutable rr = gShareRR.get(g, 0);
                 foreach (k; 0 .. cnt)
@@ -3088,11 +3466,8 @@ private void fireWill(MqttConn c) nothrow @trusted
     }
     immutable rseq = c.willRetain ? atomicOp!"+="(gMqttRetainSeq, 1)
         : (gShardCount > 1 ? nextPubId() : 0);
-    mqttDeliverLocal(c.willTopic, cast(const(char)[]) c.willPayload, c.willRetain,
+    mqttDeliver(c.willTopic, cast(const(char)[]) c.willPayload, c.willRetain,
             rseq, 0, null, c.willProps);
-    if (gMqttFanout !is null)
-        gMqttFanout(c.willTopic, cast(const(char)[]) c.willPayload, c.willRetain,
-                rseq, 0, c.willProps);
     if (c.willRetain)
         retainedKeep(c.willTopic);
     c.willTopic = null;
@@ -3340,6 +3715,15 @@ private void mqttAdoptState(MqttConn parked, MqttConn newc) nothrow @trusted
 private bool mqttMigrateParked(MqttConn parked, MqttConn newc) nothrow @trusted
 {
     mqttAdoptState(parked, newc);
+    if (parked.apart == 2)
+    {
+        newc.moving = parked.moving;
+        newc.apart = 2;
+        parked.moving = null;
+    }
+    // Its subscriptions are there until its fiber has ended it: what still gets to it is not its own.
+    parked.apart = 1;
+    parked.movedTo = -1;
     if (!parked.offline)
         return true; // (takeoverLocal closes it next)
     parked.willTopic = null;
@@ -3380,6 +3764,29 @@ private bool mqttResumeXShard(MqttConn newc) nothrow @trusted
     if (parked is null || parked.shardId == tShard)
         return false; // nothing parked cross-shard for this id
     // ask the owner shard to freeze it, then wait (bounded) for the frozen flag
+    // (what gets there after that is sent on to us, and may be here before we have the session)
+    try
+    {
+        newc.moving = new Moving;
+        tMoving[newc.clientId] = newc;
+    }
+    catch (Exception)
+        return false;
+    void settled() nothrow
+    {
+        try
+            if (auto p = newc.clientId in tMoving)
+                if (*p is newc)
+                    tMoving.remove(newc.clientId);
+        catch (Exception)
+        {
+        }
+        if (!newc.moving.here)
+            newc.moving = null;
+    }
+
+    scope (exit)
+        settled();
     gMqttResume(parked.shardId, newc.clientId);
     bool ok = false;
     immutable deadline = MonoTime.currTime + dur!"msecs"(500);
@@ -3406,7 +3813,32 @@ private bool mqttResumeXShard(MqttConn newc) nothrow @trusted
     // correct fix is an ownership/refcount handshake (adopter marks "adopting",
     // owner waits for "adopted" before teardown), NOT a longer timeout. Latent,
     // time-based, hard to trigger; left as-is pending that rework.
-    mqttAdoptState(parked, newc); // parked is frozen (redirect=drop) -> safe to read
+    mqttAdoptState(parked, newc); // parked is frozen (redirect: it sends on) -> safe to read
+    auto mv = newc.moving;
+    mv.here = true;
+    mv.had = parked.had;
+    mv.turned = MonoTime.currTime;
+    try
+        mv.at = tLastPub[0 .. gShardCount].dup;
+    catch (Exception)
+    {
+    }
+    if (auto was = parked.moving) // (it does not touch it any more)
+    {
+        mv.seen = was.seen;
+        mv.turned = was.turned;
+        if (MonoTime.currTime - was.turned > dur!"msecs"(1500))
+        {
+            mv.seen[1] = mv.seen[0];
+            mv.seen[0] = null;
+            mv.turned = MonoTime.currTime;
+        }
+    }
+    mv.until = MonoTime.currTime + dur!"msecs"(1500);
+    newc.apart = 2;
+    foreach (ref e; mv.early)
+        mqttDeliverLocal(e.topic, e.payload, e.retain, e.seq, e.pubQos, null, e.props, e.who, HOPS_MOVED);
+    mv.early = null;
     return true;
 }
 
@@ -3462,8 +3894,9 @@ private bool mqttParkOrEnd(MqttConn c, bool cleanDisc) nothrow @trusted
     mqttFlushDirty();
     if (queueHold)
     {
+        // resumable from ANY shard (first of all: the next one yields, and its client may be back)
+        parkedPoolPut(c);
         mqttSessionPut(c); // advertise session-present
-        parkedPoolPut(c); // and make it resumable from ANY shard (cross-shard reconnect)
     }
 
     immutable now = MonoTime.currTime;
@@ -3488,7 +3921,7 @@ private bool mqttParkOrEnd(MqttConn c, bool cleanDisc) nothrow @trusted
             catch (Exception)
                 return 0;
         }();
-        immutable newEc = c.freezeReq ? ec + 1 : () @trusted { // (asked for before it parked)
+        immutable newEc = c.freezeReq || c.discard ? ec + 1 : () @trusted { // (asked for before it parked)
             try
                 return c.reconnectEvt.waitUninterruptible(timeout, ec);
             catch (Exception)
@@ -3510,6 +3943,10 @@ private bool mqttParkOrEnd(MqttConn c, bool cleanDisc) nothrow @trusted
                     mqttFlushDirty();
                 }
                 c.willTopic = null; // session lives on the new shard: our will must NOT fire
+                c.had = movedHad(c);
+                if (c.apart != 2 || MonoTime.currTime > c.moving.until)
+                    c.moving = null;
+                c.apart = 1;
                 atomicStore!(MemoryOrder.rel)(c.redirect, true);
                 atomicStore!(MemoryOrder.rel)(c.frozen, true);
                 parkedPoolDel(c); // claimed by the reconnecting shard; leave the pool
@@ -4975,9 +5412,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                         atomicOp!"+="(gMqttMessages, 1);
                         immutable rseq = retain ? atomicOp!"+="(gMqttRetainSeq, 1)
                     : (gShardCount > 1 ? nextPubId() : 0); // id only matters with a fan-out
-                        mqttDeliverLocal(topic, payload, retain, rseq, qos, c, props);
-                        if (gMqttFanout !is null)
-                            gMqttFanout(topic, payload, retain, rseq, qos, props);
+                        mqttDeliver(topic, payload, retain, rseq, qos, c, props);
                         if (retain)
                             retainedKeep(topic);
                     }
@@ -4997,9 +5432,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                 atomicOp!"+="(gMqttMessages, 1);
                 immutable rseq = retain ? atomicOp!"+="(gMqttRetainSeq, 1)
                     : (gShardCount > 1 ? nextPubId() : 0); // id only matters with a fan-out
-                mqttDeliverLocal(topic, payload, retain, rseq, qos, c, props);
-                if (gMqttFanout !is null)
-                    gMqttFanout(topic, payload, retain, rseq, qos, props);
+                mqttDeliver(topic, payload, retain, rseq, qos, c, props);
                 if (retain)
                     retainedKeep(topic);
             }
