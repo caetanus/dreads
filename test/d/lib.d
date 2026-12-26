@@ -13,7 +13,7 @@ import core.time : MonoTime;
 import std.exception : enforce;
 import std.file : exists, mkdirRecurse, rmdirRecurse;
 import std.path : buildPath;
-import std.process : spawnProcess;
+import std.process : Config, spawnProcess;
 import std.stdio : File, stdout;
 import vibe.core.core : runTask, yield;
 import vibe.core.file : DirectoryChange, watchDirectory;
@@ -343,6 +343,22 @@ bool eventually(scope bool delegate() so, Duration limit = 10.seconds, Duration 
 /// What the check waits for without a limit of its own: said when it does not end in time (see main).
 __gshared string doing;
 
+/// A process started so is killed when we end, however that comes: none is left on its port.
+private Config withUs() @safe
+{
+    static bool ask() nothrow @nogc @trusted
+    {
+        import core.sys.linux.sys.prctl : PR_SET_PDEATHSIG, prctl;
+        import core.sys.posix.signal : SIGKILL;
+
+        return prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) == 0;
+    }
+
+    Config c;
+    c.preExecFunction = &ask;
+    return c;
+}
+
 /// Seconds since the first call.
 double clock()
 {
@@ -448,7 +464,7 @@ final class Server
         doing = "starting " ~ bin;
         scope (exit) doing = null;
         auto log = File(dir.buildPath("log"), "a");
-        pid = adoptProcessID(spawnProcess(under ~ [bin, "--port", port.to!string, "--dir", dir] ~ opts, File("/dev/null"), log, log, env));
+        pid = adoptProcessID(spawnProcess(under ~ [bin, "--port", port.to!string, "--dir", dir] ~ opts, File("/dev/null"), log, log, env, withUs));
         started = true;
         return this;
     }
