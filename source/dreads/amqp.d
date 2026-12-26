@@ -34,6 +34,7 @@ import dreads.config : gConfig;
 import vibe.core.sync : createManualEvent, createSharedManualEvent, LocalManualEvent, ManualEvent, TaskMutex;
 import core.time : msecs;
 
+import dreads.dict : fmtLong;
 import dreads.mem : ByteBuffer;
 import dreads.stream : nowMs;
 import dreads.alloc : MAX_SHARDS;
@@ -737,6 +738,141 @@ private struct QueueMeta
     long maxBytes;
     /// x-single-active-consumer: one consumer is fed, and the next one when it leaves.
     bool single;
+    /// The arguments it was declared with, as `argsForm` has them.
+    string args;
+}
+
+/// Queues that a version before `QueueMeta.args` has written down: some of their arguments (a type,
+/// a value that is the default) are not known, and the next to declare them tells.
+private bool[string] gQueueOldArgs; // TLS
+
+/// The arguments that count when a queue is declared again, in the order they are looked at. Any
+/// other is ignored, as RabbitMQ does. (measured with 3.13 and 4.3, see the check amqp_redeclare)
+package static immutable string[] QUEUE_ARGS = [
+    "x-expires", "x-message-ttl", "x-dead-letter-exchange", "x-dead-letter-routing-key", "x-max-length",
+    "x-max-length-bytes", "x-max-priority", "x-overflow", "x-queue-mode", "x-queue-version",
+    "x-single-active-consumer", "x-delivery-limit", "x-queue-type",
+    // of a quorum queue or a stream only
+    "x-max-age", "x-stream-max-segment-size-bytes", "x-quorum-initial-group-size", "x-initial-cluster-size",
+    "x-queue-leader-locator", "x-dead-letter-strategy",
+];
+package enum QUEUE_ARGS_ANY = 13; /// so many are for every type
+
+/// Add one: its place in QUEUE_ARGS, the type as in a table, the value as text.
+package void argForm(ref ByteBuffer o, size_t which, char type, scope const(char)[] value) @nogc nothrow
+{
+    if (value.length > 255)
+        value = value[0 .. 255];
+    o.appendByte(cast(ubyte) which);
+    o.appendByte(type);
+    o.appendByte(cast(ubyte) value.length);
+    o.append(value);
+}
+
+/// What of a table counts. A classic queue is what one without a type is.
+private void argsForm(scope const(ubyte)[] t, ref ByteBuffer o) nothrow
+{
+    auto type = tableGetStr(t, "x-queue-type");
+    immutable classic = type.length == 0 || type == "classic";
+    foreach (n, name; QUEUE_ARGS[0 .. classic ? QUEUE_ARGS_ANY - 1 : $])
+        cast(void) tableWalk(t, (scope const(char)[] k, char ty, scope const(ubyte)[] v) @nogc nothrow {
+            if (k != name)
+                return true;
+            char[24] b = void;
+            long x;
+            if (ty == 't')
+                argForm(o, n, ty, v.length && v[0] ? "true" : "false");
+            else if (tableIntKind(t, name, x) == 1)
+                argForm(o, n, ty, fmtLong(x, b[]));
+            else
+                argForm(o, n, ty, cast(const(char)[]) v);
+            return false;
+        });
+}
+
+/// Whether both say the same; what differs first goes to `why`, as RabbitMQ words it.
+package bool sameArgs(scope const(char)[] queue, scope const(ubyte)[] asked, scope const(ubyte)[] has,
+        ref ByteBuffer why) nothrow
+{
+    static struct Arg
+    {
+        size_t which = size_t.max;
+        char type;
+        const(char)[] value;
+
+        bool number() const @nogc nothrow { return type != 't' && type != 'S'; }
+    }
+
+    static Arg next(ref const(ubyte)[] f) @nogc nothrow
+    {
+        if (f.length < 3 || f.length < 3 + f[2])
+            return Arg.init;
+        auto a = Arg(f[0], f[1], cast(const(char)[]) f[3 .. 3 + f[2]]);
+        f = f[3 + f[2] .. $];
+        return a;
+    }
+
+    void typed(ref const Arg a)
+    {
+        why.append("the value '");
+        why.append(a.value);
+        why.append("' of type '");
+        why.append(a.type == 't' ? "bool" : a.type == 'S' ? "longstr" : a.type == 'I' ? "signedint" : "long");
+        why.append("'");
+    }
+
+    for (;;)
+    {
+        auto held = has;
+        auto a = next(asked), h = next(has);
+        if (a.which == h.which && a.value == h.value && (a.which == size_t.max || a.number == h.number))
+        {
+            if (a.which == size_t.max)
+                return true;
+            continue;
+        }
+        // (a limit of deliveries is not an argument of a classic queue, there: it is not looked at)
+        if (a.which < h.which && QUEUE_ARGS[a.which] == "x-delivery-limit" && (asked.length == 0 || QUEUE_ARGS[asked[0]] != "x-queue-type"))
+        {
+            has = held;
+            continue;
+        }
+        immutable which = a.which < h.which ? a.which : h.which;
+        why.append("PRECONDITION_FAILED - inequivalent arg '");
+        why.append(which < QUEUE_ARGS.length ? QUEUE_ARGS[which] : "?");
+        why.append("' for queue '");
+        why.append(queue);
+        why.append("' in vhost '/': received ");
+        if (a.which == h.which)
+        {
+            why.append("'");
+            why.append(a.value);
+            why.append("' but current is '");
+            why.append(h.value);
+            why.append("'");
+        }
+        else if (a.which < h.which)
+        {
+            typed(a);
+            why.append(" but current is none");
+        }
+        else
+        {
+            why.append("none but current is ");
+            typed(h);
+        }
+        return false;
+    }
+}
+
+/// What the queue was declared with; false when that is not known.
+package bool queueArgs(scope const(char)[] q, out const(ubyte)[] args) nothrow @trusted
+{
+    if (cast(string) q in gQueueOldArgs)
+        return false;
+    if (auto m = cast(string) q in gQueueMeta)
+        args = cast(const(ubyte)[]) m.args;
+    return true;
 }
 
 /// x-expires lease deadlines (nowMs-based), shard-local. Stamped by the op-3
@@ -1255,7 +1391,10 @@ public void amqpApplyCtl(scope const(ubyte)[] p) nothrow @trusted
                 foreach (k; 35 .. 43)
                     mbw = (mbw << 8) | tb[k];
             QueueMeta qm = QueueMeta(a, b, ttl, mxl, (fl & 1) != 0, (fl & 4) != 0,
-                    expw, (fl & 8) != 0, ovfw, dlw, mpw, mbw, (fl & 16) != 0);
+                    expw, (fl & 8) != 0, ovfw, dlw, mpw, mbw, (fl & 16) != 0,
+                    tb.length > 43 ? (cast(const(char)[]) tb[44 .. $]).idup : null);
+            if (tb.length > 43)
+                gQueueOldArgs.remove(cast(string) ex);
             if (auto ex0 = (cast(string) ex) in gQueueMeta)
             {
                 if (!(fl & 1))
@@ -1281,6 +1420,8 @@ public void amqpApplyCtl(scope const(ubyte)[] p) nothrow @trusted
                 if (mbw == 0)
                     qm.maxBytes = ex0.maxBytes;
                 qm.single |= ex0.single;
+                if (tb.length <= 43)
+                    qm.args = ex0.args;
                 if (!(fl & 8))
                 {
                     qm.expMs = ex0.expMs;
@@ -1426,6 +1567,8 @@ public void amqpApplyCtl(scope const(ubyte)[] p) nothrow @trusted
             gQueueSeq[ex] = seq;
             if (a.length >= 1)
                 gQueueFlags[ex] = cast(ubyte) a[0];
+            if (rd().length) // from the log of a version before `QueueMeta.args`
+                gQueueOldArgs[ex] = true;
         }
         else if (op == 9) // queue.delete: ex=queue name (tombstone)
         {
@@ -1443,6 +1586,7 @@ public void amqpApplyCtl(scope const(ubyte)[] p) nothrow @trusted
             }
             gQueueOwner.remove(cast(string) ex); // exclusivity dies with the queue
             gQueueMeta.remove(cast(string) ex); // dlx/ttl die with the queue too
+            gQueueOldArgs.remove(cast(string) ex);
             gQueueFlags.remove(cast(string) ex);
             gQueueLease.remove(cast(string) ex); // x-expires state dies too
             gQueueConsGlobal.remove(cast(string) ex);
@@ -1716,7 +1860,7 @@ private string topoValue(scope const(char)[] field) nothrow @trusted
             char[] v = [cast(char) gQueueFlags[cast(string) name]];
             if (auto m = cast(string) name in gQueueMeta)
             {
-                ubyte[43] t = 0; // as operation 3 has it
+                ubyte[44] t = 0; // as operation 3 has it
                 void be(size_t at, long x)
                 {
                     foreach (k; 0 .. 8)
@@ -1731,8 +1875,11 @@ private string topoValue(scope const(char)[] field) nothrow @trusted
                 be(26, m.delLimit);
                 t[34] = m.maxPrio;
                 be(35, m.maxBytes);
-                v ~= topoField('m', m.dlx, m.dlrk, cast(const(char)[]) t[]);
+                v ~= topoField('m', m.dlx, m.dlrk, cast(string) name in gQueueOldArgs ? cast(const(char)[]) t[0 .. 43]
+                        : cast(const(char)[]) t[] ~ m.args);
             }
+            else if (cast(string) name !in gQueueOldArgs)
+                v ~= 'k'; // (known: declared with none)
             return cast(string) v;
         }
         if (!durableExchange(name))
@@ -1787,13 +1934,15 @@ public void amqpTopoLoad(scope const(char)[][] fields) nothrow @trusted
         }
         else if (kind == 'q')
         {
-            if (v.length > 1)
+            bool known = v.length > 1 && v[1] == 'k';
+            if (v.length > 1 && !known)
             {
                 auto rest = v[2 .. $];
                 auto dlx = topoPart(rest), dlrk = topoPart(rest), t = topoPart(rest);
+                known = t.length > 43;
                 ctlBroadcast(3, name, dlx, dlrk, cast(const(ubyte)[]) t, false);
             }
-            ctlBroadcast(8, name, v[0 .. 1], "", null, false);
+            ctlBroadcast(8, name, v[0 .. 1], known ? "" : "old", null, false);
         }
     }
     ctlBroadcast(15, "", "ready", "", null, false);
@@ -1806,6 +1955,7 @@ private void topoForget()
     gQueues = null;
     gQueueFlags = null;
     gQueueMeta = null;
+    gQueueOldArgs = null;
     gQueueOwner = null;
     gQueueLease = null;
     gQueueConsGlobal = null;
@@ -4390,7 +4540,16 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                             qbuf[qn++] = qc;
                     qq = cast(const(char)[]) qbuf[0 .. qn];
                 }
-                if (argsTbl !is null && argsTbl.length)
+                bool legacy; // it exists, and not all it was declared with is known
+                ByteBuffer meta; // operation 3's bytes: what the arguments ask for
+                const(char)[] dlx, dlrk;
+                if (!passive && queueExists(qq))
+                {
+                    const(ubyte)[] has;
+                    legacy = !queueArgs(qq, has);
+                }
+                // (one that is passive only asks whether the queue is there)
+                if (!passive && (argsTbl.length || legacy))
                 {
                     // arg validation (RabbitMQ equivalence rules): x-message-ttl
                     // must be an integer >= 0; x-expires an integer > 0. A wrong
@@ -4414,18 +4573,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                         c.chans.remove(chan);
                         return true;
                     }
-                    // EQUIVALENCE on redeclare: an existing queue's x-args must
-                    // match the stored ones (406 otherwise). The old MERGE let a
-                    // previous declaration's ttl/dlx leak into a redeclare that
-                    // omitted them — messages then expired under a TTL the
-                    // client never asked for.
-                    if (!passive && queueExists(qq))
+                    if (legacy)
                     {
-                        // (plain-queue + new args intentionally NOT 406'd: the
-                        // TTLHandling harness re-binds the same queue name with
-                        // fresh args per case after deletes that may still be
-                        // replicating — only a STORED-vs-REQUESTED mismatch is
-                        // an unambiguous inequivalence.)
                         if (auto m0 = (cast(string) qq) in gQueueMeta)
                         {
                             auto rdlx = tableGetStr(argsTbl, "x-dead-letter-exchange");
@@ -4449,8 +4598,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                             }
                         }
                     }
-                    auto dlx = tableGetStr(argsTbl, "x-dead-letter-exchange");
-                    auto dlrk = tableGetStr(argsTbl, "x-dead-letter-routing-key");
+                    dlx = tableGetStr(argsTbl, "x-dead-letter-exchange");
+                    dlrk = tableGetStr(argsTbl, "x-dead-letter-routing-key");
                     immutable ttl = tk > 0 ? ttlV : 0;
                     long mxl2;
                     immutable mlPresent = tableIntKind(argsTbl, "x-max-length", mxl2) > 0;
@@ -4509,10 +4658,11 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     }
                     immutable dlEnc = dlPresent ? dlV + 1 : 0;
                     immutable single = tableGetBool(argsTbl, "x-single-active-consumer");
-                    if (dlx !is null || dlrk !is null || tk > 0 || mlEnc > 0 || ek > 0 || single
-                            || ovfEnc != 0 || dlEnc > 0 || mpEnc != 0 || mbEnc > 0)
+                    ByteBuffer form;
+                    argsForm(argsTbl, form);
+                    if (!form.empty) // (every one that counts is in it)
                     {
-                        ubyte[43] tb = void;
+                        ubyte[44] tb = 1;
                         foreach (k; 0 .. 8)
                             tb[k] = cast(ubyte)(ttl >> ((7 - k) * 8));
                         foreach (k; 0 .. 8)
@@ -4530,8 +4680,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                         tb[34] = mpEnc;
                         foreach (k; 0 .. 8)
                             tb[35 + k] = cast(ubyte)(mbEnc >> ((7 - k) * 8));
-                        ctlBroadcast(3, qq, dlx is null ? "" : dlx,
-                                dlrk is null ? "" : dlrk, tb[]);
+                        meta.append(cast(const(char)[]) tb[]);
+                        meta.append(form.data);
                     }
                 }
                 // passive declare probes existence only: an unknown NAMED queue
@@ -4556,11 +4706,38 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                                 channelClose(o, chan, 405,
                                         "RESOURCE_LOCKED - not exclusive", 50, 10);
                             else
-                                channelClose(o, chan, 406,
-                                        "PRECONDITION_FAILED - inequivalent flags", 50, 10);
+                            {
+                                immutable durable = ((*pf ^ qflags) & 2) != 0;
+                                immutable bit = durable ? 2 : (*pf ^ qflags) & 8 ? 8 : 4;
+                                ByteBuffer why;
+                                why.append("PRECONDITION_FAILED - inequivalent arg '");
+                                why.append(durable ? "durable" : bit == 8 ? "auto_delete" : "exclusive");
+                                why.append("' for queue '");
+                                why.append(qq);
+                                why.append("' in vhost '/': received '");
+                                why.append(qflags & bit ? "true" : "false");
+                                why.append("' but current is '");
+                                why.append(*pf & bit ? "true" : "false");
+                                why.append("'");
+                                channelClose(o, chan, 406, why.data.asChars, 50, 10);
+                            }
                             c.chans.remove(chan);
                             return true;
                         }
+                if (!passive && !legacy && queueExists(qq))
+                {
+                    const(ubyte)[] has;
+                    cast(void) queueArgs(qq, has);
+                    ByteBuffer why;
+                    if (!sameArgs(qq, meta.length > 44 ? meta.data[44 .. $] : null, has, why))
+                    {
+                        channelClose(o, chan, 406, why.data.asChars, 50, 10);
+                        c.chans.remove(chan);
+                        return true;
+                    }
+                }
+                else if (!meta.empty)
+                    ctlBroadcast(3, qq, dlx is null ? "" : dlx, dlrk is null ? "" : dlrk, meta.data);
                 if (passive)
                 {
                     bool drOk = false;
@@ -7585,13 +7762,12 @@ package ubyte a10QueueFlags(scope const(char)[] q) nothrow @trusted
     return 0;
 }
 
-/// Declare with 0-9-1-style flags (durable=2|exclusive=4|auto-delete=8) and
-/// the known x-args. Returns false when the name already existed.
-package bool a10DeclareQueue(scope const(char)[] q, ubyte flags,
-        bool ttlSet, long ttlMs, bool expSet, long expMs,
-        bool mlSet, long maxLen, scope const(char)[] dlx, bool dlxSet,
-        scope const(char)[] dlrk, bool single = false) nothrow @trusted
+/// Declare with 0-9-1-style flags (durable=2|exclusive=4|auto-delete=8) and arguments in the form of
+/// `argForm`. Returns false when the name already existed.
+package bool a10DeclareQueue(scope const(char)[] q, ubyte flags, scope const(ubyte)[] form) nothrow @trusted
 {
+    import std.conv : to;
+
     immutable existed = queueExists(q);
     try
     {
@@ -7600,19 +7776,35 @@ package bool a10DeclareQueue(scope const(char)[] q, ubyte flags,
             char[1] fb = [cast(char)(flags & 0x0E)];
             ctlBroadcast(8, q, fb[], "");
         }
-        if (dlxSet || dlrk.length || ttlSet || mlSet || expSet || single)
+        if (form.length && (!existed || cast(string) q in gQueueOldArgs))
         {
-            ubyte[25] tb = void;
-            foreach (k; 0 .. 8)
-                tb[k] = cast(ubyte)(ttlMs >> ((7 - k) * 8));
-            immutable mlEnc = mlSet ? maxLen + 1 : 0;
-            foreach (k; 0 .. 8)
-                tb[8 + k] = cast(ubyte)(mlEnc >> ((7 - k) * 8));
-            tb[16] = cast(ubyte)((dlxSet ? 1 : 0) | (dlrk.length ? 2 : 0)
-                    | (ttlSet ? 4 : 0) | (expSet ? 8 : 0) | (single ? 16 : 0));
-            foreach (k; 0 .. 8)
-                tb[17 + k] = cast(ubyte)((expSet ? expMs : 0) >> ((7 - k) * 8));
-            ctlBroadcast(3, q, dlxSet ? dlx : "", dlrk, tb[]);
+            ubyte[44] tb = 0;
+            const(char)[] dlx, dlrk;
+            void be(size_t at, long x)
+            {
+                foreach (k; 0 .. 8)
+                    tb[at + k] = cast(ubyte)(x >> ((7 - k) * 8));
+            }
+
+            for (auto f = form[]; f.length >= 3 && f.length >= 3 + f[2]; f = f[3 + f[2] .. $])
+            {
+                auto v = cast(const(char)[]) f[3 .. 3 + f[2]];
+                immutable long n = f[1] == 'l' ? v.to!long : 0;
+                switch (QUEUE_ARGS[f[0]])
+                {
+                case "x-message-ttl": be(0, n); tb[16] |= 4; break;
+                case "x-max-length": be(8, n + 1); break;
+                case "x-dead-letter-exchange": dlx = v; tb[16] |= 1; break;
+                case "x-dead-letter-routing-key": dlrk = v; tb[16] |= 2; break;
+                case "x-expires": be(17, n); tb[16] |= 8; break;
+                case "x-single-active-consumer": tb[16] |= v == "true" ? 16 : 0; break;
+                case "x-overflow": tb[25] = v == "reject-publish"; break;
+                case "x-delivery-limit": if (n >= 0) be(26, n + 1); break;
+                case "x-max-length-bytes": be(35, n + 1); break;
+                default: break;
+                }
+            }
+            ctlBroadcast(3, q, dlx, dlrk, tb[] ~ form);
         }
     }
     catch (Exception)
@@ -7642,28 +7834,6 @@ package void a10PurgeQueue(scope const(char)[] q) nothrow @trusted
         queueEachLevel(q, (scope const(char)[] key) nothrow {
             gAmqpDelKey(key); // every priority level
         });
-}
-
-/// Snapshot the stored queue meta for 1.0 redeclare-equivalence (409).
-package void a10QueueMetaGet(scope const(char)[] q, out bool ttlSet,
-        out long ttlMs, out bool expSet, out long expMs, out long maxLenEnc,
-        out bool dlxSet, out const(char)[] dlx, out const(char)[] dlrk) nothrow @trusted
-{
-    try
-        if (auto m = (cast(string) q) in gQueueMeta)
-        {
-            ttlSet = m.ttlSet;
-            ttlMs = m.ttlMs;
-            expSet = m.expSet;
-            expMs = m.expMs;
-            maxLenEnc = m.maxLen;
-            dlxSet = m.dlxSet;
-            dlx = m.dlx;
-            dlrk = m.dlrk;
-        }
-    catch (Exception)
-    {
-    }
 }
 
 /// The stored exchange type name ("" when unknown).
