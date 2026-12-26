@@ -109,10 +109,16 @@ puts the message back at the **front** of the queue.
   the reply straight to the requesting channel's live fast-reply consumer (the
   dominant RPC pattern).
 - **Exclusive** and **passive** queues, **durable** / **auto-delete** flags.
+- **Declaring again** — as in RabbitMQ, who declares a queue that exists must ask for
+  what it is: the same flags and the same arguments, there or not there. Otherwise
+  the channel is closed (406; 409 in AMQP 1.0), and the text names the argument. A value
+  that is the default is not the same as none (`x-overflow=drop-head`), but for
+  `x-queue-type=classic`; arguments nobody knows are ignored. A queue written down by a
+  version that did not keep all of its arguments takes those of the next declaration.
 - **One consumer at a time** — on a queue declared with `x-single-active-consumer`
   only the first consumer is fed, whatever thread the others are on. When it leaves,
   what it had not acknowledged goes back and the next one, in the order they came, is
-  fed. The argument is part of the declaration: another value is refused (406).
+  fed.
 - **Exclusive consumers** — `basic.consume` with `exclusive` is refused (403) where
   somebody consumes already, and so is any other while that one is there.
 - **Consumer priorities** — `x-priority` (`rabbitmq:priority` in AMQP 1.0): those with
