@@ -10,6 +10,7 @@ import lib, state;
 import std.algorithm : canFind;
 import std.file : dirEntries, exists, getSize, mkdir, read, rmdir, SpanMode;
 import std.path : baseName;
+import std.string : lastIndexOf, splitLines;
 
 private enum KEYS = 500_000; // (small ones: a disk that is not up to it would be what is measured)
 private enum MARGIN = 0.06; // seconds more than without a rewrite
@@ -157,6 +158,26 @@ private void cutShort(Server s, Client c, Report rep)
         rep.fail("the next one fails too");
 }
 
+/// Gone, or killed already: one that waits for the disk ends only when that answers.
+private bool dying(int pid)
+{
+    import std.file : readText;
+
+    try
+    {
+        enum PF_EXITING = 4;
+        auto stat = readText(format("/proc/%d/stat", pid)); // PID (NAME) STATE PPID PGRP SESSION TTY TPGID FLAGS
+        if (stat[stat.lastIndexOf(')') + 2 .. $].split[6].to!uint & PF_EXITING)
+            return true;
+        foreach (l; readText(format("/proc/%d/status", pid)).splitLines)
+            if ((l.startsWith("SigPnd:") || l.startsWith("ShdPnd:")) && l.split[1].to!ulong(16) & 1 << 9 - 1) // SIGKILL
+                return true;
+        return false;
+    }
+    catch (Exception)
+        return true;
+}
+
 private string one(Env e, string mode, ushort port, Report rep)
 {
     auto s = new Server(e.bin, format("%s/aofrw-%s", e.dir, mode), port, ["--appendonly", "yes"]
@@ -183,7 +204,7 @@ private string one(Env e, string mode, ushort port, Report rep)
     c("BGREWRITEAOF");
     auto kids = children(s.id);
     s.stop();
-    if (!eventually(() => !kids.any!(k => format("/proc/%d", k).exists), 100.msecs))
+    if (!eventually(() => !kids.any!(k => !dying(k)), 100.msecs))
         rep.fail("the copy goes on without its server");
     s.again;
     c = new Client(port, 20.seconds);
