@@ -31,7 +31,7 @@ import vibe.core.core : runTask, sleep;
 import vibe.core.net : TCPConnection;
 import dreads.amqpdry : Dry;
 import dreads.config : gConfig;
-import vibe.core.sync : createManualEvent, LocalManualEvent, TaskMutex;
+import vibe.core.sync : createManualEvent, createSharedManualEvent, LocalManualEvent, ManualEvent, TaskMutex;
 import core.time : msecs;
 
 import dreads.mem : ByteBuffer;
@@ -735,6 +735,8 @@ private struct QueueMeta
     /// count-only bound cannot: one 10 MB message and one 10-byte message cost
     /// the same against x-max-length.
     long maxBytes;
+    /// x-single-active-consumer: one consumer is fed, and the next one when it leaves.
+    bool single;
 }
 
 /// x-expires lease deadlines (nowMs-based), shard-local. Stamped by the op-3
@@ -816,49 +818,166 @@ private ulong[string] gQueueSeq; // TLS: per-name LWW seq (tombstones survive de
 // the consumer_count field of queue.declare-ok. Cross-shard consumers are not
 // summed here — an accepted best-effort, matching how RabbitMQ treats the field.
 private uint[string] gQueueConsumers; // TLS
-// x-priority per live consumer (shard-local): only consumers at the queue's
-// MAX live priority pop; lower ones idle until the higher cancel/exit.
-private int[][string] gQueuePrios; // TLS
-
-private void qPrioAdd(string q, int p) nothrow @trusted
+/// Who consumes from a queue, over all threads and both protocols, in the order they came. It is
+/// looked at when a consumer comes or goes, and where priorities differ when one has no more room;
+/// otherwise each reads a word or two of the `Line` it is in.
+private struct Consumers
 {
-    try
-        gQueuePrios[q] ~= p;
-    catch (Exception)
+    struct One
     {
+        ulong id;
+        int prio;
+        bool full; // it may not be given more now
     }
+
+    One[] all;
+    bool exclusive; // the only one there is has asked to stay so
+    Line line;
 }
 
-private void qPrioRemove(string q, int p) nothrow @trusted
+package final class Line
 {
-    try
-        if (auto pl = q in gQueuePrios)
-            foreach (i2, v; *pl)
-                if (v == p)
+    private shared ulong first;
+    private shared int top = int.min; // the highest priority of those that have room
+    private shared bool ranked; // not all have the same
+    package shared bool single; // only the first is fed
+    private shared ManualEvent changed;
+    private string queue;
+
+    /// May it take from the queue now?
+    package bool mine(ulong id, int prio) const nothrow @nogc
+    {
+        import core.atomic : atomicLoad, MemoryOrder;
+
+        return atomicLoad!(MemoryOrder.raw)(single) ? atomicLoad!(MemoryOrder.acq)(first) == id
+            : prio >= atomicLoad!(MemoryOrder.raw)(top);
+    }
+
+    /// Wait a little until it may; the caller looks again, and whether it is to end.
+    package void wait(ulong id, int prio) nothrow
+    {
+        try
+        {
+            immutable seen = changed.emitCount;
+            if (!mine(id, prio))
+                cast(void) changed.wait(10.msecs, seen);
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    /// It has no more room, so those of a lower priority are next; or has again. `said` is what
+    /// it has told before.
+    package void room(ulong id, bool has, ref bool said) nothrow @trusted
+    {
+        import core.atomic : atomicLoad, MemoryOrder;
+
+        if (said != has || !has && !atomicLoad!(MemoryOrder.raw)(ranked))
+            return;
+        said = !has;
+        try
+            synchronized (gAmqpRegMutex)
+                if (auto u = queue in gConsumersOf)
                 {
-                    *pl = (*pl)[0 .. i2] ~ (*pl)[i2 + 1 .. $];
-                    if ((*pl).length == 0)
-                        gQueuePrios.remove(q);
-                    return;
+                    foreach (ref o; u.all)
+                        if (o.id == id)
+                            o.full = !has;
+                    set(*u);
                 }
+        catch (Exception)
+        {
+        }
+    }
+
+    private void left(ref Consumers u) nothrow
+    {
+        set(u);
+        changed.emit(); // (all may be equal now, and one still waits)
+    }
+
+    private void set(ref Consumers u) nothrow
+    {
+        import core.atomic : atomicStore, MemoryOrder;
+
+        int most = int.min;
+        bool differ;
+        foreach (ref o; u.all)
+        {
+            differ |= o.prio != u.all[0].prio;
+            if (!o.full && o.prio > most)
+                most = o.prio;
+        }
+        immutable news = most != top || u.all.length && u.all[0].id != first;
+        atomicStore(ranked, differ);
+        atomicStore(top, most);
+        atomicStore(first, u.all.length ? u.all[0].id : 0);
+        if (news && (differ || single))
+            changed.emit();
+    }
+}
+
+private __gshared Consumers[string] gConsumersOf; // under gAmqpRegMutex
+private shared ulong gConsumerIds;
+
+/// A consumer comes: its number, or 0 when it may not, for it or who is there wants to be alone.
+package ulong consumerEnter(scope const(char)[] q, int prio, bool exclusive, out Line line) nothrow @trusted
+{
+    import core.atomic : atomicOp, atomicStore;
+
+    try
+    {
+        bool single;
+        if (auto m = cast(string) q in gQueueMeta)
+            single = m.single;
+        amqpRegEnsure();
+        synchronized (gAmqpRegMutex)
+        {
+            auto u = cast(string) q in gConsumersOf;
+            if (u !is null && (u.exclusive || exclusive))
+                return 0;
+            if (u is null)
+            {
+                auto l = new Line;
+                l.queue = q.idup;
+                l.changed = createSharedManualEvent();
+                gConsumersOf[l.queue] = Consumers(null, exclusive, l);
+                u = l.queue in gConsumersOf;
+            }
+            immutable id = atomicOp!"+="(gConsumerIds, 1);
+            u.all ~= Consumers.One(id, prio);
+            line = u.line;
+            atomicStore(line.single, single);
+            line.set(*u);
+            return id;
+        }
+    }
+    catch (Exception)
+        return 0;
+}
+
+/// And goes: the next one's turn.
+package void consumerLeave(scope const(char)[] q, ulong id) nothrow @trusted
+{
+    try
+        synchronized (gAmqpRegMutex)
+            if (auto u = cast(string) q in gConsumersOf)
+            {
+                foreach (i, ref o; u.all)
+                    if (o.id == id)
+                    {
+                        u.all = u.all[0 .. i] ~ u.all[i + 1 .. $];
+                        break;
+                    }
+                u.line.left(*u);
+                if (u.all.length == 0)
+                    gConsumersOf.remove(cast(string) q);
+            }
     catch (Exception)
     {
     }
 }
 
-private int qPrioMax(string q) nothrow @trusted
-{
-    int mx = int.min;
-    try
-        if (auto pl = q in gQueuePrios)
-            foreach (v; *pl)
-                if (v > mx)
-                    mx = v;
-    catch (Exception)
-    {
-    }
-    return mx;
-}
 private Binding[][string] gBindings; // TLS: exchange -> bindings
 
 /// The AMQP 0-9-1 default exchanges exist on every vhost with NO explicit
@@ -1136,7 +1255,7 @@ public void amqpApplyCtl(scope const(ubyte)[] p) nothrow @trusted
                 foreach (k; 35 .. 43)
                     mbw = (mbw << 8) | tb[k];
             QueueMeta qm = QueueMeta(a, b, ttl, mxl, (fl & 1) != 0, (fl & 4) != 0,
-                    expw, (fl & 8) != 0, ovfw, dlw, mpw, mbw);
+                    expw, (fl & 8) != 0, ovfw, dlw, mpw, mbw, (fl & 16) != 0);
             if (auto ex0 = (cast(string) ex) in gQueueMeta)
             {
                 if (!(fl & 1))
@@ -1161,6 +1280,7 @@ public void amqpApplyCtl(scope const(ubyte)[] p) nothrow @trusted
                     qm.maxPrio = ex0.maxPrio;
                 if (mbw == 0)
                     qm.maxBytes = ex0.maxBytes;
+                qm.single |= ex0.single;
                 if (!(fl & 8))
                 {
                     qm.expMs = ex0.expMs;
@@ -1605,7 +1725,7 @@ private string topoValue(scope const(char)[] field) nothrow @trusted
 
                 be(0, m.ttlMs);
                 be(8, m.maxLen);
-                t[16] = cast(ubyte)((m.dlxSet ? 1 : 0) | (m.dlrk.length ? 2 : 0) | (m.ttlSet ? 4 : 0) | (m.expSet ? 8 : 0));
+                t[16] = cast(ubyte)((m.dlxSet ? 1 : 0) | (m.dlrk.length ? 2 : 0) | (m.ttlSet ? 4 : 0) | (m.expSet ? 8 : 0) | (m.single ? 16 : 0));
                 be(17, m.expMs);
                 t[25] = m.overflow;
                 be(26, m.delLimit);
@@ -2340,6 +2460,19 @@ package int tableIntKind(scope const(ubyte)[] t, scope const(char)[] key,
         got = tableGetInt(t, key);
     val = got;
     return kind;
+}
+
+/// A boolean in a table that is there and true.
+package bool tableGetBool(scope const(ubyte)[] t, scope const(char)[] key) @nogc nothrow
+{
+    bool yes;
+    cast(void) tableWalk(t, (scope const(char)[] k, char ty, scope const(ubyte)[] v) @nogc nothrow {
+        if (k != key)
+            return true;
+        yes = ty == 't' && v.length && v[0] != 0;
+        return false;
+    });
+    return yes;
 }
 
 /// Presence+type check for a STRING table arg: 0 = absent, 1 = long-string
@@ -3184,6 +3317,8 @@ private final class AmqpConn
     TCPConnection tcp;
     TaskMutex wlock;
     Channel[ushort] chans;
+    uint givingBack; // channels being dropped: what they held is on its way to the queues
+    bool gaveBack; // ditto of the whole connection, done
     bool[ushort] shut; // closed by us for an error, and the client has not said it knows
     bool closing;
     // Management API (M4 v2): a cross-thread kill request. The mgmt thread sets
@@ -3422,6 +3557,7 @@ public void serveAmqpClient(TCPConnection tcp, bool tls = false) nothrow
             consumersEnd(c);
         }
         requeueAllUnacked(c);
+        c.gaveBack = true;
         // exclusive queues die with their owning connection (RabbitMQ):
         // tombstone the existence set (live consumers elsewhere get their
         // Consumer Cancel Notification via the queueExists poll) and DEL the
@@ -4298,6 +4434,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                             immutable mm = (m0.ttlSet != (tk > 0))
                                 || (m0.ttlSet && m0.ttlMs != ttlV)
                                 || (m0.expSet != (ek > 0))
+                                || m0.single != tableGetBool(argsTbl, "x-single-active-consumer")
                                 || (m0.expSet && m0.expMs != expV)
                                 || (m0.maxLen != rml)
                                 || (m0.dlxSet != (rdlx !is null))
@@ -4371,7 +4508,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                         return true;
                     }
                     immutable dlEnc = dlPresent ? dlV + 1 : 0;
-                    if (dlx !is null || dlrk !is null || tk > 0 || mlEnc > 0 || ek > 0
+                    immutable single = tableGetBool(argsTbl, "x-single-active-consumer");
+                    if (dlx !is null || dlrk !is null || tk > 0 || mlEnc > 0 || ek > 0 || single
                             || ovfEnc != 0 || dlEnc > 0 || mpEnc != 0 || mbEnc > 0)
                     {
                         ubyte[43] tb = void;
@@ -4383,7 +4521,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                         // (expire immediately) are real values, not absence
                         tb[16] = cast(ubyte)((dlx !is null ? 1 : 0)
                                 | (dlrk !is null ? 2 : 0) | (tk > 0 ? 4 : 0)
-                                | (ek > 0 ? 8 : 0));
+                                | (ek > 0 ? 8 : 0) | (single ? 16 : 0));
                         foreach (k; 0 .. 8)
                             tb[17 + k] = cast(ubyte)((ek > 0 ? expV : 0) >> ((7 - k) * 8));
                         tb[25] = ovfEnc; // appended: older peers stop at 25 and default to drop-head
@@ -5052,11 +5190,19 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 catch (Exception)
                 {
                 }
+                Line line;
+                immutable number = consumerEnter(q, consumerPrio, (bits & 4) != 0, line);
+                if (number == 0)
+                {
+                    channelClose(o, chan, 403, "ACCESS_REFUSED - queue in exclusive use", 60, 20);
+                    c.chans.remove(chan);
+                    return true;
+                }
                 if (!subNoWait) // nowait: the client forbade consume-ok
                     method(o, chan, 60, 21, (ref ByteBuffer b) @nogc nothrow {
                         putShortStr(b, tg);
                     });
-                startConsumer(c, chan, q, tg, noAck, consumerPrio);
+                startConsumer(c, chan, q, tg, noAck, consumerPrio, number, line);
                 return true;
             }
         case 80: // ack: delivery-tag u64, multiple bit
@@ -5720,8 +5866,21 @@ package void markRedelivered(ref ByteBuffer dst, scope const(ubyte)[] blob) @nog
 /// and exit. Shared by channel.close and the publish-to-unknown-exchange 404.
 private void requeueAndDropChannel(AmqpConn c, ushort chan) nothrow @trusted
 {
+    c.givingBack++;
+    scope (exit)
+        c.givingBack--;
     try
     {
+        // Its consumers first: they would take again what is given back, and what they had taken
+        // ahead comes after what was delivered.
+        if (auto dch = chan in c.chans)
+        {
+            immutable key = (cast(ulong) chan) << 32 | dch.openGen;
+            dch.openGen = 0; // (none has that)
+            wakeConsumers(c);
+            for (int i = 0; i < 200 && key in c.chanConsumers; i++)
+                sleep(1.msecs);
+        }
         // collect first, settle after — settleNegative mutates c.unacked, so it
         // must not run inside the foreach over it. Descending tag + pushFront
         // leaves the queue head in ascending (FIFO) order.
@@ -6356,6 +6515,16 @@ private void releaseChannels(AmqpConn c) nothrow @trusted
     catch (Exception)
     {
     }
+}
+
+/// Wait until what a closing connection or channel held is in its queues.
+private void allBack(AmqpConn c) nothrow
+{
+    for (int i = 0; i < 10_000 && (c.givingBack || c.closing && !c.gaveBack); i++)
+        try
+            sleep(1.msecs);
+        catch (Exception)
+            return;
 }
 
 private void consumersEnd(AmqpConn c) nothrow
@@ -7421,7 +7590,7 @@ package ubyte a10QueueFlags(scope const(char)[] q) nothrow @trusted
 package bool a10DeclareQueue(scope const(char)[] q, ubyte flags,
         bool ttlSet, long ttlMs, bool expSet, long expMs,
         bool mlSet, long maxLen, scope const(char)[] dlx, bool dlxSet,
-        scope const(char)[] dlrk) nothrow @trusted
+        scope const(char)[] dlrk, bool single = false) nothrow @trusted
 {
     immutable existed = queueExists(q);
     try
@@ -7431,7 +7600,7 @@ package bool a10DeclareQueue(scope const(char)[] q, ubyte flags,
             char[1] fb = [cast(char)(flags & 0x0E)];
             ctlBroadcast(8, q, fb[], "");
         }
-        if (dlxSet || dlrk.length || ttlSet || mlSet || expSet)
+        if (dlxSet || dlrk.length || ttlSet || mlSet || expSet || single)
         {
             ubyte[25] tb = void;
             foreach (k; 0 .. 8)
@@ -7440,7 +7609,7 @@ package bool a10DeclareQueue(scope const(char)[] q, ubyte flags,
             foreach (k; 0 .. 8)
                 tb[8 + k] = cast(ubyte)(mlEnc >> ((7 - k) * 8));
             tb[16] = cast(ubyte)((dlxSet ? 1 : 0) | (dlrk.length ? 2 : 0)
-                    | (ttlSet ? 4 : 0) | (expSet ? 8 : 0));
+                    | (ttlSet ? 4 : 0) | (expSet ? 8 : 0) | (single ? 16 : 0));
             foreach (k; 0 .. 8)
                 tb[17 + k] = cast(ubyte)((expSet ? expMs : 0) >> ((7 - k) * 8));
             ctlBroadcast(3, q, dlxSet ? dlx : "", dlrk, tb[]);
@@ -7605,33 +7774,6 @@ package bool a10QueueFull(scope const(char)[] q) nothrow @trusted
     {
     }
     return false;
-}
-
-/// 1.0 consumer x-priority registration (shared registry with 0-9-1).
-package void a10PrioAdd(scope const(char)[] q, int prio) nothrow @trusted
-{
-    try
-        qPrioAdd(cast(string) q.idup, prio);
-    catch (Exception)
-    {
-    }
-}
-
-package void a10PrioRemove(scope const(char)[] q, int prio) nothrow @trusted
-{
-    try
-        qPrioRemove(cast(string) q.idup, prio);
-    catch (Exception)
-    {
-    }
-}
-
-package int a10PrioMax(scope const(char)[] q) nothrow @trusted
-{
-    try
-        return qPrioMax(cast(string) q.idup);
-    catch (Exception)
-        return int.min;
 }
 
 package bool a10ExchangeExists(scope const(char)[] x) nothrow @trusted
@@ -8012,7 +8154,8 @@ private void qConsumerDec(string q) nothrow @trusted
 }
 
 private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
-        scope const(char)[] tag, bool noAck, int prio = 0) nothrow
+        scope const(char)[] tag, bool noAck, int prio,
+        ulong number, Line line) nothrow
 {
     string qs, ts;
     try
@@ -8021,14 +8164,13 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
         ts = tag.idup;
     }
     catch (Exception)
-        return;
+        return consumerLeave(q, number);
     uint myGen; // the channel generation this consumer belongs to (channel exists
     if (auto pch = chan in c.chans) // now — basic.consume is on an open channel)
         myGen = pch.openGen;
     atomicOp!"+="(gAmqpConsumers, 1);
     c.consumerCount++;
     qConsumerInc(qs); // live consumer_count for queue.declare-ok
-    qPrioAdd(qs, prio); // x-priority dispatch preference
     try
         if (auto rch0 = chan in c.chans)
             rch0.rrOrder ~= ts; // global-window round-robin order
@@ -8044,7 +8186,8 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
     {
     }
     try
-        cast(void) runTask((AmqpConn cc, ushort chn, string qq, string tt, bool na, uint mg, int myPrio) nothrow {
+        cast(void) runTask((AmqpConn cc, ushort chn, string qq, string tt, bool na, uint mg, int myPrio,
+                ulong number, Line line) nothrow {
             tAmqpLive++;
             scope (exit)
                 tAmqpLive--;
@@ -8057,7 +8200,6 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                 atomicOp!"-="(gAmqpConsumers, 1);
                 if (cc.consumerCount > 0)
                     cc.consumerCount--;
-                qPrioRemove(qq, myPrio);
                 qConsumerDec(qq);
                 // drop our own cancel marker so a healthy connection's
                 // cancelledTags doesn't accumulate one dead entry per
@@ -8074,6 +8216,9 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                         cc.chanConsumers.remove(ckx);
                 }
                 rrOrderRemove(cc, chn, tt);
+                if (line.single)
+                    allBack(cc); // the next one is to have those first
+                consumerLeave(qq, number);
             }
             ByteBuffer kb;
             kb.append("amq.q.");
@@ -8141,6 +8286,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                         return;
                 }
             }
+            bool full; // what `line` knows of our window
             int graceTicks = 0; // bounded fairness deferral (global qos)
             while (!cc.closing)
             {
@@ -8242,24 +8388,27 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                         if (turn)
                             sleep(1.msecs);
                         else
+                        {
+                            line.room(number, false, full);
                             waitRoom(cc, perConsumer ? cu : null, chn, limit);
+                        }
                     catch (Exception)
                         return;
                     continue;
                 }
-                // x-priority: while a HIGHER-priority consumer is live on this
-                // queue, lower ones idle (RabbitMQ dispatch preference)
-                if (myPrio < qPrioMax(qq))
+                line.room(number, true, full);
+                // One of a higher priority that has room, or who came first where only one is fed.
+                if (!line.mine(number, myPrio))
                 {
                     if (ob.length) // same rule: never park holding deliveries
                     {
                         sendTo(cc, ob.data);
                         ob.clear();
                     }
-                    try
-                        sleep(1.msecs);
-                    catch (Exception)
-                        return;
+                    // nor what others may have meanwhile
+                    returnBatchRemainder(kb.data.asChars, batch, batchPos, batchLeft, batchId);
+                    batchLeft = 0;
+                    line.wait(number, myPrio);
                     continue;
                 }
                 // BURST drain. `ob` is NOT cleared per burst any more: we keep
@@ -8468,9 +8617,10 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                     ob.clear();
                 }
             }
-        }, c, chan, qs, ts, noAck, myGen, prio);
+        }, c, chan, qs, ts, noAck, myGen, prio, number, line);
     catch (Exception)
     {
+        consumerLeave(q, number);
         atomicOp!"-="(gAmqpConsumers, 1);
         if (c.consumerCount > 0)
             c.consumerCount--;

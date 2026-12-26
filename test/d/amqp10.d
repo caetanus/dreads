@@ -36,6 +36,12 @@ private string list(char code, string[] fields...)
     return "\0\x53" ~ code ~ "\xD0" ~ be32(4 + all.length) ~ be32(fields.length) ~ all;
 }
 
+private string map(string key, ubyte value)
+{
+    immutable all = symbol(key) ~ "\x50" ~ cast(char) value;
+    return "\xC1" ~ cast(char)(1 + all.length) ~ "\2" ~ all;
+}
+
 /// A connection with one session and one receiving link.
 final class Receiver
 {
@@ -43,7 +49,7 @@ final class Receiver
     private TCPConnection sock;
     private ubyte[] buf;
 
-    this(ushort port, string queue, uint credit)
+    this(ushort port, string queue, uint credit, ubyte priority = 0)
     {
         sock = connectTCP("127.0.0.1", port);
         sock.tcpNoDelay = true;
@@ -58,7 +64,8 @@ final class Receiver
         until('\x10');
         send(list('\x11', NULL, uint_(0), uint_(2048), uint_(2048))); // begin
         until('\x11');
-        send(list('\x12', text("link"), uint_(0), TRUE, NULL, NULL, list('\x28', text(queue)), NULL)); // attach
+        send(list('\x12', text("link"), uint_(0), TRUE, NULL, NULL, list('\x28', text(queue)), NULL,
+                NULL, NULL, uint_(0), NULL, NULL, NULL, map("rabbitmq:priority", priority))); // attach
         until('\x12');
         send(list('\x13', uint_(0), uint_(2048), uint_(0), uint_(2048), uint_(0), uint_(0), uint_(credit))); // flow
     }
@@ -79,6 +86,20 @@ final class Receiver
     }
 
     void cut() { sock.close(); }
+
+    /// End the link, or the session, and wait until the server has.
+    void detach()
+    {
+        send(list('\x16', uint_(0), TRUE));
+        until('\x16');
+    }
+
+    /// ditto
+    void end()
+    {
+        send(list('\x17'));
+        until('\x17');
+    }
 
     private static uint number(string p, ref size_t at)
     {

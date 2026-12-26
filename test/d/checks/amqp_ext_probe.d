@@ -5,7 +5,7 @@ module checks.amqp_ext_probe;
 
 import lib, amqp, amqpraw, skin;
 
-private enum MISSING = ["x-delayed-message exchange", "x-single-active-consumer"];
+private enum MISSING = ["x-delayed-message exchange"];
 
 int run(Env e) { return conform(e, "amqp_ext_probe", "amqp", (p, s, r) => all(p, r)); }
 
