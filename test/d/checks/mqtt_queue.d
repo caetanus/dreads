@@ -154,7 +154,7 @@ private void alone(Env e, string mode, ushort port, Report rep)
     owed(cast(ushort)(port + 10), rep, {
         if (kills || stops)
         {
-            end(s, kills, 1200.msecs, rep); // (every 100 ms, and to the file within a second)
+            end(s, kills, 400.msecs, rep); // (every 100 ms)
             s.start().up;
         }
         return cast(ushort)(port + 10);
