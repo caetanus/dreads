@@ -3,7 +3,7 @@
 module checks.blocking_many;
 
 import lib;
-import modes;
+import modes, state;
 
 private enum MANY = 1400;
 
@@ -116,6 +116,42 @@ private void check(Report rep, string mode, ushort port, Server)
             c.close();
         if (!eventually(() => blocked == 0))
             rep.fail(format("%d still wait", blocked));
+    }
+    elsewhere(rep, mode, port);
+}
+
+/// Who waits in another database than the one served is woken by what gets there.
+private void elsewhere(Report rep, string mode, ushort port)
+{
+    auto a = new Client(port), b = new Client(port, 2.seconds);
+    scope (exit)
+    {
+        a.close();
+        b.close();
+    }
+    b("SELECT", 1);
+    auto push = q("RPUSH", "l", "v");
+    string[][][string] ways = ["MOVE": [push, q("MOVE", "l", 1)],
+        "MOVE in a transaction": [push, q("MULTI"), q("MOVE", "l", 1), q("EXEC")],
+        "MOVE in a script": [push, q("EVAL", "return redis.call('MOVE', KEYS[1], 1)", 1, "l")],
+        "a script that selects": [q("EVAL", "redis.call('SELECT', 1) return redis.call('RPUSH', KEYS[1], 'v')", 1, "l")],
+        "a transaction that selects": [q("MULTI"), q("SELECT", 1), push, q("SELECT", 0), q("EXEC")]];
+    if (mode.endsWith("1")) // (with shards these are refused)
+    {
+        ways["COPY"] = [push, q("COPY", "l", "l", "DB", 1), q("DEL", "l")];
+        ways["SWAPDB"] = [push, q("SWAPDB", 0, 1)];
+    }
+    foreach (name, cmds; ways)
+    {
+        b.post(q("BLPOP", "l", 0));
+        eventually(() => a.info("clients", "blocked_clients") == "1");
+        string said;
+        foreach (c; cmds)
+            said = a.many([c])[0].toString;
+        try
+            rep.want(name, b.read().toString.canFind("v"), true);
+        catch (Exception)
+            return rep.fail(format("%s, answered %s, does not wake who waits in the other database", name, said));
     }
 }
 
