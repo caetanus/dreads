@@ -68,8 +68,8 @@ trio `DescribeAcls` / `CreateAcls` / `DeleteAcls`.
 **Security** — SASL `PLAIN` and `SCRAM-SHA-256` / `SCRAM-SHA-512`
 (`SaslHandshake` + `SaslAuthenticate`) against the ACL user set;
 `kafka-require-sasl` makes auth mandatory; ACL enforcement (deny > allow >
-default-deny) gates every API, with `kafka-super-users` as the bypass. TLS via
-`kafka-tls-port`.
+default-deny, by principal, operation, resource and client address) gates every API, with
+`kafka-super-users` as the bypass. TLS via `kafka-tls-port`.
 
 **Topics** are stateless by default: a Metadata request for an un-created topic
 reports it as existing with `KAFKA_PARTITIONS` (4) partitions, so a producer

@@ -12,7 +12,7 @@ enum names = [
     "cluster", "conformance", "dash_shards", "effects", "forms", "ft_agg_diff", "ft_diff", "ft_explain_diff",
     "ft_geo_diff", "ft_hl_diff", "ft_hybcur_diff", "ft_hybrid_diff", "ft_json_diff", "ft_lang_diff", "ft_phon_diff",
     "ft_shape_diff", "ft_stem_diff", "ft_text_diff", "ft_vec_diff", "ft_vec_persist", "function_persist", "glob_diff",
-    "json_diff", "kafka_diff", "kafka_flex_fuzz", "kafka_fuzz", "kafka_golib_conformance", "kafka_v2_fuzz",
+    "json_diff", "kafka_diff", "kafka_flex_fuzz", "kafka_fuzz", "kafka_golib_conformance", "kafka_many", "kafka_v2_fuzz",
     "lazyfree_sharded", "maxmemory_sharded", "mqtt_conformance", "mqtt_moves", "mqtt_persist", "mqtt_queue",
     "multi_queue", "net_stream", "raft_bigwrites", "raft_blocking", "raft_election", "raft_expiry", "raft_failover",
     "raft_history", "raft_maxmemory", "raft_pipeline", "raft_powerloss", "raft_replay", "raft_script", "raft_skins",
