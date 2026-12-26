@@ -29,6 +29,8 @@ import core.atomic : atomicLoad, atomicOp, MemoryOrder;
 
 import vibe.core.core : runTask, sleep;
 import vibe.core.net : TCPConnection;
+import dreads.amqpdry : Dry;
+import dreads.config : gConfig;
 import vibe.core.sync : createManualEvent, LocalManualEvent, TaskMutex;
 import core.time : msecs;
 
@@ -1311,6 +1313,14 @@ public void amqpApplyCtl(scope const(ubyte)[] p) nothrow @trusted
                 if (seq <= *sp)
                     return; // stale vs a newer declare/delete
             gQueues.remove(cast(string) ex);
+            {
+                import dreads.amqpdry : wakeAll;
+
+                ByteBuffer k;
+                k.append("amq.q.");
+                k.append(ex);
+                wakeAll(k.data.asChars); // its consumers tell their clients
+            }
             gQueueOwner.remove(cast(string) ex); // exclusivity dies with the queue
             gQueueMeta.remove(cast(string) ex); // dlx/ttl die with the queue too
             gQueueFlags.remove(cast(string) ex);
@@ -3175,6 +3185,7 @@ private final class AmqpConn
     ulong flushSeq; // bumps after each serve-loop reply flush: a consumer's
     // FIRST delivery must wait for the flush carrying its consume-ok (a long
     // pipelined batch outlives the old fixed 1ms park -> "Unsolicited delivery")
+    Dry[] dry; // its consumers (see dreads.amqpdry)
     LocalManualEvent room; // (made by the first to wait) frames came: maybe acks for a full window
     uint roomWaits; // consumer fibers that wait for it
     uint hbSendMs; // heartbeat SEND interval in MS (0 = disabled): the
@@ -3627,6 +3638,13 @@ public void serveAmqpClient(TCPConnection tcp, bool tls = false) nothrow
     }
 }
 
+/// Those that wait for their queue look at the connection and the channel again.
+private void wakeConsumers(AmqpConn c) nothrow
+{
+    foreach (d; c.dry)
+        d.wake();
+}
+
 /// A consumer's window is full: until acks have opened half of it, or 1 ms is over (a client
 /// that acks one by one would have us send as many small writes).
 private void waitRoom(AmqpConn c, const(CuCell)* cu, ushort chn, uint limit) @trusted
@@ -3953,6 +3971,7 @@ private bool handleFrame(AmqpConn c, ubyte ftype, ushort chan,
                 {
                     immutable ckey = (cast(ulong) chan) << 32 | cgen;
                     int spins = 0;
+                    wakeConsumers(c);
                     while ((ckey in c.chanConsumers) !is null && spins++ < 200)
                         sleep(1.msecs);
                 }
@@ -5229,6 +5248,7 @@ private bool handleFrame(AmqpConn c, ubyte ftype, ushort chan,
                 try
                 {
                     int spins = 0;
+                    wakeConsumers(c);
                     while (((cast(string) tg2) in c.cancelledTags) !is null && spins++ < 200)
                         sleep(1.msecs);
                 }
@@ -6331,6 +6351,7 @@ private void releaseChannels(AmqpConn c) nothrow @trusted
 
 private void consumersEnd(AmqpConn c) nothrow
 {
+    wakeConsumers(c);
     for (int i = 0; i < 2000 && c.consumerCount; i++)
         try
             sleep(1.msecs);
@@ -8061,6 +8082,29 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
             size_t batchPos = 0;
             int batchLeft = 0;
             immutable keep = gAmqpKeep && !na;
+            // (with priorities the queue is many lists: there it looks every 1 ms)
+            auto dry = cMaxPrio > 0 ? null : new Dry(kb.data.asChars.idup);
+            if (dry !is null)
+                try
+                    cc.dry ~= dry;
+                catch (Exception)
+                {
+                }
+            scope (exit)
+                if (dry !is null)
+                {
+                    dry.end();
+                    foreach (i, d; cc.dry)
+                        if (d is dry)
+                        {
+                            cc.dry[i] = cc.dry[$ - 1];
+                            cc.dry = cc.dry[0 .. $ - 1];
+                            break;
+                        }
+                }
+            bool vain; // the last one to be told found nothing: others are faster
+            uint ran; // delivered since the queue was last empty
+            enum STREAM = 16; // from here on it is worth to let more of them come together
             ulong batchId; // the number of the next one in the batch, when they are kept
             long qttl = -1; // the queue's TTL, as of the batch (a queue's never changes)
             // The fiber has five exits (cancel, channel closed, channel
@@ -8373,11 +8417,23 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                         ob.clear();
                     }
                     try
-                        sleep(1.msecs);
+                        if (dry is null || vain || ran >= STREAM)
+                        {
+                            sleep(1.msecs);
+                            vain = false;
+                            ran = 0;
+                        }
+                        else
+                        {
+                            vain = dry.wait(cast(uint) gConfig.amqpDb);
+                            ran = 0;
+                        }
                     catch (Exception)
                         return;
                     continue;
                 }
+                vain = false;
+                ran += burst;
                 try
                     if (auto sch = chn in cc.chans)
                         if (sch.prefetch && sch.prefetchGlobal)

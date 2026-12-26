@@ -250,7 +250,12 @@ public void amqpBack(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) noth
         }
     }
     if (n)
+    {
+        import dreads.amqpdry : listGrew;
+
         notifyKeyspaceEvent(NClass.list, "lpush", args[0].str);
+        listGrew(args[0].str);
+    }
     gWriteNoOp = n == 0 && kept.hash.length > 1;
     ks.delIfEmpty(args[0].str, q);
     dropIfNone(ks, args[1].str);

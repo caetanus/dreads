@@ -355,6 +355,10 @@ public enum ShardMsg : uint
     /// CLIENT TRACKING: to the shard of a connection that is to be told of a change
     /// (see TrackMsg in server.d). Answered when it carries a tag.
     track = 25,
+
+    /// AMQP: a consumer here found that shard's queue empty, and the answer once
+    /// something is in it (see dreads.amqpdry).
+    amqpDry = 26,
 }
 
 // A reply slot owned by the REQUESTER thread. Passed by pointer to the owner (which
