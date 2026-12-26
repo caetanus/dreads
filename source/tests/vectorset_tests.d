@@ -2,7 +2,7 @@ module tests.vectorset_tests;
 
 // Vector sets (V0): wire values, update/remove semantics, COPY independence and
 // the EXACT AOF-rewrite restore (dumpKey -> DREADS.VINIT / DREADS.VADDRAW).
-// The full wire contract lives in test/conformance/vector_conformance.py.
+// The full wire contract lives in test/d/checks/vector_conformance.d.
 
 version (unittest)
 {

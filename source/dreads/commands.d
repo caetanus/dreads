@@ -265,7 +265,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
     char[24] unameBuf = void;
     if (name.length > unameBuf.length)
     {
-        unknownCmd(o, name);
+        unknownCmd(o, name, args);
         return true;
     }
     // case-insensitive (UPPER) view for comparisons INSIDE cases ('name' keeps
@@ -5430,7 +5430,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
         // the Query Engine lives OUTSIDE the hot switch: its cases inside it
         // changed the giant function's codegen (+3 instr/op on INCR, measured)
         if (!dispatchSearch(cmdIdx, ks, args, o, arena))
-            unknownCmd(o, name);
+            unknownCmd(o, name, args);
     }
     return true;
 }
@@ -7575,11 +7575,24 @@ package void arityErr(ref ByteBuffer o, scope const(char)[] cmdLower) @nogc noth
     o.append("' command\r\n");
 }
 
-package void unknownCmd(ref ByteBuffer o, scope const(char)[] name) @nogc nothrow
+/// With what the arguments begin with, up to 128 bytes of them, as Redis has it.
+package void unknownCmd(ref ByteBuffer o, scope const(char)[] name, scope const(RVal)[] args) @nogc nothrow
 {
     o.append("-ERR unknown command '");
     appendSanitized(o, name);
-    o.append("'\r\n");
+    o.appendByte('\'');
+    size_t n;
+    foreach (i, ref a; args)
+    {
+        if (n >= 128)
+            break;
+        o.append(i ? " '" : ", with args beginning with: '");
+        auto s = a.str.length > 128 - n ? a.str[0 .. 128 - n] : a.str;
+        appendSanitized(o, s);
+        o.appendByte('\'');
+        n += s.length + 3;
+    }
+    o.append(args.length ? " \r\n" : "\r\n");
 }
 
 /// Client-provided text going into an error reply must not inject CRLF.
@@ -7970,6 +7983,8 @@ unittest // connection basics, unknown, QUIT
     assert(run(ks, "ECHO", "hello") == "$5\r\nhello\r\n");
     assert(run(ks, "COMMAND", "DOCS") == "*0\r\n");
     assert(run(ks, "NOSUCH") == "-ERR unknown command 'NOSUCH'\r\n");
+    assert(run(ks, "NOSUCH", "a", "b\r\nc")
+            == "-ERR unknown command 'NOSUCH', with args beginning with: 'a' 'b  c' \r\n");
     bool keep;
     runCmd(ks, respCmd("QUIT"), &keep);
     assert(!keep);
@@ -8323,7 +8338,7 @@ unittest // globMatch corners
     assert(globMatch("*", "*abc"));
     // the empty subject matches only "" and "*" (as redis:8)
     assert(globMatch("*", "") && !globMatch("**", "") && !globMatchFull("**", ""));
-    // the full syntax (pinned by test/conformance/glob_diff.py against redis:8)
+    // the full syntax (pinned by test/d/checks/glob_diff.d against redis:8)
     assert(globNeedsFull("a[bc]") && globNeedsFull("a\\*") && !globNeedsFull("a*?b"));
     assert(globMatchFull("h[ae]llo", "hello") && !globMatchFull("h[ae]llo", "hillo"));
     assert(globMatchFull("h[^e]llo", "hallo") && !globMatchFull("h[^e]llo", "hello"));

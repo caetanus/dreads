@@ -3,7 +3,7 @@ module tests.json_tests;
 // RedisJSON (F6: json.d, jpath.d, jsonops.d) and FT.CREATE ON JSON
 // (ftjson.d). Every expected reply below is what a stock redis:8 answered to
 // the same command (black box); the wire contract at large lives in
-// test/conformance/json_diff.py and ft_json_diff.py.
+// test/d/checks/json_diff.d and ft_json_diff.d.
 
 version (unittest)
 {

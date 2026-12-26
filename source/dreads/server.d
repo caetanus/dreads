@@ -7288,6 +7288,7 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
                 }
             }
         }
+        gRespProto = c.resp3 ? 3 : 2; // other connections ran meanwhile; the merge frames in it
     }
 
     // a text FT.SEARCH scores against the whole corpus: phase 1 gathers every
@@ -10366,7 +10367,7 @@ private bool multiQueueable(int opcode, scope const(char)[] uname, scope const(c
         // dreads-native top-level commands that are not in the Valkey table
         if (uname == "RAFT" || uname == "TAP")
             return true;
-        unknownCmd(o, name);
+        unknownCmd(o, name, cmd.arr[1 .. $]);
         return false;
     }
     if (gFormChecked[opcode] && refusedForm(opcode, lname, cmd.arr, gConfig.clusterEnabled, true, o))
@@ -10374,7 +10375,7 @@ private bool multiQueueable(int opcode, scope const(char)[] uname, scope const(c
     immutable a = gCmdArity[opcode];
     if (a == UNIMPL)
     {
-        unknownCmd(o, name);
+        unknownCmd(o, name, cmd.arr[1 .. $]);
         return false;
     }
     if ((a > 0 && argc != a) || (a < 0 && argc < -a))
