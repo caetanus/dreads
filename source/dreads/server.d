@@ -5881,9 +5881,14 @@ private void raftDispatch(const ref RVal cmd, uint db, ref ByteBuffer reply, ref
             raftMakeRoom();
     if (!part && !isRaftUnit(cmd))
     {
+        import dreads.aclcat : cmdIx;
+
+        immutable opcode = opcodeOf(cmd);
         gApplying = true;
-        cast(void) dispatchWrite(cmd, *ks, reply, arena, clock, opcodeOf(cmd));
+        cast(void) dispatchWrite(cmd, *ks, reply, arena, clock, opcode);
         gApplying = false;
+        if (opcode == cmdIx!"exists" && cmd.arr.length == 2) // see expireReap
+            reapAnswered(cmd.arr[1].str, cast(ubyte) db);
         if (appliedNothing(cmd, reply.data))
             propagationOverride.clear();
         else
@@ -13187,19 +13192,34 @@ private bool expireReap(scope const(char)[] key, ubyte db) @nogc nothrow
     return false; // reads as nil meanwhile; a follower waits for the leader
 }
 
-// The log is asked once per key and second, however often it is read meanwhile.
+// The log is asked once per key and second, however often it is read meanwhile; and again
+// once it has answered: a key made anew may run out within that second too, and who
+// watches it must be told.
 private ulong[256] tReapAsked; // TLS: [hash and db : 44][second : 20]
 private uint tReapLast;
 
 private bool reapAsked(scope const(char)[] key, ubyte db) @nogc nothrow
 {
-    immutable h = plainHash(key) ^ (ulong(db) * 0x9E37_79B9_7F4A_7C15UL);
+    immutable h = reapHash(key, db);
     immutable mark = (h & ~0xF_FFFFUL) | ((nowMs() >> 10) & 0xF_FFFF);
     tReapLast = cast(uint)(h >> 20) & 255;
     if (tReapAsked[tReapLast] == mark)
         return true;
     tReapAsked[tReapLast] = mark;
     return false;
+}
+
+private void reapAnswered(scope const(char)[] key, ubyte db) @nogc nothrow
+{
+    immutable h = reapHash(key, db);
+    immutable at = cast(uint)(h >> 20) & 255;
+    if (((tReapAsked[at] ^ h) & ~0xF_FFFFUL) == 0)
+        tReapAsked[at] = 0;
+}
+
+private ulong reapHash(scope const(char)[] key, ubyte db) @nogc nothrow
+{
+    return plainHash(key) ^ (ulong(db) * 0x9E37_79B9_7F4A_7C15UL);
 }
 
 // Into the raft log, from any thread, without yielding. False: no room.
