@@ -8,7 +8,7 @@ import eventcore.driver : IOMode;
 import std.exception : enforce;
 import vibe.core.core : runTask;
 import vibe.core.net : connectTCP, TCPConnection;
-import vibe.core.sync : createManualEvent, LocalManualEvent;
+import vibe.core.sync : createManualEvent, LocalManualEvent, TaskMutex;
 
 /// The server closed the channel (`code` 404, 406...).
 final class Closed : Exception
@@ -36,10 +36,11 @@ struct Val
 {
     string s;
     long n;
-    bool isInt;
+    bool isInt, isBool;
 
     this(string s) { this.s = s; }
     this(long n) { this.n = n; isInt = true; }
+    this(T : bool)(T b) if (is(T == bool)) { n = b; isBool = true; } // (a 1 is no bool)
 }
 
 alias Table = Val[string];
@@ -72,7 +73,7 @@ private string encode(Table t)
 {
     string r;
     foreach (k, v; t)
-        r ~= str(k) ~ (v.isInt ? "I" ~ be(cast(uint) v.n, 4) : "S" ~ be(v.s.length, 4) ~ v.s);
+        r ~= str(k) ~ (v.isBool ? "t" ~ cast(char) v.n : v.isInt ? "I" ~ be(cast(uint) v.n, 4) : "S" ~ be(v.s.length, 4) ~ v.s);
     return be(r.length, 4) ~ r;
 }
 
@@ -84,6 +85,7 @@ final class Amqp
     private TCPConnection sock;
     private ubyte[] buf;
     private LocalManualEvent evt;
+    private TaskMutex writing;
     private Task reader;
     private string[] replies; // methods that came, but deliveries: class, method, arguments
     private Closed closed;
@@ -97,6 +99,7 @@ final class Amqp
     this(ushort port, Duration limit = 15.seconds)
     {
         evt = createManualEvent();
+        writing = new TaskMutex;
         immutable there = eventually({
             sock = connectTCP("127.0.0.1", port);
             sock.tcpNoDelay = true;
@@ -125,6 +128,10 @@ final class Amqp
 
     private void frame(ubyte type, string payload, ushort channel = 1)
     {
+        // (who publishes may wait to write when the reader has a close to answer)
+        writing.lock();
+        scope (exit)
+            writing.unlock();
         sock.write(cast(const(ubyte)[])(cast(char) type ~ be(channel, 2) ~ be(payload.length, 4) ~ payload ~ "\xCE"));
     }
 
@@ -173,6 +180,8 @@ final class Amqp
         frame(1, be(cls, 2) ~ be(method, 2) ~ args);
         return await(cls, answer);
     }
+
+    void closeChannel() { call(20, 40, be(200, 2) ~ str("") ~ be(0, 4), 41); }
 
     /// A new channel, after the server closed the old one.
     void reopen()
@@ -283,11 +292,17 @@ final class Amqp
     }
 
     /// Consume from it, at most `window` unacknowledged. What comes goes to `got`.
-    void consume(string queue, int window)
+    void consume(string queue, int window, bool exclusive = false)
     {
         call(60, 10, be(0, 4) ~ be(window, 2) ~ "\0", 11);
-        call(60, 20, be(0, 2) ~ str(queue) ~ str("") ~ "\0" ~ encode(null), 21);
+        auto r = call(60, 20, be(0, 2) ~ str(queue) ~ str("") ~ cast(char)(exclusive << 2) ~ encode(null), 21);
+        consumer = r[1 .. 1 + r[0]];
     }
+
+    private string consumer; // the last one's tag
+
+    /// End that one.
+    void cancel() { call(60, 30, str(consumer) ~ "\0", 31); }
 
     /// Wait for `n` messages in all; whether they came.
     bool expect(size_t n, Duration limit = 5.seconds) { return waitFor(() => got.length >= n || ended, limit) && got.length >= n; }
