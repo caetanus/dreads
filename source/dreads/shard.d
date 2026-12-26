@@ -145,7 +145,7 @@ final class ShardInbound
     import vibe.core.sync : ManualEvent, createSharedManualEvent;
 
     RingCore[] lanes; // lanes[src] = the SPSC ring from shard src to THIS shard
-    shared bool reading; // see shardReading
+    shared bool stopped; // see shardStop
     shared(ManualEvent) hasData; // consumer parks here when all lanes are empty
     shared bool parked; // consumer published it is parked (so producers know to wake)
 
@@ -169,7 +169,7 @@ final class ShardInbound
         return false;
     }
 
-    /// Consumer: block until a lane has data. Parks on the shard's single event only
+    /// Consumer: block until a lane has data, or the server ends. Parks on the shard's single event only
     /// when genuinely idle. `waitUninterruptible` is called on `this.hasData` (a class
     /// method, like CrossQueue) — the shape DMD's dip1000 scope inference accepts.
     void waitData() nothrow
@@ -183,14 +183,14 @@ final class ShardInbound
             const ec = hasData.emitCount;
             atomicStore(parked, true);
             atomicFence(); // publish parked before rechecking the lanes
-            if (anyReady())
+            if (anyReady() || atomicLoad(gHalt))
             {
                 atomicStore(parked, false);
                 return;
             }
             hasData.waitUninterruptible(ec);
             atomicStore(parked, false);
-            if (anyReady())
+            if (anyReady() || atomicLoad(gHalt))
                 return;
         }
     }
@@ -511,10 +511,10 @@ public void releaseShardPending(ShardPending* p) nothrow @trusted
 
 import core.atomic : atomicLoad, atomicStore, atomicFence, MemoryOrder;
 
-/// The server is on its way out. A shard that sees it takes no more messages (from
-/// then on the main thread reads its lanes, and a lane has ONE reader), and a fiber
-/// that waits for room in a lane, which nobody will make, stops where it is: a thread
-/// with a fiber that keeps yielding never ends its event loop.
+/// The server is on its way out. A shard that sees it stops, its thread and all (see
+/// shardStop): from then on the main thread reads its lanes, and a lane has ONE reader.
+/// It sees it where it would read its lanes, or wait for room in one, which nobody will
+/// make.
 public shared bool gHalt;
 private bool tHalting; // (TLS) the main thread, doing the above
 
@@ -522,33 +522,40 @@ private bool tHalting; // (TLS) the main thread, doing the above
 pragma(inline, false)
 private bool haltPark() nothrow
 {
-    import core.time : seconds;
-    import vibe.core.core : sleep;
-
     if (tHalting)
         return false;
-    shardReading(false); // if this is the fiber that reads the lanes
-    while (true)
-        try
-            sleep(60.seconds);
-        catch (Exception)
-        {
-        }
+    shardStop();
+    return true;
 }
 
-/// The fiber that reads this shard's lanes says when it does. False: it must not.
-public bool shardReading(bool on) @nogc nothrow
+/// This thread runs no more. (They were ended one after the other: one still at work
+/// woke one that was gone, and the server crashed at its end.) It is between two turns
+/// of a fiber here, so it holds no lock; what it had not answered was not acknowledged.
+pragma(inline, false)
+private void shardStop() nothrow @trusted
 {
+    import core.thread : Thread;
+    import core.time : hours;
+
     auto inb = gInbound[tShard];
-    atomicStore!(MemoryOrder.rel)(inb.reading, on);
-    if (!on || !atomicLoad!(MemoryOrder.acq)(gHalt))
+    atomicStore!(MemoryOrder.rel)(inb.stopped, true);
+    for (;;)
+        Thread.sleep(1.hours);
+}
+
+/// The fiber that reads this shard's lanes asks before each pass. False: it must not
+/// (main thread; another one does not come back).
+public bool shardMayRead() nothrow
+{
+    if (!atomicLoad!(MemoryOrder.acq)(gHalt))
         return true;
-    atomicStore!(MemoryOrder.rel)(inb.reading, false);
+    if (!tHalting && tShard != 0)
+        shardStop();
     return false;
 }
 
-/// (main thread) Stop every shard's reader. Bit s of the result: shard s's lanes may
-/// be read from here now.
+/// (main thread) Stop every shard. Bit s of the result: shard s's lanes may be read
+/// from here now.
 public ulong shardHaltAll() nothrow @trusted
 {
     import core.thread : Thread;
@@ -556,15 +563,12 @@ public ulong shardHaltAll() nothrow @trusted
 
     tHalting = true;
     atomicStore(gHalt, true);
-    // By now a reader that started without seeing it has its mark in view (the mark
-    // is a plain store, so that a pass costs nothing).
-    Thread.sleep(2.msecs);
     ulong stopped = 0;
     foreach (_; 0 .. 2000)
     {
         stopped = 0;
         foreach (i, inb; gInbound)
-            if (i == tShard || !atomicLoad!(MemoryOrder.acq)(inb.reading))
+            if (i == tShard || atomicLoad!(MemoryOrder.acq)(inb.stopped))
                 stopped |= 1UL << i;
         if (stopped == (gInbound.length >= 64 ? ulong.max : (1UL << gInbound.length) - 1))
             break;
