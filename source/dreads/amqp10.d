@@ -16,6 +16,7 @@ import vibe.core.core : runTask, sleep;
 import vibe.core.sync : TaskMutex;
 import core.time : msecs;
 import dreads.mem : ByteBuffer;
+import dreads.amqp : Line;
 
 // ---------------------------------------------------------------------------
 // Wire constants
@@ -537,6 +538,8 @@ private struct A10Link
     bool v2Queue; // "/queues/..." address: existence is ENFORCED (the v2
     // client declares via $management; attach/deliver must 404 when gone)
     int prio; // attach properties "rabbitmq:priority" (consumer preference)
+    ulong number; // among the consumers of its queue
+    Line line; // which of those is fed
     immutable(ubyte)[] srcFilterRaw; // client source filter-set (echoed back:
     // stream consumers refuse an attach whose source drops their filters)
     // --- STREAM consumption (v2): non-destructive positional reads ---
@@ -610,6 +613,8 @@ private final class A10Conn
 {
     TlsLeg* tlsLeg; // null = plaintext (handed over by the 0-9-1 accept)
     TCPConnection tcp;
+    uint givingBack; // links and sessions being given back to their queues
+    bool gaveBack; // all of it is
     bool closing;
     uint peerIdleMs; // peer's open.idle-time-out: we SEND empties at half it
     long lastReadMs; // MonoTime ms (dead-peer, 0-9-1 lesson: never gClock)
@@ -632,6 +637,16 @@ private final class A10Conn
         catch (Exception)
             assert(false);
     }
+}
+
+/// Wait until what a closing connection or link held is in its queue.
+private void allBack(A10Conn c) nothrow
+{
+    for (int i = 0; i < 10_000 && (c.givingBack || c.closing && !c.gaveBack); i++)
+        try
+            sleep(1.msecs);
+        catch (Exception)
+            return;
 }
 
 private void a10TeardownRequeue(A10Conn c) nothrow
@@ -749,6 +764,7 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
     {
         c.closing = true;
         a10TeardownRequeue(c);
+        c.gaveBack = true;
         closeQuiet(tcp);
         if (c.tlsLeg !is null)
         {
@@ -1000,6 +1016,9 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
             }
         case PERF_END:
             {
+                if (auto ps = fchan in c.sessions)
+                    foreach (ref l; ps.links)
+                        l.detached = true; // (or they would take again what is given back)
                 a10RequeueUnsettled(c, fchan, uint.max);
                 try
                     c.sessions.remove(fchan);
@@ -1272,6 +1291,8 @@ private void a10HandleAttach(A10Conn c, ushort fchan, ref A10Dec fields,
         if (grabAddr(fields, addrBuf, addrLen))
             address = addrBuf[0 .. addrLen];
     }
+    else if (nf >= 7)
+        fields.skipValue(); // the target of one that receives
     // fields 7..12 skipped; field 13 = link properties (rabbitmq:priority)
     foreach (fi2; 7 .. 13)
         if (nf > fi2)
@@ -1426,7 +1447,7 @@ private void a10HandleAttach(A10Conn c, ushort fchan, ref A10Dec fields,
     }
     if (!lk.clientSender && !lk.isMgmt)
     {
-        import dreads.amqp : a10ConsumerInc, a10PrioAdd, a10QueueLen;
+        import dreads.amqp : a10ConsumerInc, a10QueueLen;
 
         // v2 STREAMS: a receiver on a mgmt-declared stream queue reads
         // non-destructively by position; the source filter-set carries the
@@ -1519,8 +1540,21 @@ private void a10HandleAttach(A10Conn c, ushort fchan, ref A10Dec fields,
                     a10ParseFilters(plk2);
             }
         }
+        if (auto ps9 = fchan in c.sessions)
+            if (auto me = lk.handle in ps9.links)
+                if (!me.stream)
+                {
+                    import dreads.amqp : consumerEnter;
+
+                    me.number = consumerEnter(lk.rkey, lk.prio, false, me.line);
+                    if (me.number == 0)
+                    {
+                        me.detached = true;
+                        a10SendDetachError(c, fchan, lk.handle, "amqp:resource-locked", lk.rkey, &outb);
+                        return;
+                    }
+                }
         a10ConsumerInc(lk.rkey); // replicated count: queue-info + x-expires
-        a10PrioAdd(lk.rkey, lk.prio);
         a10StartDelivery(c, fchan, lk.handle);
     }
     // grant link-credit to the client sender via flow
@@ -2083,6 +2117,9 @@ private void a10RequeueUnsettled(A10Conn c, ushort fchan, uint handle) nothrow
     auto ps = fchan in c.sessions;
     if (ps is null)
         return;
+    c.givingBack++;
+    scope (exit)
+        c.givingBack--;
     try
     {
         ulong[] drop;
@@ -2746,7 +2783,7 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
         if (subject == "PUT" && !purge)
         {
             ubyte flags = 0;
-            bool ttlSet, expSet, mlSet, dlxSet;
+            bool ttlSet, expSet, mlSet, dlxSet, single;
             long ttlV, expV, mlV;
             const(char)[] dlx, dlrk;
             {
@@ -2789,6 +2826,7 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
                     dlx = strOf(a10MapGet(args.bytes, args.count,
                             "x-dead-letter-exchange"));
                     dlxSet = dlx !is null;
+                    single = boolOf(a10MapGet(args.bytes, args.count, "x-single-active-consumer"));
                     dlrk = strOf(a10MapGet(args.bytes, args.count,
                             "x-dead-letter-routing-key"));
                 }
@@ -2917,7 +2955,7 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
             }
             immutable created = a10DeclareQueue(qn, flags, ttlSet, ttlV,
                     expSet, expV, mlSet, mlV, dlx, dlxSet,
-                    dlrk is null ? "" : dlrk);
+                    dlrk is null ? "" : dlrk, single);
             if (created && (flags & 4))
             {
                 import dreads.amqp : a10ClaimExclusive;
@@ -3969,24 +4007,38 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
             ByteBuffer pay;
             ByteBuffer outd;
             ByteBuffer msg;
+            // (kept here: when the client detaches, the link is gone before we know)
+            string queue;
+            int prio;
+            ulong number;
+            Line line; // (none for a stream: what one reads the others read too)
+            bool told; // that we have no credit
+            if (auto ps = ch5 in cc.sessions)
+                if (auto l = h5 in ps.links)
+                {
+                    queue = l.rkey;
+                    prio = l.prio;
+                    number = l.number;
+                    line = l.line;
+                }
+            scope (exit)
+            {
+                import dreads.amqp : a10ConsumerDec, consumerLeave;
+
+                a10ConsumerDec(queue);
+                if (line !is null)
+                {
+                    if (line.single)
+                        allBack(cc); // the next one is to have those first
+                    consumerLeave(queue, number);
+                }
+            }
             // park until the attach reply flush (0-9-1 flushSeq lesson: the
             // attach echo must hit the wire before the first transfer)
             try
                 sleep(2.msecs);
             catch (Exception)
                 return;
-            scope (exit)
-            {
-                import dreads.amqp : a10ConsumerDec, a10PrioRemove;
-
-                auto psx = ch5 in cc.sessions;
-                if (psx !is null)
-                    if (auto plx = h5 in psx.links)
-                    {
-                        a10ConsumerDec(plx.rkey);
-                        a10PrioRemove(plx.rkey, plx.prio);
-                    }
-            }
             while (!cc.closing)
             {
                 auto ps5 = ch5 in cc.sessions;
@@ -4022,6 +4074,8 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
                         // drain with nothing to send: burn the credit and echo
                         pl5.drain = false;
                     }
+                    if (line !is null)
+                        line.room(number, false, told);
                     try
                         sleep(1.msecs);
                     catch (Exception)
@@ -4035,23 +4089,20 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle) nothrow
                 // messages are still safe (a10TeardownRequeue returns them on close).
                 if (ps5.unsettled.length >= A10_MAX_UNSETTLED_PER_SESSION)
                 {
+                    if (line !is null)
+                        line.room(number, false, told);
                     try
                         sleep(1.msecs);
                     catch (Exception)
                         return;
                     continue;
                 }
+                if (line !is null)
                 {
-                    // consumer priority: defer while a HIGHER-priority
-                    // consumer is live on this queue (shared 0-9-1 registry)
-                    import dreads.amqp : a10PrioMax;
-
-                    if (pl5.prio < a10PrioMax(pl5.rkey))
+                    line.room(number, true, told);
+                    if (!line.mine(number, prio))
                     {
-                        try
-                            sleep(1.msecs);
-                        catch (Exception)
-                            return;
+                        line.wait(number, prio);
                         continue;
                     }
                 }
