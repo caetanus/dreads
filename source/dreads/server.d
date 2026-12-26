@@ -1945,11 +1945,9 @@ private void gracefulDrain() nothrow @trusted
         return;
     }
     // Drain each ring here on the main thread by impersonating the shard — safe only
-    // because shardHaltAll stopped its reader: under load a shard's event loop goes on
-    // for a while after SIGTERM, and two readers replay a ring for ever — applying
-    // in-ring fire-and-forget publishes and
-    // flushing each AOF. Then terminate the worker pools so druntime does not block
-    // joining their (now-idle) threads when main() returns.
+    // because shardHaltAll stopped its thread — applying in-ring fire-and-forget
+    // publishes and flushing each AOF. The threads stay as they are, and the process
+    // leaves from under them (exit, see runServer).
     immutable stopped = shardHaltAll();
     foreach (i; 0 .. gShardCount)
         if (stopped >> i & 1)
@@ -1957,19 +1955,13 @@ private void gracefulDrain() nothrow @trusted
         else
             printf("dreads: shard %u did not stop in 2 s: its queue was not read\n", cast(uint) i);
     // Every AOF is on its way to disk; no final collection after this. It would
-    // finalize, on this thread, reply buffers that belong to the (gone) shard
+    // finalize, on this thread, reply buffers that belong to the shard
     // threads' allocators: a crash on exit, seen after load.
     {
         import core.gc.config : config;
 
         config.cleanup = "none";
     }
-    foreach (pool; gShardPools)
-        try
-            (cast(TaskPool) pool).terminate();
-        catch (Exception)
-        {
-        }
 }
 
 /// Builds the Replicator from config when raft-node-id is set. Peers list:
@@ -3702,7 +3694,7 @@ private void shardDrainLoop() nothrow
     // (tDeferHops: see deferForScript)
     import dreads.raftq : SLOT_KEEP;
     import dreads.shard : myKeyspace, ShardMsg, ShardPending, shardWaitInbound,
-        shardDrainOnce, shardEnqueue, shardReading, shardTryEnqueue, shardWake, tShard;
+        shardDrainOnce, shardEnqueue, shardMayRead, shardTryEnqueue, shardWake, tShard;
     import dreads.det : refreshWall;
     import core.bitop : bsf;
 
@@ -4472,7 +4464,7 @@ private void shardDrainLoop() nothrow
                 yield();
             else if (!(tDeferHops && !tScriptHold && !tPropHold)) // a backlog to replay
                 shardWaitInbound(); // park on the per-shard event ONLY when all lanes idle
-            if (!shardReading(true))
+            if (!shardMayRead())
                 return; // the server is ending
             refreshWall(); // one clock read per drain pass (owner dispatches hopped cmds)
             if (tDeferHops && !tScriptHold && !tPropHold)
@@ -4504,7 +4496,6 @@ private void shardDrainLoop() nothrow
                 }
                 shardWake(s); // no room: more may join the batch, and the next pass tries again
             }
-            cast(void) shardReading(false);
         }
         catch (Exception)
         {
