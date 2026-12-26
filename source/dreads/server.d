@@ -2302,12 +2302,13 @@ bool replyOff, replySkipNext, replyCmdExempt;
     // Blocked-client wait (BLPOP family — see the `event-driven` skill). One
     // single-shot event per connection (reused each block) + a per-block
     // generation so a returned/re-blocking fiber's stale deque entries
-    // self-invalidate (they carry the gen they were registered with). blockFiredKey
-    // is the key that woke it (a hint; the wake path re-verifies via lookup).
+    // self-invalidate (they carry the gen they were registered with); who is woken looks again.
     LocalManualEvent blockEvt;
+    ObjType waitsFor; // a list or a sorted set: what else comes to the key is not for it
+    bool popSent; // under raft: what it waits for is asked for
+    bool popAwaited; // another waits for that, to ask after it
     bool blockEvtInit;
     uint bwGen;
-    const(char)[] blockFiredKey;
     // Last command name (lowercase) for CLIENT LIST's `cmd=` field. Fixed buffer:
     // every command token fits in 32 (longest is GEORADIUSBYMEMBER_RO = 20).
     char[32] lastCmdBuf = void;
@@ -3302,34 +3303,35 @@ private struct WaiterQ
         q.pushBack(BWEntry(c, gen));
     }
 
-    // Trim stale/dead entries off the front; return the live front conn or null.
-    Conn* front() nothrow @trusted
+    // Trim stale/dead entries off the front; is a live one left?
+    bool empty() nothrow @trusted
     {
         while (!q.empty)
         {
             auto e = q.front;
-            if (e.c is null || e.c.bwGen != e.gen || !connAlive(e.c))
-            {
-                q.popFront();
-                continue;
-            }
-            return e.c;
+            if (e.c !is null && e.c.bwGen == e.gen && connAlive(e.c))
+                return false;
+            q.popFront();
         }
-        return null;
+        return true;
     }
 
-    bool empty() nothrow @trusted
+    // The first live one that waits for a `kind`, or null.
+    Conn* front(ObjType kind) nothrow @trusted
     {
-        return front() is null;
+        Conn* got;
+        if (!empty)
+            first(1, kind, (Conn* w) nothrow { got = w; return false; });
+        return got;
     }
 
-    // Visit the first `n` live waiters in order, until `dg` says stop.
-    void first(size_t n, scope bool delegate(Conn*) nothrow dg) nothrow @trusted
+    // Visit the first `n` live waiters for a `kind` in order, until `dg` says stop.
+    void first(size_t n, ObjType kind, scope bool delegate(Conn*) nothrow dg) nothrow @trusted
     {
         foreach (i; 0 .. q.length)
         {
             auto e = q[i];
-            if (e.c is null || e.c.bwGen != e.gen || !connAlive(e.c))
+            if (e.c is null || e.c.bwGen != e.gen || e.c.waitsFor != kind || !connAlive(e.c))
                 continue;
             if (n-- == 0 || !dg(e.c))
                 return;
@@ -3495,8 +3497,9 @@ private WaiterQ* waitQ(int db, scope const(char)[] key, bool create) nothrow @tr
 // Register `c` as a waiter on each key (dedup) for a fresh block. Bumps the
 // connection's generation so any lingering entries from a previous block become
 // stale (trimmed lazily). Call once, at the start of blocking.
-private void waitRegister(int db, scope const(RVal)[] keys, Conn* c) nothrow @trusted
+private void waitRegister(int db, scope const(RVal)[] keys, ObjType kind, Conn* c) nothrow @trusted
 {
+    c.waitsFor = kind;
     c.bwGen++;
     foreach (i, ref k; keys)
     {
@@ -3523,26 +3526,14 @@ private void waitFinish(Conn* c) nothrow
 // serveClient stack frame is freed). Called from connection teardown.
 private void waitPurgeConn(Conn* c) nothrow @trusted
 {
+    if (c.bwGen == 0)
+        return; // it never waited
     c.bwGen++;
-    static const(char)[][256] keys;
     foreach (db; 0 .. NUM_DBS)
-    {
-        if (gWaiters[db].length == 0)
-            continue;
-        size_t n = 0;
-        foreach (key, ref _wq; gWaiters[db]) // @nogc collect (removeConn may alloc)
-        {
-            if (n == keys.length)
-                break;
-            keys[n++] = key;
-        }
-        foreach (i; 0 .. n)
-        {
-            auto p = gWaiters[db].get(keys[i]);
-            if (p !is null)
-                p.removeConn(c);
-        }
-    }
+        if (gWaiters[db].length)
+            foreach (i; 0 .. gWaiters[db].capacity)
+                if (gWaiters[db].slotLive(i))
+                    gWaiters[db].valAt(i).removeConn(c);
 }
 
 // Wake EVERY live block-waiter on this shard (blockKick: a cancel must be
@@ -3550,25 +3541,16 @@ private void waitPurgeConn(Conn* c) nothrow @trusted
 // FIFO order is untouched; spurious wakes are safe (see the kick handler).
 private void wakeAllBlockWaiters() nothrow @trusted
 {
-    static const(char)[][256] keys; // @nogc collect first (emit may alloc)
     foreach (db; 0 .. NUM_DBS)
     {
         if (gWaiters[db].length == 0)
             continue;
-        size_t n = 0;
-        foreach (key, ref _wq; gWaiters[db])
+        foreach (i; 0 .. gWaiters[db].capacity)
         {
-            if (n == keys.length)
-                break;
-            keys[n++] = key;
-        }
-        foreach (i; 0 .. n)
-        {
-            auto wq = gWaiters[db].get(keys[i]);
-            if (wq is null)
+            if (!gWaiters[db].slotLive(i))
                 continue;
-            immutable ln = wq.q.length;
-            foreach (_; 0 .. ln)
+            auto wq = gWaiters[db].valAt(i);
+            foreach (_; 0 .. wq.q.length)
             {
                 auto e = wq.q.front;
                 wq.q.popFront();
@@ -3582,15 +3564,14 @@ private void wakeAllBlockWaiters() nothrow @trusted
 
 // Wake the live front waiter of `key` (posts the wake; the fiber resumes in loop
 // context and re-verifies via lookup). Front-trims stale/dead first.
-private void signalKey(int db, scope const(char)[] key) nothrow @trusted
+private void signalKey(int db, scope const(char)[] key, ObjType kind) nothrow @trusted
 {
     auto p = gWaiters[db].get(key);
     if (p is null)
         return;
-    auto c = p.front();
+    auto c = p.front(kind);
     if (c is null)
         return;
-    c.blockFiredKey = key;
     if (c.blockEvtInit)
         c.blockEvt.emit();
 }
@@ -3602,73 +3583,126 @@ private void signalKey(int db, scope const(char)[] key) nothrow @trusted
 // hasn't resumed between the two pipelined commands, and without this gate the
 // second command would steal the value it just pushed. The woken front waiter, by
 // contrast, IS the front (or the deque is empty), so it serves normally.
-private bool keyHeldByOther(int db, scope const(char)[] key, Conn* c) nothrow @trusted
+private bool keyHeldByOther(int db, scope const(char)[] key, ObjType kind, Conn* c) nothrow @trusted
 {
     auto p = gWaiters[db].get(key);
     if (p is null)
         return false;
-    auto f = p.front(); // trims stale/dead, returns live front or null
+    auto f = p.front(kind);
     return f !is null && f !is c;
 }
 
 // Under raft a pop takes a trip through the log, so one at a time would make a
 // queue as slow as the trip. As many waiters as there are items go at once; the
 // log keeps their order, and one that finds nothing waits again. This tells
-// whether `c` is among the first `items` waiters of `key`.
-private bool amongFirst(int db, scope const(char)[] key, Conn* c, size_t items) nothrow @trusted
+// whether `c` is among the first `items` waiters of `key` and those before it
+// have asked (one of them may come late: it was looking whether its peer is there).
+private bool mayAsk(int db, scope const(char)[] key, Conn* c, size_t items) nothrow @trusted
 {
     auto p = gWaiters[db].get(key);
     if (p is null)
         return true;
     bool mine = false;
-    p.first(items, (Conn* w) nothrow { mine = w is c; return !mine; });
+    p.first(items, c.waitsFor, (Conn* w) nothrow {
+        mine = w is c;
+        if (!mine && !w.popSent)
+        {
+            w.popAwaited = true;
+            return false;
+        }
+        return !mine;
+    });
     return mine;
 }
 
-// After a write, wake the front of every waited key that now holds data. Guarded
+// After a write, wake the front of the waited keys that now hold data. Guarded
 // by the blocked-client count so the no-blocker common path is free.
 @hotText
 private void signalReadyKeys(int db, ref Keyspace ks) nothrow @trusted
 {
-    import dreads.obj : gBlockedClients, ObjType;
+    if (somebodyWaits(db))
+        wakeAnyKey(db, ks);
+}
 
+/// The same after `cmd` alone: only who waits for a key it wrote.
+@hotText
+private void signalWritten(int db, ref Keyspace ks, const ref RVal cmd) nothrow @trusted
+{
+    if (somebodyWaits(db))
+        wakeWritten(db, ks, cmd);
+}
+
+pragma(inline, true)
+private bool somebodyWaits(int db) nothrow @trusted
+{
     import core.atomic : atomicLoad, MemoryOrder;
+    import dreads.obj : gBlockedClients;
 
-    if (atomicLoad!(MemoryOrder.raw)(gBlockedClients) == 0 || gWaiters[db].length == 0)
+    return atomicLoad!(MemoryOrder.raw)(gBlockedClients) != 0 && gWaiters[db].length != 0;
+}
+
+pragma(inline, false)
+private void wakeAnyKey(int db, ref Keyspace ks) nothrow @trusted
+{
+    foreach (i; 0 .. gWaiters[db].capacity) // (nothing is added meanwhile, and what is removed leaves its slot)
+        if (gWaiters[db].slotLive(i))
+            wakeKey(db, ks, gWaiters[db].keyAt(i));
+}
+
+pragma(inline, false)
+private void wakeWritten(int db, ref Keyspace ks, const ref RVal cmd) nothrow @trusted
+{
+    if (gWaiters[db].length <= 4) // (less than to find out what it wrote)
+        return wakeAnyKey(db, ks);
+    static const(char)[][64] keys;
+    static size_t n;
+    n = 0;
+    keysWritten!((scope const(char)[] key) @nogc nothrow @trusted {
+        if (n < keys.length)
+            keys[n] = key;
+        n++;
+    }, () @nogc nothrow @trusted { n = size_t.max; })(cmd.arr);
+    if (n > keys.length)
+        return wakeAnyKey(db, ks);
+    foreach (key; keys[0 .. n])
+        wakeKey(db, ks, key);
+}
+
+/// `key` holds something: who waits for it first is woken. An entry nobody waits in goes.
+private void wakeKey(int db, ref Keyspace ks, scope const(char)[] key) nothrow @trusted
+{
+    import dreads.obj : ObjType;
+
+    auto p = gWaiters[db].get(key);
+    if (p is null)
         return;
-    // collect keys first (signalKey/remove must not mutate during iteration)
-    static const(char)[][256] buf;
-    size_t n = 0;
-    foreach (key, ref _wq; gWaiters[db])
+    auto o = ks.lookup(key);
+    if (o !is null && o.type != ObjType.str && o.containerLen > 0)
     {
-        if (n == buf.length)
-            break;
-        buf[n++] = key;
-    }
-    foreach (i; 0 .. n)
-    {
-        auto key = buf[i];
-        auto o = ks.lookup(key);
-        if (o !is null && o.type != ObjType.str && o.containerLen > 0)
-        {
-            if (gReplicator is null)
-                signalKey(db, key);
-            else if (auto p = gWaiters[db].get(key))
-                p.first(o.containerLen, (Conn* w) nothrow {
-                    w.blockFiredKey = key;
-                    if (w.blockEvtInit)
-                        w.blockEvt.emit();
-                    return true;
-                });
-        }
+        if (gReplicator is null)
+            signalKey(db, key, o.type);
         else
-        {
-            // no servable data and no live waiter ⇒ drop the empty deque entry
-            auto p = gWaiters[db].get(key);
-            if (p !is null && p.empty)
-                gWaiters[db].remove(key);
-        }
+            p.first(o.containerLen, o.type, (Conn* w) nothrow {
+                if (w.blockEvtInit)
+                    w.blockEvt.emit();
+                return true;
+            });
     }
+    else if (p.empty)
+        gWaiters[db].remove(key);
+}
+
+/// `c` waits no more for `keys`: who is next in each is told of what is left there. `moved`: a
+/// key it moved something to.
+private void waitOver(Conn* c, scope const(RVal)[] keys, scope const(char)[] moved = null) nothrow @trusted
+{
+    c.popAwaited = false;
+    immutable db = c.dbp.db;
+    waitFinish(c);
+    foreach (ref k; keys)
+        wakeKey(db, *c.dbp, k.str);
+    if (moved.length)
+        wakeKey(db, *c.dbp, moved);
 }
 
 // Force-close another connection: its serveClient fiber unblocks from
@@ -4177,7 +4211,7 @@ private void shardDrainLoop() nothrow
                     if (didWrite(opcode, reply.data))
                     {
                         noteWrite(cmd);
-                        signalReadyKeys(cast(int) db, *myKeyspace(db));
+                        signalWritten(cast(int) db, *myKeyspace(db), cmd);
                         // AOF-per-shard (phase 2.6): the OWNER logs the hopped
                         // write — same tail contract as the local path (an
                         // effects override wins over the verbatim command).
@@ -5267,7 +5301,7 @@ private void amqpDataExec(scope const(char)[][] args, ref ByteBuffer reply,
         if (didWrite(opcode, reply.data))
         {
             noteWrite(cmd);
-            signalReadyKeys(db, *(sharded() ? myKeyspace2(cast(uint) db) : &gDbs[db]));
+            signalWritten(db, *(sharded() ? myKeyspace2(cast(uint) db) : &gDbs[db]), cmd);
             if (myAof().enabled)
             {
                 import dreads.commands : propagationOverride;
@@ -5395,7 +5429,7 @@ private void amqpApplyRpush(int db, scope const(char)[] key, scope const(char)[]
     if (!gWriteNoOp && reply.length && reply.data[0] != '-')
     {
         noteWrite(cmd);
-        signalReadyKeys(db, *ks);
+        signalWritten(db, *ks, cmd);
         if (aofOn)
         {
             if (!propagationOverride.empty)
@@ -6826,7 +6860,7 @@ private void appliedWrite(uint db, const ref RVal cmd) nothrow
     // the log is the record: an effect left here would pass for the next read's
     propagationOverride.clear();
     noteWrite(cmd);
-    signalReadyKeys(cast(int) db, *(sharded() ? myKeyspace2(db) : &gDbs[db]));
+    signalWritten(cast(int) db, *(sharded() ? myKeyspace2(db) : &gDbs[db]), cmd);
     if (gNotifyGate)
         flushPendingNotify();
     flushTracking(gApplyWriter);
@@ -14185,7 +14219,7 @@ private bool runDataCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         if (isW)
         {
             noteWrite(cmd); // WATCH visibility
-            signalReadyKeys(c.dbp.db, *c.dbp); // wake pop-family fronts
+            signalWritten(c.dbp.db, *c.dbp, cmd); // wake pop-family fronts
         }
         if (myAof().enabled)
         {
@@ -16398,8 +16432,7 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
     scope (exit)
         if (registered)
         {
-            waitFinish(&c);
-            signalReadyKeys(db, *c.dbp);
+            waitOver(&c, keys);
         }
     for (;;)
     {
@@ -16414,7 +16447,7 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
             if (!registered)
             {
                 ensureBlockEvt(&c);
-                waitRegister(db, keys, &c);
+                waitRegister(db, keys, type, &c);
                 registered = true;
             }
             ec = c.blockEvt.emitCount;
@@ -16457,7 +16490,7 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
                 }
                 if (obj is null || obj.containerLen == 0)
                     continue;
-                if ((anyKey || keys.length == 1) && !amongFirst(db, k.str, &c, obj.containerLen))
+                if ((anyKey || keys.length == 1) && !mayAsk(db, k.str, &c, obj.containerLen))
                 {
                     queued = true; // FIFO: earlier-blocked clients are served first
                     continue;
@@ -16496,7 +16529,15 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
                 foreach (ref a; cmd.arr)
                     repBulk(send, a.str);
             }
+            c.popSent = true;
+            if (c.popAwaited)
+            {
+                c.popAwaited = false;
+                foreach (ref k; keys)
+                    wakeKey(db, *c.dbp, k.str); // (they go on after this fiber has asked)
+            }
             raftServe(c, send.data, rep);
+            c.popSent = false;
             if (cast(const(char)[]) rep.data != nil)
             {
                 o.append(rep.data);
@@ -16572,8 +16613,7 @@ private void blockingPop(ref Conn c, const(RVal)[] args, bool fromLeft,
     scope (exit)
         if (registered)
         {
-            waitFinish(&c);
-            signalReadyKeys(db, *c.dbp);
+            waitOver(&c, keys);
         }
     for (;;)
     {
@@ -16606,7 +16646,7 @@ private void blockingPop(ref Conn c, const(RVal)[] args, bool fromLeft,
             }
             if (obj is null || obj.list.length == 0)
                 continue;
-            if (keyHeldByOther(db, k.str, &c))
+            if (keyHeldByOther(db, k.str, ObjType.list, &c))
                 continue; // FIFO: an earlier-blocked client serves this key first
             repArrayHeader(o, 2);
             repBulk(o, k.str);
@@ -16628,7 +16668,7 @@ private void blockingPop(ref Conn c, const(RVal)[] args, bool fromLeft,
         if (!registered)
         {
             ensureBlockEvt(&c);
-            waitRegister(db, keys, &c);
+            waitRegister(db, keys, ObjType.list, &c);
             registered = true;
         }
         flushBeforeBlock(c, o); // send replies to earlier pipelined cmds before parking
@@ -16674,8 +16714,7 @@ private void blockingZPop(ref Conn c, const(RVal)[] args, bool popMax,
     scope (exit)
         if (registered)
         {
-            waitFinish(&c);
-            signalReadyKeys(db, *c.dbp);
+            waitOver(&c, keys);
         }
     for (;;)
     {
@@ -16707,7 +16746,7 @@ private void blockingZPop(ref Conn c, const(RVal)[] args, bool popMax,
             }
             if (obj is null || obj.zset.length == 0)
                 continue;
-            if (keyHeldByOther(db, k.str, &c))
+            if (keyHeldByOther(db, k.str, ObjType.zset, &c))
                 continue; // FIFO: an earlier-blocked client serves this key first
             const(char)[] victim;
             repArrayHeader(o, 3);
@@ -16732,7 +16771,7 @@ private void blockingZPop(ref Conn c, const(RVal)[] args, bool popMax,
         if (!registered)
         {
             ensureBlockEvt(&c);
-            waitRegister(db, keys, &c);
+            waitRegister(db, keys, ObjType.zset, &c);
             registered = true;
         }
         flushBeforeBlock(c, o); // send replies to earlier pipelined cmds before parking
@@ -16818,8 +16857,7 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
     scope (exit)
         if (registered)
         {
-            waitFinish(&c);
-            signalReadyKeys(db, *c.dbp);
+            waitOver(&c, blockKeys, verb == "LMOVE" || verb == "RPOPLPUSH" ? argTokens[1].str : null);
         }
     // the rewritten command replies through the connection's protocol, so the
     // "nothing to serve" sentinel is `_` under RESP3
@@ -16851,7 +16889,7 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
         // inline — queue behind it (see keyHeldByOther / blockingPop). Multi-key
         // BLMPOP/BZMPOP is left to dispatch's own first-with-data pick.
         immutable srcHeld = blockKeys.length == 1
-            && keyHeldByOther(db, blockKeys[0].str, &c);
+            && keyHeldByOther(db, blockKeys[0].str, srcType, &c);
         if ((firstPass || st == 1) && !srcHeld)
         {
             dispatch(cmd2, *c.dbp, attempt, arena);
@@ -16893,7 +16931,7 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
         {
             ensureBlockEvt(&c);
             if (blockKeys.length)
-                waitRegister(db, blockKeys, &c);
+                waitRegister(db, blockKeys, srcType, &c);
             registered = true;
         }
         flushBeforeBlock(c, o); // send replies to earlier pipelined cmds before parking
