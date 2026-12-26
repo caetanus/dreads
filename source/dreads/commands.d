@@ -16,6 +16,7 @@ import dreads.aclcat : gCmdCats, cmdIx;
 import dreads.acl : aclCmdIndex;
 import dreads.smallset : SmallSet;
 import dreads.mem : Arena, ByteBuffer, mallocAppend;
+import dreads.amqpdry : listGrew;
 import dreads.notify : notifyKeyspaceEvent, notifyKeyspaceEventDb, NClass, gNotifyDb;
 import dreads.obj : Keyspace, ObjType, RObj, gDbs, NUM_DBS, RESP_DBS, gExpiredFields, gImportMode,
     gImportSourceActive;
@@ -1395,6 +1396,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                     obj.list.pushBack(a.str);
             }
             notifyKeyspaceEvent(NClass.list, uname[0] == 'L' ? "lpush" : "rpush", args[0].str);
+            listGrew(args[0].str);
             repInt(o, cast(long) obj.list.length);
             break;
         }
@@ -4856,6 +4858,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                     obj.list.pushBack(a.str);
             }
             notifyKeyspaceEvent(NClass.list, uname[0] == 'L' ? "lpush" : "rpush", args[0].str);
+            listGrew(args[0].str);
             repInt(o, cast(long) obj.list.length);
             break;
         }
@@ -6035,6 +6038,7 @@ private void lmove(ref Keyspace ks, scope const(char)[] src, scope const(char)[]
     else
         d.list.pushBack(v);
     notifyKeyspaceEvent(NClass.list, toLeft ? "lpush" : "rpush", dst);
+    listGrew(dst);
     auto s2 = ks.lookup(src);
     if (s2 !is null)
         ks.delIfEmpty(src, s2);

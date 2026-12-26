@@ -4,6 +4,7 @@
 /// x-max-length-bytes, x-overflow, x-delivery-limit, x-max-priority.
 module checks.amqp_conformance;
 
+import core.time : usecs;
 import lib, amqp, amqpraw, skin;
 
 int run(Env e) { return conform(e, "amqp_conformance", "amqp", (p, s, r) => all(p, r)); }
@@ -110,6 +111,43 @@ private void all(ushort p, Report rep)
         rep.want("publish and then get", bodies(d.drain("mix")), numbered("x", 1000));
         d.bye();
     });
+
+    // a message wakes the consumer of an empty queue: with a look every 1 ms 1000 took 1.2 s, and a
+    // wake that is lost costs 0.1 s
+    foreach (many; [1, 4])
+        part("a message wakes its consumer", {
+            enum N = 1000;
+            immutable name = format("idle%d", many);
+            c.queue(name);
+            Amqp[] ks;
+            foreach (_; 0 .. many)
+            {
+                ks ~= new Amqp(p);
+                ks[$ - 1].consume(name, 0);
+            }
+            double best = double.max;
+            foreach (turn; 0 .. 3)
+            {
+                immutable t = clock, had = ks.map!(k => k.got.length).sum;
+                foreach (i; 0 .. N)
+                {
+                    c.post("", name, format("%d", i));
+                    if (many == 1)
+                        ks[0].expect(had + i + 1);
+                    else
+                        for (immutable limit = clock + 5; ks.map!(k => k.got.length).sum < had + i + 1 && clock < limit;)
+                            sleep(20.usecs);
+                }
+                best = min(best, clock - t);
+                rep.want(format("%d consumer(s) got", many), ks.map!(k => k.got.length).sum - had, size_t(N));
+                if (best < .6)
+                    break;
+            }
+            if (best >= .6)
+                rep.fail(format("%d messages, one at a time, to %d idle consumer(s) took %.2f s", N, many, best));
+            foreach (k; ks)
+                k.cut();
+        });
 
     // the ack is what lets the next one go, not a clock of 1 ms: 1000 took 1.2 s
     part("an ack opens the window", {

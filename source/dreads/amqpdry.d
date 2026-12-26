@@ -1,0 +1,207 @@
+/// AMQP consumers of an empty queue sleep until something comes into it.
+///
+/// Each shard keeps, for the queues it owns, which shards have a consumer that found the queue
+/// empty; the write that puts something in tells them, once. A shard keeps, for its own consumers,
+/// what it has asked for. Between shards all of it goes by message (ShardMsg.amqpDry): nothing here
+/// is read by another thread. A notice that is lost costs one TICK, no more.
+module dreads.amqpdry;
+
+import core.time : Duration, msecs;
+import dreads.obj : gDbs, Keyspace, ObjType;
+import dreads.shard : myKeyspace, sharded, shardEnqueue, ShardMsg, shardOfSlot, shardTryEnqueue, shardWake, tShard;
+import vibe.core.sync : createManualEvent, LocalManualEvent;
+
+private enum TICK = 100.msecs;
+private enum MAX_KEYS = 4096; // of queues nobody waits for any more; then they are thrown out
+
+// the owner's side
+private ulong[string] tWant; // queue key -> shards to tell
+private int tDry; // how many of them have any
+
+// the consumers' side
+private Dry[][string] tHere; // queue key -> this shard's consumers
+private bool[string] tAsked; // the owner knows of us, and has not told us yet
+
+/// One consumer.
+final class Dry
+{
+    private LocalManualEvent evt;
+    private string key;
+    private bool told; // something came in
+    private bool look; // see wake
+
+    this(string key) nothrow
+    {
+        this.key = key;
+        evt = createManualEvent();
+        try
+            tHere[key] ~= this;
+        catch (Exception)
+        {
+        }
+    }
+
+    /// It consumes no more.
+    void end() nothrow
+    {
+        auto all = key in tHere;
+        if (all is null)
+            return;
+        foreach (i, d; *all)
+            if (d is this)
+            {
+                (*all)[i] = (*all)[$ - 1];
+                *all = (*all)[0 .. $ - 1];
+                break;
+            }
+        if (all.length == 0)
+            tHere.remove(key);
+    }
+
+    /// Something else to look at: the connection, the channel or the queue may be gone.
+    void wake() nothrow
+    {
+        look = true;
+        evt.emit();
+    }
+
+    private void tell() nothrow
+    {
+        told = true;
+        evt.emit();
+    }
+
+    /// The queue was empty: until something comes into it, or a TICK. True: it was told.
+    bool wait(uint db)
+    {
+        told = false;
+        auto seen = evt.emitCount;
+        ask(key, db);
+        if (!told && !look)
+            cast(void) evt.wait(TICK, seen);
+        look = false;
+        return told;
+    }
+}
+
+private void ask(string key, uint db) nothrow
+{
+    import dreads.mem : ByteBuffer;
+    import dreads.slots : keyToSlot;
+
+    if (key in tAsked)
+        return;
+    try
+        tAsked[key] = true;
+    catch (Exception)
+        return;
+    immutable owner = sharded() ? cast(uint) shardOfSlot(keyToSlot(key)) : tShard;
+    if (owner == tShard)
+        return want(key, tShard, db);
+    ByteBuffer m; // (not static: a full lane makes this fiber wait)
+    m.appendByte(cast(char) db);
+    m.append(key);
+    shardEnqueue(owner, m.data, null, tShard, ShardMsg.amqpDry);
+    shardWake(owner);
+}
+
+// (owner) `shard` has a consumer that found the queue empty.
+private void want(scope const(char)[] key, uint shard, uint db) nothrow @trusted
+{
+    auto o = (sharded() ? myKeyspace(db) : &gDbs[db]).lookup(key);
+    if (o !is null && o.type == ObjType.list && o.list.length != 0) // it came meanwhile
+    {
+        if (tell(key, shard))
+            return;
+    }
+    try
+    {
+        auto p = cast(string) key in tWant;
+        if (p is null)
+        {
+            if (tWant.length >= MAX_KEYS + tDry)
+                foreach (k; tWant.keys)
+                    if (tWant[k] == 0)
+                        tWant.remove(k);
+            tWant[key.idup] = 0;
+            p = cast(string) key in tWant;
+        }
+        if (*p == 0)
+            tDry++;
+        *p |= 1UL << shard;
+    }
+    catch (Exception)
+    {
+    }
+}
+
+/// (owner) A list has grown; called by the commands that do it, so it never waits.
+pragma(inline, true)
+void listGrew(scope const(char)[] key) @nogc nothrow @trusted
+{
+    // (an emit is not declared @nogc, but it only puts fibers in a queue)
+    if (tDry != 0)
+        (cast(void function(scope const(char)[]) @nogc nothrow)&grew)(key);
+}
+
+pragma(inline, false)
+private void grew(scope const(char)[] key) nothrow @trusted
+{
+    import core.bitop : bsf;
+
+    auto p = cast(string) key in tWant;
+    if (p is null || *p == 0)
+        return;
+    ulong left;
+    for (auto m = *p; m != 0; m &= m - 1)
+    {
+        immutable s = cast(uint) bsf(m);
+        if (!tell(key, s))
+            left |= 1UL << s; // (with the next one)
+    }
+    *p = left;
+    if (left == 0)
+        tDry--;
+}
+
+// (owner) False: its lane is full.
+private bool tell(scope const(char)[] key, uint shard) nothrow
+{
+    if (shard == tShard)
+    {
+        cameIn(key);
+        return true;
+    }
+    if (!shardTryEnqueue(shard, cast(const(ubyte)[]) key, null, tShard | TOLD, ShardMsg.amqpDry))
+        return false;
+    shardWake(shard);
+    return true;
+}
+
+private enum ulong TOLD = 1UL << 32; // (in `meta`) from the owner
+
+// This shard's consumers of the queue may look again.
+private void cameIn(scope const(char)[] key) nothrow @trusted
+{
+    tAsked.remove(cast(string) key);
+    if (auto all = cast(string) key in tHere)
+        foreach (d; *all)
+            d.tell();
+}
+
+/// The queue is no more.
+void wakeAll(scope const(char)[] key) nothrow @trusted
+{
+    if (auto all = cast(string) key in tHere)
+        foreach (d; *all)
+            d.wake();
+}
+
+/// A ShardMsg.amqpDry.
+void dryMsg(scope const(ubyte)[] p, ulong meta) nothrow @trusted
+{
+    if (meta & TOLD)
+        cameIn(cast(const(char)[]) p);
+    else if (p.length > 1)
+        want(cast(const(char)[]) p[1 .. $], cast(uint) meta, p[0]);
+}
