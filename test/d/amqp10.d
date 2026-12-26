@@ -1,5 +1,5 @@
-/// A small AMQP 1.0 receiver for the checks: takes deliveries, and accepts, rejects or releases
-/// them when told to.
+/// A small AMQP 1.0 client for the checks: one takes deliveries, and accepts, rejects or releases
+/// them when told to; one sends and waits until all is accepted.
 module amqp10;
 
 import lib;
@@ -42,14 +42,13 @@ private string map(string key, ubyte value)
     return "\xC1" ~ cast(char)(1 + all.length) ~ "\2" ~ all;
 }
 
-/// A connection with one session and one receiving link.
-final class Receiver
+/// A connection with one session, for one link.
+abstract class Link
 {
-    uint[] ids; /// the deliveries that came
     private TCPConnection sock;
     private ubyte[] buf;
 
-    this(ushort port, string queue, uint credit, ubyte priority = 0)
+    private this(ushort port)
     {
         sock = connectTCP("127.0.0.1", port);
         sock.tcpNoDelay = true;
@@ -64,42 +63,9 @@ final class Receiver
         until('\x10');
         send(list('\x11', NULL, uint_(0), uint_(2048), uint_(2048))); // begin
         until('\x11');
-        send(list('\x12', text("link"), uint_(0), TRUE, NULL, NULL, list('\x28', text(queue)), NULL,
-                NULL, NULL, uint_(0), NULL, NULL, NULL, map("rabbitmq:priority", priority))); // attach
-        until('\x12');
-        send(list('\x13', uint_(0), uint_(2048), uint_(0), uint_(2048), uint_(0), uint_(0), uint_(credit))); // flow
-    }
-
-    /// Wait for one more.
-    void next()
-    {
-        auto p = until('\x14'); // transfer: a list that starts with the handle and the delivery's number
-        size_t at = p[3] == 0xD0 ? 12 : 6;
-        number(p, at);
-        ids ~= number(p, at);
-    }
-
-    /// Settle those from `first` to `last` of `ids`.
-    void settle(size_t first, size_t last, Outcome o)
-    {
-        send(list('\x15', TRUE, uint_(ids[first]), uint_(ids[last]), TRUE, "\0\x53" ~ cast(char) o ~ EMPTY));
     }
 
     void cut() { sock.close(); }
-
-    /// End the link, or the session, and wait until the server has.
-    void detach()
-    {
-        send(list('\x16', uint_(0), TRUE));
-        until('\x16');
-    }
-
-    /// ditto
-    void end()
-    {
-        send(list('\x17'));
-        until('\x17');
-    }
 
     private static uint number(string p, ref size_t at)
     {
@@ -115,7 +81,9 @@ final class Receiver
 
     private void write(string s) { sock.write(cast(const(ubyte)[]) s); }
 
-    private void send(string performative, char type = 0) { write(be32(8 + performative.length) ~ "\2" ~ type ~ "\0\0" ~ performative); }
+    private static string framed(string performative, char type = 0) { return be32(8 + performative.length) ~ "\2" ~ type ~ "\0\0" ~ performative; }
+
+    private void send(string performative, char type = 0) { write(framed(performative, type)); }
 
     private string take(size_t n)
     {
@@ -150,4 +118,79 @@ final class Receiver
     }
 
     private static string cut(string p) { return p.filter!(c => c >= ' ' && c < 127).to!string; }
+}
+
+/// One that receives.
+final class Receiver : Link
+{
+    uint[] ids; /// the deliveries that came
+
+    this(ushort port, string queue, uint credit, ubyte priority = 0)
+    {
+        super(port);
+        send(list('\x12', text("link"), uint_(0), TRUE, NULL, NULL, list('\x28', text(queue)), NULL,
+                NULL, NULL, uint_(0), NULL, NULL, NULL, map("rabbitmq:priority", priority))); // attach
+        until('\x12');
+        send(list('\x13', uint_(0), uint_(2048), uint_(0), uint_(2048), uint_(0), uint_(0), uint_(credit))); // flow
+    }
+
+    /// Wait for one more.
+    void next()
+    {
+        auto p = until('\x14'); // transfer: a list that starts with the handle and the delivery's number
+        size_t at = p[3] == 0xD0 ? 12 : 6;
+        number(p, at);
+        ids ~= number(p, at);
+    }
+
+    /// Settle those from `first` to `last` of `ids`.
+    void settle(size_t first, size_t last, Outcome o)
+    {
+        send(list('\x15', TRUE, uint_(ids[first]), uint_(ids[last]), TRUE, "\0\x53" ~ cast(char) o ~ EMPTY));
+    }
+
+    /// End the link, or the session, and wait until the server has.
+    void detach()
+    {
+        send(list('\x16', uint_(0), TRUE));
+        until('\x16');
+    }
+
+    /// ditto
+    void end()
+    {
+        send(list('\x17'));
+        until('\x17');
+    }
+}
+
+/// One that sends.
+final class Sender : Link
+{
+    private uint sent;
+
+    this(ushort port, string queue)
+    {
+        super(port);
+        send(list('\x12', text("link"), uint_(0), FALSE, NULL, NULL, list('\x28'), list('\x29', text(queue)),
+                NULL, NULL, uint_(0))); // attach
+        until('\x13'); // (there is credit)
+    }
+
+    /// Send these, and wait until the server has said of each that it has it.
+    void confirmed(string[] bodies)
+    {
+        string all;
+        foreach (b; bodies)
+            all ~= framed(list('\x14', uint_(0), uint_(sent++), binary("t"), uint_(0), FALSE) ~ "\0\x53\x75" ~ binary(b));
+        write(all);
+        for (uint left = cast(uint) bodies.length; left;)
+        {
+            auto p = until('\x15'); // disposition: role, first, last, settled, state
+            size_t at = p[3] == 0xD0 ? 13 : 7;
+            immutable first = number(p, at), last = number(p, at);
+            enforce(p[at + 1 .. $].startsWith("\0\x53\x24"), "AMQP 1.0: not accepted");
+            left -= last - first + 1;
+        }
+    }
 }
