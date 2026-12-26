@@ -97,7 +97,8 @@ Client-id **takeover** ([MQTT-3.1.4-2]) is coordinated across shards.
   DISCONNECT.
 - **Shared subscriptions** — `$share/<group>/<filter>`: one member of the group
   receives each message. With several shards the publisher's shard picks the member's
-  shard, in proportion to the members on each; within a shard it is round-robin.
+  shard, in proportion to the members on each; within a shard it is round-robin. For
+  3.1.1 clients too.
 - **Subscription identifiers** — echoed on every matching PUBLISH.
 - **Topic aliases** — inbound and outbound.
 - **Flow control** — v5 **receive-maximum** in both directions; QoS 1/2 deliveries
@@ -145,6 +146,12 @@ differences below are the exceptions.
 - **Overlapping subscriptions may deliver duplicates.** A client subscribed to two
   filters that both match a topic can receive the message twice — the 3.1.1 spec
   explicitly permits this.
+
+- **A filter that is wrong is refused, and the connection stays**: `0x8F` in SUBACK (`0x80`
+  in 3.1.1), where mosquitto hangs up. 240 questions, most of them wrong in some way,
+  are kept in `test/d/data/mqtt_answers.txt` with mosquitto's answers and ours.
+- **`$`-topics are the server's**: what a client publishes there goes nowhere, and a v5
+  client is told so (`0x87` in PUBACK/PUBREC, as for a topic its ACL does not allow).
 
 ### Not done yet — gaps we will close
 
