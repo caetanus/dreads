@@ -28,6 +28,7 @@ int run(Env e)
     immutable secs = e.args.length > 1 ? e.args[1].to!double : 25;
     auto rnd = Random(e.args.length > 2 ? e.args[2].to!uint : 1);
     auto rep = new Report;
+    tryJudge(rep);
     // the network between the nodes: a relay for each direction
     auto links = new Links(e.port);
     Server[] nodes;
@@ -188,6 +189,7 @@ int run(Env e)
         if (!eventually(() => ask(n.port, iota(KEYS).map!(k => q("GET", format("h%d", k))).array).enumerate.all!(x => x.value == format("end%d", x.index)), 20.seconds))
             rep.fail(format("node %d does not get to the last state", i + 1));
     size_t told, open, hidden;
+    immutable blind = all[].count!(ws => !ws.any!(w => w.told && w.old == "nil")); // keys
     foreach (k, ws; all)
     {
         judge(rep, format("h%d", k), ws);
@@ -199,7 +201,7 @@ int run(Env e)
         open += ws.count!(w => !w.told);
         hidden += ws.count!(w => w.refused && w.value in seen);
     }
-    note(format("%d writes answered, %d not or refused (%d of the refused were done); %-(%s %d, %)", told, open, hidden, did));
+    note(format("%d writes answered, %d not or refused (%d of the refused were done), the first of %d keys not; %-(%s %d, %)", told, open, hidden, blind, did));
     if (told < 1000)
         rep.fail("too few writes to tell anything");
     return rep.end(sh ~ " shard(s)");
@@ -210,6 +212,8 @@ int run(Env e)
 /// the other.
 private void judge(Report rep, string key, Write[] ws)
 {
+    if (!ws.any!(w => w.told))
+        return rep.fail(key ~ ": no write was answered");
     size_t[string] byValue;
     foreach (i, ref w; ws)
         byValue[w.value] = i;
@@ -249,17 +253,18 @@ private void judge(Report rep, string key, Write[] ws)
         chains ~= c;
     }
 
-    if (auto p = "nil" in next)
-        follow(*p);
-    else
-        return rep.fail(key ~ ": nobody was first");
+    // The first write may be one that was not answered: then nobody tells of the empty key, and
+    // any chain that begins so may be the first.
+    immutable toldFirst = ("nil" in next) !is null;
+    if (toldFirst)
+        follow(next["nil"]);
     foreach (ref w; ws)
         if (!w.told && w.value in next)
             follow(w.value);
     if (placed != ws.count!(w => w.told))
         return rep.fail(format("%s: %d answered writes replaced each other in a circle", key, ws.count!(w => w.told) - placed));
-    // A before B if one of A ended before one of B began. The first chain begins with the empty key.
-    bool before(size_t a, size_t b) { return a == 0 || chains[a].firstTo < chains[b].lastFrom; }
+    // A before B if one of A ended before one of B began. The one that found the empty key is the first.
+    bool before(size_t a, size_t b) { return toldFirst && a == 0 || chains[a].firstTo < chains[b].lastFrom; }
     bool[] gone = new bool[chains.length];
     foreach (_; 0 .. chains.length)
     {
@@ -268,6 +273,33 @@ private void judge(Report rep, string key, Write[] ws)
             return rep.fail(format("%s: no order of the writes agrees with the time they were made", key));
         gone[k] = true;
     }
+}
+
+/// The judge itself: what it must take, and what it must not.
+private void tryJudge(Report rep)
+{
+    static Write w(string v, string old, double from, double to) { return Write(v, old, from, to, old !is null); }
+
+    void see(string what, bool good, Write[] ws)
+    {
+        auto r = new Report;
+        judge(r, "k", ws);
+        if (r.ok != good)
+            rep.fail("the judge is wrong on: " ~ what);
+    }
+
+    see("one after the other", true, [w("1", "nil", 0, 1), w("2", "1", 2, 3)]);
+    see("the first was not answered", true, [w("1", null, 0, 1), w("2", "1", 2, 3), w("3", "2", 4, 5)]);
+    see("one in the middle was not answered", true, [w("1", "nil", 0, 1), w("2", null, 2, 3), w("3", "2", 4, 5)]);
+    see("first, not answered, but asked for after the others were over", false, [w("1", null, 9, 10), w("2", "1", 2, 3)]);
+    see("a write lost", false, [w("1", "nil", 0, 1), w("2", "1", 2, 3), w("3", "1", 4, 5)]);
+    see("all lost", false, [w("1", "nil", 0, 1), w("2", "nil", 2, 3)]);
+    see("all lost, the first not answered", false, [w("1", null, 0, 1), w("2", "1", 2, 3), w("3", "nil", 4, 5)]);
+    see("in a circle", false, [w("1", "2", 0, 1), w("2", "1", 0, 1)]);
+    see("a value nobody wrote", false, [w("1", "7", 0, 1)]);
+    see("against the clock", false, [w("1", "nil", 4, 5), w("2", "1", 0, 1)]);
+    see("two beginnings, each before the other", false,
+            [w("1", null, 0, 9), w("2", "1", 0, 1), w("3", "2", 6, 7), w("4", null, 0, 9), w("5", "4", 0, 1), w("6", "5", 6, 7)]);
 }
 
 /// A relay for each direction between two nodes, that can fall silent.
