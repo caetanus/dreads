@@ -111,6 +111,35 @@ private void all(ushort p, Report rep)
         d.bye();
     });
 
+    // the ack is what lets the next one go, not a clock of 1 ms: 1000 took 1.2 s
+    part("an ack opens the window", {
+        enum N = 1000;
+        double best = double.max;
+        foreach (turn; 0 .. 3) // (something else may hold the machine once)
+        {
+            immutable name = format("fast%d", turn);
+            c.queue(name);
+            foreach (m; numbered("f", N))
+                c.post("", name, m);
+            c.settle();
+            auto k = new Amqp(p);
+            immutable t = clock;
+            k.consume(name, 1);
+            foreach (i; 0 .. N)
+                if (k.expect(i + 1))
+                    k.ack(k.got[i].tag);
+                else
+                    break;
+            best = min(best, clock - t);
+            rep.want("all of them", bodies(k.got), numbered("f", N));
+            k.bye();
+            if (best < .5)
+                break;
+        }
+        if (best >= .5)
+            rep.fail(format("%d messages, each acknowledged before the next, took %.2f s", N, best));
+    });
+
     // each acknowledged as it comes: a window that is full must not hold back what it already has
     foreach (window; [1, 5, 50])
         part("window", {
