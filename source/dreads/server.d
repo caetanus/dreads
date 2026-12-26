@@ -5330,6 +5330,7 @@ private void amqpInstallHooks() nothrow
         i += 2;
         if (i + n > d.length)
             return false;
+        outPayload.clear(); // (the hop yielded: others may have filled it meanwhile)
         outPayload.append(d[i .. i + n]);
         return true;
     };
@@ -5447,6 +5448,7 @@ private void amqpInstallHooks() nothrow
         i += 2;
         if (i + n > d.length)
             return false;
+        outHead.clear(); // (as above)
         outHead.append(d[i .. i + n]);
         return true;
     };
@@ -5470,6 +5472,7 @@ private void amqpInstallHooks() nothrow
         i += 2;
         if (i + n > d.length)
             return false;
+        outPayload.clear(); // (the hop yielded: others may have filled it meanwhile)
         outPayload.append(d[i .. i + n]);
         return true;
     };

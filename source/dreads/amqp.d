@@ -176,6 +176,7 @@ private bool takeOne(scope const(char)[] key, bool keep, ref ByteBuffer pay, out
     size_t i = 1, n = 0;
     for (; i < d.length && d[i] != '\r'; i++)
         n = n * 10 + (d[i] - '0');
+    pay.clear(); // (the hop yielded: others may have filled it meanwhile)
     pay.append(d[i + 2 .. i + 2 + n]);
     return true;
 }
@@ -513,7 +514,10 @@ private uint queueKeyRead(scope const(char)[] q, ref ByteBuffer o) nothrow @trus
             continue; // never used: no key to probe, no LLEN to pay for
         queueKeyPrio(q, lvl, o);
         if (gAmqpLen(o.data.asChars) > 0)
+        {
+            queueKeyPrio(q, lvl, o); // again: that yielded, and `o` may be shared by the fibers here
             return lvl;
+        }
     }
     queueKey(q, o);
     return 0;
@@ -535,7 +539,10 @@ private bool queueKeyEvict(scope const(char)[] q, ref ByteBuffer o) nothrow @tru
             continue;
         queueKeyPrio(q, lvl, o);
         if (gAmqpLen(o.data.asChars) > 0)
+        {
+            queueKeyPrio(q, lvl, o); // (as above)
             return true;
+        }
     }
     return false; // every level empty
 }
@@ -6109,6 +6116,7 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
             return;
         static ByteBuffer kb3; // TLS
         queueKey(q, kb3);
+        uint lvlP;
         // x-max-priority: the message lands in the list for ITS priority level.
         // Level 0 is the queue's own key, so a plain FIFO queue never takes this
         // branch and its key is unchanged.
@@ -6121,7 +6129,7 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
                 const(char)[] rkP;
                 const(ubyte)[] prP, bdP;
                 splitRecord(cast(const(ubyte)[]) payload, pmP, dthP, rkP, prP, bdP);
-                immutable lvlP = propsPriority(prP, mp);
+                lvlP = propsPriority(prP, mp);
                 prioAnnounce(q, lvlP); // first use of a level: tell every shard
                 queueKeyPrio(q, lvlP, kb3);
             }
@@ -6148,6 +6156,8 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
                 return; // not enqueued: routed stays 0 for this queue
             }
         }
+        if (ovf == 1) // the probes yielded: another publisher here has written its queue's key over ours
+            queueKeyPrio(q, lvlP, kb3);
         // FIRE the RPUSH: a local key applies inline, a remote one is enqueued into
         // the owner's ring and forgotten (the ring guarantees delivery — see
         // gAmqpPushStage). The confirm ships at the batch flush, already promised.
@@ -8190,10 +8200,13 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                         // drain now.
                         if (cMaxPrio > 0)
                             cast(void) queueKeyRead(qq, kb);
+                        // no more than there is room for: what this consumer may not
+                        // have yet is for the others of the queue
+                        immutable want = na || limit - chanN > 64 ? 64 : cast(int)(limit - chanN);
                         if (keep)
-                            batchLeft = gAmqpTake(kb.data.asChars, 64, batch, batchId);
+                            batchLeft = gAmqpTake(kb.data.asChars, want, batch, batchId);
                         else if (gAmqpPopN !is null)
-                            batchLeft = gAmqpPopN(kb.data.asChars, 64, batch);
+                            batchLeft = gAmqpPopN(kb.data.asChars, want, batch);
                         else if (gAmqpPop !is null && gAmqpPop(kb.data.asChars, pay))
                         {
                             batchLeft = -1; // legacy single-pop already in `pay`
