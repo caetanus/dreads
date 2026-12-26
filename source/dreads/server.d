@@ -3620,7 +3620,7 @@ private bool mayAsk(int db, scope const(char)[] key, Conn* c, size_t items) noth
 @hotText
 private void signalReadyKeys(int db, ref Keyspace ks) nothrow @trusted
 {
-    if (somebodyWaits(db))
+    if (somebodyWaits && gWaiters[db].length)
         wakeAnyKey(db, ks);
 }
 
@@ -3628,17 +3628,70 @@ private void signalReadyKeys(int db, ref Keyspace ks) nothrow @trusted
 @hotText
 private void signalWritten(int db, ref Keyspace ks, const ref RVal cmd) nothrow @trusted
 {
-    if (somebodyWaits(db))
+    if (!somebodyWaits)
+        return;
+    if (gWaiters[db].length)
         wakeWritten(db, ks, cmd);
+    signalElsewhere(db, cmd);
+}
+
+/// And in the other databases, for the commands that write there: MOVE, COPY ... DB, SWAPDB.
+pragma(inline, true)
+private void signalElsewhere(int db, const ref RVal cmd) nothrow @trusted
+{
+    auto name = cmd.arr[0].str;
+    if (name.length == 4 && ((name[0] | 0x20) == 'm' || (name[0] | 0x20) == 'c') || name.length == 6 && (name[0] | 0x20) == 's')
+        wakeElsewhere(db, cmd.arr);
+}
+
+pragma(inline, false)
+private void wakeElsewhere(int from, scope const(RVal)[] arr) nothrow @trusted
+{
+    immutable all = eqICDebug(arr[0].str, "SWAPDB");
+    const(char)[] key;
+    if (eqICDebug(arr[0].str, "MOVE") && arr.length > 1)
+        key = arr[1].str;
+    else if (eqICDebug(arr[0].str, "COPY") && arr.length > 2)
+        key = arr[2].str;
+    else if (!all)
+        return;
+    foreach (db; 0 .. NUM_DBS)
+        if (db != from && gWaiters[db].length)
+            wakeIn(db, all ? null : key, all);
+}
+
+/// Who waits for `key`, or for any, in a database that need not be the one being served.
+private void wakeIn(int db, scope const(char)[] key, bool any) nothrow @trusted
+{
+    import dreads.notify : gNotifyDb;
+
+    immutable was = gNotifyDb;
+    scope (exit)
+        gNotifyDb = was;
+    gNotifyDb = cast(typeof(gNotifyDb)) db; // (looking a key up may find it expired)
+    auto ks = sharded() ? myKeyspace2(db) : &gDbs[db];
+    if (any)
+        wakeAnyKey(db, *ks);
+    else
+        wakeKey(db, *ks, key);
+}
+
+/// After a script or a transaction, which may have written to any database.
+private void signalAllDbs() nothrow @trusted
+{
+    if (somebodyWaits)
+        foreach (db; 0 .. NUM_DBS)
+            if (gWaiters[db].length)
+                wakeIn(db, null, true);
 }
 
 pragma(inline, true)
-private bool somebodyWaits(int db) nothrow @trusted
+private bool somebodyWaits() nothrow @trusted
 {
     import core.atomic : atomicLoad, MemoryOrder;
     import dreads.obj : gBlockedClients;
 
-    return atomicLoad!(MemoryOrder.raw)(gBlockedClients) != 0 && gWaiters[db].length != 0;
+    return atomicLoad!(MemoryOrder.raw)(gBlockedClients) != 0;
 }
 
 pragma(inline, false)
@@ -4400,6 +4453,8 @@ private void shardDrainLoop() nothrow
                 {
                     noteWriteInside(cmd);
                     anyWrite = true;
+                    if (somebodyWaits)
+                        signalElsewhere(cast(int) db, cmd);
                     if (myAof().enabled) // per-section: replay-equivalent (v1
                     {                    // doesn't wrap the txn in MULTI/EXEC)
                         if (!propagationOverride.empty)
@@ -6257,7 +6312,6 @@ private void raftDispatch(const ref RVal cmd, uint db, ref ByteBuffer reply, ref
         immutable at = reply.length;
         if (unitSelects(q, db)) // (nobody waits for the replies of such a one)
         {
-            signalReadyKeys(cast(int) ks.db, *ks);
             ks = sharded() ? myKeyspace2(db) : &gDbs[db];
             continue;
         }
@@ -6278,7 +6332,7 @@ private void raftDispatch(const ref RVal cmd, uint db, ref ByteBuffer reply, ref
     gApplying = false;
     // whoever waits is woken at the end
     wakeKeyActivity();
-    signalReadyKeys(cast(int) db, *ks);
+    signalAllDbs();
     if (gNotifyGate)
         flushPendingNotify();
     flushTracking(gApplyWriter);
@@ -10253,9 +10307,8 @@ private bool raftSettle() nothrow
 private void scriptShardDone(ulong dbs) nothrow
 {
     wakeKeyActivity();
-    foreach (db; 0 .. NUM_DBS)
-        if (dbs >> db & 1)
-            signalReadyKeys(cast(int) db, *(sharded() ? myKeyspace2(db) : &gDbs[db]));
+    if (dbs)
+        signalAllDbs(); // (MOVE writes to one more than its own)
     if (gNotifyGate)
         flushPendingNotify();
     if (gReplicator !is null)
@@ -13927,7 +13980,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
                 if (!gLuaPoolUp) // (else each write was noted, see gScriptShardWrote)
                     noteWriteAll();
                 wakeKeyActivity();
-                signalReadyKeys(c.dbp.db, *c.dbp);
+                signalAllDbs();
             }
             return true;
         }

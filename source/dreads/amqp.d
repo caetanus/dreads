@@ -2603,9 +2603,42 @@ private struct TxPub
 private struct TxSettle
 {
     ulong tag;
-    ubyte kind; // 0 = ack, 1 = nack, 2 = reject
-    bool multiple;
+    bool ack; // else nack or reject
     bool requeue;
+}
+
+/// A settle inside a transaction: noted for the commit on every delivery it means, which are those
+/// there now and not what comes until then. Each is noted once, so there are no more of them than
+/// deliveries without an answer, and those have their bounds.
+private void txSettle(AmqpConn c, ushort chan, ref Channel ch, ulong tag, bool ack, bool multiple, bool requeue) nothrow @trusted
+{
+    import std.algorithm.sorting : sort;
+
+    try
+    {
+        ulong[] tags;
+        if (multiple)
+        {
+            foreach (t, ref u; c.unacked)
+                if ((tag == 0 || t <= tag) && u.chan == chan && !u.tx)
+                    tags ~= t;
+            if (requeue) // (given back to the front: the last one first)
+                sort!"a > b"(tags);
+            else
+                sort(tags);
+        }
+        else
+            tags = [tag];
+        foreach (t; tags)
+            if (auto u = t in c.unacked)
+            {
+                u.tx = ack ? Unacked.ACKED : Unacked.REFUSED;
+                ch.txSettles ~= TxSettle(t, ack, requeue);
+            }
+    }
+    catch (Exception)
+    {
+    }
 }
 
 /// [bug 21846] ack/nack/reject with an unknown delivery-tag is an IMMEDIATE
@@ -2635,12 +2668,7 @@ private bool settleTagUnknown(AmqpConn c, ushort chan, ulong tag, bool multiple,
         auto u = pu !is null ? pu : (tag in c.unacked);
         if (u is null || u.chan != chan)
             return true;
-        if (auto tch = chan in c.chans)
-            if (tch.txMode)
-                foreach (ref tsx; tch.txSettles)
-                    if (tsx.tag == tag && !tsx.multiple)
-                        return true; // second settle of the same tag inside the tx
-        return false;
+        return u.tx != 0; // a second settle of it inside the transaction
     }
     catch (Exception)
     {
@@ -2649,13 +2677,11 @@ private bool settleTagUnknown(AmqpConn c, ushort chan, ulong tag, bool multiple,
 }
 
 /// Cap the buffered work of one open transaction (unbounded would be a RAM DoS:
-/// a client that tx.selects and never commits). The BYTE cap is the real bound —
-/// a message body reaches AMQP_MAX_BODY (128MB), so 100k of them would be
-/// terabytes; the count cap only guards the tiny settle structs.
-private enum size_t AMQP_MAX_TX = 100_000;
+/// a client that tx.selects and never commits). What does not fit closes the
+/// channel: a commit that leaves something out must not be answered commit-ok.
 /// Max exchange-to-exchange hops a message routes through (cycle/depth bound).
 private enum int AMQP_MAX_EXCHANGE_HOPS = 10;
-private enum size_t AMQP_MAX_TX_BYTES = 256UL << 20; // 256MB of buffered pubs/tx
+private enum size_t AMQP_MAX_TX_BYTES = 256UL << 20; // 256MB of buffered pubs/tx, their bookkeeping included
 // The unacked/prefetch window is byte-bounded too (not just count-bounded): a
 // no-ack=false consumer that stops acking large messages would otherwise pin
 // count*bodysize RAM (the count cap alone is not a RAM bound — the byte-cap
@@ -2706,6 +2732,8 @@ private struct Unacked
     bool fromGet; // basic.get delivery: OUTSIDE the consumer qos window
     // (RabbitMQ: qos governs consumers only), so its settle must not
     // decrement the channel's consumer-window counter.
+    enum ubyte ACKED = 1, REFUSED = 2;
+    ubyte tx; // settled so in the open transaction, and waiting for its commit
     ulong keptId; // its number in the keyspace, 0 = not kept there (gAmqpKeep)
     CuCell* cu; // delivering consumer's unacked counter (null for basic.get):
     // released by the UnackedMap when this record leaves it, so no settle path
@@ -2714,6 +2742,8 @@ private struct Unacked
     // global=false is a PER-CONSUMER window (the 0-9-1 java default), so
     // settles must credit the right consumer's counter.
 }
+
+static assert(Unacked.sizeof == 72); // (one for each message a consumer holds)
 
 /// Max slots the dense unacked window will span before falling back to the
 /// hash spill. Sized so the fast path covers every sane prefetch window
@@ -3045,7 +3075,7 @@ unittest // UnackedMap: AA-compatible surface over the dense sliding window
     // static storage would abort.
     static Unacked mk(ushort ch, string ct = "")
     {
-        return Unacked("q", dupBlob(cast(const(ubyte)[]) "body"), ch, false, 0, null, ct);
+        return Unacked("q", dupBlob(cast(const(ubyte)[]) "body"), ch, false, 0, 0, null, ct);
     }
 
     UnackedMap m;
@@ -3154,6 +3184,7 @@ private final class AmqpConn
     TCPConnection tcp;
     TaskMutex wlock;
     Channel[ushort] chans;
+    bool[ushort] shut; // closed by us for an error, and the client has not said it knows
     bool closing;
     // Management API (M4 v2): a cross-thread kill request. The mgmt thread sets
     // it under the registry mutex; THIS connection's own thread notices at its
@@ -3669,7 +3700,46 @@ private void waitRoom(AmqpConn c, const(CuCell)* cu, ushort chn, uint limit) @tr
     }
 }
 
+/// One frame. When it is an error that closes its channel, what that held goes back to the queues, and
+/// what else comes on it is not looked at until the client has answered: it was sent before it knew.
 private bool handleFrame(AmqpConn c, ubyte ftype, ushort chan,
+        scope const(ubyte)[] p, ref ByteBuffer o) nothrow @trusted
+{
+    // (class and method, when it is about the channel itself)
+    immutable about = ftype == FRAME_METHOD && p.length >= 4 && p[0] == 0 && p[1] == 20 && p[2] == 0 ? p[3] : 0;
+    try
+    {
+        if (c.shut.length && chan in c.shut)
+            switch (about)
+            {
+            case 40: // close: both at once
+                method(o, chan, 20, 41);
+                return true;
+            case 41: // close-ok
+                c.shut.remove(chan);
+                return true;
+            case 10: // open
+                c.shut.remove(chan);
+                break;
+            default:
+                return true;
+            }
+        immutable open = c.chans.length;
+        immutable more = handleOpenFrame(c, ftype, chan, p, o);
+        if (c.chans.length < open && about != 40)
+        {
+            c.shut[chan] = true;
+            requeueAndDropChannel(c, chan);
+        }
+        return more;
+    }
+    catch (Exception)
+    {
+        return false;
+    }
+}
+
+private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
         scope const(ubyte)[] p, ref ByteBuffer o) nothrow @trusted
 {
     if (ftype == FRAME_HEARTBEAT)
@@ -4810,7 +4880,7 @@ private bool handleFrame(AmqpConn c, ubyte ftype, ushort chan,
                     if (!getNoAck)
                         try
                         {
-                            c.unacked[gtag] = Unacked(q.idup, dupBlob(recCopy.data), chan, true, getId);
+                            c.unacked[gtag] = Unacked(q.idup, dupBlob(recCopy.data), chan, true, 0, getId);
                             c.unackedBytes += recCopy.data.length;
                             // NOT counted in the channel's consumer window:
                             // qos is a consumer contract (fromGet above).
@@ -5006,12 +5076,7 @@ private bool handleFrame(AmqpConn c, ubyte ftype, ushort chan,
                 if (auto tch = chan in c.chans)
                     if (tch.txMode)
                     {
-                        if (tch.txSettles.length < AMQP_MAX_TX)
-                            try
-                                tch.txSettles ~= TxSettle(tag, 0, multiple, false);
-                            catch (Exception)
-                            {
-                            }
+                        txSettle(c, chan, *tch, tag, true, multiple, false);
                         return true; // applied on tx.commit
                     }
                 try
@@ -5057,12 +5122,7 @@ private bool handleFrame(AmqpConn c, ubyte ftype, ushort chan,
                 if (auto tch = chan in c.chans)
                     if (tch.txMode)
                     {
-                        if (tch.txSettles.length < AMQP_MAX_TX)
-                            try
-                                tch.txSettles ~= TxSettle(tag, 2, false, requeue);
-                            catch (Exception)
-                            {
-                            }
+                        txSettle(c, chan, *tch, tag, false, false, requeue);
                         return true;
                     }
                 settleNegative(c, tag, requeue);
@@ -5084,12 +5144,7 @@ private bool handleFrame(AmqpConn c, ubyte ftype, ushort chan,
                 if (auto tch = chan in c.chans)
                     if (tch.txMode)
                     {
-                        if (tch.txSettles.length < AMQP_MAX_TX)
-                            try
-                                tch.txSettles ~= TxSettle(tag, 1, multiple, requeue);
-                            catch (Exception)
-                            {
-                            }
+                        txSettle(c, chan, *tch, tag, false, multiple, requeue);
                         return true;
                     }
                 try
@@ -5147,20 +5202,9 @@ private bool handleFrame(AmqpConn c, ubyte ftype, ushort chan,
                     // [bug 21845] a tag with a PENDING (uncommitted) tx ack is
                     // NOT redelivered by recover — the ack stands unless the tx
                     // rolls back.
-                    bool txAcked(ulong t) nothrow
-                    {
-                        if (auto rch = chan in c.chans)
-                            if (rch.txMode)
-                                foreach (ref tsx; rch.txSettles)
-                                    if (tsx.kind == 0 && (tsx.multiple
-                                            ? (tsx.tag == 0 || t <= tsx.tag) : tsx.tag == t))
-                                        return true;
-                        return false;
-                    }
-
                     ulong[] all;
                     foreach (t, ref u; c.unacked)
-                        if (u.chan == chan && !txAcked(t))
+                        if (u.chan == chan && u.tx != Unacked.ACKED)
                             all ~= t;
                     sort!"a > b"(all);
                     foreach (t; all)
@@ -5314,6 +5358,9 @@ private bool handleFrame(AmqpConn c, ubyte ftype, ushort chan,
                     return true;
                 }
                 ch.txPubs = null;
+                foreach (ref ts; ch.txSettles)
+                    if (auto u = ts.tag in c.unacked)
+                        u.tx = 0;
                 ch.txSettles = null;
                 ch.txBytes = 0;
                 method(o, chan, 90, 31); // rollback-ok
@@ -5421,52 +5468,10 @@ private void commitTx(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuffer o)
         }
     }
     foreach (ref ts; ch.txSettles)
-    {
-        if (ts.kind == 0) // ack
-        {
-            try
-            {
-                if (ts.multiple)
-                {
-                    ulong[] drop;
-                    foreach (t, ref u; c.unacked)
-                        if ((ts.tag == 0 || t <= ts.tag) && u.chan == chan)
-                            drop ~= t;
-                    foreach (t; drop)
-                        dropUnacked(c, t);
-                }
-                else
-                    dropUnacked(c, ts.tag);
-            }
-            catch (Exception)
-            {
-            }
-        }
-        else // nack (1) / reject (2)
-        {
-            if (ts.multiple)
-            {
-                ulong[] all;
-                try
-                    foreach (t, ref u; c.unacked)
-                        if ((ts.tag == 0 || t <= ts.tag) && u.chan == chan)
-                            all ~= t;
-                catch (Exception)
-                {
-                }
-                import std.algorithm.sorting : sort;
-
-                if (ts.requeue)
-                    sort!"a > b"(all);
-                else
-                    sort!"a < b"(all);
-                foreach (t; all)
-                    settleNegative(c, t, ts.requeue);
-            }
-            else
-                settleNegative(c, ts.tag, ts.requeue);
-        }
-    }
+        if (ts.ack)
+            dropUnacked(c, ts.tag);
+        else
+            settleNegative(c, ts.tag, ts.requeue);
     ch.txPubs = null;
     ch.txSettles = null;
     ch.txBytes = 0;
@@ -6066,18 +6071,22 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
     {
         // transaction: buffer the framed publish; it routes on tx.commit and is
         // discarded on tx.rollback. exchange/rkey are already idup'd strings.
-        // Bound by BOTH count and bytes (a 128MB body × 100k count = terabytes).
-        // Over budget: drop this publish (the tx will be incomplete, but the
-        // shard survives) rather than OOM.
-        if (ch.txPubs.length < AMQP_MAX_TX && ch.txBytes + rec.data.length <= AMQP_MAX_TX_BYTES)
-            try
-            {
-                ch.txPubs ~= TxPub(ch.pub.exchange, ch.pub.rkey, mandatory, rec.data.idup);
-                ch.txBytes += rec.data.length;
-            }
-            catch (Exception)
-            {
-            }
+        // Over budget: the channel closes, and with it the whole transaction.
+        immutable size_t takes = rec.data.length + TxPub.sizeof;
+        if (ch.txBytes + takes > AMQP_MAX_TX_BYTES)
+        {
+            channelClose(o, chan, 406, "PRECONDITION_FAILED - transaction too large", 60, 40);
+            requeueAndDropChannel(c, chan);
+            return;
+        }
+        try
+        {
+            ch.txPubs ~= TxPub(ch.pub.exchange, ch.pub.rkey, mandatory, rec.data.idup);
+            ch.txBytes += takes;
+        }
+        catch (Exception)
+        {
+        }
         return;
     }
     auto payload = rec.data.asChars;
@@ -8381,7 +8390,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                     if (!na)
                         try
                         {
-                            cc.unacked[tg] = Unacked(qq, dupBlob(pay.data), chn, false, id, cu, tt);
+                            cc.unacked[tg] = Unacked(qq, dupBlob(pay.data), chn, false, 0, id, cu, tt);
                             cc.unackedBytes += pay.data.length;
                             // fresh lookup (the pop yielded; AA may have moved)
                             if (auto uch = chn in cc.chans)
