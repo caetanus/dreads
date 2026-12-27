@@ -2457,6 +2457,46 @@ private void trackScript(ref Conn c) nothrow
     gScriptCallerTrack = c.tracking ? trackTag(c) | cast(ulong) tShard << TRACK_SHARD : 0;
 }
 
+// What the AMQP skin tells the other shards (or threads) of queues and exchanges: how much this one told
+// each, and how much of what each told it has been done, [from][to].
+private ulong[MAX_SHARDS] tCtlTold;
+private bool tCtlOpen; // told, and not yet seen to be done
+private shared ulong[MAX_SHARDS][MAX_SHARDS] gCtlDone;
+
+private void ctlDone(size_t from, size_t to) @trusted @nogc nothrow
+{
+    atomicStore!(MemoryOrder.rel)(gCtlDone[from][to], atomicLoad!(MemoryOrder.raw)(gCtlDone[from][to]) + 1); // (only `to` writes it)
+}
+
+private void ctlKnown() @trusted nothrow
+{
+    import core.time : MonoTime, msecs, seconds, usecs;
+    import vibe.core.core : sleep;
+    import dreads.shard : tShard;
+
+    if (!tCtlOpen || Task.getThis() == tDrainer) // (who empties the lanes waits for nobody)
+        return;
+    immutable me = tShard;
+    immutable told = tCtlTold;
+    immutable until = MonoTime.currTime + 5.seconds;
+    uint turns;
+    foreach (to, n; told)
+        while (atomicLoad!(MemoryOrder.acq)(gCtlDone[me][to]) < n && MonoTime.currTime < until)
+            try
+            {
+                if (++turns < 200)
+                    yield();
+                else
+                    sleep(turns < 1000 ? 50.usecs : 1.msecs);
+            }
+            catch (Exception)
+            {
+            }
+    if (told == tCtlTold) // (more may have been told while we waited)
+        tCtlOpen = false;
+}
+
+private Task tDrainer; // the fiber that empties this shard's lanes
 private bool tInDrain; // the fiber that empties this shard's lanes is at it
 private ByteBuffer tLater; // {[u32 length][u32 shard][u32 ShardMsg][message]} a full lane refused
 private bool tLaterRuns;
@@ -4388,8 +4428,10 @@ private void shardDrainLoop() nothrow
         {
             // AMQP skin control plane: replicate the declare/bind locally
             import dreads.amqp : amqpApplyCtl;
+            import dreads.shard : tShard;
 
             amqpApplyCtl(p);
+            ctlDone(cast(size_t) meta, tShard);
         }
         else if (cast(ShardMsg) kind == ShardMsg.mqttConnect)
         {
@@ -4588,6 +4630,7 @@ private void shardDrainLoop() nothrow
             if (!shardMayRead())
                 return; // the server is ending
             refreshWall(); // one clock read per drain pass (owner dispatches hopped cmds)
+            tDrainer = Task.getThis();
             tInDrain = true;
             if (tDeferHops && !tScriptHold && !tPropHold)
                 replayDeferred(&handle);
@@ -5417,7 +5460,7 @@ private Keyspace* myKeyspace2(uint db) nothrow @trusted
 
 private void amqpInstallHooks() nothrow
 {
-    import dreads.amqp : gAmqpPush, gAmqpPushStage, gAmqpPushFront, gAmqpPop, gAmqpPopN, gAmqpLen, gAmqpBytes, gAmqpDelKey, gAmqpPeekHead, gAmqpPeekAt, gAmqpOwns, gAmqpCtlFanout;
+    import dreads.amqp : gAmqpPush, gAmqpPushStage, gAmqpPushFront, gAmqpPop, gAmqpPopN, gAmqpLen, gAmqpBytes, gAmqpDelKey, gAmqpPeekHead, gAmqpPeekAt, gAmqpOwns, gAmqpCtlFanout, gAmqpCtlKnown;
 
     gAmqpPush = (scope const(char)[] key, scope const(char)[] payload) nothrow {
         static ByteBuffer rb; // TLS
@@ -5641,10 +5684,13 @@ private void amqpInstallHooks() nothrow
         foreach (uint s2; 0 .. gShardCount)
             if (s2 != tShard)
             {
+                tCtlTold[s2]++;
                 shardEnqueue(s2, ctl, null, tShard, ShardMsg.amqpCtl);
                 shardWake(s2);
             }
+        tCtlOpen = true;
     };
+    gAmqpCtlKnown = &ctlKnown;
 }
 
 // Fan an MQTT publish out to every OTHER shard's local topic trie (the MQTT
