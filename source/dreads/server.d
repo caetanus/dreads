@@ -1844,12 +1844,14 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     }
     if (gConfig.sqsPort != 0)
     {
-        import dreads.sqs : startSqs, gSqsExec, sqsBegin, sqsVisibilitySweep;
+        import dreads.sqs : startSqs, gSqsExec, gSqsTerm, sqsBegin, sqsVisibilitySweep;
 
         gSqsExec = (scope const(char)[][] args, ref ByteBuffer reply) nothrow {
             amqpDataExec(args, reply, cast(int) gConfig.sqsDb); // SQS's db
         };
-        // (raft has one log for all the shards)
+        if (gReplicator !is null)
+            gSqsTerm = () nothrow => gReplicator.isLeader ? gReplicator.currentTerm : 0;
+        // (with raft whoever leads does it, each time)
         setTimer(1.msecs, () nothrow { sqsBegin(gReplicator is null); });
         startSqs((TCPConnection conn, scope void delegate() nothrow serve) nothrow {
             skinServe(conn, serve);
@@ -5784,7 +5786,7 @@ private Keyspace* myKeyspace2(uint db) nothrow @trusted
 
 private void amqpInstallHooks() nothrow
 {
-    import dreads.amqp : gAmqpPush, gAmqpPushStage, gAmqpPushFront, gAmqpPop, gAmqpPopN, gAmqpLen, gAmqpBytes, gAmqpDelKey, gAmqpPeekHead, gAmqpPeekAt, gAmqpOwns, gAmqpCtlFanout, gAmqpCtlKnown;
+    import dreads.amqp : gAmqpPush, gAmqpPushStage, gAmqpPushFront, gAmqpPop, gAmqpPopN, gAmqpLen, gAmqpBytes, gAmqpDelKey, gAmqpPeekHead, gAmqpPeekAt, gAmqpOwns, gAmqpCtlFanout, gAmqpCtlKnown, gAmqpMayWait;
 
     gAmqpPush = (scope const(char)[] key, scope const(char)[] payload) nothrow {
         static ByteBuffer rb; // TLS
@@ -6060,6 +6062,7 @@ private void amqpInstallHooks() nothrow
         tCtlOpen = true;
     };
     gAmqpCtlKnown = &ctlKnown;
+    gAmqpMayWait = () nothrow => Task.getThis() != tDrainer;
 }
 
 // Fan an MQTT publish out to every OTHER shard's local topic trie (the MQTT

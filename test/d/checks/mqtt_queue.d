@@ -163,7 +163,14 @@ private void alone(Env e, string mode, ushort port, Report rep)
 
 private void raft(Env e, string mode, ushort port, Report rep)
 {
+    import std.file : exists, rmdirRecurse;
+
     immutable kills = mode.endsWith("kill");
+    // (in memory: it is killed 400 ms after, and a disk may take longer to write what is owed)
+    e.dir = format("/dev/shm/dreads-mqttqueue-%d", port);
+    scope (exit)
+        if (e.dir.exists)
+            e.dir.rmdirRecurse;
     auto r = new Raft(e, "mqq" ~ mode, port, "1", 3, ["--appendonly", "yes", "--mqtt-port", "+10"] ~ (kills ? ["--mqtt-durable-queue", "yes"] : null));
     scope (exit) r.stopAll();
     immutable lead = r.leader;
