@@ -5462,7 +5462,7 @@ private Keyspace* myKeyspace2(uint db) nothrow @trusted
 
 private void amqpInstallHooks() nothrow
 {
-    import dreads.amqp : gAmqpPush, gAmqpPushStage, gAmqpPushFront, gAmqpPop, gAmqpPopN, gAmqpLen, gAmqpBytes, gAmqpDelKey, gAmqpPeekHead, gAmqpPeekAt, gAmqpOwns, gAmqpCtlFanout, gAmqpCtlKnown;
+    import dreads.amqp : gAmqpPush, gAmqpPushStage, gAmqpPushFront, gAmqpPop, gAmqpPopN, gAmqpLen, gAmqpBytes, gAmqpDelKey, gAmqpPeekHead, gAmqpPeekAt, gAmqpOwns, gAmqpCtlFanout, gAmqpCtlKnown, gAmqpMayWait;
 
     gAmqpPush = (scope const(char)[] key, scope const(char)[] payload) nothrow {
         static ByteBuffer rb; // TLS
@@ -5693,6 +5693,7 @@ private void amqpInstallHooks() nothrow
         tCtlOpen = true;
     };
     gAmqpCtlKnown = &ctlKnown;
+    gAmqpMayWait = () nothrow => Task.getThis() != tDrainer;
 }
 
 // Fan an MQTT publish out to every OTHER shard's local topic trie (the MQTT

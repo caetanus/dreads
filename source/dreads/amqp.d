@@ -291,6 +291,9 @@ public __gshared void delegate(scope const(ubyte)[] ctl) nothrow gAmqpCtlFanout;
 /// Waits until every other shard or thread knows what this one has told them with that.
 public __gshared void function() nothrow gAmqpCtlKnown;
 
+/// Is this not the fiber that others wait for (who empties a shard's lanes)?
+public __gshared bool function() nothrow gAmqpMayWait;
+
 /// Before anything is answered: what was declared, bound or deleted is so for every connection, on
 /// whatever shard, and what was written is in the log.
 package void beforeReply() @trusted nothrow
@@ -1739,9 +1742,85 @@ private bool queueExists(scope const(char)[] q) nothrow @trusted
     return (cast(string) q in gQueues) !is null;
 }
 
+// Whoever changes a queue or an exchange, or a binding between them, has their names until every shard
+// has done it and the log has it. Else one deletes a queue that another binds, does not know of the binding
+// yet, and leaves it in the log; or a queue that is deleted and declared again is there, but not in the log.
+private align(64) struct NameLock
+{
+    shared bool taken;
+}
+
+private __gshared NameLock[64] gNameLocks;
+
+private struct Names
+{
+    private int[2] at = -1;
+
+    this(bool on, scope const(char)[] a, scope const(char)[] b) nothrow @trusted
+    {
+        static int of(char kind, scope const(char)[] s) nothrow
+        {
+            uint h = kind;
+            foreach (c; s)
+                h = (h ^ c) * 0x0100_0193;
+            return cast(int)((h ^ h >> 15) % gNameLocks.length);
+        }
+
+        if (!on || gAmqpMayWait is null || !gAmqpMayWait())
+            return;
+        immutable x = of('n', a), y = b is null ? x : of('n', b);
+        at[0] = x < y ? x : y; // (always the lower first)
+        lock(at[0]);
+        if (x == y)
+            return;
+        at[1] = x < y ? y : x;
+        lock(at[1]);
+    }
+
+    private static void lock(int i) nothrow @trusted
+    {
+        import core.atomic : cas;
+        import core.time : msecs, usecs;
+        import vibe.core.core : sleep, yield;
+
+        for (uint turns; !cas(&gNameLocks[i].taken, false, true); turns++)
+            try
+            {
+                if (turns < 100)
+                    yield();
+                else
+                    sleep(turns < 1000 ? 50.usecs : 1.msecs);
+            }
+            catch (Exception)
+            {
+            }
+    }
+
+    @disable this(this);
+
+    ~this() nothrow @trusted
+    {
+        import core.atomic : atomicStore, MemoryOrder;
+
+        foreach_reverse (i; at)
+            if (i >= 0)
+                atomicStore!(MemoryOrder.rel)(gNameLocks[i].taken, false);
+    }
+}
+
 private void ctlBroadcast(ubyte op, scope const(char)[] ex, scope const(char)[] a,
         scope const(char)[] b, scope const(ubyte)[] extra = null, bool keep = true) nothrow @trusted
 {
+    immutable mine = keep && op <= 9;
+    bool ends() nothrow // are there both ends of the binding?
+    {
+        return (cast(string) ex in gExchanges) !is null && (op == 2 ? queueExists(a) : (cast(string) a in gExchanges) !is null);
+    }
+
+    immutable both = mine && (op == 2 || op == 6) && ends();
+    auto names = Names(mine, ex, op == 2 || op == 4 || op == 6 || op == 7 ? a : null);
+    if (both && !ends())
+        return; // one was deleted while we waited, and the binding would have gone with it
     string[] fields, had; // what of the durable topology this may change, and as it was
     if (keep && op <= 9 && gAmqpTopo !is null)
         try
@@ -1788,6 +1867,8 @@ private void ctlBroadcast(ubyte op, scope const(char)[] ex, scope const(char)[] 
     amqpApplyCtl(cbp.data); // local first
     if (gAmqpCtlFanout !is null)
         gAmqpCtlFanout(cbp.data);
+    if (mine && gAmqpCtlKnown !is null)
+        gAmqpCtlKnown();
     foreach (i, f; fields[0 .. had.length])
         foreach (_; 0 .. 100) // (the write yields: another client's change of the same may come meanwhile)
         {
