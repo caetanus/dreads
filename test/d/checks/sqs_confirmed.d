@@ -15,9 +15,18 @@ private enum ROUNDS = 3;
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, mode; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    foreach (i, mode; e.args.length ? e.args[0].split(",") : ["1", "4", "raft1", "raft4"])
     {
         auto rep = new Report;
+        if (mode.startsWith("raft"))
+        {
+            try
+                leaders(e, mode[4 .. $], cast(ushort)(e.port + 400 + 20 * i), rep);
+            catch (Exception x)
+                rep.fail(x.msg);
+            ok &= rep.end(mode) == 0;
+            continue;
+        }
         immutable port = cast(ushort)(e.port + 20 * i), p = cast(ushort)(port + 10);
         auto s = new Server(e.bin, format("%s/sqsconf-%s", e.dir, mode), port, spread(mode) ~ ["--appendonly", "yes", "--sqs-port", p.to!string]);
         scope (exit) s.stop();
@@ -41,22 +50,51 @@ int run(Env e)
             rep.want(format("killed %d times: in flight", round), a["ApproximateNumberOfMessagesNotVisible"].str, "0");
         }
         foreach (fifo; [true, false])
-            crowd(s, p, rep, fifo);
+            crowd(p, { s.stop(); }, { s.start().up; return p; }, rep, fifo);
         ok &= rep.end(mode) == 0;
     }
     return !ok;
 }
 
-private void crowd(Server s, ushort p, Report rep, bool fifo)
+/// The same with raft: the leader is killed, and another goes on.
+private void leaders(Env e, string shards, ushort port, Report rep)
+{
+    // (in memory: when the disk makes us wait for seconds, what is in flight comes back, as it should)
+    import std.file : exists, rmdirRecurse;
+
+    e.dir = format("/dev/shm/dreads-sqslead-%d", port);
+    scope (exit)
+        if (e.dir.exists)
+            e.dir.rmdirRecurse;
+    foreach (fifo; [true, false])
+    {
+        auto r = new Raft(e, "sqslead", port, shards, 3, "--sqs-port", "+10");
+        scope (exit) r.stopAll();
+        int lead = r.leader;
+        ushort at() { return cast(ushort)(r.nodes[lead].port + 10); }
+        crowd(at, { r.nodes[lead].stop(); }, {
+            immutable was = lead;
+            lead = r.leader(was);
+            r.nodes[was].start().up;
+            return at;
+        }, rep, fifo, true);
+    }
+}
+
+/// `kill` the server at `p` that serves; `next`: where the one is that serves then.
+private void crowd(ushort p, void delegate() kill, ushort delegate() next, Report rep, bool fifo, bool raft = false)
 {
     enum GROUPS = 40;
-    immutable EACH = fifo ? 20 : 100; // (it goes faster)
+    immutable away = raft ? 6 : 2; // seconds in flight (another leader takes a while)
+    immutable EACH = raft ? 10 : fifo ? 20 : 100; // (it goes faster)
     auto c = new Sqs(p, rep, true);
     immutable url = fifo ? c.create("killed.fifo", ["FifoQueue": "true"]) : c.create("killed");
     foreach (k; 0 .. GROUPS * EACH)
         c.send(url, format("%d-%d", k % GROUPS, k / GROUPS), fifo ? JSONValue(["MessageGroupId": format("g%d", k % GROUPS)]) : JSONValue((JSONValue[string]).init));
     c.cut();
     bool[string] asked, gone; // to be deleted; deleted, as the server has said
+    double[string] at;
+    double all = double.infinity; // when the last was asked for
     size_t before;
     void work(int[] who, double until, bool killed) // receive and delete
     {
@@ -67,15 +105,18 @@ private void crowd(Server s, ushort p, Report rep, bool fifo)
                 {
                     auto x = new Sqs(p, rep, true);
                     scope (exit) x.cut();
-                    while (clock < until && gone.length < GROUPS * EACH)
-                        foreach (m; x.receive(url, 1, 2))
+                    while (clock < until && gone.length < GROUPS * EACH && clock < all + 1)
+                        foreach (m; x.receive(url, 1, away))
                         {
                             immutable b = m["Body"].str;
                             if (b in gone)
-                                rep.fail(format("%s was deleted, and came back (%s)", b, fifo ? "FIFO" : "no FIFO"));
+                                rep.fail(format("%s was deleted, and came back (%s, %.2f s after, %s)", b, fifo ? "FIFO" : "no FIFO", clock - at[b], killed));
                             asked[b] = true;
+                            if (asked.length == GROUPS * EACH)
+                                all = min(all, clock); // (one more second: does any come back?)
                             x.remove(url, m);
                             gone[b] = true;
+                            at[b] = clock;
                         }
                 }
                 catch (Exception e)
@@ -90,8 +131,14 @@ private void crowd(Server s, ushort p, Report rep, bool fifo)
         auto killer = runTask(() nothrow {
             try
             {
-                sleep(((fifo ? 40 : 15) + 7 * round).msecs);
-                s.stop();
+                if (raft)
+                    eventually(() => gone.length >= before + 30 + 5 * round, 5.seconds, 1.msecs);
+                else
+                {
+                        sleep(((fifo ? 40 : 15) + 7 * round).msecs);
+                    eventually(() => gone.length > before, 3.seconds, 1.msecs); // (the machine may be busy)
+                }
+                kill();
             }
             catch (Exception)
             {
@@ -101,9 +148,9 @@ private void crowd(Server s, ushort p, Report rep, bool fifo)
         killer.join();
         rep.want("clients were at it when it was killed", gone.length > before && gone.length < GROUPS * EACH, true);
         before = gone.length;
-        s.start().up;
+        p = next();
     }
-    work(iota(12).array, clock + 6, false);
+    work(iota(12).array, clock + (raft ? 20 : 6), false);
     // (one whose deletion was asked for as the server died may be gone without a word)
     foreach (k; 0 .. GROUPS * EACH)
     {
