@@ -36,6 +36,7 @@ private bool one(Env e, string sh, ushort port, string so)
     foreach (i; 0 .. 3)
         if (format("%s.%d", stuck, i).exists)
             remove(format("%s.%d", stuck, i));
+    Raft.usual = true;
     auto r = new Raft(e, "rdisk", port, sh, i => ["LD_PRELOAD": so, "STUCK": stuck, "NODE": i.to!string]);
     scope (exit)
     {
