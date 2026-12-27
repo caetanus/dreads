@@ -214,7 +214,7 @@ private void repSub(ref ByteBuffer o, string cont, string sub, int arity) nothro
 private bool noScript(string n) @safe pure nothrow @nogc
 {
     return isScript(n) || among(n, "acl", "asking", "auth", "bgrewriteaof", "client", "config",
-            "debug", "discard", "exec", "function", "hello", "latency", "monitor", "multi",
+            "debug", "discard", "dreads", "exec", "function", "hello", "latency", "monitor", "multi",
             "psubscribe", "psync", "punsubscribe", "quit", "replicaof", "reset", "role", "save",
             "script", "shutdown", "ssubscribe", "subscribe", "sunsubscribe", "sync",
             "unsubscribe", "unwatch", "watch");

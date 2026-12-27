@@ -165,10 +165,22 @@ private void listenUnixSocket(string path, uint perm) @trusted nothrow
         listenUnixVibe(path, un, perm);
         return;
     }
-    enum SOCK_CLOEXEC_ = 0x80000;
-    immutable fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC_, 0);
-    if (fd < 0)
-        return;
+    version (linux)
+    {
+        enum SOCK_CLOEXEC_ = 0x80000;
+        immutable fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC_, 0);
+        if (fd < 0)
+            return;
+    }
+    else
+    {
+        // No SOCK_CLOEXEC in socket()'s type outside Linux: set FD_CLOEXEC after.
+        import core.sys.posix.fcntl : fcntl, F_SETFD, FD_CLOEXEC;
+        immutable fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0)
+            return;
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
     unlink(cpath);
     if (bind(fd, cast(sockaddr*)&un, un.sizeof) != 0 || listen(fd, 511) != 0)
     {
@@ -178,7 +190,7 @@ private void listenUnixSocket(string path, uint perm) @trusted nothrow
         return;
     }
     if (perm)
-        chmod(cpath, perm);
+        chmod(cpath, cast(mode_t) perm);
     gUnixListenFd = fd;
     gUnixAdopt.length = gShardCount;
     foreach (ref q; gUnixAdopt)
@@ -198,7 +210,42 @@ private void listenUnixSocket(string path, uint perm) @trusted nothrow
     printf("dreads listening on unix socket %.*s\n", cast(int) path.length, path.ptr);
 }
 
+import core.sys.posix.sys.types : mode_t;
 import core.sys.posix.sys.un : sockaddr_un;
+
+/// See Config.exitWithStdin.
+private void endWithStdin() @trusted nothrow
+{
+    version (Posix)
+    {
+        static void watch() nothrow
+        {
+            import core.stdc.errno : EINTR, errno;
+            import core.sys.posix.signal : kill, SIGTERM;
+            import core.sys.posix.unistd : getpid, read;
+
+            ubyte[256] b = void;
+            for (;;)
+            {
+                immutable n = read(0, b.ptr, b.length);
+                if (n == 0 || (n < 0 && errno != EINTR))
+                    break;
+            }
+            kill(getpid(), SIGTERM);
+        }
+
+        try
+        {
+            import core.thread : Thread;
+
+            auto t = new Thread(&watch);
+            t.isDaemon = true;
+            t.start();
+        }
+        catch (Exception)
+            assert(false, "the thread that watches the standard input did not start");
+    }
+}
 
 /// shards == 1: vibe's listenTCP straight on the AF_UNIX address.
 private void listenUnixVibe(string path, ref const sockaddr_un un, uint perm) @trusted nothrow
@@ -218,7 +265,7 @@ private void listenUnixVibe(string path, ref const sockaddr_un un, uint perm) @t
             serveClient(conn);
         }, na, TCPListenOptions.defaults);
         if (perm)
-            chmod(path.toStringz, perm);
+            chmod(path.toStringz, cast(mode_t) perm);
         printf("dreads listening on unix socket %.*s\n", cast(int) path.length, path.ptr);
     }
     catch (Exception e)
@@ -226,7 +273,24 @@ private void listenUnixVibe(string path, ref const sockaddr_un un, uint perm) @t
                 cast(int) path.length, path.ptr, cast(int) e.msg.length, e.msg.ptr);
 }
 
-private extern (C) int accept4(int, void*, void*, int) nothrow @nogc; // glibc, Linux
+version (linux)
+    private extern (C) int accept4(int, void*, void*, int) nothrow @nogc; // glibc, Linux
+else
+{
+    /// accept4 for systems without it (macOS): accept, then the same two flags by fcntl.
+    private int accept4(int fd, void* addr, void* len, int flags) nothrow @nogc
+    {
+        import core.sys.posix.fcntl : fcntl, F_GETFL, F_SETFL, F_SETFD, FD_CLOEXEC, O_NONBLOCK;
+        import core.sys.posix.sys.socket : accept, sockaddr, socklen_t;
+
+        immutable cfd = accept(fd, cast(sockaddr*) addr, cast(socklen_t*) len);
+        if (cfd < 0)
+            return cfd;
+        fcntl(cfd, F_SETFD, FD_CLOEXEC);
+        fcntl(cfd, F_SETFL, fcntl(cfd, F_GETFL) | O_NONBLOCK);
+        return cfd;
+    }
+}
 
 /// The unix socket's accept loop (its own thread: a blocking accept4 costs
 /// no event loop anything). Deals fds round-robin over the shards.
@@ -1458,7 +1522,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
 {
     // One live dreads per port: reusePort makes a silent co-bind possible, so
     // gate on an flock before doing any work (see acquirePortLock).
-    if (!acquirePortLock(port, lockPath))
+    if ((port != 0 || lockPath.length) && !acquirePortLock(port, lockPath)) // (many may have no port)
     {
         printf("dreads: port %u is already held by a live dreads instance\n", cast(uint) port);
         return 1;
@@ -1600,6 +1664,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         gAofs = new Aof[](gShardCount > 1 ? gShardCount : 1);
         if (aofPath !is null && !setupAof(aofPath))
             return 1;
+        aclRequirePass(); // before the first client, and before the shards copy the users
 
         if (gConfig.clusterEnabled)
         {
@@ -1755,10 +1820,19 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         enum listenOpts = TCPListenOptions.reuseAddress;
     else
         enum listenOpts = TCPListenOptions.reuseAddress | TCPListenOptions.reusePort;
-    cast(void) listenTCP(port, delegate(TCPConnection conn) @trusted nothrow {
-        serveClient(conn);
-    }, listenOpts);
-    printf("dreads listening on port %u\n", cast(uint) port);
+    setRunId();
+    if (port != 0) // (0 = no TCP, as in Redis)
+    {
+        import dreads.listen : cannotListen;
+
+        try
+            listenTCP(port, delegate(TCPConnection conn) @trusted nothrow { serveClient(conn); }, listenOpts);
+        catch (Exception e)
+            cannotListen("any address,", port, e);
+        printf("dreads listening on port %u\n", cast(uint) port);
+    }
+    if (gConfig.exitWithStdin)
+        endWithStdin();
     if (gConfig.shardPortBase != 0)
     {
         // shard 0's own port (see Config.shardPortBase); the workers open
@@ -8821,9 +8895,10 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
         enum sopts = TCPListenOptions.reuseAddress | TCPListenOptions.reusePort;
     try
     {
-        cast(void) listenTCP(port, delegate(TCPConnection conn) @trusted nothrow {
-            serveClient(conn);
-        }, sopts);
+        if (port != 0)
+            cast(void) listenTCP(port, delegate(TCPConnection conn) @trusted nothrow {
+                serveClient(conn);
+            }, sopts);
         // THIS shard's own port: a slot-aware client reaches the owner of
         // its keys directly (see Config.shardPortBase)
         if (gConfig.shardPortBase != 0)
@@ -10109,6 +10184,24 @@ private bool aclNextState(scope const(RVal)[] arr, ref ByteBuffer canon, ref Byt
     return true;
 }
 
+/// The option `requirepass`, over whatever the log or a snapshot had for the user "default".
+private void aclRequirePass() nothrow
+{
+    if (gConfig.requirePass.length == 0)
+        return;
+    immutable(char)[][5] words = ["ACL", "SETUSER", "default", "resetpass", ">" ~ gConfig.requirePass];
+    ByteBuffer b, canon, e;
+    repArrayHeader(b, words.length);
+    foreach (w; words)
+        repBulk(b, w);
+    Arena arena;
+    RVal cmd;
+    size_t pos = 0;
+    if (parseValue(b.data, pos, arena, cmd) != ParseStatus.ok || !aclNextState(cmd.arr, canon, e))
+        assert(false, "requirepass could not be set"); // (not to go on without it)
+    aclInstall(canon.data);
+}
+
 private bool gUsersOfSnapshot; // (main thread) while one is loaded: the users it has
 private Dict!bool gSnapshotHas;
 
@@ -10120,6 +10213,8 @@ private void snapshotUsers(bool ended) nothrow
     gUsersOfSnapshot = !ended;
     if (!ended)
         return gSnapshotHas.clear();
+    scope (exit)
+        aclRequirePass();
     if (gSnapshotHas.length == 0) // (it came without users)
         return;
     ByteBuffer gone;
@@ -12139,6 +12234,12 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         if (serveBlockingSwitch(c, uname, cmd, o, arena))
             return true;
         break;
+    case "DREADS":
+        if (args.length == 1 && eqICDebug(args[0].str, "SHARDS"))
+            shardsCmd(c, o);
+        else
+            repError(o, "ERR try DREADS SHARDS");
+        return true;
     case "HELLO":
         {
             int ver = c.resp3 ? 3 : 2;
@@ -13016,6 +13117,59 @@ private void debugCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
     }
 }
 
+private __gshared char[32] gRunId; // of this process, for DREADS SHARDS
+
+private void setRunId() nothrow // (a constructor of this module would be in a cycle)
+{
+    import std.random : unpredictableSeed;
+
+    foreach (ref x; gRunId)
+        x = "0123456789abcdef"[unpredictableSeed & 15];
+}
+
+/// DREADS SHARDS: what a client needs to send a command straight to the shard that owns its key. A map:
+/// `id`, of this process, by which the client sees that an address leads to the same server; `slots`,
+/// 16384; `shards`, the address of each. Shard s owns the slots (CRC16 of the key as in Redis Cluster)
+/// from s * (slots / shards) on, the last one also the rest. No addresses: any connection is as good.
+private void shardsCmd(ref Conn c, ref ByteBuffer o) nothrow
+{
+    import core.stdc.stdio : snprintf;
+    import dreads.shard : gShardCount;
+
+    repMapHeader(o, 3);
+    repBulk(o, "id");
+    repBulk(o, gRunId[]);
+    repBulk(o, "slots");
+    repInt(o, 16_384);
+    repBulk(o, "shards");
+    // (the address by which the client came is one that it can reach)
+    const(char)[] host = gConfig.shardAnnounceIp;
+    if (host.length == 0)
+    {
+        host = c.laddr[];
+        size_t at = host.length;
+        while (at > 0 && host[at - 1] != ':')
+            at--;
+        host = at > 1 && host[0] != '/' ? host[0 .. at - 1] : null;
+        enum MAPPED = "[::ffff:"; // IPv4 on a listener of both
+        if (host.length > MAPPED.length && host[0 .. MAPPED.length] == MAPPED)
+            host = host[MAPPED.length .. $ - 1];
+    }
+    if (gConfig.shardPortBase == 0 || !sharded() || host.length == 0 || host.length > 255)
+    {
+        repArrayHeader(o, 0);
+        return;
+    }
+    repArrayHeader(o, gShardCount);
+    foreach (s; 0 .. gShardCount)
+    {
+        char[272] b = void;
+        immutable n = snprintf(b.ptr, b.length, "%.*s:%u", cast(int) host.length, host.ptr,
+                cast(uint)(gConfig.shardPortBase + s));
+        repBulk(o, b[0 .. n]);
+    }
+}
+
 /// CONFIG GET pattern | SET name value | REWRITE | RESETSTAT
 private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
 {
@@ -13177,7 +13331,13 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             case "dbfilename":
                 repBulk(o, "dump.rdb");
                 break;
-            case "save", "requirepass", "replicaof", "slaveof":
+            case "requirepass":
+                repBulk(o, gConfig.requirePass);
+                break;
+            case "bind":
+                repBulk(o, gConfig.bind.length ? gConfig.bind : "* -::*");
+                break;
+            case "save", "replicaof", "slaveof":
                 repBulk(o, ""); // no scheduled RDB save / no auth / no legacy replicaof
                 break;
             default:

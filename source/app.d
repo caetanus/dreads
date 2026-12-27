@@ -7,7 +7,7 @@ else
     {
         import core.stdc.stdio : fwrite, stdout;
 
-        import dreads.config : gConfig, loadConfig, applyDirective, dreadsVersion,
+        import dreads.config : gConfig, loadConfig, applyDirective, dreadsVersion, isRefusedDirective,
             redisCompatVersion;
         import dreads.logo : logo, enableAnsi;
         import dreads.server : runServer;
@@ -17,6 +17,13 @@ else
         import std.file : exists;
         import std.stdio : stderr, stdout, writeln;
         import std.string : indexOf;
+
+        int refused(scope const(char)[] name)
+        {
+            stderr.writeln("dreads: ", name, " is not supported, and without it the server would be more open than",
+                    " you asked for. Not starting. (Users and what each may do: ACL SETUSER, kept in the log.)");
+            return 1;
+        }
 
         // `--version`/`-v`: print and exit BEFORE any directive is applied — an
         // unknown flag would otherwise be ignored and the server would boot.
@@ -36,7 +43,9 @@ else
                         "Directives are those of the configuration file, and also come from the\n",
                         "environment as DREADS_<DIRECTIVE>. Some of them:\n",
                         "  --port 6379            --dir /var/lib/dreads   --appendonly yes\n",
-                        "  --shards 4             --maxmemory 1gb         --requirepass secret");
+                        "  --shards 4             --maxmemory 1gb         --requirepass secret\n",
+                        "  --bind 127.0.0.1       --unixsocket PATH       --port 0 (no TCP)\n",
+                        "  --shard-port-base PORT --exit-with-stdin yes");
                 return 0;
             }
 
@@ -76,6 +85,8 @@ else
                     gConfig.appendfilename = value;
                     continue;
                 }
+                if (isRefusedDirective(directive))
+                    return refused(directive);
                 if (!applyDirective(directive, value, gConfig))
                     stderr.writeln("dreads: ignoring unknown/invalid env: ",
                         name, "=", value);
@@ -119,6 +130,8 @@ else
                     gConfig.appendfilename = value;
                     continue;
                 }
+                if (isRefusedDirective(name))
+                    return refused(name);
                 if (!applyDirective(name, value, gConfig))
                     stderr.writeln("dreads: ignoring unknown/invalid option: --", name, " ", value);
             }
@@ -131,8 +144,18 @@ else
                 {
                     if (arg.exists)
                     {
-                        if (!loadConfig(arg, gConfig,
-                                (line) { stderr.writeln("dreads: ignoring config line: ", line); }))
+                        string no;
+                        immutable read = loadConfig(arg, gConfig, (line) {
+                            import std.array : split;
+
+                            auto w = line.split;
+                            if (w.length && isRefusedDirective(w[0]))
+                                no = w[0].idup;
+                            stderr.writeln("dreads: ignoring config line: ", line);
+                        });
+                        if (no.length)
+                            return refused(no);
+                        if (!read)
                         {
                             stderr.writeln("dreads: cannot read config: ", arg);
                             return 1;
