@@ -2453,47 +2453,54 @@ private void trackScript(ref Conn c) nothrow
     gScriptCallerTrack = c.tracking ? trackTag(c) | cast(ulong) tShard << TRACK_SHARD : 0;
 }
 
-private ByteBuffer tTrackLater; // {[u32 length][u32 shard][message]} a full lane refused
-private bool tTrackLaterRuns;
+private bool tInDrain; // the fiber that empties this shard's lanes is at it
+private ByteBuffer tLater; // {[u32 length][u32 shard][u32 ShardMsg][message]} a full lane refused
+private bool tLaterRuns;
 
 /// Never waits: the caller may be the one fiber that makes room for the others.
-private void trackSend(uint dst, scope const(ubyte)[] m) nothrow @trusted
+private void sendNoWait(uint dst, scope const(ubyte)[] m, ShardMsg kind) nothrow @trusted
 {
-    import dreads.shard : shardTryEnqueue, shardWake, ShardMsg, tShard;
+    import dreads.shard : shardTryEnqueue, shardWake, tShard;
 
-    if (tTrackLater.empty && !tTrackLaterRuns && shardTryEnqueue(dst, m, null, tShard, ShardMsg.track))
+    if (tLater.empty && !tLaterRuns && shardTryEnqueue(dst, m, null, tShard, kind))
         return shardWake(dst);
-    uint[2] h = [cast(uint) m.length, dst];
-    tTrackLater.append((cast(const(ubyte)*) h.ptr)[0 .. 8]);
-    tTrackLater.append(m);
-    if (tTrackLaterRuns)
+    uint[3] h = [cast(uint) m.length, dst, kind];
+    tLater.append((cast(const(ubyte)*) h.ptr)[0 .. h.sizeof]);
+    tLater.append(m);
+    if (tLaterRuns)
         return;
-    tTrackLaterRuns = true;
+    tLaterRuns = true;
     try
-        runTask(&trackSendLater);
+        runTask(&sendLater);
     catch (Exception)
-        assert(false, "tracking: no fiber for the backlog");
+        assert(false, "no fiber for what a full lane refused");
 }
 
-private void trackSendLater() nothrow @trusted
+private void sendLater() nothrow @trusted
 {
-    import dreads.shard : shardEnqueue, shardWake, ShardMsg, tShard;
+    import dreads.shard : shardEnqueue, shardWake, tShard;
 
-    while (!tTrackLater.empty)
+    while (!tLater.empty)
     {
         ByteBuffer now;
-        now.append(tTrackLater.data);
-        tTrackLater.clear();
+        now.append(tLater.data);
+        tLater.clear();
         auto d = now.data;
         while (d.length)
         {
-            auto h = cast(const(uint)*) d.ptr;
-            shardEnqueue(h[1], d[8 .. 8 + h[0]], null, tShard, ShardMsg.track);
+            uint[3] h = (cast(const(uint)*) d.ptr)[0 .. 3];
+            d = d[h.sizeof .. $];
+            shardEnqueue(h[1], d[0 .. h[0]], null, tShard, cast(ShardMsg) h[2]);
             shardWake(h[1]);
-            d = d[8 + h[0] .. $];
+            d = d[h[0] .. $];
         }
     }
-    tTrackLaterRuns = false;
+    tLaterRuns = false;
+}
+
+private void trackSend(uint dst, scope const(ubyte)[] m) nothrow @trusted
+{
+    sendNoWait(dst, m, ShardMsg.track);
 }
 
 private void trackHead(ref ByteBuffer m, TrackMsg kind, ulong a, ulong b) nothrow @trusted
@@ -4577,9 +4584,11 @@ private void shardDrainLoop() nothrow
             if (!shardMayRead())
                 return; // the server is ending
             refreshWall(); // one clock read per drain pass (owner dispatches hopped cmds)
+            tInDrain = true;
             if (tDeferHops && !tScriptHold && !tPropHold)
                 replayDeferred(&handle);
             lastDrained = shardDrainOnce!handle();
+            tInDrain = false;
             {
                 // MQTT fan-in deliveries accumulated this pass flush here
                 import dreads.mqtt : mqttFlushDirty;
@@ -5752,6 +5761,11 @@ private void shardMqttFanout(scope const(char)[] topic, scope const(char)[] msg,
     foreach (uint s2; 0 .. gShardCount)
         if (s2 != tShard && (only < 0 || only == s2))
         {
+            if (tInDrain) // (a session or a shared subscription that moved: see mqtt.d, sendOn)
+            {
+                sendNoWait(s2, buf.data, ShardMsg.mqttPub);
+                continue;
+            }
             shardEnqueue(s2, buf.data, null, tShard, ShardMsg.mqttPub);
             shardWake(s2);
         }
