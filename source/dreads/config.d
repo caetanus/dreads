@@ -4,12 +4,13 @@ module dreads.config;
 // comments. The format is trivial by design — hand parser per project rule
 // (pegged only if the grammar ever outgrows lines).
 
+import dreads.obj : AMQP_SLOT, dbNumber, KAFKA_SLOT, MQTT_SLOT, RESP_DBS, SQS_SLOT;
 import std.string : strip;
 
 /// dreads build version. The RESP INFO line, HELLO and MODULE LIST advertise
 /// Redis compatibility (redisCompatVersion); dreadsVersion is dreads' own
 /// version, printed by `--version`. 8.4 is the floor clients gate FT.HYBRID on.
-public enum dreadsVersion = "0.13.0";
+public enum dreadsVersion = "0.13.1";
 public enum redisCompatVersion = "8.4.0";
 /// redisCompatVersion as the integer modules report (major*10000+minor*100+patch).
 public enum redisCompatVersionNum = 80400;
@@ -26,14 +27,15 @@ public struct Config
     ushort kafkaPort = 0; // Kafka skin listener (0 = disabled); e.g. 9092
     ushort sqsPort = 0; // SQS (HTTP/REST) skin listener (0 = disabled); e.g. 9324
     string sqsBind = "127.0.0.1";
-    uint sqsDb = 19; // SQS queue/in-flight state db (above the RESP-visible range)
-    // Skin-private database indexes (which logical db each skin stores state
-    // in). Defaults sit ABOVE the RESP-visible range (SELECT caps at 16), so
-    // broker state is invisible to KEYS* and spared by FLUSHALL; point one at
-    // 0-15 to deliberately share it with RESP clients (the historical layout).
-    uint amqpDb = 16;
-    uint mqttDb = 17;
-    uint kafkaDb = 18;
+    // The database of each skin, as a place in the arrays (dreads.obj.dbNumber has the number it is known
+    // by: AMQP 17, MQTT 18, SQS 19, Kafka 20). These are ABOVE the RESP-visible range (SELECT caps at 16),
+    // and nothing puts them where RESP gets: no command of it may reach what a broker keeps.
+    uint amqpDb = AMQP_SLOT;
+    uint mqttDb = MQTT_SLOT;
+    uint kafkaDb = KAFKA_SLOT;
+    uint sqsDb = SQS_SLOT;
+    byte[4] skinWas = -1; // the RESP database an option still names for it: its data are taken from there
+    bool skinsInReach = false; // for our own tests, that look at them with RESP: the options do as they say
     string appendfilename = "dreads.aof";
     // TLS (production drop-in M1): a SEPARATE listener port — the plaintext
     // port keeps serving exactly as before (zero-cost rule). Redis' knob names.
@@ -307,28 +309,26 @@ unittest
 
 unittest
 {
-    // Every skin DB must fit the per-shard keyspace array (NUM_DBS == 20).
-    // sqs-db once accepted anything below 256, and the value is fed straight to
-    // myKeyspace(db) -> gShardKs[tShard*NUM_DBS + db]: an out-of-bounds index on
-    // every SQS operation.
-    Config c;
-    assert(applyDirective("sqs-db", "19", c) && c.sqsDb == 19); // the default
-    assert(!applyDirective("sqs-db", "20", c));
-    assert(!applyDirective("sqs-db", "100", c));
-    assert(!applyDirective("sqs-db", "255", c));
-    assert(c.sqsDb == 19); // a rejected value must not have been stored
-    foreach (d; ["amqp-db", "mqtt-db", "kafka-db"])
-        assert(!applyDirective(d, "20", c));
+    // A skin has the database that is its own, out of reach of RESP. One of RESP's is where its data may
+    // still be; the number of another skin is refused also because AMQP was 16, MQTT 17 and Kafka 18: who
+    // still says so goes on with the default, where those data are.
+    import std.conv : to;
 
-    // Directive names are matched case-insensitively (the switch lowercases),
-    // so the per-name assignment must compare the lowercased name too —
-    // "AMQP-DB" used to fall through and configure kafkaDb instead.
+    immutable ubyte[4] own = [17, 18, 20, 19];
+    static foreach (i, d; ["amqp", "mqtt", "kafka", "sqs"])
+        foreach (n; 0 .. 300)
+        {
+            Config c;
+            assert(applyDirective(d ~ "-db", n.to!string, c) == (n < 16 || n == own[i]));
+            assert(__traits(getMember, c, d ~ "Db") == 16 + i);
+            assert(c.skinWas[i] == (n < 16 ? n : -1));
+        }
+
+    // Directive names are matched case-insensitively.
     Config u;
-    immutable kafkaBefore = u.kafkaDb;
     assert(applyDirective("AMQP-DB", "5", u));
-    assert(u.amqpDb == 5, "uppercase amqp-db must set amqpDb");
-    assert(u.kafkaDb == kafkaBefore, "uppercase amqp-db must not touch kafkaDb");
-    assert(applyDirective("Mqtt-Db", "6", u) && u.mqttDb == 6);
+    assert(u.skinWas == [5, -1, -1, -1]);
+    assert(applyDirective("test-skins-in-reach", "yes", u) && applyDirective("Mqtt-Db", "6", u) && u.mqttDb == 6);
 
     // A suffixed size must not wrap: `n * mult` silently overflowed, so a huge
     // value landed as something small (often 0) while the directive said "ok".
@@ -337,6 +337,29 @@ unittest
     assert(!applyDirective("maxmemory", "18014398509481984kb", m)); // would wrap to 0
     assert(!applyDirective("maxmemory", "18446744073709551615gb", m));
     assert(m.maxmemory == 256UL * 1024 * 1024); // rejected values are not stored
+}
+
+/// The database of a skin, by its number. It has one of its own, that no RESP client gets to; of an older
+/// version that was told to have it among those of RESP, all is taken from there (server.d, freeSkins).
+private bool skinDb(const(char)[] value, uint own, ref Config cfg, ref uint db) nothrow
+{
+    import std.conv : to;
+
+    uint n;
+    try
+        n = value.to!uint;
+    catch (Exception)
+        return false;
+    if (n >= RESP_DBS && n != dbNumber(own))
+        return false;
+    if (n < RESP_DBS && cfg.skinsInReach)
+    {
+        db = n;
+        return true;
+    }
+    db = own;
+    cfg.skinWas[own - RESP_DBS] = n < RESP_DBS ? cast(byte) n : -1;
+    return true;
 }
 
 /// Applies one directive; false = unknown or invalid value.
@@ -400,27 +423,17 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
                 return false;
         }
         return true;
+    case "test-skins-in-reach":
+        cfg.skinsInReach = value == "yes";
+        return value == "yes" || value == "no";
     case "amqp-db":
+        return skinDb(value, AMQP_SLOT, cfg, cfg.amqpDb);
     case "mqtt-db":
+        return skinDb(value, MQTT_SLOT, cfg, cfg.mqttDb);
     case "kafka-db":
-        try
-        {
-            immutable n = value.to!uint;
-            if (n > 18) // must fit the per-shard keyspace array (NUM_DBS)
-                return false;
-            // compare the LOWERCASED name: the switch above matched on `lname`,
-            // so `--AMQP-DB=5` reaches here with name=="AMQP-DB" and would fall
-            // through to the else, silently configuring kafkaDb instead.
-            if (lname == "amqp-db")
-                cfg.amqpDb = n;
-            else if (lname == "mqtt-db")
-                cfg.mqttDb = n;
-            else
-                cfg.kafkaDb = n;
-        }
-        catch (Exception)
-            return false;
-        return true;
+        return skinDb(value, KAFKA_SLOT, cfg, cfg.kafkaDb);
+    case "sqs-db":
+        return skinDb(value, SQS_SLOT, cfg, cfg.sqsDb);
     case "amqp-durable-unacked":
         if (value != "yes" && value != "no")
             return false;
@@ -509,22 +522,6 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
         return true;
     case "sqs-bind":
         cfg.sqsBind = value.unquote;
-        return true;
-    case "sqs-db":
-        try
-        {
-            immutable n = value.to!uint;
-            // must fit the per-shard keyspace array (NUM_DBS == 20), exactly
-            // like amqp-db/mqtt-db/kafka-db above. The old `>= 256` bound let
-            // 20..255 through, and gSqsExec feeds the value straight to
-            // myKeyspace(db) -> gShardKs[tShard*NUM_DBS + db] — an index past
-            // the array on every SQS op. 19 stays legal: it is the default.
-            if (n > 19)
-                return false;
-            cfg.sqsDb = n;
-        }
-        catch (Exception)
-            return false;
         return true;
     case "kafka-require-sasl":
         if (value == "yes")

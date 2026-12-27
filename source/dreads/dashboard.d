@@ -35,7 +35,7 @@ import std.conv : to; // CTFE only (Content-Length of the embedded bundle)
 import dreads.config : gConfig;
 import dreads.stream : nowMs;
 import dreads.resp : RVal;
-import dreads.obj : Keyspace, NUM_DBS;
+import dreads.obj : dbNumber, Keyspace, NUM_DBS;
 import dreads.mem : Arena;
 
 private shared TaskPool gDashPool;
@@ -179,9 +179,13 @@ private size_t buildMetricsJson(scope char[] dst) @nogc nothrow
     if (n < 0 || cast(size_t) n >= dst.length)
         return 0;
     size_t p = n;
-    foreach (i; 0 .. NUM_DBS)
+    foreach (number; 0 .. NUM_DBS + 1) // (there is no 16)
     {
-        int m = snprintf(dst.ptr + p, dst.length - p, i == 0 ? "%llu" : ",%llu", all.keys[i]);
+        ulong held;
+        foreach (i; 0 .. NUM_DBS)
+            if (dbNumber(i) == number)
+                held = all.keys[i];
+        int m = snprintf(dst.ptr + p, dst.length - p, number == 0 ? "%llu" : ",%llu", held);
         if (m < 0 || p + m >= dst.length)
             break;
         p += m;

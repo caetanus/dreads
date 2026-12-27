@@ -23,7 +23,7 @@ Cluster, and a topic's log survives `kill -9` and replays on boot for free.
 |---|---|---|---|
 | `kafka-port N` | `--kafka-port=N` | `0` (off) | Kafka listener, e.g. `9092` |
 | `kafka-tls-port N` | `--kafka-tls-port=N` | `0` (off) | Kafka over TLS |
-| `kafka-db N` | `--kafka-db=N` | `18` | logical DB the partition keyspace lives in |
+| `kafka-db N` | `--kafka-db=N` | `20` | its database, out of reach of RESP. Only where an older version was told to use one of 0–15: that number, and the data are taken from there at start |
 | `kafka-require-sasl yes` | `--kafka-require-sasl=yes` | `no` | every data/admin API needs SASL first |
 | `kafka-super-users ...` | `--kafka-super-users=...` | — | `User:admin,...` — bypass ACL enforcement |
 | `appendonly yes` | `--appendonly=yes` | `no` | persist the log to the AOF |
