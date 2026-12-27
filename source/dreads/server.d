@@ -2628,24 +2628,33 @@ private void trackScript(ref Conn c) nothrow
 }
 
 private bool tInDrain; // the fiber that empties this shard's lanes is at it
-private ByteBuffer tLater; // {[u32 length][u32 shard][u32 ShardMsg][message]} a full lane refused
+private ByteBuffer tLater; // {[Later][message]} a full lane refused
 private bool tLaterRuns;
 
-/// Never waits: the caller may be the one fiber that makes room for the others.
-private void sendNoWait(uint dst, scope const(ubyte)[] m, ShardMsg kind) nothrow @trusted
+private struct Later
 {
-    import dreads.shard : shardTryEnqueue, shardWake, tShard;
+    uint length, dst, kind; // kind: ShardMsg, or TMsg between threads
+    ulong meta;
+    void* tag;
+}
 
-    if (gThreadsPolicy) // (between threads only tracking sends this way)
+/// Never waits: the caller may be the one fiber that makes room for the others.
+private void sendNoWait(uint dst, scope const(ubyte)[] m, uint kind, void* tag, ulong meta) nothrow @trusted
+{
+    import dreads.shard : shardTryEnqueue, shardWake;
+
+    if (tLater.empty && !tLaterRuns)
     {
-        assert(kind == ShardMsg.track);
-        if (tLater.empty && !tLaterRuns && gThreadIn[dst].lanes[tThread].push(m, null, tThread, TMsg.track))
-            return gThreadIn[dst].wake();
+        if (gThreadsPolicy)
+        {
+            if (gThreadIn[dst].lanes[tThread].push(m, tag, meta, kind))
+                return gThreadIn[dst].wake();
+        }
+        else if (shardTryEnqueue(dst, m, tag, meta, cast(ShardMsg) kind))
+            return shardWake(dst);
     }
-    else if (tLater.empty && !tLaterRuns && shardTryEnqueue(dst, m, null, tShard, kind))
-        return shardWake(dst);
-    uint[3] h = [cast(uint) m.length, dst, kind];
-    tLater.append((cast(const(ubyte)*) h.ptr)[0 .. h.sizeof]);
+    const h = Later(cast(uint) m.length, dst, kind, meta, tag);
+    tLater.append((cast(const(ubyte)*)&h)[0 .. h.sizeof]);
     tLater.append(m);
     if (tLaterRuns)
         return;
@@ -2658,7 +2667,8 @@ private void sendNoWait(uint dst, scope const(ubyte)[] m, ShardMsg kind) nothrow
 
 private void sendLater() nothrow @trusted
 {
-    import dreads.shard : shardEnqueue, shardWake, tShard;
+    import core.stdc.string : memcpy;
+    import dreads.shard : shardEnqueue, shardWake;
 
     while (!tLater.empty)
     {
@@ -2668,16 +2678,17 @@ private void sendLater() nothrow @trusted
         auto d = now.data;
         while (d.length)
         {
-            uint[3] h = (cast(const(uint)*) d.ptr)[0 .. 3];
-            d = d[h.sizeof .. $];
+            Later h = void;
+            memcpy(&h, d.ptr, h.sizeof);
+            auto m = d[h.sizeof .. h.sizeof + h.length];
             if (gThreadsPolicy)
-                threadSend(h[1], d[0 .. h[0]], null, tThread, TMsg.track);
+                threadPush(h.dst, m, h.tag, h.meta, cast(TMsg) h.kind);
             else
             {
-                shardEnqueue(h[1], d[0 .. h[0]], null, tShard, cast(ShardMsg) h[2]);
-                shardWake(h[1]);
+                shardEnqueue(h.dst, m, h.tag, h.meta, cast(ShardMsg) h.kind);
+                shardWake(h.dst);
             }
-            d = d[h[0] .. $];
+            d = d[h.sizeof + h.length .. $];
         }
     }
     tLaterRuns = false;
@@ -2685,7 +2696,12 @@ private void sendLater() nothrow @trusted
 
 private void trackSend(uint dst, scope const(ubyte)[] m) nothrow @trusted
 {
-    sendNoWait(dst, m, ShardMsg.track);
+    import dreads.shard : tShard;
+
+    if (gThreadsPolicy)
+        sendNoWait(dst, m, TMsg.track, null, tThread);
+    else
+        sendNoWait(dst, m, ShardMsg.track, null, tShard);
 }
 
 private void trackHead(ref ByteBuffer m, TrackMsg kind, ulong a, ulong b) nothrow @trusted
@@ -6112,7 +6128,7 @@ private void shardMqttFanout(scope const(char)[] topic, scope const(char)[] msg,
         {
             if (tInDrain) // (a session or a shared subscription that moved: see mqtt.d, sendOn)
             {
-                sendNoWait(s2, buf.data, ShardMsg.mqttPub);
+                sendNoWait(s2, buf.data, ShardMsg.mqttPub, null, tShard);
                 continue;
             }
             shardEnqueue(s2, buf.data, null, tShard, ShardMsg.mqttPub);
@@ -9663,6 +9679,22 @@ import dreads.shard : ShardInboundT = ShardInbound;
 private void threadSend(uint dst, scope const(ubyte)[] payload, void* tag, ulong meta, TMsg k) nothrow
 {
     assert(!tInPart && tOuter == 0, "threadSend may yield: no partition may be held");
+    // the fiber that empties this thread's lanes: were it to wait for room in another's, that one
+    // could be waiting for room in ours
+    if (expect(tInDrain, false))
+        return sendNoWait(dst, payload, k, tag, meta);
+    while (expect(tLaterRuns, false)) // what was kept goes first
+        try
+            yield();
+        catch (Exception)
+        {
+        }
+    threadPush(dst, payload, tag, meta, k);
+}
+
+/// Waits for room.
+private void threadPush(uint dst, scope const(ubyte)[] payload, void* tag, ulong meta, TMsg k) nothrow
+{
     auto inb = gThreadIn[dst];
     while (!inb.lanes[tThread].push(payload, tag, meta, k))
     {
@@ -9741,7 +9773,9 @@ private void threadMsgLoop() nothrow
             uint kind;
             while (lane.front(p, tag, meta, kind))
             {
+                tInDrain = true;
                 threadMsg(p, tag, meta, cast(TMsg) kind);
+                tInDrain = false;
                 lane.pop();
             }
         }
