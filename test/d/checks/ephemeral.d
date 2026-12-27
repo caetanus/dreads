@@ -1,8 +1,8 @@
 /// A server for the tests of a program: no TCP port (--port 0), nobody else reaches it, and it ends with
-/// the process it is for, however that one ended (--exit-with-stdin yes).
+/// the process it is for, however that one ended (--exit-with-stdin yes). [MODE,...]
 module checks.ephemeral;
 
-import lib;
+import lib, raw;
 import std.exception : enforce;
 import std.file : exists, mkdirRecurse, readLink, readText, dirEntries, SpanMode, rmdirRecurse;
 import std.path : buildPath;
@@ -33,7 +33,7 @@ private int listening(int id)
 int run(Env e)
 {
     int bad;
-    foreach (kind; ["1", "4"])
+    foreach (kind; e.args.length ? e.args[0].split(",") : ["1", "4"])
     {
         auto rep = new Report;
         immutable dir = e.dir.buildPath("ephemeral-" ~ kind), at = dir.buildPath("s");
@@ -42,8 +42,8 @@ int run(Env e)
         dir.mkdirRecurse;
         auto life = pipe();
         auto log = File(dir.buildPath("log"), "a");
-        auto p = spawnProcess([e.bin, "--port", "0", "--dir", dir, "--shards", kind, "--unixsocket", at,
-                "--exit-with-stdin", "yes"], life.readEnd, log, log);
+        auto p = spawnProcess([e.bin, "--port", "0", "--dir", dir, "--unixsocket", at,
+                "--exit-with-stdin", "yes"] ~ spread(kind), life.readEnd, log, log);
         bool over() { return p.tryWait.terminated; }
         scope (exit)
             if (!over)

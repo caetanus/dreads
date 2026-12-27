@@ -1,8 +1,8 @@
 /// --requirepass and --bind close what they say, from the first client on, on every shard and after any
-/// kind of restart; and a server does not start where it would have to go on without such an option.
+/// kind of restart; and a server does not start where it would have to go on without such an option. [MODE,...]
 module checks.requirepass;
 
-import lib;
+import lib, raw;
 import std.file : exists, mkdirRecurse, readText, rmdirRecurse, write;
 import std.path : buildPath;
 import vibe.core.net : connectTCP;
@@ -22,11 +22,11 @@ int run(Env e)
 {
     int bad;
     immutable port = e.port;
-    foreach (mode; ["1", "4", "raft1", "raft4"])
+    foreach (mode; e.args.length ? e.args[0].split(",") : ["1", "4", "raft1", "raft4"])
     {
         auto rep = new Report;
         immutable raft = mode.startsWith("raft");
-        auto opts = ["--shards", mode[$ - 1 .. $]] ~ (raft ? ["--raft-node-id", "1", "--raft-port",
+        auto opts = spread(raft ? mode[4 .. $] : mode) ~ (raft ? ["--raft-node-id", "1", "--raft-port",
                 (port + 100).to!string] : ["--appendonly", "yes"]);
         auto s = new Server(e.bin, e.dir.buildPath("requirepass-" ~ mode), port);
         scope (exit) s.stop;
