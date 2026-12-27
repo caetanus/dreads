@@ -26,7 +26,7 @@ Consequences you get for free:
   automatically when `--shards N` changes.
 - **Same storage engine, dedicated DB.** The queue is a real list object built
   and persisted by the exact keyspace machinery a RESP `LPUSH` uses — it lives in
-  logical DB **16** (`amq-db`), one of three skin slots that sit **above** the
+  logical DB **17**, one of the skins' own (MQTT 18, SQS 19, Kafka 20), that sit **above** the
   RESP-addressable range (`databases` caps `SELECT` at 0–15), so skin state never
   collides with — or is reachable by — a user keyspace. It is the same engine, not
   a Redis-visible key.
@@ -48,7 +48,7 @@ Config directives (redis.conf-style) or `--flags`:
 |---|---|---|---|
 | `amqp-port N` | `--amqp-port=N` | `0` (off) | plaintext AMQP listener, e.g. `5672` |
 | `amqp-tls-port N` | `--amqp-tls-port=N` | `0` (off) | AMQP-over-TLS (`amqps`) |
-| `amqp-db N` | `--amqp-db=N` | `16` | logical DB the queue keyspace lives in |
+| `amqp-db N` | `--amqp-db=N` | `17` | its database, out of reach of RESP. Only where an older version was told to use one of 0–15: that number, and the data are taken from there at start |
 | `appendonly yes` | `--appendonly=yes` | `no` | persist queues to the AOF |
 | `management-port N` | `--management-port=N` | `0` (off) | RabbitMQ management HTTP API (RMQ uses `15672`) |
 

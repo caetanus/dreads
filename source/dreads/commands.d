@@ -18,7 +18,7 @@ import dreads.smallset : SmallSet;
 import dreads.mem : Arena, ByteBuffer, mallocAppend;
 import dreads.amqpdry : listGrew;
 import dreads.notify : notifyKeyspaceEvent, notifyKeyspaceEventDb, NClass, gNotifyDb;
-import dreads.obj : Keyspace, ObjType, RObj, gDbs, NUM_DBS, RESP_DBS, gExpiredFields, gImportMode,
+import dreads.obj : dbNumber, Keyspace, ObjType, RObj, gDbs, NUM_DBS, RESP_DBS, gExpiredFields, gImportMode,
     gImportSourceActive;
 import dreads.resp;
 import dreads.cmdform : flushArgsOk;
@@ -449,7 +449,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                 // SHARE-NOTHING: clear THIS shard's own 16 dbs (siblingDb), never
                 // gDbs (the coleguinha's). The broadcast fans FLUSHALL to every
                 // shard, so each clears its own partition → the whole keyspace.
-                // RESP_DBS, not NUM_DBS: the skin-private dbs (16-18) are broker
+                // RESP_DBS, not NUM_DBS: the skin-private dbs are broker
                 // state — a client FLUSHALL must not wipe queues/sessions.
                 foreach (uint db; 0 .. RESP_DBS)
                     siblingDb(db).clear();
@@ -3471,7 +3471,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                     return;
                 auto n = snprintf(b.ptr, b.length,
                         "db%zu:keys=%zu,expires=%zu,avg_ttl=0,keys_with_volatile_items=%zu\r\n",
-                        idx, live, volatileKeys, volatileItems);
+                        cast(size_t) dbNumber(idx), live, volatileKeys, volatileItems);
                 ib.append(b[0 .. n]);
             }
 

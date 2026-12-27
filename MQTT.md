@@ -42,7 +42,7 @@ message acknowledged in it can come again. QoS 0 is never written.
 | `mqtt-tls-port N` | `--mqtt-tls-port=N` | `0` (off) | MQTT over TLS (`mqtts`), e.g. `8883` |
 | `mqtt-ws-port N` | `--mqtt-ws-port=N` | `0` (off) | MQTT over WebSocket, e.g. `8083` |
 | `mqtt-wss-port N` | `--mqtt-wss-port=N` | `0` (off) | MQTT over WebSocket over TLS (`wss`), e.g. `8084` |
-| `mqtt-db N` | `--mqtt-db=N` | `17` | logical DB for retained + session state |
+| `mqtt-db N` | `--mqtt-db=N` | `18` | its database, out of reach of RESP. Only where an older version was told to use one of 0–15: that number, and the data are taken from there at start |
 | `mqtt-sys-bytes yes` | `--mqtt-sys-bytes=yes` | `no` | publish `$SYS/broker/bytes-{received,sent}` counters |
 
 ```sh

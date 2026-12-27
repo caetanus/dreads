@@ -139,14 +139,33 @@ public ulong gPauseIssuer; // conn id that set the pause (exempt from it)
 /// the log. Default db 0, so single-DB workloads are unchanged.
 public enum RESP_DBS = 16; // SELECT/MOVE/COPY/SWAPDB/FLUSH* cap: the Redis 0-15
 /// Three extra keyspaces sit ABOVE the RESP-visible range for the protocol
-/// skins (config: amqp-db/mqtt-db/kafka-db, defaults 16/17/18): invisible to
+/// skins (known as AMQP=17, MQTT=18, SQS=19, Kafka=20, see dbNumber): invisible to
 /// SELECT and spared by FLUSHALL, so a client's KEYS*/FLUSH can neither see
 /// nor nuke broker state. A skin db may be pointed back at 0-15 to share with
 /// RESP deliberately. The AOF's SELECT framing carries any db index, so they
 /// persist and reload unchanged.
 public enum NUM_DBS = 20; // total per-shard keyspaces (RESP 0-15 + 4 skin slots:
-// AMQP=16, MQTT=17, Kafka=18, SQS=19). MUST cover every skin's db, or that skin's
+// AMQP, MQTT, Kafka, SQS). MUST cover every skin's db, or that skin's
 // keyspace access indexes out of bounds (SQS at 19 crashed under NUM_DBS=19).
+
+/// The databases of the skins, as places in these arrays, in the AOF and in the log of raft. These stay
+/// as they were first written; the numbers people know them by are those of `dbNumber`.
+public enum uint AMQP_SLOT = 16, MQTT_SLOT = 17, KAFKA_SLOT = 18, SQS_SLOT = 19;
+
+/// The number by which a database is known, in options and in all that is shown: 0 to 15 are those of
+/// RESP, 17 is AMQP's, 18 MQTT's, 19 SQS's and 20 Kafka's. (There is no 16.)
+public uint dbNumber(size_t slot) @nogc nothrow pure @safe
+{
+    static immutable ubyte[4] skins = [17, 18, 20, 19];
+    return slot < RESP_DBS || slot >= NUM_DBS ? cast(uint) slot : skins[slot - RESP_DBS];
+}
+
+@nogc nothrow pure @safe unittest
+{
+    assert(dbNumber(0) == 0 && dbNumber(15) == 15);
+    assert(dbNumber(AMQP_SLOT) == 17 && dbNumber(MQTT_SLOT) == 18 && dbNumber(SQS_SLOT) == 19 && dbNumber(KAFKA_SLOT) == 20);
+}
+
 public __gshared Keyspace[NUM_DBS] gDbs;
 
 /// Stamp each slot with its identity at startup, so `gDbs[i].db == i`.

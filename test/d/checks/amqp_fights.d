@@ -16,7 +16,7 @@ int run(Env e)
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * i), at = cast(ushort)(port + 10);
-        auto s = new Server(e.bin, format("%s/amqp_fights%s", e.dir, mode), port, spread(mode) ~ ["--amqp-port", at.to!string, "--appendonly", "yes", "--amqp-db", "5"]);
+        auto s = new Server(e.bin, format("%s/amqp_fights%s", e.dir, mode), port, spread(mode) ~ ["--amqp-port", at.to!string, "--appendonly", "yes", "--test-skins-in-reach", "yes", "--amqp-db", "5"]);
         scope (exit) s.stop();
         s.start(true).up;
         auto cs = WHO.iota.map!(_ => new Amqp(at)).array;

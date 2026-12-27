@@ -154,7 +154,7 @@ private void check(ushort p, string[] races, Report rep, string when)
     c.bye();
 }
 
-private string[] options() { return ["--appendonly", "yes", "--amqp-db", DB.to!string]; }
+private string[] options() { return ["--appendonly", "yes", "--test-skins-in-reach", "yes", "--amqp-db", DB.to!string]; }
 
 private void alone(Env e, string shards, ushort port, Report rep)
 {

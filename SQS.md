@@ -23,7 +23,7 @@ The one-ring bet, again:
 |---|---|---|---|
 | `sqs-port N` | `--sqs-port=N` | `0` (off) | SQS HTTP listener, e.g. `9324` |
 | `sqs-bind ADDR` | `--sqs-bind=ADDR` | all | bind address for the SQS listener |
-| `sqs-db N` | `--sqs-db=N` | `19` | logical DB for queue + in-flight state |
+| `sqs-db N` | `--sqs-db=N` | `19` | its database, out of reach of RESP. Only where an older version was told to use one of 0–15: that number, and the data are taken from there at start |
 | `appendonly yes` | `--appendonly=yes` | `no` | persist queues to the AOF |
 
 ```sh
