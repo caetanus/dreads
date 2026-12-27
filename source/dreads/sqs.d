@@ -251,6 +251,7 @@ private struct Queue
     // its attributes
     long visibility = 30, delay = 0, wait = 0, maxSize = SQS_MAX_BODY;
     bool byContent; // ContentBasedDeduplication
+    long retain; // MessageRetentionPeriod, 0: it was never set, and nothing is thrown out for its age
     // RedrivePolicy: a message received `most` times (0: no policy) goes to the queue `dead`
     long most;
     char[80] dead = 0;
@@ -284,8 +285,8 @@ private struct Queue
 /// The queue of the request's QueueUrl. False: there is none.
 private bool openQueue(scope const(char)[] b, out Queue q) @trusted nothrow
 {
-    static immutable string[7] ASKED = ["CreatedTimestamp", "VisibilityTimeout", "DelaySeconds",
-        "ReceiveMessageWaitTimeSeconds", "MaximumMessageSize", "ContentBasedDeduplication", "RedrivePolicy"];
+    static immutable string[8] ASKED = ["CreatedTimestamp", "VisibilityTimeout", "DelaySeconds",
+        "ReceiveMessageWaitTimeSeconds", "MaximumMessageSize", "ContentBasedDeduplication", "RedrivePolicy", "MessageRetentionPeriod"];
     q.name = queueFromUrl(jsonStrRaw(b, "QueueUrl"));
     if (q.name.length == 0)
         return false;
@@ -310,6 +311,7 @@ private bool openQueue(scope const(char)[] b, out Queue q) @trusted nothrow
         case 4: q.maxSize = toSize(v); break;
         case 5: q.byContent = v == "true"; break;
         case 6: q.redrive(v); break;
+        case 7: q.retain = toSize(v); break;
         default: break;
         }
     });
@@ -324,8 +326,8 @@ private struct Attribute
     bool flag; // "true" or "false"
 }
 
-/// What a client may set. In force here: the first four, ContentBasedDeduplication and RedrivePolicy; the
-/// others are kept and told back, no more (messages are never thrown out for their age).
+/// What a client may set. In force here: the first five (MessageRetentionPeriod only where it was set),
+/// ContentBasedDeduplication and RedrivePolicy; the others are kept and told back, no more.
 private static immutable Attribute[] ATTRIBUTES = [
     Attribute("VisibilityTimeout", "30", 0, 43_200), Attribute("DelaySeconds", "0", 0, 900),
     Attribute("ReceiveMessageWaitTimeSeconds", "0", 0, 20),
@@ -975,6 +977,11 @@ private bool opReceiveMessage(scope const(char)[] b, ref ByteBuffer o, ref SqsEr
     return true;
 }
 
+private bool tooOld(ref const Meta m, long retain, long now) @safe @nogc nothrow
+{
+    return retain > 0 && m.sent > 0 && now - m.sent > retain * 1000;
+}
+
 private void appendRecord(ref ByteBuffer o, scope const(char)[] mid, Meta meta, scope const(char)[] group,
     scope const(char)[] body_) @trusted nothrow
 {
@@ -1217,6 +1224,13 @@ private long takeMessages(ref const Queue q, scope const(char)[] b, long maxN, l
         const(char)[] mid, md5, group, body_;
         splitRecord(rec, mid, md5, group, body_);
         auto meta = metaOf(md5);
+        if (tooOld(meta, q.retain, nowMs()))
+        {
+            if (fifo || transit)
+                removed(rec);
+            unlockGroup(name, rec);
+            continue;
+        }
         if (q.most > 0 && meta.count >= q.most && queueExists(q.dead[0 .. q.deadLen]))
         {
             // received often enough: to the dead-letter queue, where it begins again
@@ -1529,6 +1543,8 @@ public void sqsVisibilitySweep() nothrow @trusted
                 unlockGroup(name, rec);
         }
 
+        throwOutOld(name, now);
+
         // Delay queues: promote delayed messages whose visibility time arrived.
         static ByteBuffer dlkey, dlall;
         dlkey.clear();
@@ -1740,6 +1756,45 @@ private void mendQueue(scope const(char)[] name) nothrow @trusted
         const(char)[][3] del = ["hdel", cast(const(char)[]) dk.data, id];
         exec(del[], rb);
     });
+}
+
+/// What is too old goes, from the front, where the oldest are (a receive passes over the others).
+private void throwOutOld(scope const(char)[] name, long now) nothrow @trusted
+{
+    static ByteBuffer rb;
+    ByteBuffer key, some;
+    key.append(AT_PREFIX);
+    key.append(name);
+    const(char)[][3] ask = ["hget", cast(const(char)[]) key.data, "MessageRetentionPeriod"];
+    exec(ask[], rb);
+    immutable retain = cast(long) toSize(respBulk(cast(const(char)[]) rb.data));
+    if (retain == 0)
+        return;
+    key.clear();
+    key.append(Q_PREFIX);
+    key.append(name);
+    foreach (_; 0 .. 100) // (the rest in a second)
+    {
+        const(char)[][4] look = ["lrange", cast(const(char)[]) key.data, "0", "99"];
+        exec(look[], rb);
+        some.clear();
+        some.append(rb.data);
+        size_t old;
+        bool young;
+        respEachBulk(cast(const(char)[]) some.data, (scope const(char)[] rec) {
+            const(char)[] m, d, g, x;
+            splitRecord(rec, m, d, g, x);
+            auto meta = metaOf(d);
+            young = young || !tooOld(meta, retain, now);
+            if (young)
+                return;
+            old++;
+            const(char)[][4] go = ["lrem", cast(const(char)[]) key.data, "1", rec];
+            exec(go[], rb);
+        });
+        if (old < 100)
+            return;
+    }
 }
 
 // ---------------------------------------------------------------------------
