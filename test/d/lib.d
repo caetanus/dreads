@@ -493,7 +493,19 @@ final class Server
     int code() { return pid.wait; }
 
     /// SIGSTOP, SIGCONT...
-    void signal(int sig) { pid.kill(sig); }
+    /// Send it that signal. After SIGSTOP it has stopped, all its threads: where the cores are busy it goes
+    /// on for a while, until the one that got the signal has its turn.
+    void signal(int sig)
+    {
+        import core.sys.posix.signal : SIGSTOP;
+        import std.file : dirEntries, readText, SpanMode;
+
+        pid.kill(sig);
+        if (sig != SIGSTOP)
+            return;
+        enforce(eventually(() => dirEntries(format("/proc/%d/task", id), SpanMode.shallow)
+                .all!(t => readText(t.name ~ "/stat").findSplitAfter(") ")[1].startsWith("T")), 5.seconds, 1.msecs), "it does not stop");
+    }
 
     /// End it with `sig` and wait for that (SIGKILL after `limit`). False if it had to be killed.
     bool stop(int sig = 9, Duration limit = 20.seconds)
