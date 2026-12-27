@@ -290,6 +290,18 @@ package void settled() @trusted nothrow
 }
 
 public __gshared void delegate(scope const(ubyte)[] ctl) nothrow gAmqpCtlFanout;
+/// Waits until every other shard or thread knows what this one has told them with that.
+public __gshared void function() nothrow gAmqpCtlKnown;
+
+/// Before anything is answered: what was declared, bound or deleted is so for every connection, on
+/// whatever shard, and what was written is in the log.
+package void beforeReply() @trusted nothrow
+{
+    if (gAmqpCtlKnown !is null)
+        gAmqpCtlKnown();
+    if (gAmqpAofFlush !is null)
+        gAmqpAofFlush();
+}
 
 public shared long gAmqpConsumers; // gate: publish-side wake fan-out etc (future)
 
@@ -4249,8 +4261,7 @@ public void serveAmqpClient(TCPConnection tcp, bool tls = false) nothrow
             if (!handleFrame(c, ftype, chan, payload, outb))
             {
                 c.done.flush();
-                if (gAmqpAofFlush !is null)
-                    gAmqpAofFlush();
+                beforeReply();
                 if (!outb.empty)
                     sendTo(c, outb.data);
                 return;
@@ -4260,8 +4271,7 @@ public void serveAmqpClient(TCPConnection tcp, bool tls = false) nothrow
         c.done.flush();
         if (!outb.empty)
         {
-            if (gAmqpAofFlush !is null)
-                gAmqpAofFlush(); // AOF durable BEFORE the confirm/reply is sent
+            beforeReply();
             sendTo(c, outb.data);
             outb.clear();
         }
