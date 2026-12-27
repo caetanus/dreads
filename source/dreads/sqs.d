@@ -12,7 +12,7 @@ import dreads.amqp : gManyLogs, settled;
 import dreads.listen : listenTCP;
 import vibe.core.net : TCPConnection, WaitForDataStatus;
 import vibe.core.stream : IOMode;
-import core.atomic : atomicLoad, atomicStore, MemoryOrder;
+import core.atomic : atomicLoad, atomicOp, atomicStore, cas, MemoryOrder;
 import core.time : Duration, msecs, seconds;
 import vibe.core.core : sleep;
 import std.array : staticArray;
@@ -199,8 +199,9 @@ private bool isHttp10(scope const(char)[] head) @safe @nogc nothrow
 private bool dispatch(scope const(char)[] action, scope const(char)[] b, ref ByteBuffer o,
         ref SqsErr err, scope bool delegate() gone) @trusted
 {
-    while (!atomicLoad!(MemoryOrder.acq)(gReady))
-        sleep(2.msecs);
+    stepIn();
+    scope (exit)
+        stepOut();
     if (action == "CreateQueue")
         return opCreateQueue(b, o, err);
     if (action == "GetQueueUrl")
@@ -969,8 +970,16 @@ private bool opReceiveMessage(scope const(char)[] b, ref ByteBuffer o, ref SqsEr
             dry.end();
         // Not only when it is told: a FIFO queue may have messages whose group is free again, and a
         // notice may be lost.
+        bool told()
+        {
+            stepOut(); // (who mends does not wait for this)
+            scope (exit)
+                stepIn();
+            return dry.wait(gConfig.sqsDb);
+        }
+
         for (uint ticks = 1; MonoTime.currTime < until && !gone(); ticks++)
-            if ((dry.wait(gConfig.sqsDb) || ticks % 4 == 0) && !gone() && takeMessages(q, b, maxN, visTimeout, o))
+            if ((told() || ticks % 4 == 0) && !gone() && takeMessages(q, b, maxN, visTimeout, o))
                 break;
     }
     o.append("]}");
@@ -1076,9 +1085,9 @@ private long takeMessages(ref const Queue q, scope const(char)[] b, long maxN, l
     grpkey.append(name);
     immutable fifo = isFifo(name);
     // The queue and what is in flight are on different shards. Were a message taken from the one and
-    // put into the other, a kill -9 could leave a log with the first and none with the second. So it
-    // goes through a list on the queue's shard; see mendQueue.
-    immutable transit = !fifo && gManyLogs !is null && gManyLogs();
+    // put into the other, a kill -9 could leave a log with the first and none with the second; with raft
+    // the leader could go between the two. So it goes through a list on the queue's shard; see mendQueue.
+    immutable transit = !fifo && (gSqsTerm !is null || gManyLogs !is null && gManyLogs());
     ByteBuffer tkey;
     if (transit)
         transitKey(tkey, name);
@@ -1177,6 +1186,16 @@ private long takeMessages(ref const Queue q, scope const(char)[] b, long maxN, l
             {
                 if (passed[scanPos])
                     continue;
+                if (gSqsTerm !is null) // (each write is an entry in the log of all: none for nothing)
+                {
+                    const(char)[][3] has = ["sismember", cast(const(char)[]) grpkey.data, groups[scanPos]];
+                    exec(has[], rb);
+                    if (respInt(cast(const(char)[]) rb.data) == 1)
+                    {
+                        pass(scanPos);
+                        continue;
+                    }
+                }
                 // Who adds the group has it, until the message is deleted or comes back.
                 const(char)[][3] sadd = ["sadd", cast(const(char)[]) grpkey.data, groups[scanPos]];
                 exec(sadd[], rb);
@@ -1260,16 +1279,14 @@ private long takeMessages(ref const Queue q, scope const(char)[] b, long maxN, l
         const(char)[][4] hset = ["hset", cast(const(char)[]) ifkey.data,
             cast(const(char)[]) handle[], cast(const(char)[]) val.data];
         exec(hset[], rb);
-        if (fifo && !removed(rec)) // (last, so that it is never nowhere)
+        if ((fifo || transit) && !removed(rec)) // (last, so that it is never nowhere)
         {
-            // (the queue was purged)
+            // (the queue was purged, or mended: we led before, and lead again)
             const(char)[][3] not = ["hdel", cast(const(char)[]) ifkey.data, cast(const(char)[]) handle[]];
             exec(not[], rb);
             unlockGroup(name, rec);
             continue;
         }
-        if (transit)
-            removed(rec);
         if (fifo)
             pass(scanPos - 1); // (one of a group at a time)
         if (taken++)
@@ -1470,6 +1487,9 @@ public void sqsVisibilitySweep() nothrow @trusted
     running = true;
     scope (exit)
         running = false;
+    stepIn();
+    scope (exit)
+        stepOut();
     immutable now = nowMs();
     static ByteBuffer rb, ifkey, qkey, names, val;
     const(char)[][2] la = ["smembers", Q_REGISTRY];
@@ -1612,6 +1632,94 @@ private void transitKey(ref ByteBuffer k, scope const(char)[] name) @trusted not
 }
 
 private shared bool gReady; // see sqsBegin
+/// With raft (else null): the term in which this server leads, 0 if it does not.
+public __gshared ulong function() nothrow gSqsTerm;
+private shared ulong gMended; // the last term for which it was done
+private shared bool gMending;
+private shared int gAtIt; // operations that are under way
+
+private void rest() nothrow @trusted
+{
+    try
+        sleep(2.msecs);
+    catch (Exception)
+    {
+    }
+}
+
+/// Around whatever goes in several steps. Who mends must not take for a leftover what is under way here:
+/// a server may lead, lose that and lead again while an operation goes on.
+private void stepIn() nothrow @trusted
+{
+    for (;;)
+    {
+        waitMended();
+        if (gSqsTerm is null)
+            return;
+        atomicOp!"+="(gAtIt, 1);
+        immutable t = gSqsTerm();
+        if (!atomicLoad(gMending) && (t == 0 || t == atomicLoad(gMended)))
+            return;
+        atomicOp!"-="(gAtIt, 1);
+        rest();
+    }
+}
+
+private void stepOut() nothrow @trusted
+{
+    if (gSqsTerm !is null)
+        atomicOp!"-="(gAtIt, 1);
+}
+
+/// Who leads puts right first what the leader before has left half done.
+private void waitMended() nothrow @trusted
+{
+    while (!atomicLoad!(MemoryOrder.acq)(gReady))
+        rest();
+    if (gSqsTerm is null)
+        return;
+    for (;;)
+    {
+        immutable t = gSqsTerm();
+        if (t == 0 || t == atomicLoad!(MemoryOrder.acq)(gMended))
+            return; // (who does not lead is refused later)
+        if (!cas(&gMending, false, true))
+        {
+            rest();
+            continue;
+        }
+        scope (exit)
+            atomicStore!(MemoryOrder.rel)(gMending, false);
+        if (t == atomicLoad!(MemoryOrder.acq)(gMended))
+            return;
+        while (atomicLoad(gAtIt) > 0)
+            rest();
+        // (a write on each shard: what is read there after it has all that was before it in the log)
+        ByteBuffer rb;
+        ulong marked;
+        foreach (i; 0 .. 4096)
+        {
+            import core.bitop : popcnt;
+            import dreads.shard : gShardCount, shardOfSlot;
+            import dreads.slots : keyToSlot;
+
+            if (popcnt(marked) >= gShardCount && i > 0)
+                break;
+            char[8] k = "sqs.";
+            foreach (j; 0 .. 4)
+                k[4 + j] = cast(char)('a' + (i >> (4 * j) & 15));
+            immutable bit = 1UL << (gShardCount > 1 ? shardOfSlot(keyToSlot(k[])) : 0);
+            if (marked & bit)
+                continue;
+            marked |= bit;
+            const(char)[][2] mark = ["del", k[]];
+            exec(mark[], rb);
+        }
+        mendAll();
+        if (gSqsTerm() == t)
+            atomicStore!(MemoryOrder.rel)(gMended, t);
+    }
+}
 
 /// Put right what a server that died has left, before anybody is served (`dispatch` waits for it): the
 /// keys of a queue are on several shards, each with a log of its own, and one may lack its last lines.
@@ -1620,8 +1728,12 @@ public void sqsBegin(bool mend) nothrow @trusted
 {
     scope (exit)
         atomicStore(gReady, true);
-    if (!mend || gSqsExec is null)
-        return;
+    if (mend && gSqsExec !is null)
+        mendAll();
+}
+
+private void mendAll() nothrow @trusted
+{
     static ByteBuffer rb;
     ByteBuffer names;
     const(char)[][2] la = ["smembers", Q_REGISTRY];
@@ -1660,7 +1772,6 @@ private void mendQueue(scope const(char)[] name) nothrow @trusted
     const(char)[][4] ta = ["lrange", cast(const(char)[]) tk.data, "0", "-1"];
     exec(ta[], rb);
     there.append(rb.data);
-    size_t onTheWay;
     respEachBulk(cast(const(char)[]) there.data, (scope const(char)[] r) {
         const(char)[] m, d, g, x;
         splitRecord(r, m, d, g, x);
@@ -1670,18 +1781,11 @@ private void mendQueue(scope const(char)[] name) nothrow @trusted
             splitRecord(recordOf(v), m2, d2, g2, x2);
             arrived = arrived || m2 == m;
         });
-        onTheWay++;
+        const(char)[][5] back = ["lmove", cast(const(char)[]) tk.data, cast(const(char)[]) qk.data, "LEFT", "LEFT"];
         if (arrived)
-            return;
-        const(char)[][3] back = ["lpush", cast(const(char)[]) qk.data, r];
-        exec(back[], rb);
+            back[0] = "lpop";
+        exec(back[0 .. arrived ? 2 : 5], rb); // (it is the first)
     });
-    if (onTheWay)
-    {
-        settled();
-        const(char)[][2] none = ["del", cast(const(char)[]) tk.data];
-        exec(none[], rb);
-    }
     there.clear();
     // In flight and in the queue: it was on its way from one to the other, and nobody was told of it. One
     // of them goes, or it would come back after the other was deleted. (Both ways are at the front.)

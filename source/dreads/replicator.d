@@ -380,6 +380,11 @@ final class Replicator
         return atomicLoad(leaderFlag);
     }
 
+    @property ulong currentTerm() @nogc nothrow
+    {
+        return atomicLoad(termPub);
+    }
+
     @property NodeId leaderId() nothrow
     {
         return cast(NodeId) atomicLoad(leaderIdVal);
