@@ -1747,14 +1747,15 @@ private bool queueExists(scope const(char)[] q) nothrow @trusted
 // Whoever changes a queue or an exchange, or a binding between them, has their names until every shard
 // has done it and the log has it. Else one deletes a queue that another binds, does not know of the binding
 // yet, and leaves it in the log; or a queue that is deleted and declared again is there, but not in the log.
+// Who declares has the name from before it looks whether there is one already.
 private align(64) struct NameLock
 {
-    shared bool taken;
+    shared size_t by; // the fiber that has it
 }
 
 private __gshared NameLock[64] gNameLocks;
 
-private struct Names
+package struct Names
 {
     private int[2] at = -1;
 
@@ -1771,21 +1772,28 @@ private struct Names
         if (!on || gAmqpMayWait is null || !gAmqpMayWait())
             return;
         immutable x = of('n', a), y = b is null ? x : of('n', b);
-        at[0] = x < y ? x : y; // (always the lower first)
-        lock(at[0]);
-        if (x == y)
-            return;
-        at[1] = x < y ? y : x;
-        lock(at[1]);
+        immutable low = x < y ? x : y; // (always the lower first)
+        if (lock(low))
+            at[0] = low;
+        if (x != y && lock(x < y ? y : x))
+            at[1] = x < y ? y : x;
     }
 
-    private static void lock(int i) nothrow @trusted
+    /// False if this fiber has it already: then it is not ours to give back.
+    private static bool lock(int i) nothrow @trusted
     {
-        import core.atomic : cas;
+        import core.atomic : atomicLoad, cas, MemoryOrder;
         import core.time : msecs, usecs;
         import vibe.core.core : sleep, yield;
+        import vibe.core.task : Task;
 
-        for (uint turns; !cas(&gNameLocks[i].taken, false, true); turns++)
+        static ubyte noFiber; // TLS
+        auto me = cast(size_t) cast(void*) Task.getThis().fiber;
+        if (me == 0)
+            me = cast(size_t)&noFiber;
+        if (atomicLoad!(MemoryOrder.raw)(gNameLocks[i].by) == me)
+            return false;
+        for (uint turns; !cas(&gNameLocks[i].by, size_t(0), me); turns++)
             try
             {
                 if (turns < 100)
@@ -1796,17 +1804,26 @@ private struct Names
             catch (Exception)
             {
             }
+        return true;
     }
 
     @disable this(this);
 
-    ~this() nothrow @trusted
+    ~this() nothrow
+    {
+        release();
+    }
+
+    void release() nothrow @trusted
     {
         import core.atomic : atomicStore, MemoryOrder;
 
-        foreach_reverse (i; at)
+        foreach_reverse (ref i; at)
             if (i >= 0)
-                atomicStore!(MemoryOrder.rel)(gNameLocks[i].taken, false);
+            {
+                atomicStore!(MemoryOrder.rel)(gNameLocks[i].by, size_t(0));
+                i = -1;
+            }
     }
 }
 
@@ -4904,6 +4921,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 return refuse(c, o, chan, 406, 40, 10, "PRECONDITION_FAILED - invalid type '", typeIn(exArgsTbl, "alternate-exchange"),
                         "' for arg 'alternate-exchange' in exchange '", ex, "' in vhost '/'");
             auto aeName = tableGetStr(exArgsTbl, "alternate-exchange");
+            auto names = Names(true, ex, null);
             if (cast(string) ex in gExchanges)
             {
                 if (!sameExchange(c, o, chan, ex, typ, flags, aeName))
@@ -5045,6 +5063,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 if (!passive && q.length != 0 && reserved(qq) && !queueExists(qq))
                     return refuse(c, o, chan, 403, 50, 10, "ACCESS_REFUSED - queue name '", qq, "' contains reserved prefix 'amq.*'");
                 bool legacy; // it exists, and not all it was declared with is known
+                auto names = Names(!passive && !queueExists(qq), qq, null); // (most declare what there is)
                 ByteBuffer meta; // operation 3's bytes: what the arguments ask for
                 const(char)[] dlx, dlrk;
                 if (!passive && queueExists(qq))
@@ -5283,9 +5302,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     // every use, so announce only the FIRST time this shard sees
                     // a name (or the first after a tombstone). LWW seq still
                     // orders the genuine announce and a post-delete resurrection.
-                    char[1] fb = [cast(char)(qflags & 0x0E)];
-                    ctlBroadcast(8, qq, fb[], "");
-                    if (qflags & 4) // exclusive: claim it for THIS connection
+                    if (qflags & 4) // exclusive: claim it for THIS connection, before anybody sees it
                     {
                         char[24] idb = void;
                         size_t idl = 0;
@@ -5307,7 +5324,10 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                         {
                         }
                     }
+                    char[1] fb = [cast(char)(qflags & 0x0E)];
+                    ctlBroadcast(8, qq, fb[], "");
                 }
+                names.release();
                 try
                     if (auto lch = chan in c.chans)
                         lch.lastQueue = qq.idup; // the channel's "current queue"
@@ -8199,6 +8219,9 @@ package void a10EnsureQueue(scope const(char)[] q) nothrow @trusted
     try
         if (q.length && !queueExists(q))
         {
+            auto names = Names(true, q, null);
+            if (queueExists(q))
+                return;
             char[1] fb = [cast(char) 0];
             ctlBroadcast(8, q, fb[], "");
         }
@@ -8314,7 +8337,7 @@ package ubyte a10QueueFlags(scope const(char)[] q) nothrow @trusted
 }
 
 /// Declare with 0-9-1-style flags (durable=2|exclusive=4|auto-delete=8) and arguments in the form of
-/// `argForm`. Returns false when the name already existed.
+/// `argForm`. Returns false when the name already existed. Whoever asks has its `Names`.
 package bool a10DeclareQueue(scope const(char)[] q, ubyte flags, scope const(ubyte)[] form) nothrow @trusted
 {
     import std.conv : to;
@@ -8322,11 +8345,6 @@ package bool a10DeclareQueue(scope const(char)[] q, ubyte flags, scope const(uby
     immutable existed = queueExists(q);
     try
     {
-        if (!existed)
-        {
-            char[1] fb = [cast(char)(flags & 0x0E)];
-            ctlBroadcast(8, q, fb[], "");
-        }
         if (form.length && (!existed || cast(string) q in gQueueOldArgs))
         {
             ubyte[44] tb = 0;
@@ -8355,7 +8373,12 @@ package bool a10DeclareQueue(scope const(char)[] q, ubyte flags, scope const(uby
                 default: break;
                 }
             }
-            ctlBroadcast(3, q, dlx, dlrk, tb[] ~ form);
+            ctlBroadcast(3, q, dlx, dlrk, tb[] ~ form); // (before the queue: who sees it sees what it is)
+        }
+        if (!existed)
+        {
+            char[1] fb = [cast(char)(flags & 0x0E)];
+            ctlBroadcast(8, q, fb[], "");
         }
     }
     catch (Exception)
