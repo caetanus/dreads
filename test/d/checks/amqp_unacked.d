@@ -316,6 +316,64 @@ private void dying(Env e, ushort port, Report rep)
     }
 }
 
+/// Killed while messages die of old age, or because their queue is full: each is still in one queue or the
+/// other, or in both.
+private void dyingAlone(Env e, ushort port, Report rep, bool full)
+{
+    enum ALL = 6000, WHO = 12;
+    immutable p = cast(ushort)(port + 10);
+    foreach (round; 0 .. 3)
+    {
+        auto s = new Server(e.bin, format("%s/unack-dying", e.dir), port, ["--shards", "4", "--appendonly", "yes",
+                "--amqp-port", p.to!string] ~ serverOptions("yes"));
+        scope (exit) s.stop();
+        s.start(true).up;
+        auto c = new Amqp(p);
+        foreach (i; 0 .. 4)
+        {
+            c.queue(format("dead%d", i));
+            Decl d = {args: ["x-dead-letter-exchange": Val(""), "x-dead-letter-routing-key": Val(format("dead%d", i)),
+                    full ? "x-max-length" : "x-message-ttl": Val(full ? 5 : 700)]};
+            c.queue(format("src%d", i), d);
+        }
+        bool[int] sent; // and confirmed
+        void delegate()[] jobs;
+        foreach (w; 0 .. WHO)
+            (int w) {
+                jobs ~= {
+                    try
+                    {
+                        auto x = new Amqp(p);
+                        scope (exit) x.cut();
+                        x.confirms();
+                        for (int i = w; i < ALL; i += WHO)
+                            if (x.publish("", format("src%d", w % 4), i.to!string) == "ok")
+                                sent[i] = true;
+                    }
+                    catch (Exception)
+                    {
+                    }
+                };
+            }(w);
+        jobs ~= {
+            eventually(() => c.waiting("dead0") >= 100 + 50 * round, 5.seconds, 1.msecs);
+            s.stop();
+        };
+        together(rep, jobs);
+        c.cut();
+        s.start().up;
+        auto again = new Amqp(p);
+        if (!full)
+            eventually(() => 4.iota.all!(i => again.waiting(format("src%d", i)) == 0), 10.seconds, 20.msecs);
+        again.cut();
+        foreach (i; 0 .. 4)
+            foreach (name; ["src", "dead"])
+                foreach (n; rest(p, format("%s%d", name, i)).numbers)
+                    sent.remove(n);
+        rep.want(format("messages that are nowhere, %s", full ? "full" : "old"), sent.length, 0);
+    }
+}
+
 private void raft(Env e, string shards, ushort port, Report rep)
 {
     auto r = new Raft(e, "unack-raft" ~ shards, port, shards, 3, ["--amqp-port", "+10"] ~ serverOptions("yes"));
@@ -350,7 +408,11 @@ int run(Env e)
             {
                 alone(e, mode, port, rep);
                 if (mode == "4")
-                    dying(e, port, rep);
+                {
+                        dying(e, port, rep);
+                    dyingAlone(e, port, rep, false);
+                    dyingAlone(e, port, rep, true);
+                }
             }
         }
         catch (Exception x)
