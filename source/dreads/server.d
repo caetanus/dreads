@@ -1728,6 +1728,19 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             }, true);
     }
     initReplication();
+    {
+        import dreads.amqp : gAmqpAofFlush;
+
+        // what a skin confirms is in the log; not only with AMQP on: Kafka and SQS call it too
+        gAmqpAofFlush = () nothrow {
+            if (gReplicator !is null)
+                skinFlush();
+            else if (gThreadsPolicy)
+                aofBeforeReply();
+            else
+                myAof().flush();
+        };
+    }
     // SO_REUSEADDR + SO_REUSEPORT: without reusePort a restarted server can
     // find the port stuck in TIME_WAIT for a long while (vibe's default only
     // sets reuseAddress). Both let a fresh instance rebind immediately.
@@ -2614,57 +2627,65 @@ private void trackScript(ref Conn c) nothrow
     gScriptCallerTrack = c.tracking ? trackTag(c) | cast(ulong) tShard << TRACK_SHARD : 0;
 }
 
-private ByteBuffer tTrackLater; // {[u32 length][u32 shard][message]} a full lane refused
-private bool tTrackLaterRuns;
+private bool tInDrain; // the fiber that empties this shard's lanes is at it
+private ByteBuffer tLater; // {[u32 length][u32 shard][u32 ShardMsg][message]} a full lane refused
+private bool tLaterRuns;
 
 /// Never waits: the caller may be the one fiber that makes room for the others.
-private void trackSend(uint dst, scope const(ubyte)[] m) nothrow @trusted
+private void sendNoWait(uint dst, scope const(ubyte)[] m, ShardMsg kind) nothrow @trusted
 {
-    import dreads.shard : shardTryEnqueue, shardWake, ShardMsg, tShard;
+    import dreads.shard : shardTryEnqueue, shardWake, tShard;
 
-    if (gThreadsPolicy)
+    if (gThreadsPolicy) // (between threads only tracking sends this way)
     {
-        if (tTrackLater.empty && !tTrackLaterRuns && gThreadIn[dst].lanes[tThread].push(m, null, tThread, TMsg.track))
+        assert(kind == ShardMsg.track);
+        if (tLater.empty && !tLaterRuns && gThreadIn[dst].lanes[tThread].push(m, null, tThread, TMsg.track))
             return gThreadIn[dst].wake();
     }
-    else if (tTrackLater.empty && !tTrackLaterRuns && shardTryEnqueue(dst, m, null, tShard, ShardMsg.track))
+    else if (tLater.empty && !tLaterRuns && shardTryEnqueue(dst, m, null, tShard, kind))
         return shardWake(dst);
-    uint[2] h = [cast(uint) m.length, dst];
-    tTrackLater.append((cast(const(ubyte)*) h.ptr)[0 .. 8]);
-    tTrackLater.append(m);
-    if (tTrackLaterRuns)
+    uint[3] h = [cast(uint) m.length, dst, kind];
+    tLater.append((cast(const(ubyte)*) h.ptr)[0 .. h.sizeof]);
+    tLater.append(m);
+    if (tLaterRuns)
         return;
-    tTrackLaterRuns = true;
+    tLaterRuns = true;
     try
-        runTask(&trackSendLater);
+        runTask(&sendLater);
     catch (Exception)
-        assert(false, "tracking: no fiber for the backlog");
+        assert(false, "no fiber for what a full lane refused");
 }
 
-private void trackSendLater() nothrow @trusted
+private void sendLater() nothrow @trusted
 {
-    import dreads.shard : shardEnqueue, shardWake, ShardMsg, tShard;
+    import dreads.shard : shardEnqueue, shardWake, tShard;
 
-    while (!tTrackLater.empty)
+    while (!tLater.empty)
     {
         ByteBuffer now;
-        now.append(tTrackLater.data);
-        tTrackLater.clear();
+        now.append(tLater.data);
+        tLater.clear();
         auto d = now.data;
         while (d.length)
         {
-            auto h = cast(const(uint)*) d.ptr;
+            uint[3] h = (cast(const(uint)*) d.ptr)[0 .. 3];
+            d = d[h.sizeof .. $];
             if (gThreadsPolicy)
-                threadSend(h[1], d[8 .. 8 + h[0]], null, tThread, TMsg.track);
+                threadSend(h[1], d[0 .. h[0]], null, tThread, TMsg.track);
             else
             {
-                shardEnqueue(h[1], d[8 .. 8 + h[0]], null, tShard, ShardMsg.track);
+                shardEnqueue(h[1], d[0 .. h[0]], null, tShard, cast(ShardMsg) h[2]);
                 shardWake(h[1]);
             }
-            d = d[8 + h[0] .. $];
+            d = d[h[0] .. $];
         }
     }
-    tTrackLaterRuns = false;
+    tLaterRuns = false;
+}
+
+private void trackSend(uint dst, scope const(ubyte)[] m) nothrow @trusted
+{
+    sendNoWait(dst, m, ShardMsg.track);
 }
 
 private void trackHead(ref ByteBuffer m, TrackMsg kind, ulong a, ulong b) nothrow @trusted
@@ -4844,9 +4865,11 @@ private void shardDrainLoop() nothrow
             if (!shardMayRead())
                 return; // the server is ending
             refreshWall(); // one clock read per drain pass (owner dispatches hopped cmds)
+            tInDrain = true;
             if (tDeferHops && !tScriptHold && !tPropHold)
                 replayDeferred(&handle);
             lastDrained = shardDrainOnce!handle();
+            tInDrain = false;
             {
                 // MQTT fan-in deliveries accumulated this pass flush here
                 import dreads.mqtt : mqttFlushDirty;
@@ -5698,7 +5721,7 @@ private Keyspace* myKeyspace2(uint db) nothrow @trusted
 
 private void amqpInstallHooks() nothrow
 {
-    import dreads.amqp : gAmqpPush, gAmqpPushStage, gAmqpPushFront, gAmqpPop, gAmqpPopN, gAmqpLen, gAmqpBytes, gAmqpDelKey, gAmqpAofFlush, gAmqpPeekHead, gAmqpPeekAt, gAmqpOwns, gAmqpCtlFanout;
+    import dreads.amqp : gAmqpPush, gAmqpPushStage, gAmqpPushFront, gAmqpPop, gAmqpPopN, gAmqpLen, gAmqpBytes, gAmqpDelKey, gAmqpPeekHead, gAmqpPeekAt, gAmqpOwns, gAmqpCtlFanout;
 
     gAmqpPush = (scope const(char)[] key, scope const(char)[] payload) nothrow {
         static ByteBuffer rb; // TLS
@@ -5862,14 +5885,6 @@ private void amqpInstallHooks() nothrow
         static ByteBuffer rbd; // TLS
         const(char)[][2] a = ["del", key];
         amqpDataExec(a[], rbd);
-    };
-    gAmqpAofFlush = () nothrow {
-        if (gReplicator !is null)
-            skinFlush();
-        else if (gThreadsPolicy)
-            aofBeforeReply();
-        else
-            myAof().flush();
     };
     gAmqpPeekHead = (scope const(char)[] key, ref ByteBuffer outHead) nothrow {
         static ByteBuffer rbk; // TLS
@@ -6095,6 +6110,11 @@ private void shardMqttFanout(scope const(char)[] topic, scope const(char)[] msg,
     foreach (uint s2; 0 .. gShardCount)
         if (s2 != tShard && (only < 0 || only == s2))
         {
+            if (tInDrain) // (a session or a shared subscription that moved: see mqtt.d, sendOn)
+            {
+                sendNoWait(s2, buf.data, ShardMsg.mqttPub);
+                continue;
+            }
             shardEnqueue(s2, buf.data, null, tShard, ShardMsg.mqttPub);
             shardWake(s2);
         }
