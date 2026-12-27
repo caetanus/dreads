@@ -5,9 +5,9 @@
 FROM alpine:edge AS builder
 RUN echo "https://dl-cdn.alpinelinux.org/alpine/edge/community" >> /etc/apk/repositories \
     && apk add --no-cache \
-        ldc dub gcc musl-dev linux-headers \
+        ldc dub gcc g++ cmake musl-dev linux-headers \
         curl git make bash patch tar xz \
-        jemalloc-dev libsodium-dev zlib-dev
+        pkgconf jemalloc-dev libsodium-dev openssl-dev zlib-dev
 WORKDIR /src
 COPY . .
 # vendor/lua/build.sh downloads + patches Lua 5.4.8 -> static liblua.a (needs network)
@@ -15,9 +15,9 @@ RUN dub build -b release --compiler=ldc2 && strip bin/dreads
 
 # Alpine IS busybox — a real /bin/sh for the entrypoint AND a shell for a
 # sysadmin to exec into. lz4 is statically linked (vendored), so the runtime
-# needs only jemalloc + libsodium.
+# needs only jemalloc, libsodium, OpenSSL and zlib.
 FROM alpine:edge AS runtime
-RUN apk add --no-cache jemalloc libsodium zlib \
+RUN apk add --no-cache jemalloc libsodium libssl3 libcrypto3 zlib \
     && adduser -S -u 10001 dreads \
     && mkdir -p /etc/dreads /data && chown dreads /data
 COPY --from=builder /src/bin/dreads /usr/local/bin/dreads
