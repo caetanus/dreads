@@ -10543,9 +10543,10 @@ private void policyThreadEntry(uint i, ushort port) nothrow
         runTask(() nothrow { threadMsgLoop(); });
         if (gUnixAdopt.length > i)
             runTask(() nothrow { unixAdoptLoop(); }); // unix-socket clients dealt to this thread
-        cast(void) listenTCP(port, delegate(TCPConnection conn) @trusted nothrow {
-            serveClient(conn);
-        }, TCPListenOptions.reuseAddress | TCPListenOptions.reusePort);
+        if (port != 0)
+            cast(void) listenTCP(port, delegate(TCPConnection conn) @trusted nothrow {
+                serveClient(conn);
+            }, TCPListenOptions.reuseAddress | TCPListenOptions.reusePort);
         if (gConfig.tlsPort != 0)
             cast(void) listenTCP(gConfig.tlsPort, delegate(TCPConnection conn) @trusted nothrow {
                 serveClient(conn, true);
