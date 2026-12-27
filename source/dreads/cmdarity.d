@@ -46,6 +46,7 @@ private immutable CmdArity[] gAritySrc = [
     {"del", -2},
     {"delifeq", 3},
     {"discard", 1},
+    {"dreads", -2},
     {"dump", 2},
     {"echo", 2},
     {"eval", -3},

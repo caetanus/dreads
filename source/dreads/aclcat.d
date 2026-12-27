@@ -85,6 +85,7 @@ immutable CmdCats[] gCmdCats = [
     {"del", AclCat.generic | AclCat.keyspace | AclCat.slow | AclCat.write},
     {"delifeq", AclCat.fast | AclCat.string | AclCat.write},
     {"discard", AclCat.fast | AclCat.transaction},
+    {"dreads", AclCat.connection | AclCat.fast},
     {"dump", AclCat.generic | AclCat.keyspace | AclCat.read | AclCat.slow},
     {"echo", AclCat.connection | AclCat.fast},
     {"eval", AclCat.scripting | AclCat.slow},

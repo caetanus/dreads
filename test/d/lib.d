@@ -159,6 +159,27 @@ final class Client
             enforce(opCall("SELECT", Shared.db) == "OK", "no such database");
     }
 
+    /// To the unix socket `path`.
+    this(string path, Duration timeout = 10.seconds)
+    {
+        import core.sys.posix.sys.un : sockaddr_un;
+        import std.socket : AddressFamily;
+        import vibe.core.net : anyAddress, NetworkAddress;
+
+        sockaddr_un un;
+        un.sun_family = AddressFamily.UNIX;
+        enforce(path.length < un.sun_path.length, "too long for a unix socket: " ~ path);
+        un.sun_path[0 .. path.length] = cast(const(byte)[]) path;
+        NetworkAddress to;
+        to.family = AddressFamily.UNIX;
+        *to.sockAddrUnix = un;
+        NetworkAddress from;
+        from.family = AddressFamily.UNIX;
+        sock = connectTCP(to, from);
+        open ~= this;
+        this.timeout = timeout;
+    }
+
     Duration timeout; /// for a reply
     private static Client[] open;
 

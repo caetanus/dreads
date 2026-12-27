@@ -7,18 +7,22 @@
 /// the state here. It also makes listeners accept in batches (dreads.listen).
 module eventcore.drivers.posix.dreadsadopt;
 
-version (linux):
+version (Posix):
 
 import eventcore.driver : AcceptCallback, ConnectionState, FD, RefAddress,
     StreamListenSocketFD, StreamSocketFD;
 import eventcore.drivers.posix.driver : EventType, FDSlotCallback;
-import eventcore.drivers.posix.epoll : EpollEventDriver;
+
+version (linux)
+    import eventcore.drivers.posix.epoll : ReadinessDriver = EpollEventDriver;
+else
+    import eventcore.core : ReadinessDriver = NativeEventDriver;
 
 /// Mark `fd` (just returned by eventcore's adoptStream on `drv`) connected.
 /// No-op for any other driver (dreads' io_uring driver sets it on adopt).
 void markAdoptedConnected(Object drv, StreamSocketFD fd) @trusted nothrow
 {
-    if (auto d = cast(EpollEventDriver) drv)
+    if (auto d = cast(ReadinessDriver) drv)
         d.core.loop.m_fds[fd].streamSocket.state = ConnectionState.connected;
 }
 
@@ -29,7 +33,7 @@ void markAdoptedConnected(Object drv, StreamSocketFD fd) @trusted nothrow
 /// No-op for any other driver (dreads' io_uring driver has a multishot accept).
 void acceptInBatches(Object drv, StreamListenSocketFD lfd) @trusted nothrow
 {
-    auto d = cast(EpollEventDriver) drv;
+    auto d = cast(ReadinessDriver) drv;
     if (d is null)
         return;
     auto b = new AcceptBatch;
@@ -51,7 +55,7 @@ private AcceptBatch[] tBatches; // this thread's listeners
 
 private final class AcceptBatch
 {
-    EpollEventDriver drv;
+    ReadinessDriver drv;
     StreamListenSocketFD lfd;
     AcceptCallback accepted;
     FDSlotCallback acceptOne;

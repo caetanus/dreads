@@ -4196,11 +4196,9 @@ private void unlockCursors() @nogc nothrow @trusted
 
 private long nowMs() @nogc nothrow @trusted
 {
-    import core.sys.posix.time : clock_gettime, timespec, CLOCK_MONOTONIC;
+    import core.time : MonoTime;
 
-    timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return cast(long) ts.tv_sec * 1000 + ts.tv_nsec / 1_000_000;
+    return (MonoTime.currTime - MonoTime.zero).total!"msecs";
 }
 
 private void freeCursor(Cursor* c) @nogc nothrow @trusted

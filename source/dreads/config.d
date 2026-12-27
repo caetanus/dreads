@@ -10,7 +10,7 @@ import std.string : strip;
 /// dreads build version. The RESP INFO line, HELLO and MODULE LIST advertise
 /// Redis compatibility (redisCompatVersion); dreadsVersion is dreads' own
 /// version, printed by `--version`. 8.4 is the floor clients gate FT.HYBRID on.
-public enum dreadsVersion = "0.13.1";
+public enum dreadsVersion = "0.13.2";
 public enum redisCompatVersion = "8.4.0";
 /// redisCompatVersion as the integer modules report (major*10000+minor*100+patch).
 public enum redisCompatVersionNum = 80400;
@@ -70,6 +70,8 @@ public struct Config
     /// keys here and none of its commands ever hops. Same idea as
     /// kafkaShardPorts; an explicit base because port + 1 already has users.
     ushort shardPortBase = 0;
+    /// The host in the addresses that DREADS SHARDS gives. Empty: the one by which the client came.
+    string shardAnnounceIp;
     bool kafkaRequireSasl = false; // every data/admin API needs SASL first
     string kafkaSuperUsers; // "User:admin,User:kafka" — bypass ACL enforcement
     // scripts as durable state: SCRIPT LOAD/FLUSH enter the AOF (or the raft
@@ -187,6 +189,15 @@ public struct Config
     // stack in the way for local clients). Empty = off. `unixsocketperm` is
     // the octal mode applied to the socket file (0 = leave the umask's).
     string unixSocket = null;
+    /// Ends as on SIGTERM when its standard input does. For a server that belongs to one process, such
+    /// as a test: what holds the other end of the pipe is gone however that process ended.
+    bool exitWithStdin = false;
+    /// The password of the user "default" from the start on; empty: none, or what ACL SETUSER said. What
+    /// is here comes before what is in the log.
+    string requirePass;
+    /// The addresses to listen on, separated by blanks, for every port that has no such option of its own.
+    /// Empty: all. One with "-" before it may be missing, "*" is all of IPv4 and "::*" of IPv6, as in Redis.
+    string bind;
     uint unixSocketPerm = 0;
     // Live-metrics refresh cadence (ms): how often the main loop snapshots metrics
     // and pushes to connected dashboard clients. Lower = finer resolution while
@@ -307,6 +318,8 @@ unittest
     // parsed as octal and bounded to 0777.
     Config c;
     assert(applyDirective("unixsocket", "/run/dreads.sock", c) && c.unixSocket == "/run/dreads.sock");
+    assert(applyDirective("exit-with-stdin", "yes", c) && c.exitWithStdin);
+    assert(!applyDirective("exit-with-stdin", "1", c) && c.exitWithStdin);
     assert(applyDirective("unixsocketperm", "700", c) && c.unixSocketPerm == 0x1C0);
     assert(applyDirective("unixsocketperm", "0777", c) && c.unixSocketPerm == 0x1FF);
     assert(!applyDirective("unixsocketperm", "1000", c)); // beyond 0777
@@ -387,6 +400,9 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
         catch (Exception)
             return false;
         return true;
+    case "shard-announce-ip":
+        cfg.shardAnnounceIp = value;
+        return true;
     case "shard-port-base":
         try
             cfg.shardPortBase = value.to!ushort;
@@ -460,6 +476,17 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
         return true;
     case "unixsocket":
         cfg.unixSocket = value;
+        return true;
+    case "requirepass":
+        cfg.requirePass = value;
+        return true;
+    case "bind":
+        cfg.bind = value;
+        return true;
+    case "exit-with-stdin":
+        if (value != "yes" && value != "no")
+            return false;
+        cfg.exitWithStdin = value == "yes";
         return true;
     case "unixsocketperm":
         try
@@ -895,6 +922,24 @@ public bool isRuntimeSettable(string lname) nothrow
     }
 }
 
+/// Directives that say who may do what, and that dreads does not know. To go on without them would
+/// leave open what somebody meant to close: with one of these the server does not start.
+public bool isRefusedDirective(scope const(char)[] name) pure
+{
+    import std.algorithm : among;
+    import std.uni : toLower;
+
+    return name.toLower.among("aclfile", "user", "rename-command") != 0;
+}
+
+unittest
+{
+    assert(isRefusedDirective("aclfile") && isRefusedDirective("User") && !isRefusedDirective("save"));
+    Config c;
+    assert(applyDirective("requirepass", "a b", c) && c.requirePass == "a b");
+    assert(applyDirective("bind", "127.0.0.1 -::1", c) && c.bind == "127.0.0.1 -::1");
+}
+
 /// COMPAT MODE — known Valkey parameters dreads does not actually model. CONFIG
 /// SET on one of these returns OK and does NOTHING; it is an explicit
 /// compatibility shim (so clients and the test harness's `start_server
@@ -918,6 +963,29 @@ public bool isCompatModeParam(string lname) nothrow
     default:
         return false;
     }
+}
+
+/// A value that is all in one pair of quotes, as redis.conf may have it, without them.
+private const(char)[] unquoted(return scope const(char)[] v) pure nothrow
+{
+    if (v.length < 2 || (v[0] != '"' && v[0] != '\'') || v[$ - 1] != v[0])
+        return v;
+    char[] r;
+    for (size_t i = 1; i < v.length - 1; i++)
+    {
+        if (v[i] == v[0])
+            return v; // more than one
+        if (v[i] == '\\' && v[0] == '"' && i + 2 < v.length && (v[i + 1] == '"' || v[i + 1] == '\\'))
+            i++;
+        r ~= v[i];
+    }
+    return r;
+}
+
+unittest
+{
+    assert(unquoted(`"in quotes"`) == "in quotes" && unquoted(`'a"b'`) == `a"b` && unquoted(`"a\"\\b"`) == `a"\b`);
+    assert(unquoted(`""`) == "" && unquoted(`"a" "b"`) == `"a" "b"` && unquoted(`a"`) == `a"` && unquoted(`"`) == `"`);
 }
 
 /// Loads a config file. Returns false when the file cannot be read or a
@@ -944,7 +1012,7 @@ public bool loadConfig(string path, ref Config cfg, void delegate(string line) o
         if (tab >= 0 && (sp < 0 || tab < sp))
             sp = tab;
         string name = sp < 0 ? line : line[0 .. sp];
-        string value = sp < 0 ? "" : line[sp + 1 .. $].strip.idup;
+        string value = sp < 0 ? "" : unquoted(line[sp + 1 .. $].strip).idup;
         if (!applyDirective(name.idup, value, cfg) && onWarn !is null)
             onWarn(line.idup);
     }

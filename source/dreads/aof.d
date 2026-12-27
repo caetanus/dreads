@@ -491,9 +491,10 @@ public struct Aof
         {
             import core.atomic : atomicStore;
             import core.stdc.stdio : SEEK_END;
-            import core.sys.posix.fcntl : open, O_APPEND, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY;
+            import core.sys.posix.fcntl : open, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY;
             import core.sys.posix.unistd : fork, getpid, lseek;
             import core.thread : createLowLevelThread;
+            import dreads.posix : O_CLOEXEC;
 
             char[512] zpath = void;
             char[520] ztmp = void;
