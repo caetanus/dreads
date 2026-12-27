@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dreads-client"
+version = "0.1.0"
+description = "The redis client you know, that also finds the shard of a key in dreads; and a real server for unit tests"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["redis>=5"]
+
+[project.optional-dependencies]
+test = ["pytest>=7", "pytest-asyncio"]
+
+[project.entry-points.pytest11]
+dreads = "dreads_client.pytest_plugin"
+
+[tool.setuptools]
+packages = ["dreads_client"]
