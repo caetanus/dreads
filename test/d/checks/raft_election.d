@@ -47,6 +47,7 @@ private bool one(Env e, string sh, ushort port, string so)
     immutable flag = e.dir.buildPath(format("relec-%d.bad", port));
     if (flag.exists)
         flag.remove;
+    Raft.usual = true;
     auto r = new Raft(e, "relec", port, sh, ["LD_PRELOAD": so, "BAD_FILE": flag]);
     scope (exit) r.stopAll();
     ulong term(int i) { return *cast(ulong*)(cast(ubyte[]) read(r.nodes[i].dir.buildPath("dreads.aof.raft.raftmeta"), 8)).ptr; }

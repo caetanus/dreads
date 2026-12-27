@@ -10,6 +10,7 @@ private enum MB = 1 << 20;
 private bool one(Env e, string sh, ushort port)
 {
     auto rep = new Report;
+    Raft.usual = true;
     auto r = new Raft(e, "rbig", port, sh);
     scope (exit)
     {

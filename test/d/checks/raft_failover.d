@@ -55,6 +55,7 @@ private bool one(Env e, string sh, ushort port)
     auto sent = new Sent[CONNS];
     double[] waits;
     double longest = 0;
+    Raft.usual = true;
     auto r = new Raft(e, "rfail", port, sh);
     scope (exit) r.stopAll();
     try
