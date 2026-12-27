@@ -40,19 +40,21 @@ int run(Env e)
             rep.want(format("killed %d times: there", round), a["ApproximateNumberOfMessages"].str, format("%d", (N - 10) * round));
             rep.want(format("killed %d times: in flight", round), a["ApproximateNumberOfMessagesNotVisible"].str, "0");
         }
-        crowd(s, p, rep);
+        foreach (fifo; [true, false])
+            crowd(s, p, rep, fifo);
         ok &= rep.end(mode) == 0;
     }
     return !ok;
 }
 
-private void crowd(Server s, ushort p, Report rep)
+private void crowd(Server s, ushort p, Report rep, bool fifo)
 {
-    enum GROUPS = 40, EACH = 20;
+    enum GROUPS = 40;
+    immutable EACH = fifo ? 20 : 100; // (it goes faster)
     auto c = new Sqs(p, rep, true);
-    immutable url = c.create("killed.fifo", ["FifoQueue": "true"]);
+    immutable url = fifo ? c.create("killed.fifo", ["FifoQueue": "true"]) : c.create("killed");
     foreach (k; 0 .. GROUPS * EACH)
-        c.send(url, format("%d-%d", k % GROUPS, k / GROUPS), JSONValue(["MessageGroupId": format("g%d", k % GROUPS)]));
+        c.send(url, format("%d-%d", k % GROUPS, k / GROUPS), fifo ? JSONValue(["MessageGroupId": format("g%d", k % GROUPS)]) : JSONValue((JSONValue[string]).init));
     c.cut();
     bool[string] asked, gone; // to be deleted; deleted, as the server has said
     size_t before;
@@ -70,7 +72,7 @@ private void crowd(Server s, ushort p, Report rep)
                         {
                             immutable b = m["Body"].str;
                             if (b in gone)
-                                rep.fail(b ~ " was deleted, and came back");
+                                rep.fail(format("%s was deleted, and came back (%s)", b, fifo ? "FIFO" : "no FIFO"));
                             asked[b] = true;
                             x.remove(url, m);
                             gone[b] = true;
@@ -88,7 +90,7 @@ private void crowd(Server s, ushort p, Report rep)
         auto killer = runTask(() nothrow {
             try
             {
-                sleep((40 + 7 * round).msecs);
+                sleep(((fifo ? 40 : 15) + 7 * round).msecs);
                 s.stop();
             }
             catch (Exception)
@@ -107,6 +109,6 @@ private void crowd(Server s, ushort p, Report rep)
     {
         immutable b = format("%d-%d", k % GROUPS, k / GROUPS);
         if (b !in gone && b !in asked)
-            rep.fail(b ~ " never came");
+            rep.fail(format("%s never came (%s)", b, fifo ? "FIFO" : "no FIFO"));
     }
 }
