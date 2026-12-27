@@ -6,8 +6,8 @@
 FROM debian:12-slim AS builder
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl xz-utils git build-essential \
-        libjemalloc-dev libsodium-dev \
+        ca-certificates curl xz-utils git build-essential cmake pkg-config \
+        libjemalloc-dev libsodium-dev libssl-dev zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # LDC pinned to the dev toolchain (bumpable). install.sh drops it under ~/dlang.
@@ -22,8 +22,8 @@ COPY . .
 # libsodium. Needs network during build (Docker build has it).
 #
 # distroless/cc-debian12 already ships glibc + libstdc++ + libgcc_s + ca-certs
-# (all debian12, matching this builder), so we copy ONLY the two libs it lacks:
-# jemalloc + sodium. lz4/lua are statically linked (vendored). The libs go to an
+# (all debian12, matching this builder), so we copy what it lacks: jemalloc, sodium,
+# OpenSSL and zlib. lz4/lua/snappy/zstd are statically linked (vendored). The libs go to an
 # arch-independent dir (on LD_LIBRARY_PATH in the runtime) so ONE Dockerfile
 # builds both amd64 and arm64 — `gcc -dumpmachine` yields the right multiarch
 # triplet (x86_64-linux-gnu / aarch64-linux-gnu) on whichever arch buildx targets.
@@ -31,7 +31,8 @@ RUN dub build -b release --compiler=ldc2 \
     && strip bin/dreads \
     && LIBDIR="/usr/lib/$(gcc -dumpmachine)" \
     && mkdir -p /dist/lib \
-    && cp -L "$LIBDIR"/libjemalloc.so.2 "$LIBDIR"/libsodium.so.* /dist/lib/
+    && cp -L "$LIBDIR"/libjemalloc.so.2 "$LIBDIR"/libsodium.so.* \
+        "$LIBDIR"/libssl.so.3 "$LIBDIR"/libcrypto.so.3 "$LIBDIR"/libz.so.1 /dist/lib/
 
 # A shell for the otherwise-shell-less distroless runtime: a static (musl) busybox.
 # COPY --from=busybox:musl is multi-arch-native — buildx pulls the busybox matching
