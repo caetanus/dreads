@@ -277,6 +277,18 @@ public __gshared bool delegate(scope const(char)[] key) nothrow gAmqpOwns;
 /// Threads policy (else null): between `on` and its end only this thread touches the queue. No waits.
 public __gshared void function(scope const(char)[] key, bool on) nothrow gAmqpAlone;
 public __gshared void delegate() nothrow gAmqpAofFlush;
+/// Is there a log for each of several shards? (installed by the server)
+public __gshared bool function() nothrow gManyLogs;
+
+/// What was put somewhere is in the log before it is taken from where it was, on another shard. (What
+/// another shard has done is in its log when it answers; what this one has, not before its client is
+/// answered.)
+package void settled() @trusted nothrow
+{
+    if (gManyLogs !is null && gManyLogs() && gAmqpAofFlush !is null)
+        gAmqpAofFlush();
+}
+
 public __gshared void delegate(scope const(ubyte)[] ctl) nothrow gAmqpCtlFanout;
 
 public shared long gAmqpConsumers; // gate: publish-side wake fan-out etc (future)
@@ -8076,6 +8088,8 @@ private void deadLetter(scope const(char)[] queue, scope const(ubyte)[] blob,
         if (gAmqpPush !is null)
             gAmqpPush(kb5.data.asChars, blobc);
     });
+    if (gAmqpKeep)
+        settled(); // it is done with where it was, next
 }
 
 // ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@
 // AOF for free.
 module dreads.sqs;
 
+import dreads.amqp : gManyLogs, settled;
 import dreads.listen : listenTCP;
 import vibe.core.net : TCPConnection, WaitForDataStatus;
 import vibe.core.stream : IOMode;
@@ -1070,7 +1071,7 @@ private long takeMessages(ref const Queue q, scope const(char)[] b, long maxN, l
     // The queue and what is in flight are on different shards. Were a message taken from the one and
     // put into the other, a kill -9 could leave a log with the first and none with the second. So it
     // goes through a list on the queue's shard; see mendQueue.
-    immutable transit = !fifo && gSqsManyLogs !is null && gSqsManyLogs();
+    immutable transit = !fifo && gManyLogs !is null && gManyLogs();
     ByteBuffer tkey;
     if (transit)
         transitKey(tkey, name);
@@ -1585,19 +1586,6 @@ public void sqsVisibilitySweep() nothrow @trusted
         }
 
     });
-}
-
-/// Is there a log for each of several shards? (installed by the server)
-public __gshared bool function() nothrow gSqsManyLogs;
-
-/// What was put somewhere is in the log before it is taken from where it was. (What another shard has
-/// done is in its log when it answers; what this one has, not before its client is answered.)
-private void settled() @trusted nothrow
-{
-    import dreads.amqp : gAmqpAofFlush;
-
-    if (gSqsManyLogs !is null && gSqsManyLogs() && gAmqpAofFlush !is null)
-        gAmqpAofFlush();
 }
 
 private void transitKey(ref ByteBuffer k, scope const(char)[] name) @trusted nothrow

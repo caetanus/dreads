@@ -3,6 +3,7 @@
 /// It is back in its queue, in order and marked redelivered, after a kill -9 (1 and 4 shards, with
 /// and without a rewrite of the log meanwhile) and, in raft, when the leader is killed; what it
 /// acked, rejected or what went with its queue is not; and once all is settled nothing of it stays.
+/// What is rejected as the server is killed is in its queue or in the dead letters.
 /// "off" is the option off: those are lost, or this check would not tell.
 module checks.amqp_unacked;
 
@@ -253,6 +254,68 @@ private void alone(Env e, string mode, ushort port, Report rep)
     clean(port, "dropped", rep);
 }
 
+/// Many reject at the moment of the kill: a message is in its queue or in the dead letters (in both, if
+/// nobody was told), never in none.
+private void dying(Env e, ushort port, Report rep)
+{
+    enum ALL = 6000, WHO = 12;
+    immutable p = cast(ushort)(port + 10);
+    foreach (round; 0 .. 4)
+    {
+        auto s = new Server(e.bin, format("%s/unack-dying", e.dir), port, ["--shards", "4", "--appendonly", "yes",
+                "--amqp-port", p.to!string] ~ serverOptions("yes"));
+        scope (exit) s.stop();
+        s.start(true).up;
+        auto c = new Amqp(p);
+        foreach (i; 0 .. 4) // (on several shards)
+        {
+            c.queue(format("dead%d", i));
+            Decl d = {args: ["x-dead-letter-exchange": Val(""), "x-dead-letter-routing-key": Val(format("dead%d", i))]};
+            c.queue(format("src%d", i), d);
+        }
+        c.confirms();
+        foreach (i; 0 .. ALL)
+            c.post("", format("src%d", i % 4), i.to!string);
+        c.settle();
+        void delegate()[] jobs;
+        foreach (w; 0 .. WHO)
+            (int w) {
+                jobs ~= {
+                    try
+                    {
+                        auto x = new Amqp(p);
+                        scope (exit) x.cut();
+                        x.consume(format("src%d", w % 4), 10);
+                        for (size_t n; x.waitFor(() => x.got.length > n || x.ended, 2.seconds) && !x.ended;)
+                            for (; n < x.got.length; n++)
+                                x.nack(x.got[n].tag, false);
+                    }
+                    catch (Exception)
+                    {
+                    }
+                };
+            }(w);
+        jobs ~= {
+            eventually(() => c.waiting("dead0") >= 100 + 50 * round, 5.seconds, 1.msecs);
+            s.stop();
+        };
+        together(rep, jobs);
+        c.cut();
+        s.start().up;
+        bool[int] there;
+        size_t dead;
+        foreach (i; 0 .. 4)
+            foreach (name; ["src", "dead"])
+                foreach (n; rest(p, format("%s%d", name, i)).numbers)
+                {
+                    there[n] = true;
+                    dead += name == "dead";
+                }
+        rep.want("killed while they reject", dead > 0 && dead < ALL, true);
+        rep.want("messages that are there", there.length, ALL);
+    }
+}
+
 private void raft(Env e, string shards, ushort port, Report rep)
 {
     auto r = new Raft(e, "unack-raft" ~ shards, port, shards, 3, ["--amqp-port", "+10"] ~ serverOptions("yes"));
@@ -284,7 +347,11 @@ int run(Env e)
             if (mode.startsWith("raft"))
                 raft(e, mode[4 .. $], port, rep);
             else
+            {
                 alone(e, mode, port, rep);
+                if (mode == "4")
+                    dying(e, port, rep);
+            }
         }
         catch (Exception x)
             rep.fail(x.msg);
