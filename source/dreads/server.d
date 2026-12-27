@@ -1608,6 +1608,17 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             }, true);
     }
     initReplication();
+    {
+        import dreads.amqp : gAmqpAofFlush;
+
+        // what a skin confirms is in the log; not only with AMQP on: Kafka and SQS call it too
+        gAmqpAofFlush = () nothrow {
+            if (gReplicator !is null)
+                skinFlush();
+            else
+                myAof().flush();
+        };
+    }
     // SO_REUSEADDR + SO_REUSEPORT: without reusePort a restarted server can
     // find the port stuck in TIME_WAIT for a long while (vibe's default only
     // sets reuseAddress). Both let a fresh instance rebind immediately.
@@ -5393,7 +5404,7 @@ private Keyspace* myKeyspace2(uint db) nothrow @trusted
 
 private void amqpInstallHooks() nothrow
 {
-    import dreads.amqp : gAmqpPush, gAmqpPushStage, gAmqpPushFront, gAmqpPop, gAmqpPopN, gAmqpLen, gAmqpBytes, gAmqpDelKey, gAmqpAofFlush, gAmqpPeekHead, gAmqpPeekAt, gAmqpOwns, gAmqpCtlFanout;
+    import dreads.amqp : gAmqpPush, gAmqpPushStage, gAmqpPushFront, gAmqpPop, gAmqpPopN, gAmqpLen, gAmqpBytes, gAmqpDelKey, gAmqpPeekHead, gAmqpPeekAt, gAmqpOwns, gAmqpCtlFanout;
 
     gAmqpPush = (scope const(char)[] key, scope const(char)[] payload) nothrow {
         static ByteBuffer rb; // TLS
@@ -5557,12 +5568,6 @@ private void amqpInstallHooks() nothrow
         static ByteBuffer rbd; // TLS
         const(char)[][2] a = ["del", key];
         amqpDataExec(a[], rbd);
-    };
-    gAmqpAofFlush = () nothrow {
-        if (gReplicator !is null)
-            skinFlush();
-        else
-            myAof().flush();
     };
     gAmqpPeekHead = (scope const(char)[] key, ref ByteBuffer outHead) nothrow {
         static ByteBuffer rbk; // TLS

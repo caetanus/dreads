@@ -66,77 +66,127 @@ public void startSqs(void function(TCPConnection, scope void delegate() nothrow)
 // HTTP
 // ---------------------------------------------------------------------------
 
+// headers and body: SQS max message is 256 KiB; 4 MiB gives ample header/attribute
+// headroom while bounding single-connection memory.
+private enum size_t SQS_MAX_REQUEST = 4 * 1024 * 1024;
+private enum IDLE = 75.seconds; // between two requests of a connection
+private enum REST = 10.seconds; // for more of a request that has begun
+
+/// One request after another, until the client closes, asks for it, or is idle: opening a
+/// connection costs more than what most requests do.
 private void onConn(TCPConnection conn) @trusted nothrow
 {
     try
     {
+        scope (exit)
+            conn.close();
+        conn.tcpNoDelay = true;
         ubyte[65536] buf = void;
-        size_t n;
-        if (conn.waitForData(30.seconds))
-            n = conn.read(buf[], IOMode.once);
-        if (n == 0)
+        size_t n; // bytes of buf that were read and not answered yet
+        for (;;)
         {
-            conn.close();
-            return;
-        }
-        auto req = cast(const(char)[]) buf[0 .. n];
-        // read the rest of the body if Content-Length exceeds what we have
-        immutable clen = header(req, "content-length").toSize;
-        // cap the declared body: SQS max message is 256 KiB; 4 MiB gives ample
-        // header/attribute headroom while bounding single-connection memory.
-        enum size_t MAX_BODY = 4 * 1024 * 1024;
-        if (clen > MAX_BODY)
-        {
-            writeErr(conn, 413, "AWS.SimpleQueueService.MessageTooLong",
-                "The request body exceeds the maximum allowed size.");
-            conn.close();
-            return;
-        }
-        size_t hend = bodyStart(buf[0 .. n]);
-        ByteBuffer whole;
-        if (hend != 0 && clen != 0 && hend + clen > n)
-        {
-            whole.append(buf[0 .. n]);
-            ubyte[16384] tmp = void;
-            while (whole.length < hend + clen)
+            size_t hend = bodyStart(buf[0 .. n]);
+            while (hend == 0)
             {
-                if (!conn.waitForData(10.seconds))
-                    break;
-                immutable r = conn.read(tmp[], IOMode.once);
-                if (r <= 0)
-                    break;
-                whole.append(tmp[0 .. r]);
+                if (n == buf.length)
+                    return cast(void) writeErr(conn, 431, "InvalidRequest", "The headers are too long.", true);
+                if (!conn.waitForData(n ? REST : IDLE))
+                    return;
+                immutable r = conn.read(buf[n .. $], IOMode.once);
+                if (r == 0)
+                    return;
+                immutable from = n < 3 ? 0 : n - 3; // (the blank line may have come in two parts)
+                n += r;
+                if (immutable at = bodyStart(buf[from .. n]))
+                    hend = from + at;
             }
-            req = cast(const(char)[]) whole.data;
-            hend = bodyStart(cast(const(ubyte)[]) whole.data);
-        }
-        auto reqBody = hend != 0 && hend <= req.length ? req[hend .. $] : null;
+            auto head = cast(const(char)[]) buf[0 .. hend];
+            // of a body whose end is not known here, the rest would pass for the next request
+            if (header(head, "transfer-encoding").length)
+                return cast(void) writeErr(conn, 411, "MissingContentLength",
+                    "The request must have a Content-Length.", true);
+            immutable clen = header(head, "content-length").toSize;
+            if (clen > SQS_MAX_REQUEST)
+                return cast(void) writeErr(conn, 413, "AWS.SimpleQueueService.MessageTooLong",
+                    "The request body exceeds the maximum allowed size.", true);
+            immutable whole = hend + clen;
+            if (n < whole && ciEq(header(head, "expect"), "100-continue"))
+                conn.write(cast(const(ubyte)[]) "HTTP/1.1 100 Continue\r\n\r\n");
 
-        // action from X-Amz-Target: "AmazonSQS.SendMessage" (JSON protocol)
-        auto tgt = header(req, "x-amz-target");
-        size_t dot = 0;
-        while (dot < tgt.length && tgt[dot] != '.')
-            dot++;
-        auto action = dot < tgt.length ? tgt[dot + 1 .. $] : tgt;
-
-        ByteBuffer out_;
-        SqsErr err;
-        immutable ok = dispatch(action, reqBody, out_, err);
-        if (!ok)
-        {
-            if (err.set)
-                writeErr(conn, err.code, err.type, err.msg);
+            ByteBuffer big; // a request that does not fit into buf
+            if (whole > buf.length)
+            {
+                big.append(buf[0 .. n]);
+                n = 0;
+                while (big.length < whole)
+                {
+                    immutable left = whole - big.length;
+                    if (!conn.waitForData(REST))
+                        return;
+                    immutable r = conn.read(buf[0 .. left < $ ? left : $], IOMode.once);
+                    if (r == 0)
+                        return;
+                    big.append(buf[0 .. r]);
+                }
+            }
             else
-                writeErr(conn, 400, "AWS.SimpleQueueService.NonExistentQueue",
-                    "The specified queue does not exist.");
+                while (n < whole)
+                {
+                    if (!conn.waitForData(REST))
+                        return;
+                    immutable r = conn.read(buf[n .. $], IOMode.once);
+                    if (r == 0)
+                        return;
+                    n += r;
+                }
+            auto req = whole > buf.length ? cast(const(char)[]) big.data : cast(const(char)[]) buf[0 .. whole];
+            head = req[0 .. hend];
+
+            immutable last = ciEq(header(head, "connection"), "close") || isHttp10(head);
+            // action from X-Amz-Target: "AmazonSQS.SendMessage" (JSON protocol)
+            auto tgt = header(head, "x-amz-target");
+            size_t dot = 0;
+            while (dot < tgt.length && tgt[dot] != '.')
+                dot++;
+            auto action = dot < tgt.length ? tgt[dot + 1 .. $] : tgt;
+
+            ByteBuffer out_;
+            SqsErr err;
+            immutable ok = dispatch(action, req[hend .. $], out_, err);
+            {
+                import dreads.amqp : gAmqpAofFlush;
+
+                if (gAmqpAofFlush !is null)
+                    gAmqpAofFlush(); // what is answered is in the log
+            }
+            immutable said = ok ? writeAnswer(conn, 200, "OK", cast(const(char)[]) out_.data, last)
+                : err.set ? writeErr(conn, err.code, err.type, err.msg, last)
+                : writeErr(conn, 400, "AWS.SimpleQueueService.NonExistentQueue",
+                    "The specified queue does not exist.", last);
+            if (last || !said)
+                return;
+            if (whole > buf.length)
+                continue; // (exactly it was read: n is 0)
+            if (n > whole)
+            {
+                import core.stdc.string : memmove;
+
+                memmove(buf.ptr, buf.ptr + whole, n - whole);
+            }
+            n -= whole;
         }
-        else
-            writeJson(conn, cast(const(char)[]) out_.data);
-        conn.close();
     }
     catch (Exception)
     {
     }
+}
+
+private bool isHttp10(scope const(char)[] head) @safe @nogc nothrow
+{
+    size_t e = 0;
+    while (e < head.length && head[e] != '\r')
+        e++;
+    return e >= 8 && head[e - 8 .. e] == "HTTP/1.0";
 }
 
 private bool dispatch(scope const(char)[] action, scope const(char)[] b, ref ByteBuffer o,
@@ -1428,56 +1478,34 @@ private bool ciEq(scope const(char)[] a, scope const(char)[] b) @safe @nogc noth
     return true;
 }
 
-private void writeJson(TCPConnection conn, scope const(char)[] json) @trusted
+/// In one write: the client waits for nothing else. False if it is gone.
+private bool writeAnswer(TCPConnection conn, int code, string reason, scope const(char)[] json, bool last) @trusted
 {
     import core.stdc.stdio : snprintf;
 
     char[192] hdr = void;
     immutable hn = snprintf(hdr.ptr, hdr.length,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/x-amz-json-1.0\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-        json.length);
-    if (hn > 0)
-    {
-        try
-        {
-            conn.write(cast(const(ubyte)[]) hdr[0 .. hn]);
-            conn.write(cast(const(ubyte)[]) json);
-        }
-        catch (Exception)
-        {
-        }
-    }
+        "HTTP/1.1 %d %s\r\nContent-Type: application/x-amz-json-1.0\r\nContent-Length: %zu\r\n%s\r\n",
+        code, reason.ptr, json.length, last ? "Connection: close\r\n".ptr : "".ptr);
+    ByteBuffer o; // per-call: the write can yield
+    o.append(hdr[0 .. hn]);
+    o.append(json);
+    try
+        conn.write(o.data);
+    catch (Exception)
+        return false;
+    return true;
 }
 
-private void writeErr(TCPConnection conn, int code, scope const(char)[] type, scope const(char)[] msg) @trusted
+private bool writeErr(TCPConnection conn, int code, scope const(char)[] type, scope const(char)[] msg, bool last) @trusted
 {
-    import core.stdc.stdio : snprintf;
-
-    // per-call (NOT static): body_ is written AFTER the header conn.write, which
-    // can yield; a sibling connection would clobber a shared static -> wrong body
-    // / Content-Length mismatch.
     ByteBuffer body_;
-    body_.clear();
     body_.append(`{"__type":"`);
     body_.append(type);
     body_.append(`","message":"`);
     body_.append(msg);
     body_.append(`"}`);
-    char[192] hdr = void;
-    immutable hn = snprintf(hdr.ptr, hdr.length,
-        "HTTP/1.1 %d Bad Request\r\nContent-Type: application/x-amz-json-1.0\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-        code, body_.length);
-    if (hn > 0)
-    {
-        try
-        {
-            conn.write(cast(const(ubyte)[]) hdr[0 .. hn]);
-            conn.write(body_.data);
-        }
-        catch (Exception)
-        {
-        }
-    }
+    return writeAnswer(conn, code, "Bad Request", cast(const(char)[]) body_.data, last);
 }
 
 private void appendLong(ref ByteBuffer o, long v) @trusted @nogc nothrow

@@ -20,31 +20,47 @@ import std.string : indexOf;
 __gshared string host; // read by every client thread
 __gshared ushort port;
 
-/// One request, one connection. Returns the body; throws unless 200.
+TcpSocket kept; // of this thread, as SDKs keep theirs; opened anew if the server closes it
+
+/// One request. Returns the body; throws unless 200.
 const(char)[] call(string op, const(char)[] json, ref char[] buf)
 {
-    auto s = new TcpSocket(new InternetAddress(host, port));
-    scope (exit)
-        s.close();
-    s.setOption(SocketOptionLevel.TCP, SocketOption.TCP_NODELAY, true);
+    if (kept is null)
+    {
+        kept = new TcpSocket(new InternetAddress(host, port));
+        kept.setOption(SocketOptionLevel.TCP, SocketOption.TCP_NODELAY, true);
+    }
     auto req = text("POST / HTTP/1.1\r\nHost: localhost\r\nX-Amz-Target: AmazonSQS.", op,
             "\r\nContent-Type: application/x-amz-json-1.0\r\nContent-Length: ",
             json.length, "\r\n\r\n", json);
-    enforce(s.send(req) == req.length, "short send");
-    size_t n = 0;
-    for (;;)
+    enforce(kept.send(req) == req.length, "short send");
+    size_t n, whole = size_t.max, at;
+    while (n < whole)
     {
         if (n == buf.length)
             buf.length *= 2;
-        immutable r = s.receive(buf[n .. $]);
-        enforce(r >= 0, "receive failed");
-        if (r == 0)
-            break;
+        immutable r = kept.receive(buf[n .. $]);
+        enforce(r > 0, "receive failed");
         n += r;
+        if (whole == size_t.max)
+        {
+            immutable h = buf[0 .. n].indexOf("\r\n\r\n");
+            if (h >= 0)
+            {
+                enum L = "Content-Length: ";
+                at = h + 4;
+                auto len = buf[buf[0 .. at].indexOf(L) + L.length .. at];
+                whole = at + len[0 .. len.indexOf("\r")].to!size_t;
+            }
+        }
     }
-    auto resp = buf[0 .. n];
-    enforce(n > 12 && resp[9 .. 12] == "200", resp.idup);
-    return resp[resp.indexOf("\r\n\r\n") + 4 .. $];
+    if (buf[0 .. at].indexOf("Connection: close") >= 0)
+    {
+        kept.close();
+        kept = null;
+    }
+    enforce(buf[9 .. 12] == "200", buf[0 .. n].idup);
+    return buf[at .. n];
 }
 
 int main(string[] args)

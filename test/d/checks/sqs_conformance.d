@@ -16,25 +16,43 @@ int run(Env e) { return conform(e, "sqs_conformance", "sqs", (p, s, r) => all(p,
 
 private string md5(string s) { return md5Of(s).toHexString!(LetterCase.lower).idup; }
 
-private final class Sqs
+/// An SQS client: each request on a connection of its own, or all on one.
+final class Sqs
 {
     private ushort port;
     private Report rep;
+    private Wire kept;
 
-    this(ushort port, Report rep)
+    this(ushort port, Report rep, bool one = false)
     {
         this.port = port;
         this.rep = rep;
+        if (one)
+            kept = new Wire(port);
+    }
+
+    void cut() { if (kept !is null) kept.close(); }
+
+    /// The bytes that ask it.
+    static string request(string op, JSONValue body_, string more = "")
+    {
+        immutable b = body_.toString;
+        return format("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Amz-Target: AmazonSQS.%s\r\n"
+                ~ "Content-Type: application/x-amz-json-1.0\r\n%sContent-Length: %d\r\n\r\n%s", op, more, b.length, b);
     }
 
     /// Ask; the status and the body.
     JSONValue call(string op, JSONValue body_, out int status)
     {
-        immutable b = body_.toString;
-        auto w = new Wire(port); // (the server closes after each response)
-        scope (exit) w.close();
-        w.write(format("POST / HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nX-Amz-Target: AmazonSQS.%s\r\n"
-                ~ "Content-Type: application/x-amz-json-1.0\r\nContent-Length: %d\r\n\r\n%s", port, op, b.length, b));
+        auto w = kept is null ? new Wire(port) : kept;
+        scope (exit) if (kept is null) w.close();
+        w.write(request(op, body_, kept is null ? "Connection: close\r\n" : ""));
+        return answer(op, w, status);
+    }
+
+    /// The next response of `w`.
+    JSONValue answer(string op, Wire w, out int status)
+    {
         auto head = w.until("\r\n\r\n").splitter("\r\n");
         enforce(head.front.startsWith("HTTP/1.1 "), op ~ ": not HTTP: " ~ head.front);
         status = head.front[9 .. 12].to!int;
@@ -194,6 +212,53 @@ private void all(ushort p, Report rep, bool every)
     rep.want("a batch", sent.map!(x => x["Id"].str ~ x["MD5OfMessageBody"].str).array.sort.array, ["b1", "b2", "b3"].map!(b => "id-" ~ b ~ md5(b)).array);
     rep.want("received from a batch", c.drain(url, 3).sort.array, ["b1", "b2", "b3"]);
 
+    // one connection for many requests: what clients keep open for the next one
+    {
+        auto w = new Wire(p);
+        scope (exit) w.close();
+        string send(string text) { return Sqs.request("SendMessage", JSONValue(["QueueUrl": url, "MessageBody": text])); }
+        void sent1(string what, string text)
+        {
+            int st;
+            auto a = c.answer(what, w, st);
+            rep.want(what, format("%d %s", st, a["MD5OfMessageBody"].str), "200 " ~ md5(text));
+        }
+        w.write(send("k1"));
+        sent1("a first request", "k1");
+        w.write(send("k2") ~ send("k3"));
+        sent1("two at once, the first", "k2");
+        sent1("two at once, the second", "k3");
+        immutable part = send("k4"), big = 'b'.repeat(100_000).array.idup;
+        foreach (i, at; [0, 20, part.length - 30, part.length - 3])
+        {
+            w.write(part[at .. i == 3 ? $ : [20, part.length - 30, part.length - 3][i]]);
+            sleep(30.msecs);
+        }
+        sent1("in pieces", "k4");
+        w.write(send(big) ~ send("k5"));
+        sent1("a big one", big);
+        sent1("what came with the end of a big one", "k5");
+        w.write(Sqs.request("GetQueueUrl", JSONValue(["QueueName": "nobody"])));
+        int st;
+        c.answer("GetQueueUrl", w, st);
+        rep.want("an error", st, 400);
+        w.write(Sqs.request("ListQueues", JSONValue(string[string].init), "Connection: close\r\n"));
+        c.answer("ListQueues", w, st);
+        rep.want("after an error", st, 200);
+        bool over;
+        try
+            w.take(1);
+        catch (Gone)
+            over = true;
+        rep.want("closed when the client asks for it", over, true);
+        rep.want("all of them came once", c.drain(url, 6).sort.array, [big, "k1", "k2", "k3", "k4", "k5"]);
+        auto x = new Wire(p); // a body of unknown length: what follows must not be taken for a request
+        scope (exit) x.close();
+        x.write("POST / HTTP/1.1\r\nX-Amz-Target: AmazonSQS.ListQueues\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n");
+        c.answer("chunked", x, st);
+        rep.want("a chunked body", st, 411);
+    }
+
     c.send(url, "gone");
     c.ok("PurgeQueue", JSONValue(["QueueUrl": url]));
     rep.want("purged", bodies(c.receive(url)), string[].init);
@@ -211,4 +276,4 @@ private void all(ushort p, Report rep, bool every)
     rep.want("no queue is left", c.list, string[].init);
 }
 
-private import std.range : drop;
+private import std.range : drop, repeat;
