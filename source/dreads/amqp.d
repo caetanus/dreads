@@ -6522,11 +6522,13 @@ private void requeueAndDropChannel(AmqpConn c, ushort chan) nothrow @trusted
 private void enforceMaxLen(scope const(char)[] q) nothrow @trusted
 {
     long ml = 0, mb = 0;
+    bool keep;
     try
         if (auto m = cast(string) q in gQueueMeta) // reinterpret: read-only probe
         {
             ml = m.maxLen;
             mb = m.maxBytes;
+            keep = gAmqpKeep && m.dlxSet; // until it is where the dead ones go
         }
     catch (Exception)
     {
@@ -6555,9 +6557,10 @@ private void enforceMaxLen(scope const(char)[] q) nothrow @trusted
         if (!overCount && !overBytes)
             break; // a zero bound evicts everything, hence > and not >=
         ByteBuffer pay; // local: the pop yields
+        ulong id;
         if (mp == 0)
         {
-            if (!gAmqpPop(key, pay))
+            if (!takeOne(key, keep, pay, id))
                 break;
         }
         else
@@ -6568,10 +6571,11 @@ private void enforceMaxLen(scope const(char)[] q) nothrow @trusted
             char[8 + 256 + 8] eks = void;
             immutable ekl = evk.length <= eks.length ? evk.length : eks.length;
             eks[0 .. ekl] = cast(const(char)[]) evk.data[0 .. ekl];
-            if (!gAmqpPop(cast(const(char)[]) eks[0 .. ekl], pay))
+            if (!takeOne(cast(const(char)[]) eks[0 .. ekl], keep, pay, id))
                 break;
         }
         deadLetter(q, cast(const(ubyte)[]) pay.data, "maxlen"); // drops if no DLX
+        doneOne(q, cast(const(ubyte)[]) pay.data, id);
     }
 }
 
@@ -8651,7 +8655,7 @@ public void amqpTtlSweep() nothrow @trusted
     {
         static ByteBuffer kb; // TLS
         static ByteBuffer head; // TLS
-        static ByteBuffer popped; // TLS
+        ByteBuffer popped; // (read again after the dead-lettering, which yields)
         // SNAPSHOT the TTL queue names first (yield-free): the processing loop
         // below calls deadLetter, whose cross-shard DLX push YIELDS, and
         // gQueueMeta is mutated by every AMQP fiber's queue.declare on this
@@ -8679,6 +8683,7 @@ public void amqpTtlSweep() nothrow @trusted
             immutable hasTtl = mp.ttlSet;
             immutable hasExp = mp.expSet;
             immutable expLease = mp.expMs;
+            immutable keep = gAmqpKeep && mp.dlxSet; // until it is where the dead ones go
             // COPY the key to the stack: deadLetter() below yields (cross-shard
             // DLX push), and the TLS `kb` would be clobbered by a concurrent
             // fiber's queueKey during that park -> the next peek/pop would hit a
@@ -8724,18 +8729,19 @@ public void amqpTtlSweep() nothrow @trusted
                         && (q in gQueueConsGlobal) !is null)
                     break; // 0-TTL head with an ACTIVE consumer: it gets delivered
                 popped.clear();
-                if (!gAmqpPop(key, popped))
+                ulong id;
+                if (!takeOne(key, keep, popped, id))
                     break;
                 // defensive: if a consumer raced between peek and pop and the
                 // popped record is NOT actually expired, put it back and stop
                 // (peek+pop are yield-free self-shard, so this should not fire)
                 if (!isExpired(popped.data, ttl))
                 {
-                    if (gAmqpPushFront !is null)
-                        gAmqpPushFront(key, popped.data.asChars);
+                    toFront(key, id, popped.data.asChars);
                     break;
                 }
                 deadLetter(q, popped.data, "expired"); // DLX route or drop (no DLX)
+                doneOne(q, popped.data, id);
                 reaped++;
             }
         }
