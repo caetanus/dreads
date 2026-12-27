@@ -1842,11 +1842,13 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     }
     if (gConfig.sqsPort != 0)
     {
-        import dreads.sqs : startSqs, gSqsExec, sqsVisibilitySweep;
+        import dreads.sqs : startSqs, gSqsExec, sqsBegin, sqsVisibilitySweep;
 
         gSqsExec = (scope const(char)[][] args, ref ByteBuffer reply) nothrow {
             amqpDataExec(args, reply, cast(int) gConfig.sqsDb); // SQS's db
         };
+        // (raft has one log for all the shards)
+        setTimer(1.msecs, () nothrow { sqsBegin(gReplicator is null); });
         startSqs((TCPConnection conn, scope void delegate() nothrow serve) nothrow {
             skinServe(conn, serve);
         });
