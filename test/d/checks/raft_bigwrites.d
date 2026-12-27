@@ -55,6 +55,12 @@ private bool one(Env e, string sh, ushort port)
 
 int run(Env e)
 {
+    // Some GB: in memory. A disk that has had enough stops for 20 s, which is what would be tested.
+    if ("/dev/shm".exists)
+        e.dir = format("/dev/shm/dreads-bigwrites-%d", e.port);
+    scope (exit)
+        if (e.dir.startsWith("/dev/shm/") && e.dir.exists)
+            e.dir.rmdirRecurse;
     bool ok = true;
     foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"])
         ok &= one(e, s, cast(ushort)(e.port + 10 * i));
