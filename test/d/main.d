@@ -18,7 +18,7 @@ enum names = [
     "raft_history", "raft_maxmemory", "raft_pipeline", "raft_powerloss", "raft_replay", "raft_script", "raft_skins",
     "raft_slowdisk", "raft_snapdel", "raft_snapshot", "raft_spop", "raft_streams", "raft_tx", "reply_suppress",
     "resp3", "resp_diff", "restore_from", "script_atomic", "script_sharded", "shard_big_replies", "shard_memory",
-    "sqs_conformance", "sqs_confirmed", "crowd_asks", "kafka_confirmed", "stream_pending", "term_under_load", "threads_policy", "threads_tls", "tls_stream", "tracking",
+    "sqs_conformance", "sqs_confirmed", "sqs_retention", "crowd_asks", "kafka_confirmed", "stream_pending", "term_under_load", "threads_policy", "threads_tls", "tls_stream", "tracking",
     "vector_conformance", "vector_raft_determinism", "vfilter_diff", "watch", "while_script"
 ];
 
