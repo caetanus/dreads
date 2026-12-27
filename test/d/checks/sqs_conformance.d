@@ -502,6 +502,61 @@ private void all(ushort p, Report rep, bool every)
             };
         }(fifo);
 
+    foreach (i; every ? iota(4).array : [0])
+        (int i) {
+            jobs ~= {
+                // many at once on a FIFO queue: each message once, each group in its order; and what is
+                // sent by many at once with one id is there once
+                enum GROUPS = 6, EACH = 30, WHO = 12;
+                auto w = new Sqs(p, rep, true);
+                scope (exit) w.cut();
+                auto u = w.create(format("conf_crowd%d.fifo", i), ["FifoQueue": "true"]);
+                foreach (k; 0 .. GROUPS * EACH)
+                    w.send(u, format("%d %d", k % GROUPS, k / GROUPS), JSONValue(["MessageGroupId": format("g%d", k % GROUPS)]));
+                string[][GROUPS] came;
+                int left = GROUPS * EACH, seen;
+                immutable t = clock;
+                void delegate()[] who;
+                foreach (_; 0 .. WHO)
+                    who ~= {
+                        auto x = new Sqs(p, rep, true);
+                        scope (exit) x.cut();
+                        while (left > 0 && clock - t < 8)
+                            foreach (m; x.receive(u, 600, 3))
+                            {
+                                if (++seen % 4 == 0) // it comes back, before the others of its group
+                                {
+                                    x.ok("ChangeMessageVisibility", change(u, m, 0));
+                                    continue;
+                                }
+                                auto f = m["Body"].str.split(" ");
+                                came[f[0].to!int] ~= f[1];
+                                left--;
+                                x.remove(u, m);
+                                if (left % 5 == 0)
+                                    x.call("DeleteMessage", JSONValue(["QueueUrl": u, "ReceiptHandle": m["ReceiptHandle"].str]), *new int); // (twice)
+                            }
+                    };
+                together(rep, who);
+                foreach (g; 0 .. GROUPS)
+                    rep.want(format("group %d, by %d at once", g, WHO), came[g], iota(EACH).map!(k => k.to!string).array);
+                string[] ids;
+                foreach (n; 0 .. 5)
+                {
+                    who = null;
+                    ids = null;
+                    foreach (_; 0 .. WHO)
+                        who ~= {
+                            JSONValue m = ["QueueUrl": u, "MessageBody": format("one %d", n), "MessageGroupId": format("o%d", n), "MessageDeduplicationId": format("d%d", n)];
+                            ids ~= (new Sqs(p, rep)).ok("SendMessage", m)["MessageId"].str;
+                        };
+                    together(rep, who);
+                    rep.want("ids of what was sent once", ids.sort.uniq.walkLength, 1);
+                }
+                rep.want("sent by many at once", w.ok("GetQueueAttributes", JSONValue(["QueueUrl": u]))["Attributes"]["ApproximateNumberOfMessages"].str, "5");
+            };
+        }(i);
+
     timed("");
     if (every)
         foreach (i; 0 .. 8)

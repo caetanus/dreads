@@ -1,11 +1,13 @@
 /// What a server has answered to an SQS client is in its log: a kill -9 at once does not lose a
-/// message that was sent, nor bring back one that was deleted. [MODE,...]
+/// message that was sent, nor bring back one that was deleted; and what was being received at that moment
+/// is received again, no group of a FIFO queue stays taken. [MODE,...]
 module checks.sqs_confirmed;
 
 import lib;
 import checks.sqs_conformance : Sqs;
 import raw : spread;
 import std.json;
+import vibe.core.core : runTask;
 
 private enum N = 200;
 private enum ROUNDS = 3;
@@ -38,7 +40,73 @@ int run(Env e)
             rep.want(format("killed %d times: there", round), a["ApproximateNumberOfMessages"].str, format("%d", (N - 10) * round));
             rep.want(format("killed %d times: in flight", round), a["ApproximateNumberOfMessagesNotVisible"].str, "0");
         }
+        crowd(s, p, rep);
         ok &= rep.end(mode) == 0;
     }
     return !ok;
+}
+
+private void crowd(Server s, ushort p, Report rep)
+{
+    enum GROUPS = 40, EACH = 20;
+    auto c = new Sqs(p, rep, true);
+    immutable url = c.create("killed.fifo", ["FifoQueue": "true"]);
+    foreach (k; 0 .. GROUPS * EACH)
+        c.send(url, format("%d-%d", k % GROUPS, k / GROUPS), JSONValue(["MessageGroupId": format("g%d", k % GROUPS)]));
+    c.cut();
+    bool[string] asked, gone; // to be deleted; deleted, as the server has said
+    size_t before;
+    void work(int[] who, double until, bool killed) // receive and delete
+    {
+        void delegate()[] jobs;
+        foreach (_; who)
+            jobs ~= {
+                try
+                {
+                    auto x = new Sqs(p, rep, true);
+                    scope (exit) x.cut();
+                    while (clock < until && gone.length < GROUPS * EACH)
+                        foreach (m; x.receive(url, 1, 2))
+                        {
+                            immutable b = m["Body"].str;
+                            if (b in gone)
+                                rep.fail(b ~ " was deleted, and came back");
+                            asked[b] = true;
+                            x.remove(url, m);
+                            gone[b] = true;
+                        }
+                }
+                catch (Exception e)
+                    if (!killed)
+                        rep.fail("a client: " ~ e.msg);
+            };
+        together(rep, jobs);
+    }
+
+    foreach (round; 0 .. 4)
+    {
+        auto killer = runTask(() nothrow {
+            try
+            {
+                sleep((40 + 7 * round).msecs);
+                s.stop();
+            }
+            catch (Exception)
+            {
+            }
+        });
+        work(iota(12).array, clock + 5, true);
+        killer.join();
+        rep.want("clients were at it when it was killed", gone.length > before && gone.length < GROUPS * EACH, true);
+        before = gone.length;
+        s.start().up;
+    }
+    work(iota(12).array, clock + 6, false);
+    // (one whose deletion was asked for as the server died may be gone without a word)
+    foreach (k; 0 .. GROUPS * EACH)
+    {
+        immutable b = format("%d-%d", k % GROUPS, k / GROUPS);
+        if (b !in gone && b !in asked)
+            rep.fail(b ~ " never came");
+    }
 }

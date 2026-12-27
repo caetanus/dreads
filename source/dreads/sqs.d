@@ -11,7 +11,9 @@ module dreads.sqs;
 import dreads.listen : listenTCP;
 import vibe.core.net : TCPConnection, WaitForDataStatus;
 import vibe.core.stream : IOMode;
-import core.time : Duration, seconds;
+import core.atomic : atomicLoad, atomicStore, MemoryOrder;
+import core.time : Duration, msecs, seconds;
+import vibe.core.core : sleep;
 import std.array : staticArray;
 import dreads.mem : ByteBuffer;
 import dreads.config : gConfig;
@@ -195,6 +197,8 @@ private bool isHttp10(scope const(char)[] head) @safe @nogc nothrow
 private bool dispatch(scope const(char)[] action, scope const(char)[] b, ref ByteBuffer o,
         ref SqsErr err, scope bool delegate() gone) @trusted
 {
+    while (!atomicLoad!(MemoryOrder.acq)(gReady))
+        sleep(2.msecs);
     if (action == "CreateQueue")
         return opCreateQueue(b, o, err);
     if (action == "GetQueueUrl")
@@ -498,7 +502,8 @@ private bool changeVisibility(ref const Queue q, scope const(char)[] j, ref SqsE
     exec(back[], rb);
     const(char)[][3] del = ["hdel", cast(const(char)[]) key.data, handle];
     exec(del[], rb);
-    unlockGroup(q.name, rec);
+    if (respInt(cast(const(char)[]) rb.data) == 1)
+        unlockGroup(q.name, rec);
     return true;
 }
 
@@ -841,58 +846,76 @@ private bool sendFrom(ref const Queue q, scope const(char)[] j, ref Sent sent, r
     return true;
 }
 
-// FIFO dedup: returns true (and fills mid/md5) if this DeduplicationId was
-// already used — the message is NOT re-enqueued. Value = msgidmd5.
+private enum DEDUP_LEASE = "5000"; // ms to send in, for who has claimed
+
+/// (FIFO) True: this DeduplicationId was used already, and the message it was is told. False: it is
+/// ours, send. One that is being sent by another at this moment is waited for: with a look and then a
+/// store both were sent.
 private bool dedupSeen(scope const(char)[] name, scope const(char)[] dedup,
         ref char[32] mid, ref char[32] md5, scope const(char)[] body_) @trusted nothrow
 {
-    static ByteBuffer rb, key;
-    key.clear();
-    key.append(DD_PREFIX);
-    key.append(name);
-    const(char)[][3] a = ["hget", cast(const(char)[]) key.data, dedup];
-    exec(a[], rb);
-    auto v = respBulk(cast(const(char)[]) rb.data);
-    if (v is null)
-        return false;
-    // value = expiryMs  msgid(32)  md5(32)
-    const(char)[] fexp, fmid, fmd5, funused;
-    splitRecord(v, fexp, fmid, fmd5, funused);
     import dreads.stream : nowMs;
 
-    long exp = 0;
-    foreach (c; fexp)
-        if (c >= '0' && c <= '9')
-            exp = exp * 10 + (c - '0');
-    if (nowMs() > exp)
-        return false; // dedup window passed: treat as a fresh message
-    if (fmid.length == 32)
-        mid[0 .. 32] = fmid[0 .. 32];
-    else
-        randHex(mid[], 16); // never echo uninitialized stack bytes on a malformed value
-    if (fmd5.length == 32)
-        md5[0 .. 32] = fmd5[0 .. 32];
-    else
-        md5Hex(cast(const(ubyte)[]) body_, md5[]);
-    return true;
+    static ByteBuffer rb;
+    ByteBuffer key;
+    key.append(DD_PREFIX);
+    key.append(name);
+    foreach (_; 0 .. 1000)
+    {
+        const(char)[][9] claim = ["hsetex", cast(const(char)[]) key.data, "FNX", "PX", DEDUP_LEASE, "FIELDS", "1", dedup, "0"];
+        exec(claim[], rb);
+        if (respInt(cast(const(char)[]) rb.data) != 0)
+            return false; // (or it cannot be known)
+        const(char)[][3] a = ["hget", cast(const(char)[]) key.data, dedup];
+        exec(a[], rb);
+        auto v = respBulk(cast(const(char)[]) rb.data);
+        if (v is null)
+            continue; // its time is just up
+        if (v == "0")
+        {
+            try
+                sleep(10.msecs);
+            catch (Exception)
+                return false;
+            continue;
+        }
+        // value = expiryMs  msgid(32)  md5(32)
+        const(char)[] fexp, fmid, fmd5, funused;
+        splitRecord(v, fexp, fmid, fmd5, funused);
+        if (nowMs() > toSize(fexp))
+            return false; // (one that an older version stored, without a time to live)
+        if (fmid.length == 32)
+            mid[0 .. 32] = fmid[0 .. 32];
+        else
+            randHex(mid[], 16); // never echo uninitialized stack bytes on a malformed value
+        if (fmd5.length == 32)
+            md5[0 .. 32] = fmd5[0 .. 32];
+        else
+            md5Hex(cast(const(ubyte)[]) body_, md5[]);
+        return true;
+    }
+    return false;
 }
 
 private void dedupStore(scope const(char)[] name, scope const(char)[] dedup,
         ref char[32] mid, ref char[32] md5) @trusted nothrow
 {
-    static ByteBuffer rb, key, val;
+    import dreads.stream : nowMs;
+
+    static ByteBuffer rb, key, val, ttl;
     key.clear();
     key.append(DD_PREFIX);
     key.append(name);
-    import dreads.stream : nowMs;
-
     val.clear();
     appendLong2(val, nowMs() + DEDUP_WINDOW_MS);
     val.appendByte(SEP);
     val.append(mid[]);
     val.appendByte(SEP);
     val.append(md5[]);
-    const(char)[][4] a = ["hset", cast(const(char)[]) key.data, dedup, cast(const(char)[]) val.data];
+    ttl.clear();
+    appendLong2(ttl, DEDUP_WINDOW_MS);
+    const(char)[][8] a = ["hsetex", cast(const(char)[]) key.data, "PX", cast(const(char)[]) ttl.data, "FIELDS", "1", dedup,
+        cast(const(char)[]) val.data];
     exec(a[], rb);
 }
 
@@ -960,6 +983,29 @@ private void appendRecord(ref ByteBuffer o, scope const(char)[] mid, Meta meta, 
 /// What the request `b` asks to be told of a message besides its body.
 private void tellMore(scope const(char)[] b, ref const Meta meta, scope const(char)[] group, ref ByteBuffer o) @trusted
 {
+    if (findKey(b, "AttributeNames") >= 0 || findKey(b, "MessageSystemAttributeNames") >= 0)
+        tellSystem(b, meta, group, o);
+    if (meta.attrs.length == 0 || findKey(b, "MessageAttributeNames") < 0)
+        return;
+    ByteBuffer all, some;
+    char[32] md5 = void;
+    all.append("{");
+    all.append(meta.attrs);
+    all.append("}");
+    // (a name, all that begin so, or all)
+    if (!messageAttributes(cast(const(char)[]) all.data, (scope const(char)[] n) => jsonArrayAny(b, "MessageAttributeNames",
+            (scope const(char)[] x) => x == "All" || x == n || (x.length >= 2 && x[$ - 2 .. $] == ".*"
+            && n.length >= x.length - 2 && n[0 .. x.length - 2] == x[0 .. $ - 2])), some, md5) || some.data.length == 0)
+        return;
+    o.append(`,"MD5OfMessageAttributes":"`);
+    o.append(md5[]);
+    o.append(`","MessageAttributes":{`);
+    o.append(some.data);
+    o.append("}");
+}
+
+private void tellSystem(scope const(char)[] b, ref const Meta meta, scope const(char)[] group, ref ByteBuffer o) @trusted
+{
     bool any;
     void put(string n, scope const(char)[] v)
     {
@@ -991,23 +1037,6 @@ private void tellMore(scope const(char)[] b, ref const Meta meta, scope const(ch
         put("MessageGroupId", group);
     if (any)
         o.append("}");
-    if (meta.attrs.length == 0)
-        return;
-    ByteBuffer all, some;
-    char[32] md5 = void;
-    all.append("{");
-    all.append(meta.attrs);
-    all.append("}");
-    // (a name, all that begin so, or all)
-    if (!messageAttributes(cast(const(char)[]) all.data, (scope const(char)[] n) => jsonArrayAny(b, "MessageAttributeNames",
-            (scope const(char)[] x) => x == "All" || x == n || (x.length >= 2 && x[$ - 2 .. $] == ".*"
-            && n.length >= x.length - 2 && n[0 .. x.length - 2] == x[0 .. $ - 2])), some, md5) || some.data.length == 0)
-        return;
-    o.append(`,"MD5OfMessageAttributes":"`);
-    o.append(md5[]);
-    o.append(`","MessageAttributes":{`);
-    o.append(some.data);
-    o.append("}");
 }
 
 /// Append up to `maxN` messages, each in flight for `visTimeout` seconds from now. How many.
@@ -1043,68 +1072,112 @@ private long takeMessages(ref const Queue q, scope const(char)[] b, long maxN, l
     // exec() parks (sismember/lrem/sadd). A sibling opReceiveMessage would refill
     // the shared static `snap`/`recs` during a park -> cross-queue disclosure.
     ByteBuffer snapCopy;
-    const(char)[][32] batchGroups; // groups locked within this batch (into snapCopy)
-    size_t nBatchGroups = 0;
-    if (fifo)
-    {
-        const(char)[][4] lr = ["lrange", cast(const(char)[]) qkey.data, "0", "-1"];
-        exec(lr[], snap);
-        snapCopy.append(snap.data); // copy before any further (parking) exec
-    }
     size_t scanPos = 0;
     // parse the LRANGE reply lazily via an index cursor over its bulk items
     const(char)[][1024] recs; // per-call: slices point into snapCopy, not a shared static
+    const(char)[][1024] groups; // theirs
+    bool[1024] passed; // nothing more of its group in this look
     size_t nrecs = 0;
-    if (fifo)
+
+    // A group that was taken when we came to its first message may be free when we come to the next, which
+    // is not its first.
+    void pass(size_t at)
     {
-        nrecs = 0;
+        foreach (i; at .. nrecs)
+            if (groups[i] == groups[at])
+                passed[i] = true;
+    }
+
+    void look()
+    {
+        const(char)[][4] lr = ["lrange", cast(const(char)[]) qkey.data, "0", "1023"];
+        exec(lr[], snap);
+        snapCopy.clear();
+        snapCopy.append(snap.data); // copy before any further (parking) exec
+        nrecs = scanPos = 0;
         respEachBulk(cast(const(char)[]) snapCopy.data, (scope const(char)[] r) {
-            if (nrecs < recs.length)
-                recs[nrecs++] = r;
+            if (nrecs == recs.length)
+                return;
+            const(char)[] m, d, x;
+            splitRecord(r, m, d, groups[nrecs], x);
+            passed[nrecs] = false;
+            recs[nrecs++] = r;
         });
     }
 
+    // We have looked at the queue before we had the group. `rec` may be gone since (received and deleted),
+    // or one may have come back, and it goes before the others of its group: it is at the front then, and
+    // none that we know, for it is not as it was: it was received once more.
+    enum Now
+    {
+        there,
+        gone,
+        changed
+    }
+
+    Now now(scope const(char)[] rec)
+    {
+        const(char)[][3] first = ["lindex", cast(const(char)[]) qkey.data, "0"];
+        exec(first[], rb);
+        auto x = respBulk(cast(const(char)[]) rb.data);
+        if (x is null)
+            return Now.gone;
+        if (x == rec)
+            return Now.there;
+        bool known;
+        foreach (y; recs[0 .. nrecs])
+            known = known || x == y;
+        if (!known)
+            return Now.changed;
+        const(char)[][3] pos = ["lpos", cast(const(char)[]) qkey.data, rec];
+        exec(pos[], rb);
+        return respInt(cast(const(char)[]) rb.data) >= 0 ? Now.there : Now.gone;
+    }
+
+    bool removed(scope const(char)[] rec) // from the queue; false: somebody else did
+    {
+        const(char)[][4] lrem = ["lrem", cast(const(char)[]) qkey.data, "1", rec];
+        exec(lrem[], rb);
+        return respInt(cast(const(char)[]) rb.data) == 1;
+    }
+
+    int looks;
+    if (fifo)
+        look();
     while (taken < maxN)
     {
         const(char)[] rec;
         if (fifo)
         {
-            // TODO(FIFO-atomic): sismember -> lrem -> sadd is a non-atomic
-            // check-then-act; concurrent receives can double-deliver / bypass the
-            // group lock. Fix with an owner-side atomic op (deferred: an in-process
-            // lock held across a fiber park can deadlock the shard). Same deferred
-            // bucket: dedupSeen()->dedupStore() (send) is the same TOCTOU family —
-            // two concurrent same-DeduplicationId sends can both miss and enqueue.
             // find the next deliverable record from scanPos
             rec = null;
             for (; scanPos < nrecs; scanPos++)
             {
-                const(char)[] m2, d2, g2, b2;
-                splitRecord(recs[scanPos], m2, d2, g2, b2);
-                bool takenThisBatch = false;
-                foreach (k; 0 .. nBatchGroups)
-                    if (batchGroups[k] == g2)
-                    {
-                        takenThisBatch = true;
-                        break;
-                    }
-                if (takenThisBatch)
+                if (passed[scanPos])
                     continue;
-                // group locked by an outstanding in-flight message?
-                const(char)[][3] sm = ["sismember", cast(const(char)[]) grpkey.data, g2];
-                exec(sm[], rb);
-                if (respInt(cast(const(char)[]) rb.data) == 1)
+                // Who adds the group has it, until the message is deleted or comes back.
+                const(char)[][3] sadd = ["sadd", cast(const(char)[]) grpkey.data, groups[scanPos]];
+                exec(sadd[], rb);
+                if (respInt(cast(const(char)[]) rb.data) != 1)
+                {
+                    pass(scanPos);
                     continue;
+                }
+                immutable is_ = now(recs[scanPos]);
+                if (is_ != Now.there)
+                    unlockGroup(name, recs[scanPos]);
+                if (is_ == Now.gone)
+                    continue;
+                if (is_ == Now.changed)
+                {
+                    if (++looks > 20)
+                        return taken;
+                    look();
+                    scanPos--; // (from the first)
+                    continue;
+                }
                 rec = recs[scanPos];
                 scanPos++;
-                if (nBatchGroups < batchGroups.length)
-                    batchGroups[nBatchGroups++] = g2;
-                // remove exactly this record from the queue
-                const(char)[][4] lrem = ["lrem", cast(const(char)[]) qkey.data, "1", rec];
-                exec(lrem[], rb);
-                // lock the group until the message is deleted
-                const(char)[][3] sadd = ["sadd", cast(const(char)[]) grpkey.data, g2];
-                exec(sadd[], rb);
                 break;
             }
             if (rec is null)
@@ -1130,6 +1203,11 @@ private long takeMessages(ref const Queue q, scope const(char)[] b, long maxN, l
         if (q.most > 0 && meta.count >= q.most && queueExists(q.dead[0 .. q.deadLen]))
         {
             // received often enough: to the dead-letter queue, where it begins again
+            if (fifo && !removed(rec))
+            {
+                unlockGroup(name, rec);
+                continue;
+            }
             ByteBuffer dkey;
             dkey.append(Q_PREFIX);
             dkey.append(q.dead[0 .. q.deadLen]);
@@ -1154,6 +1232,16 @@ private long takeMessages(ref const Queue q, scope const(char)[] b, long maxN, l
         const(char)[][4] hset = ["hset", cast(const(char)[]) ifkey.data,
             cast(const(char)[]) handle[], cast(const(char)[]) val.data];
         exec(hset[], rb);
+        if (fifo && !removed(rec)) // (last, so that it is never nowhere)
+        {
+            // (the queue was purged)
+            const(char)[][3] not = ["hdel", cast(const(char)[]) ifkey.data, cast(const(char)[]) handle[]];
+            exec(not[], rb);
+            unlockGroup(name, rec);
+            continue;
+        }
+        if (fifo)
+            pass(scanPos - 1); // (one of a group at a time)
         if (taken++)
             o.append(",");
         o.append(`{"MessageId":"`);
@@ -1171,31 +1259,27 @@ private long takeMessages(ref const Queue q, scope const(char)[] b, long maxN, l
     return taken;
 }
 
-// FIFO: unlock the message's group (srem sqs.grp.<name> <group>) so the group's
-// next message can be delivered. Reads the in-flight record by receipt handle.
-// group2 is passed as an exec ARG (serialized before the reply is clobbered), so
-// this is park-safe.
-private void fifoUnlock(scope const(char)[] name, ref ByteBuffer ifkey,
-        scope const(char)[] handle) @trusted nothrow
+/// Delete the message of a receipt handle. Its group is free then, once: were it freed by each of two who
+/// delete it, or before it is gone, the second would free what another has received meanwhile.
+private void deleteMessage(scope const(char)[] name, ref ByteBuffer ifkey, scope const(char)[] handle) @trusted nothrow
 {
-    if (!isFifo(name))
-        return;
     static ByteBuffer rb;
-    const(char)[][3] hg = ["hget", cast(const(char)[]) ifkey.data, handle];
-    exec(hg[], rb);
-    auto v = respBulk(cast(const(char)[]) rb.data);
-    if (v is null)
-        return;
-    // v = deadlineMs  (msgid  md5  group  body)
-    size_t sep = 0;
-    while (sep < v.length && v[sep] != SEP)
-        sep++;
-    if (sep >= v.length)
-        return;
-    unlockGroup(name, v[sep + 1 .. $]);
+    ByteBuffer rec;
+    if (isFifo(name))
+    {
+        const(char)[][3] hg = ["hget", cast(const(char)[]) ifkey.data, handle];
+        exec(hg[], rb);
+        rec.append(respBulk(cast(const(char)[]) rb.data));
+    }
+    const(char)[][3] a = ["hdel", cast(const(char)[]) ifkey.data, handle];
+    exec(a[], rb);
+    if (rec.data.length && respInt(cast(const(char)[]) rb.data) == 1)
+        foreach (i, c; cast(const(char)[]) rec.data)
+            if (c == SEP) // deadline, record
+                return unlockGroup(name, (cast(const(char)[]) rec.data)[i + 1 .. $]);
 }
 
-// ditto, of this record
+// The group of this record is free: its next message can be received.
 private void unlockGroup(scope const(char)[] name, scope const(char)[] rec) @trusted nothrow
 {
     if (!isFifo(name))
@@ -1218,18 +1302,13 @@ private bool opDeleteMessage(scope const(char)[] b, ref ByteBuffer o) @trusted
         return false;
     static ByteBuffer rb;
     // ifkey is per-call (NOT static): it is re-read to build the HDEL arg AFTER
-    // fifoUnlock's exec hop parks; a sibling opDeleteMessage would clobber a
+    // deleteMessage's exec hop parks; a sibling opDeleteMessage would clobber a
     // shared static -> HDEL against the wrong queue (delete silently no-ops).
     ByteBuffer ifkey;
     ifkey.clear();
     ifkey.append(IF_PREFIX);
     ifkey.append(name);
-    // FIFO: unlock the message's group so its next message can be delivered.
-    // At most one message per group is ever in-flight (the lock blocks the
-    // rest), so the group is removed unconditionally here.
-    fifoUnlock(name, ifkey, handle);
-    const(char)[][3] a = ["hdel", cast(const(char)[]) ifkey.data, handle];
-    exec(a[], rb);
+    deleteMessage(name, ifkey, handle);
     o.append("{}");
     return true;
 }
@@ -1241,7 +1320,7 @@ private bool opDeleteMessageBatch(scope const(char)[] b, ref ByteBuffer o) @trus
         return false;
     static ByteBuffer rb;
     // ifkey is per-call (NOT static): each entry re-reads it to build the HDEL
-    // arg AFTER fifoUnlock's/earlier entries' exec hops park; a sibling batch
+    // arg AFTER earlier entries' exec hops park; a sibling batch
     // would clobber a shared static -> an entry's HDEL hits the wrong queue.
     ByteBuffer ifkey;
     ifkey.clear();
@@ -1254,10 +1333,7 @@ private bool opDeleteMessageBatch(scope const(char)[] b, ref ByteBuffer o) @trus
         auto handle = jsonStrRaw(entry, "ReceiptHandle");
         if (handle.length)
         {
-            // FIFO: unlock the message's group before dropping the in-flight copy
-            fifoUnlock(name, ifkey, handle);
-            const(char)[][3] a = ["hdel", cast(const(char)[]) ifkey.data, handle];
-            exec(a[], rb);
+            deleteMessage(name, ifkey, handle);
         }
         if (!first)
             o.append(",");
@@ -1355,7 +1431,7 @@ public void sqsVisibilitySweep() nothrow @trusted
     import dreads.stream : nowMs;
 
     static bool running; // (it yields: it may take longer than until the next one)
-    if (gSqsExec is null || running)
+    if (gSqsExec is null || running || !atomicLoad(gReady))
         return;
     running = true;
     scope (exit)
@@ -1428,7 +1504,8 @@ public void sqsVisibilitySweep() nothrow @trusted
             exec(rp[], val);
             const(char)[][3] hd = ["hdel", cast(const(char)[]) ifkey.data, expHandles[i]];
             exec(hd[], val);
-            unlockGroup(name, rec);
+            if (respInt(cast(const(char)[]) val.data) == 1) // (or it was deleted meanwhile, and the group is another's)
+                unlockGroup(name, rec);
         }
 
         // Delay queues: promote delayed messages whose visibility time arrived.
@@ -1486,35 +1563,125 @@ public void sqsVisibilitySweep() nothrow @trusted
             }
         }
 
-        // Dedup window: reap dedup entries whose 5-minute window elapsed, so the
-        // hash can't grow without bound on a busy FIFO queue.
-        static ByteBuffer ddkey, ddall;
-        ddkey.clear();
-        ddkey.append(DD_PREFIX);
-        ddkey.append(name);
-        const(char)[][2] dda = ["hgetall", cast(const(char)[]) ddkey.data];
-        exec(dda[], ddall);
-        static const(char)[][256] expDedup;
-        size_t nDd = 0;
-        respEachPair(cast(const(char)[]) ddall.data, (scope const(char)[] id, scope const(char)[] v) {
-            if (nDd >= expDedup.length)
-                return;
-            long ex = 0;
-            foreach (c; v)
+    });
+}
+
+private shared bool gReady; // see sqsBegin
+
+/// Put right what a server that died has left, before anybody is served (`dispatch` waits for it): the
+/// keys of a queue are on several shards, each with a log of its own, and one may lack its last lines.
+/// `mend`: this server is the one that writes.
+public void sqsBegin(bool mend) nothrow @trusted
+{
+    scope (exit)
+        atomicStore(gReady, true);
+    if (!mend || gSqsExec is null)
+        return;
+    static ByteBuffer rb;
+    ByteBuffer names;
+    const(char)[][2] la = ["smembers", Q_REGISTRY];
+    exec(la[], rb);
+    names.append(rb.data);
+    respEachBulk(cast(const(char)[]) names.data, (scope const(char)[] name) { mendQueue(name); });
+}
+
+private void mendQueue(scope const(char)[] name) nothrow @trusted
+{
+    import dreads.stream : nowMs;
+
+    static ByteBuffer rb;
+    ByteBuffer dk, gk, ik, qk, ids, groups, away, there;
+    static void key(ref ByteBuffer k, string prefix, scope const(char)[] name) nothrow
+    {
+        k.append(prefix);
+        k.append(name);
+    }
+
+    static const(char)[] recordOf(return scope const(char)[] v) nothrow // of a message in flight
+    {
+        foreach (i, c; v)
+            if (c == SEP)
+                return v[i + 1 .. $];
+        return null;
+    }
+
+    key(ik, IF_PREFIX, name);
+    key(qk, Q_PREFIX, name);
+    const(char)[][2] ia = ["hgetall", cast(const(char)[]) ik.data];
+    exec(ia[], rb);
+    away.append(rb.data);
+    // In flight and in the queue: it was on its way from one to the other, and nobody was told of it. One
+    // of them goes, or it would come back after the other was deleted. (Both ways are at the front.)
+    if (away.data.length > 4)
+    {
+        const(char)[][4] qa = ["lrange", cast(const(char)[]) qk.data, "0", "2047"];
+        exec(qa[], rb);
+        there.append(rb.data);
+        bool[const(char)[]] waiting;
+        respEachBulk(cast(const(char)[]) there.data, (scope const(char)[] r) {
+            const(char)[] m, d, g, x;
+            splitRecord(r, m, d, g, x);
+            try
+                waiting[m] = true;
+            catch (Exception)
             {
-                if (c == SEP)
-                    break;
-                if (c >= '0' && c <= '9')
-                    ex = ex * 10 + (c - '0');
             }
-            if (now > ex)
-                expDedup[nDd++] = id;
         });
-        foreach (i; 0 .. nDd)
-        {
-            const(char)[][3] hd3 = ["hdel", cast(const(char)[]) ddkey.data, expDedup[i]];
-            exec(hd3[], val);
-        }
+        respEachPair(cast(const(char)[]) away.data, (scope const(char)[] handle, scope const(char)[] v) {
+            const(char)[] m, d, g, x;
+            splitRecord(recordOf(v), m, d, g, x);
+            if (m !in waiting)
+                return;
+            const(char)[][3] del = ["hdel", cast(const(char)[]) ik.data, handle];
+            exec(del[], rb);
+        });
+        const(char)[][2] again = ["hgetall", cast(const(char)[]) ik.data];
+        exec(again[], rb);
+        away.clear();
+        away.append(rb.data);
+    }
+    if (!isFifo(name))
+        return;
+
+    // a group that is taken, with no message in flight, would be taken for ever
+    key(gk, GRP_PREFIX, name);
+    const(char)[][2] ga = ["smembers", cast(const(char)[]) gk.data];
+    exec(ga[], rb);
+    groups.append(rb.data);
+    respEachBulk(cast(const(char)[]) groups.data, (scope const(char)[] group) {
+        bool held;
+        respEachPair(cast(const(char)[]) away.data, (scope const(char)[], scope const(char)[] v) {
+            const(char)[] m, d, g, x;
+            splitRecord(recordOf(v), m, d, g, x);
+            held = held || g == group;
+        });
+        if (held)
+            return;
+        const(char)[][3] free = ["srem", cast(const(char)[]) gk.data, group];
+        exec(free[], rb);
+    });
+    // and one that is in flight is taken
+    respEachPair(cast(const(char)[]) away.data, (scope const(char)[], scope const(char)[] v) {
+        const(char)[] m, d, g, x;
+        splitRecord(recordOf(v), m, d, g, x);
+        const(char)[][3] take = ["sadd", cast(const(char)[]) gk.data, g];
+        exec(take[], rb);
+    });
+
+    // ids that older versions stored have no time to live
+    immutable now = nowMs();
+    key(dk, DD_PREFIX, name);
+    const(char)[][2] all = ["hgetall", cast(const(char)[]) dk.data];
+    exec(all[], rb);
+    ids.append(rb.data);
+    respEachPair(cast(const(char)[]) ids.data, (scope const(char)[] id, scope const(char)[] v) {
+        size_t n;
+        while (n < v.length && v[n] != SEP)
+            n++;
+        if (n == v.length || toSize(v[0 .. n]) >= now)
+            return;
+        const(char)[][3] del = ["hdel", cast(const(char)[]) dk.data, id];
+        exec(del[], rb);
     });
 }
 
