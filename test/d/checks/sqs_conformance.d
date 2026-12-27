@@ -37,7 +37,7 @@ final class Sqs
     /// The bytes that ask it.
     static string request(string op, JSONValue body_, string more = "")
     {
-        immutable b = body_.toString;
+        immutable b = body_.toString(JSONOptions.escapeNonAsciiChars); // (as most clients do)
         return format("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Amz-Target: AmazonSQS.%s\r\n"
                 ~ "Content-Type: application/x-amz-json-1.0\r\n%sContent-Length: %d\r\n\r\n%s", op, more, b.length, b);
     }
@@ -269,6 +269,155 @@ private void all(ushort p, Report rep, bool every)
                 rep.fail("a deleter: " ~ x.msg);
         });
         rep.want("the next of the group, waited for", had(w.ok("ReceiveMessage", patient(f, 5))), ["f1"]);
+    };
+
+    // the attributes of a queue are in force, and a message's time can be changed
+    string[string] attributes(Sqs w, string u, string[] names)
+    {
+        JSONValue b = ["QueueUrl": u];
+        b["AttributeNames"] = names;
+        string[string] r;
+        foreach (k, v; w.ok("GetQueueAttributes", b)["Attributes"].object)
+            r[k] = v.str;
+        return r;
+    }
+    JSONValue change(string u, JSONValue m, int secs)
+    {
+        JSONValue b = ["QueueUrl": u, "ReceiptHandle": m["ReceiptHandle"].str];
+        b["VisibilityTimeout"] = secs;
+        return b;
+    }
+    jobs ~= {
+        auto w = new Sqs(p, rep);
+        auto u = w.create("conf_visible_by_default", ["VisibilityTimeout": "2"]);
+        w.send(u, "mine for 2 s");
+        immutable t = clock;
+        rep.want("received", bodies(w.receive(u)), ["mine for 2 s"]);
+        comes(rep, "VisibilityTimeout of the queue", w, u, "mine for 2 s", t);
+    };
+    jobs ~= {
+        auto w = new Sqs(p, rep);
+        auto u = w.create("conf_late_by_default", ["DelaySeconds": "2"]);
+        immutable t = clock;
+        w.send(u, "all are late");
+        rep.want("late", bodies(w.receive(u)), string[].init);
+        comes(rep, "DelaySeconds of the queue", w, u, "all are late", t);
+    };
+    jobs ~= {
+        auto w = new Sqs(p, rep);
+        auto u = w.create("conf_waits_by_default", ["ReceiveMessageWaitTimeSeconds": "1"]);
+        immutable t = clock;
+        rep.want("nothing", bodies(w.receive(u)), string[].init);
+        if (clock - t < 0.95 || clock - t > 1.5)
+            rep.fail(format("ReceiveMessageWaitTimeSeconds 1 took %.2f s", clock - t));
+    };
+    jobs ~= {
+        int st;
+        auto w = new Sqs(p, rep);
+        auto u = w.create("conf_attr", ["VisibilityTimeout": "7", "RedrivePolicy": `{"maxReceiveCount":"3"}`]);
+        rep.want("as it was made", attributes(w, u, ["VisibilityTimeout", "RedrivePolicy", "DelaySeconds"]),
+            ["VisibilityTimeout": "7", "RedrivePolicy": `{"maxReceiveCount":"3"}`, "DelaySeconds": "0"]);
+        rep.want("made again, the same", w.create("conf_attr", ["VisibilityTimeout": "7", "DelaySeconds": "0"]), u);
+        rep.want("made again without a word", w.create("conf_attr"), u);
+        JSONValue other = ["QueueName": "conf_attr"];
+        other["Attributes"] = ["VisibilityTimeout": "8"];
+        w.call("CreateQueue", other, st);
+        rep.want("made again, not the same", st, 400);
+        void set(string name, string value, int want)
+        {
+            JSONValue b = ["QueueUrl": u];
+            b["Attributes"] = [name: value];
+            w.call("SetQueueAttributes", b, st);
+            rep.want("SetQueueAttributes " ~ name ~ " " ~ value, st, want);
+        }
+        set("VisibilityTimeout", "43201", 400);
+        set("DelaySeconds", "-1", 400);
+        set("Nonsense", "1", 400);
+        set("MaximumMessageSize", "1024", 200);
+        auto all = attributes(w, u, ["All"]);
+        foreach (k, v; ["VisibilityTimeout": "7", "MaximumMessageSize": "1024", "ApproximateNumberOfMessages": "0", "ApproximateNumberOfMessagesDelayed": "0"])
+            rep.want("of All, " ~ k, all.get(k, "none"), v);
+        rep.want("CreatedTimestamp", all.get("CreatedTimestamp", "").length, 10);
+        w.call("SendMessage", JSONValue(["QueueUrl": u, "MessageBody": "x".replicate(1025)]), st);
+        rep.want("longer than MaximumMessageSize", st, 400);
+        w.send(u, "x".replicate(1024));
+        w.ok("DeleteQueue", JSONValue(["QueueUrl": u]));
+        w.create("conf_attr");
+        rep.want("a new one of that name", attributes(w, u, ["VisibilityTimeout"]), ["VisibilityTimeout": "30"]);
+    };
+    foreach (i; every ? iota(8).array : [0])
+        (int i) {
+            jobs ~= {
+                int st;
+                auto w = new Sqs(p, rep);
+                auto u = w.create(format("conf_change%d", i));
+                w.send(u, "mine");
+                auto m = w.receive(u, 1);
+                rep.want("received", bodies(m), ["mine"]);
+                w.ok("ChangeMessageVisibility", change(u, m[0], 600));
+                sleep(2500.msecs);
+                rep.want("it is away for longer", bodies(w.receive(u)), string[].init);
+                w.ok("ChangeMessageVisibility", change(u, m[0], 0));
+                auto again = w.receive(u, 600);
+                rep.want("0: it is back at once", bodies(again), ["mine"]);
+                w.call("ChangeMessageVisibility", change(u, m[0], 5), st);
+                rep.want("the old handle", st, 400);
+                w.call("ChangeMessageVisibility", change(u, again[0], 43_201), st);
+                rep.want("too long", st, 400);
+                JSONValue batch = ["QueueUrl": u];
+                auto good = change(u, again[0], 0), bad = change(u, m[0], 0);
+                good["Id"] = "good";
+                bad["Id"] = "bad";
+                batch["Entries"] = JSONValue([good, bad]);
+                auto r = w.ok("ChangeMessageVisibilityBatch", batch);
+                rep.want("of a batch", [r["Successful"][0]["Id"].str, r["Failed"][0]["Id"].str], ["good", "bad"]);
+                again = w.receive(u, 600);
+                rep.want("back by the batch", bodies(again), ["mine"]);
+                w.remove(u, again[0]);
+                w.call("ChangeMessageVisibility", change(u, again[0], 0), st);
+                rep.want("of what was deleted", st, 400);
+                rep.want("it is not back", bodies(w.receive(u)), string[].init);
+            };
+        }(i);
+    jobs ~= {
+        // text is text, whatever a client escapes, and its MD5 is of UTF-8
+        auto w = new Sqs(p, rep);
+        auto u = w.create("conf_text");
+        foreach (x; ["ação", "naïve €", "日本語", "😀 𝄞", "\"\\/\t\n", `"`.replicate(100_000)])
+        {
+            w.send(u, x);
+            auto m = w.receive(u);
+            rep.want("text", bodies(m), [x]);
+            foreach (y; m)
+                w.remove(u, y);
+        }
+    };
+    jobs ~= {
+        // a FIFO queue in batches, and deduplication by content
+        int st;
+        auto w = new Sqs(p, rep);
+        auto u = w.create("conf_batch.fifo", ["FifoQueue": "true"]);
+        JSONValue entry(string id, string dedup, string group)
+        {
+            JSONValue x = ["Id": id, "MessageBody": id, "MessageDeduplicationId": dedup];
+            if (group.length)
+                x["MessageGroupId"] = group;
+            return x;
+        }
+        JSONValue batch = ["QueueUrl": u];
+        batch["Entries"] = JSONValue([entry("a", "1", "g1"), entry("b", "1", "g2"), entry("c", "2", "g3"), entry("d", "3", "")]);
+        auto r = w.ok("SendMessageBatch", batch);
+        rep.want("taken", r["Successful"].array.map!(x => x["Id"].str).array, ["a", "b", "c"]);
+        rep.want("no group", r["Failed"].array.map!(x => x["Id"].str).array, ["d"]);
+        rep.want("sent twice in a batch, there once", bodies(w.receive(u, 600)), ["a", "c"]);
+        auto v = w.create("conf_content.fifo", ["FifoQueue": "true", "ContentBasedDeduplication": "true"]);
+        foreach (x; ["same", "same", "other"])
+            w.send(v, x, JSONValue(["MessageGroupId": x]));
+        rep.want("by content", bodies(w.receive(v, 600)), ["same", "other"]);
+        JSONValue not = ["QueueName": "conf_not_fifo"];
+        not["Attributes"] = ["FifoQueue": "true"];
+        w.call("CreateQueue", not, st);
+        rep.want("FifoQueue without .fifo", st, 400);
     };
 
     timed("");

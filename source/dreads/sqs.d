@@ -22,6 +22,7 @@ public __gshared void delegate(scope const(char)[][] args, ref ByteBuffer reply)
 private enum string Q_PREFIX = "sqs.q."; // the message list
 private enum string IF_PREFIX = "sqs.if."; // in-flight (visibility) hash
 private enum string Q_REGISTRY = "sqs.queues"; // set of queue names
+private enum string AT_PREFIX = "sqs.at."; // hash of the queue's attributes, as JSON has them
 private enum string DD_PREFIX = "sqs.dd."; // FIFO dedup hash: dedupId -> expiry+msgid
 private enum string DL_PREFIX = "sqs.dl."; // delayed messages: id -> visibleAt+record
 private enum long DEDUP_WINDOW_MS = 5 * 60 * 1000; // AWS FIFO 5-minute dedup window
@@ -194,7 +195,7 @@ private bool dispatch(scope const(char)[] action, scope const(char)[] b, ref Byt
         ref SqsErr err, scope bool delegate() gone) @trusted
 {
     if (action == "CreateQueue")
-        return opCreateQueue(b, o);
+        return opCreateQueue(b, o, err);
     if (action == "GetQueueUrl")
         return opGetQueueUrl(b, o);
     if (action == "ListQueues")
@@ -204,14 +205,26 @@ private bool dispatch(scope const(char)[] action, scope const(char)[] b, ref Byt
     if (action == "GetQueueAttributes")
         return opGetQueueAttributes(b, o);
     if (action == "SetQueueAttributes")
-    {
-        o.append("{}"); // tolerated no-op
-        return true;
-    }
+        return opSetQueueAttributes(b, o, err);
+    if (action == "ChangeMessageVisibility")
+        return opChangeMessageVisibility(b, o, err);
+    if (action == "ChangeMessageVisibilityBatch")
+        return eachEntry(b, o, (ref const Queue q, scope const(char)[] entry, ref ByteBuffer, ref SqsErr bad)
+            => changeVisibility(q, entry, bad));
     if (action == "SendMessage")
         return opSendMessage(b, o, err);
     if (action == "SendMessageBatch")
-        return opSendMessageBatch(b, o);
+        return eachEntry(b, o, (ref const Queue q, scope const(char)[] entry, ref ByteBuffer more, ref SqsErr bad) {
+            char[32] mid = void, md5 = void;
+            if (!sendFrom(q, entry, mid, md5, bad))
+                return false;
+            more.append(`,"MessageId":"`);
+            more.append(mid[]);
+            more.append(`","MD5OfMessageBody":"`);
+            more.append(md5[]);
+            more.append(`"`);
+            return true;
+        });
     if (action == "ReceiveMessage")
         return opReceiveMessage(b, o, err, gone);
     if (action == "DeleteMessage")
@@ -227,17 +240,289 @@ private bool dispatch(scope const(char)[] action, scope const(char)[] b, ref Byt
 // Operations
 // ---------------------------------------------------------------------------
 
-private bool opCreateQueue(scope const(char)[] b, ref ByteBuffer o) @trusted
+/// A queue as an operation finds it.
+private struct Queue
+{
+    const(char)[] name;
+    // its attributes
+    long visibility = 30, delay = 0, wait = 0, maxSize = SQS_MAX_BODY;
+    bool byContent; // ContentBasedDeduplication
+}
+
+/// The queue of the request's QueueUrl. False: there is none.
+private bool openQueue(scope const(char)[] b, out Queue q) @trusted nothrow
+{
+    static immutable string[6] ASKED = ["CreatedTimestamp", "VisibilityTimeout", "DelaySeconds",
+        "ReceiveMessageWaitTimeSeconds", "MaximumMessageSize", "ContentBasedDeduplication"];
+    q.name = queueFromUrl(jsonStrRaw(b, "QueueUrl"));
+    if (q.name.length == 0)
+        return false;
+    static ByteBuffer rb, key;
+    key.clear();
+    key.append(AT_PREFIX);
+    key.append(q.name);
+    const(char)[][2 + ASKED.length] a;
+    a[0] = "hmget";
+    a[1] = cast(const(char)[]) key.data;
+    foreach (i, x; ASKED)
+        a[2 + i] = x;
+    exec(a[], rb);
+    bool known;
+    respEachAt(cast(const(char)[]) rb.data, (size_t i, scope const(char)[] v) {
+        switch (i)
+        {
+        case 0: known = true; break;
+        case 1: q.visibility = toSize(v); break;
+        case 2: q.delay = toSize(v); break;
+        case 3: q.wait = toSize(v); break;
+        case 4: q.maxSize = toSize(v); break;
+        case 5: q.byContent = v == "true"; break;
+        default: break;
+        }
+    });
+    return known || queueExists(q.name); // (one from before there were attributes has none)
+}
+
+private struct Attribute
+{
+    string name;
+    string dflt; // null: absent
+    long lo = 0, hi = -1; // of a number
+    bool flag; // "true" or "false"
+}
+
+/// What a client may set. In force here: the first four and ContentBasedDeduplication; the others are
+/// kept and told back, no more (messages are never thrown out for their age, none goes to a dead-letter queue).
+private static immutable Attribute[] ATTRIBUTES = [
+    Attribute("VisibilityTimeout", "30", 0, 43_200), Attribute("DelaySeconds", "0", 0, 900),
+    Attribute("ReceiveMessageWaitTimeSeconds", "0", 0, 20),
+    Attribute("MaximumMessageSize", "262144", 1024, SQS_MAX_BODY),
+    Attribute("MessageRetentionPeriod", "345600", 60, 1_209_600),
+    Attribute("ContentBasedDeduplication", null, 0, -1, true), Attribute("FifoQueue", null, 0, -1, true),
+    Attribute("KmsDataKeyReusePeriodSeconds", null, 60, 86_400), Attribute("SqsManagedSseEnabled", null, 0, -1, true),
+    Attribute("Policy"), Attribute("RedrivePolicy"), Attribute("RedriveAllowPolicy"), Attribute("KmsMasterKeyId"),
+    Attribute("DeduplicationScope"), Attribute("FifoThroughputLimit"),
+];
+
+/// Take the request's Attributes into `args`, name and value in turn. False: one of them cannot be.
+private bool attributesOf(scope const(char)[] b, scope const(char)[] name, ref const(char)[][] args, ref SqsErr err) @trusted
+{
+    bool good = true;
+    void no(string type, string msg)
+    {
+        good = false;
+        err = SqsErr(400, type, msg, true);
+    }
+
+    if (!jsonEachField(b, "Attributes", (scope const(char)[] n, scope const(char)[] v) {
+            foreach (ref a; ATTRIBUTES)
+                if (a.name == n)
+                {
+                    bool ok = !a.flag || v == "true" || v == "false";
+                    if (a.hi >= 0)
+                    {
+                        ok = v.length > 0 && v.length < 10;
+                        foreach (c; v)
+                            ok = ok && c >= '0' && c <= '9';
+                        ok = ok && toSize(v) >= a.lo && toSize(v) <= a.hi;
+                    }
+                    if (n == "FifoQueue" && (v == "true") != isFifo(name)
+                        || n == "ContentBasedDeduplication" && v == "true" && !isFifo(name))
+                        ok = false;
+                    if (!ok)
+                        return no("InvalidAttributeValue", "Invalid value for the parameter " ~ a.name ~ ".");
+                    args ~= n;
+                    args ~= v;
+                    return;
+                }
+            no("InvalidAttributeName", "Unknown Attribute.");
+        }) && good)
+        no("InvalidAttributeValue", "Attributes must be an object of strings.");
+    return good;
+}
+
+private void appendNowSecs(ref ByteBuffer o) @trusted nothrow
+{
+    import dreads.stream : nowMs;
+
+    appendLong2(o, nowMs() / 1000);
+}
+
+private bool opCreateQueue(scope const(char)[] b, ref ByteBuffer o, ref SqsErr err) @trusted
 {
     auto name = jsonStrRaw(b, "QueueName");
     if (name.length == 0 || !validName(name))
         return false;
+    ByteBuffer key, now;
+    key.append(AT_PREFIX);
+    key.append(name);
+    appendNowSecs(now);
+    const(char)[][] args = ["hset", cast(const(char)[]) key.data];
+    if (!attributesOf(b, name, args, err))
+        return false;
     static ByteBuffer rb;
     const(char)[][3] a = ["sadd", Q_REGISTRY, name];
     exec(a[], rb);
+    const(char)[][3] was = ["hget", cast(const(char)[]) key.data, "CreatedTimestamp"];
+    exec(was[], rb);
+    if (respBulk(cast(const(char)[]) rb.data) is null)
+    {
+        args ~= ["CreatedTimestamp", cast(const(char)[]) now.data, "LastModifiedTimestamp", cast(const(char)[]) now.data];
+        exec(args, rb);
+    }
+    else
+        for (size_t i = 2; i < args.length; i += 2)
+        {
+            // it is there already: that is well as long as it is the same
+            const(char)[][3] has = ["hget", cast(const(char)[]) key.data, args[i]];
+            exec(has[], rb);
+            const(char)[] v = respBulk(cast(const(char)[]) rb.data);
+            if (v is null)
+                foreach (ref x; ATTRIBUTES)
+                    if (x.name == args[i])
+                        v = x.dflt !is null ? x.dflt : x.name == "FifoQueue" && isFifo(name) ? "true" : x.flag ? "false" : "";
+            if (v != args[i + 1])
+            {
+                err = SqsErr(400, "QueueAlreadyExists",
+                    "A queue already exists with the same name and a different value for an attribute.", true);
+                return false;
+            }
+        }
     o.append(`{"QueueUrl":"`);
     appendQueueUrl(o, name);
     o.append(`"}`);
+    return true;
+}
+
+private bool opSetQueueAttributes(scope const(char)[] b, ref ByteBuffer o, ref SqsErr err) @trusted
+{
+    Queue q;
+    if (!openQueue(b, q))
+        return false;
+    ByteBuffer key, now;
+    key.append(AT_PREFIX);
+    key.append(q.name);
+    appendNowSecs(now);
+    const(char)[][] args = ["hset", cast(const(char)[]) key.data];
+    if (!attributesOf(b, q.name, args, err))
+        return false;
+    args ~= ["LastModifiedTimestamp", cast(const(char)[]) now.data];
+    static ByteBuffer rb;
+    exec(args, rb);
+    o.append("{}");
+    return true;
+}
+
+private void inFlightKey(ref ByteBuffer key, scope const(char)[] name) @trusted nothrow
+{
+    key.append(IF_PREFIX);
+    key.append(name);
+}
+
+/// The message of `j`'s ReceiptHandle is away for VisibilityTimeout seconds from now; 0: it is back.
+private bool changeVisibility(ref const Queue q, scope const(char)[] j, ref SqsErr err) @trusted
+{
+    import dreads.stream : nowMs;
+
+    auto handle = jsonStrRaw(j, "ReceiptHandle");
+    immutable secs = jsonInt(j, "VisibilityTimeout", -1);
+    if (secs < 0 || secs > 43_200)
+    {
+        err = SqsErr(400, "InvalidParameterValue",
+            "The value for parameter VisibilityTimeout is invalid. Reason: Must be >= 0 and <= 43200.", true);
+        return false;
+    }
+    bool gone()
+    {
+        err = SqsErr(400, "AWS.SimpleQueueService.MessageNotInflight", "The message referred to isn't in flight.", true);
+        return false;
+    }
+
+    static ByteBuffer rb;
+    ByteBuffer key, was, val;
+    inFlightKey(key, q.name);
+    const(char)[][3] get = ["hget", cast(const(char)[]) key.data, handle];
+    exec(get[], rb);
+    was.append(respBulk(cast(const(char)[]) rb.data));
+    auto rec = cast(const(char)[]) was.data; // deadline, record
+    while (rec.length && rec[0] != SEP)
+        rec = rec[1 .. $];
+    if (rec.length == 0)
+        return gone();
+    rec = rec[1 .. $];
+    if (secs != 0)
+    {
+        appendLong2(val, nowMs() + secs * 1000);
+        val.appendByte(SEP);
+        val.append(rec);
+        // (only if it is there still: it may have been deleted meanwhile)
+        const(char)[][7] set = ["hsetex", cast(const(char)[]) key.data, "FXX", "FIELDS", "1", handle, cast(const(char)[]) val.data];
+        exec(set[], rb);
+        return respInt(cast(const(char)[]) rb.data) == 1 || gone();
+    }
+    val.append(Q_PREFIX);
+    val.append(q.name);
+    const(char)[][3] back = ["lpush", cast(const(char)[]) val.data, rec];
+    exec(back[], rb);
+    const(char)[][3] del = ["hdel", cast(const(char)[]) key.data, handle];
+    exec(del[], rb);
+    unlockGroup(q.name, rec);
+    return true;
+}
+
+private bool opChangeMessageVisibility(scope const(char)[] b, ref ByteBuffer o, ref SqsErr err) @trusted
+{
+    Queue q;
+    if (!openQueue(b, q) || !changeVisibility(q, b, err))
+        return false;
+    o.append("{}");
+    return true;
+}
+
+/// A batch: `dg` for each of its Entries, which may append to what is said of it, or refuse it.
+private bool eachEntry(scope const(char)[] b, ref ByteBuffer o,
+    scope bool delegate(ref const Queue, scope const(char)[] entry, ref ByteBuffer more, ref SqsErr) dg) @trusted
+{
+    Queue q;
+    if (!openQueue(b, q))
+        return false;
+    ByteBuffer failed;
+    bool any;
+    o.append(`{"Successful":[`);
+    jsonEachEntry(b, "Entries", (scope const(char)[] entry) {
+        auto id = jsonStrRaw(entry, "Id");
+        ByteBuffer more;
+        SqsErr err;
+        bool ok;
+        try
+            ok = dg(q, entry, more, err);
+        catch (Exception)
+            err = SqsErr(500, "InternalError", "It failed.", true);
+        if (ok)
+        {
+            if (any)
+                o.append(",");
+            any = true;
+            o.append(`{"Id":"`);
+            appendJsonStr(o, id);
+            o.append(`"`);
+            o.append(more.data);
+            o.append("}");
+            return;
+        }
+        if (failed.data.length)
+            failed.append(",");
+        failed.append(`{"Id":"`);
+        appendJsonStr(failed, id);
+        failed.append(err.code < 500 ? `","SenderFault":true,"Code":"` : `","SenderFault":false,"Code":"`);
+        failed.append(err.type);
+        failed.append(`","Message":"`);
+        appendJsonStr(failed, err.msg);
+        failed.append(`"}`);
+    });
+    o.append(`],"Failed":[`);
+    o.append(failed.data);
+    o.append(`]}`);
     return true;
 }
 
@@ -292,7 +577,7 @@ private bool opDeleteQueue(scope const(char)[] b, ref ByteBuffer o) @trusted
     key.append(name);
     const(char)[][2] a3 = ["del", cast(const(char)[]) key.data];
     exec(a3[], rb);
-    foreach (pfx; [DD_PREFIX, GRP_PREFIX, DL_PREFIX])
+    foreach (pfx; [DD_PREFIX, GRP_PREFIX, DL_PREFIX, AT_PREFIX])
     {
         key.clear();
         key.append(pfx);
@@ -306,82 +591,124 @@ private bool opDeleteQueue(scope const(char)[] b, ref ByteBuffer o) @trusted
 
 private bool opGetQueueAttributes(scope const(char)[] b, ref ByteBuffer o) @trusted
 {
-    auto name = queueFromUrl(jsonStrRaw(b, "QueueUrl"));
-    if (name.length == 0 || !queueExists(name))
+    Queue q;
+    if (!openQueue(b, q))
         return false;
-    static ByteBuffer rb, key;
+    immutable every = findKey(b, "AttributeNames") < 0 || jsonArrayHas(b, "AttributeNames", "All");
+    bool any;
+    void put(scope const(char)[] n, scope const(char)[] v) nothrow // `v` as JSON has it
+    {
+        if (!every && !jsonArrayHas(b, "AttributeNames", n))
+            return;
+        o.append(any ? `,"` : `"`);
+        any = true;
+        o.append(n);
+        o.append(`":"`);
+        o.append(v);
+        o.append(`"`);
+    }
+
+    static ByteBuffer rb;
+    ByteBuffer key;
+    o.append(`{"Attributes":{`);
+    static immutable string[3][3] COUNTS = [["ApproximateNumberOfMessages", "llen", Q_PREFIX],
+        ["ApproximateNumberOfMessagesNotVisible", "hlen", IF_PREFIX], ["ApproximateNumberOfMessagesDelayed", "hlen", DL_PREFIX]];
+    foreach (ref c; COUNTS)
+    {
+        key.clear();
+        key.append(c[2]);
+        key.append(q.name);
+        const(char)[][2] a = [c[1], cast(const(char)[]) key.data];
+        exec(a[], rb);
+        immutable n = respInt(cast(const(char)[]) rb.data);
+        key.clear();
+        appendLong2(key, n < 0 ? 0 : n);
+        put(c[0], cast(const(char)[]) key.data);
+    }
     key.clear();
-    key.append(Q_PREFIX);
-    key.append(name);
-    const(char)[][2] a = ["llen", cast(const(char)[]) key.data];
+    key.append("arn:aws:sqs:dreads:000000000000:");
+    key.append(q.name);
+    put("QueueArn", cast(const(char)[]) key.data);
+    key.clear();
+    key.append(AT_PREFIX);
+    key.append(q.name);
+    const(char)[][2] a = ["hgetall", cast(const(char)[]) key.data];
     exec(a[], rb);
-    immutable depth = respInt(cast(const(char)[]) rb.data);
-    key.clear();
-    key.append(IF_PREFIX);
-    key.append(name);
-    const(char)[][2] a2 = ["hlen", cast(const(char)[]) key.data];
-    exec(a2[], rb);
-    immutable inflight = respInt(cast(const(char)[]) rb.data);
-    o.append(`{"Attributes":{"ApproximateNumberOfMessages":"`);
-    appendLong(o, depth < 0 ? 0 : depth);
-    o.append(`","ApproximateNumberOfMessagesNotVisible":"`);
-    appendLong(o, inflight < 0 ? 0 : inflight);
-    o.append(`","QueueArn":"arn:aws:sqs:dreads:000000000000:`);
-    appendJsonStr(o, name);
-    o.append(`"}}`);
+    uint seen;
+    respEachPair(cast(const(char)[]) rb.data, (scope const(char)[] n, scope const(char)[] v) {
+        foreach (i, ref x; ATTRIBUTES)
+            if (x.name == n)
+                seen |= 1u << i;
+        if (n != "FifoQueue")
+            put(n, v);
+    });
+    foreach (i, ref x; ATTRIBUTES)
+        if (x.name == "FifoQueue" && isFifo(q.name))
+            put(x.name, "true");
+        else if (!(seen >> i & 1) && x.dflt !is null)
+            put(x.name, x.dflt);
+        else if (!(seen >> i & 1) && x.name == "ContentBasedDeduplication" && isFifo(q.name))
+            put(x.name, "false");
+    o.append("}}");
     return true;
 }
 
 private bool opSendMessage(scope const(char)[] b, ref ByteBuffer o, ref SqsErr err) @trusted
 {
-    auto name = queueFromUrl(jsonStrRaw(b, "QueueUrl"));
-    if (name.length == 0 || !queueExists(name))
-        return false;
-    // Reject oversize bodies rather than silently truncating (wrong MD5): the
-    // jsonStr decode buffer is 256 KiB, and the raw (still-escaped) length is an
-    // upper bound on the decoded size.
-    if (jsonStrRaw(b, "MessageBody").length > SQS_MAX_BODY)
-    {
-        err = SqsErr(400, "InvalidMessageContents",
-            "The message body exceeds the maximum allowed size (256 KiB).", true);
-        return false;
-    }
-    auto group = jsonStrRaw(b, "MessageGroupId");
-    auto dedup = jsonStrRaw(b, "MessageDeduplicationId");
-    // copy out of jsonStr's shared TLS ub: dedupSeen()/sendOne() park under
-    // sharding and a sibling fiber would refill ub.
-    ByteBuffer bodyBuf;
-    bodyBuf.append(jsonStr(b, "MessageBody"));
-    auto msgBody = cast(const(char)[]) bodyBuf.data;
-    if (isFifo(name) && group.length == 0)
-        return false; // FIFO requires MessageGroupId
+    Queue q;
     char[32] mid = void, md5 = void;
-    // FIFO dedup: a repeat DeduplicationId within the window is a no-op that
-    // returns the original MessageId (exactly-once). Stored in sqs.dd.<name>.
-    if (isFifo(name) && dedup.length && dedupSeen(name, dedup, mid, md5, msgBody))
-    {
-        o.append(`{"MessageId":"`);
-        o.append(mid[]);
-        o.append(`","MD5OfMessageBody":"`);
-        o.append(md5[]);
-        o.append(`"}`);
-        return true;
-    }
-    long delay = jsonInt(b, "DelaySeconds", 0);
-    if (delay < 0)
-        delay = 0;
-    if (delay > 900)
-        delay = 900; // AWS cap
-    if (isFifo(name))
-        delay = 0; // FIFO does not support per-message delay (AWS restriction)
-    sendOne(name, msgBody, group, delay, mid, md5);
-    if (isFifo(name) && dedup.length)
-        dedupStore(name, dedup, mid, md5);
+    if (!openQueue(b, q) || !sendFrom(q, b, mid, md5, err))
+        return false;
     o.append(`{"MessageId":"`);
     o.append(mid[]);
     o.append(`","MD5OfMessageBody":"`);
     o.append(md5[]);
     o.append(`"}`);
+    return true;
+}
+
+/// Send the message that `j` has, a request or an entry of a batch.
+private bool sendFrom(ref const Queue q, scope const(char)[] j, ref char[32] mid, ref char[32] md5, ref SqsErr err) @trusted
+{
+    import std.digest.sha : sha256Of, toHexString;
+
+    // copy out of jsonStr's shared TLS ub: dedupSeen()/sendOne() park under
+    // sharding and a sibling fiber would refill ub.
+    ByteBuffer bodyBuf;
+    bodyBuf.append(jsonStr(j, "MessageBody"));
+    auto msgBody = cast(const(char)[]) bodyBuf.data;
+    if (msgBody.length > q.maxSize)
+    {
+        err = SqsErr(400, "InvalidMessageContents", "The message body exceeds the maximum allowed size.", true);
+        return false;
+    }
+    if (!isFifo(q.name))
+    {
+        long delay = jsonInt(j, "DelaySeconds", q.delay);
+        delay = delay < 0 ? 0 : delay > 900 ? 900 : delay; // AWS cap
+        sendOne(q.name, msgBody, jsonStrRaw(j, "MessageGroupId"), delay, mid, md5);
+        return true;
+    }
+    auto group = jsonStrRaw(j, "MessageGroupId");
+    if (group.length == 0)
+    {
+        err = SqsErr(400, "MissingParameter", "The request must contain the parameter MessageGroupId.", true);
+        return false;
+    }
+    // FIFO dedup: a repeat DeduplicationId within the window is a no-op that
+    // returns the original MessageId (exactly-once). Stored in sqs.dd.<name>.
+    const(char)[] dedup = jsonStrRaw(j, "MessageDeduplicationId");
+    char[64] digest = void;
+    if (dedup.length == 0 && q.byContent)
+    {
+        digest = toHexString(sha256Of(msgBody));
+        dedup = digest[];
+    }
+    if (dedup.length && dedupSeen(q.name, dedup, mid, md5, msgBody))
+        return true;
+    sendOne(q.name, msgBody, group, 0, mid, md5); // (a delay would lose the order)
+    if (dedup.length)
+        dedupStore(q.name, dedup, mid, md5);
     return true;
 }
 
@@ -440,57 +767,6 @@ private void dedupStore(scope const(char)[] name, scope const(char)[] dedup,
     exec(a[], rb);
 }
 
-private bool opSendMessageBatch(scope const(char)[] b, ref ByteBuffer o) @trusted
-{
-    auto name = queueFromUrl(jsonStrRaw(b, "QueueUrl"));
-    if (name.length == 0 || !queueExists(name))
-        return false;
-    o.append(`{"Successful":[`);
-    bool first = true;
-    ByteBuffer failed; // per-call: oversize entries reported in the Failed array
-    bool firstF = true;
-    // Entries: [{"Id":"..","MessageBody":".."}, ...]
-    jsonEachEntry(b, "Entries", (scope const(char)[] entry) {
-        auto id = jsonStrRaw(entry, "Id");
-        auto egroup = jsonStrRaw(entry, "MessageGroupId");
-        // reject oversize bodies (would truncate -> wrong MD5): report Failed
-        if (jsonStrRaw(entry, "MessageBody").length > SQS_MAX_BODY)
-        {
-            if (!firstF)
-                failed.append(",");
-            firstF = false;
-            failed.append(`{"Id":"`);
-            appendJsonStr(failed, id);
-            failed.append(`","SenderFault":true,"Code":"InvalidMessageContents","Message":"The message body exceeds the maximum allowed size (256 KiB)."}`);
-            return;
-        }
-        // copy out of jsonStr's shared TLS ub before sendOne() may park
-        ByteBuffer ebodyBuf;
-        ebodyBuf.append(jsonStr(entry, "MessageBody"));
-        auto body_ = cast(const(char)[]) ebodyBuf.data;
-        long edelay = jsonInt(entry, "DelaySeconds", 0);
-        if (edelay < 0) edelay = 0;
-        if (edelay > 900) edelay = 900;
-        if (isFifo(name)) edelay = 0;
-        char[32] mid = void, md5 = void;
-        sendOne(name, body_, egroup, edelay, mid, md5);
-        if (!first)
-            o.append(",");
-        first = false;
-        o.append(`{"Id":"`);
-        appendJsonStr(o, id);
-        o.append(`","MessageId":"`);
-        o.append(mid[]);
-        o.append(`","MD5OfMessageBody":"`);
-        o.append(md5[]);
-        o.append(`"}`);
-    });
-    o.append(`],"Failed":[`);
-    o.append(cast(const(char)[]) failed.data);
-    o.append(`]}`);
-    return true;
-}
-
 /// With WaitTimeSeconds an empty queue is waited for: what comes in wakes it (see dreads.amqpdry).
 /// `gone`: the client has hung up; a message taken for it would be away until its time is up.
 private bool opReceiveMessage(scope const(char)[] b, ref ByteBuffer o, ref SqsErr err, scope bool delegate() gone) @trusted
@@ -498,20 +774,21 @@ private bool opReceiveMessage(scope const(char)[] b, ref ByteBuffer o, ref SqsEr
     import core.time : MonoTime;
     import dreads.amqpdry : Dry;
 
-    auto name = queueFromUrl(jsonStrRaw(b, "QueueUrl"));
-    if (name.length == 0 || !queueExists(name))
+    Queue q;
+    if (!openQueue(b, q))
         return false;
+    auto name = q.name;
     long maxN = jsonInt(b, "MaxNumberOfMessages", 1);
     if (maxN < 1)
         maxN = 1;
     if (maxN > 10)
         maxN = 10; // AWS cap
-    long visTimeout = jsonInt(b, "VisibilityTimeout", 30);
+    long visTimeout = jsonInt(b, "VisibilityTimeout", q.visibility);
     if (visTimeout < 0)
         visTimeout = 0;
     if (visTimeout > 43200)
         visTimeout = 43200; // AWS max (12h); also prevents *1000 long overflow
-    immutable patience = jsonInt(b, "WaitTimeSeconds", 0);
+    immutable patience = jsonInt(b, "WaitTimeSeconds", q.wait);
     if (patience < 0 || patience > 20)
     {
         err = SqsErr(400, "InvalidParameterValue",
@@ -689,7 +966,7 @@ private void fifoUnlock(scope const(char)[] name, ref ByteBuffer ifkey,
 {
     if (!isFifo(name))
         return;
-    static ByteBuffer rb, grpkey;
+    static ByteBuffer rb;
     const(char)[][3] hg = ["hget", cast(const(char)[]) ifkey.data, handle];
     exec(hg[], rb);
     auto v = respBulk(cast(const(char)[]) rb.data);
@@ -701,8 +978,17 @@ private void fifoUnlock(scope const(char)[] name, ref ByteBuffer ifkey,
         sep++;
     if (sep >= v.length)
         return;
+    unlockGroup(name, v[sep + 1 .. $]);
+}
+
+// ditto, of this record
+private void unlockGroup(scope const(char)[] name, scope const(char)[] rec) @trusted nothrow
+{
+    if (!isFifo(name))
+        return;
+    static ByteBuffer rb, grpkey;
     const(char)[] mid2, md52, group2, body2;
-    splitRecord(v[sep + 1 .. $], mid2, md52, group2, body2);
+    splitRecord(rec, mid2, md52, group2, body2);
     grpkey.clear();
     grpkey.append(GRP_PREFIX);
     grpkey.append(name);
@@ -927,17 +1213,7 @@ public void sqsVisibilitySweep() nothrow @trusted
             exec(rp[], val);
             const(char)[][3] hd = ["hdel", cast(const(char)[]) ifkey.data, expHandles[i]];
             exec(hd[], val);
-            if (isFifo(name))
-            {
-                const(char)[] rm, rmd5, rgrp, rbody;
-                splitRecord(rec, rm, rmd5, rgrp, rbody);
-                static ByteBuffer gk;
-                gk.clear();
-                gk.append(GRP_PREFIX);
-                gk.append(name);
-                const(char)[][3] sr = ["srem", cast(const(char)[]) gk.data, rgrp];
-                exec(sr[], val);
-            }
+            unlockGroup(name, rec);
         }
 
         // Delay queues: promote delayed messages whose visibility time arrived.
@@ -1155,7 +1431,7 @@ private const(char)[] jsonStr(return scope const(char)[] j, scope const(char)[] 
     i++;
     immutable start = i;
     // find the closing quote, honoring backslash escapes (unescape into a TLS buf)
-    static char[262144] ub; // AWS SQS max message size (256 KiB)
+    static char[SQS_MAX_BODY + 4] ub; // (more than the most: then it is too long)
     size_t o = 0;
     while (i < j.length && j[i] != '"')
     {
@@ -1175,18 +1451,26 @@ private const(char)[] jsonStr(return scope const(char)[] j, scope const(char)[] 
             case 'b': dec = '\b'; break;
             case 'f': dec = '\f'; break;
             case 'u':
-                // \uXXXX -> keep ASCII, approximate others as '?'
-                if (i + 4 < j.length)
+                // UTF-16: a character beyond the first 65536 takes two of them
+                dchar cp = hex4(j, i + 1);
+                i += 4;
+                if (cp >= 0xD800 && cp < 0xDC00 && i + 6 < j.length && j[i + 1] == '\\' && j[i + 2] == 'u')
                 {
-                    int cp = 0;
-                    foreach (k; 1 .. 5)
-                        cp = cp * 16 + hexVal(j[i + k]);
-                    i += 4;
-                    dec = cp < 128 ? cast(char) cp : '?';
+                    immutable low = hex4(j, i + 3);
+                    if (low >= 0xDC00 && low < 0xE000)
+                    {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                        i += 6;
+                    }
                 }
-                else
-                    dec = '?';
-                break;
+                if (cp >= 0xD800 && cp < 0xE000)
+                    cp = 0xFFFD; // half of a pair
+                char[4] u8 = void;
+                foreach (x; u8[0 .. utf8Of(cp, u8)])
+                    if (o < ub.length)
+                        ub[o++] = x;
+                i++;
+                continue;
             default: dec = c; break;
             }
             if (o < ub.length)
@@ -1341,6 +1625,86 @@ private void jsonEachEntry(scope const(char)[] j, scope const(char)[] key,
     }
 }
 
+private dchar hex4(scope const(char)[] j, size_t at) @safe @nogc nothrow
+{
+    uint x;
+    foreach (k; at .. at + 4)
+        x = x << 4 | (k < j.length ? hexVal(j[k]) : 0);
+    return x;
+}
+
+private size_t utf8Of(dchar c, ref char[4] o) @safe @nogc nothrow
+{
+    if (c < 0x80)
+    {
+        o[0] = cast(char) c;
+        return 1;
+    }
+    immutable n = c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+    static immutable ubyte[5] LEAD = [0, 0, 0xC0, 0xE0, 0xF0];
+    foreach_reverse (i; 1 .. n)
+    {
+        o[i] = cast(char)(0x80 | (c & 0x3F));
+        c >>= 6;
+    }
+    o[0] = cast(char)(LEAD[n] | c);
+    return n;
+}
+
+/// `dg` for each "name":"value" of the object `key`, both as JSON has them. False: it is none of strings.
+private bool jsonEachField(scope const(char)[] j, scope const(char)[] key,
+        scope void delegate(scope const(char)[], scope const(char)[]) dg) @trusted
+{
+    immutable at = findKey(j, key);
+    if (at < 0)
+        return true;
+    size_t i = at;
+    char next() // what is there but blanks
+    {
+        while (i < j.length && (j[i] == ' ' || j[i] == '\t' || j[i] == '\n' || j[i] == '\r' || j[i] == ',' || j[i] == ':'))
+            i++;
+        return i < j.length ? j[i] : '\0';
+    }
+    const(char)[] str()
+    {
+        if (next() != '"')
+            return null;
+        immutable start = ++i;
+        while (i < j.length && j[i] != '"')
+            i += j[i] == '\\' ? 2 : 1;
+        return i < j.length ? j[start .. i++] : null;
+    }
+
+    if (next() != '{')
+        return false;
+    for (i++; next() != '}';)
+    {
+        auto n = str(), v = str();
+        if (n is null || v is null)
+            return false;
+        dg(n, v);
+    }
+    return true;
+}
+
+/// Is `x` one of the strings of the array `key`?
+private bool jsonArrayHas(scope const(char)[] j, scope const(char)[] key, scope const(char)[] x) @safe @nogc nothrow
+{
+    immutable at = findKey(j, key);
+    if (at < 0)
+        return false;
+    for (size_t i = at; i < j.length && j[i] != ']'; i++)
+        if (j[i] == '"')
+        {
+            immutable start = ++i;
+            while (i < j.length && j[i] != '"')
+                i += j[i] == '\\' ? 2 : 1;
+            if (i < j.length && j[start .. i] == x)
+                return true;
+        }
+    return false;
+}
+
 private int hexVal(char c) @safe @nogc nothrow
 {
     if (c >= '0' && c <= '9')
@@ -1389,6 +1753,12 @@ private const(char)[] respBulk(return scope const(char)[] d) @safe @nogc nothrow
 
 private void respEachBulk(scope const(char)[] d, scope void delegate(scope const(char)[]) nothrow dg) @trusted nothrow
 {
+    respEachAt(d, (size_t, scope const(char)[] s) => dg(s));
+}
+
+/// ditto, with which of them it is (a nil is passed over).
+private void respEachAt(scope const(char)[] d, scope void delegate(size_t, scope const(char)[]) nothrow dg) @trusted nothrow
+{
     if (d.length == 0 || d[0] != '*')
         return;
     size_t i = 1;
@@ -1396,7 +1766,7 @@ private void respEachBulk(scope const(char)[] d, scope void delegate(scope const
     while (i < d.length && d[i] != '\r')
         cnt = cnt * 10 + (d[i++] - '0');
     i += 2;
-    foreach (_; 0 .. cnt)
+    foreach (which; 0 .. cnt)
     {
         if (i >= d.length || d[i] != '$')
             break;
@@ -1414,7 +1784,7 @@ private void respEachBulk(scope const(char)[] d, scope void delegate(scope const
             continue;
         if (i + n > d.length)
             break;
-        dg(d[i .. i + cast(size_t) n]);
+        dg(cast(size_t) which, d[i .. i + cast(size_t) n]);
         i += cast(size_t) n + 2;
     }
 }
