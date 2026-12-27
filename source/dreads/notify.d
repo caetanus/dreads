@@ -58,7 +58,9 @@ enum uint NOTIFY_FT = 1u << 31;
 /// (where-to-publish) bits always come from gNotifyFlags alone.
 void syncNotifyGate() @nogc nothrow
 {
-    gNotifyGate = gFtActive
+    // Nobody listens while the AOF replays; and one thread stands for each shard in turn then, whose
+    // buffer of events would be of one shard's allocator and grow by another's.
+    gNotifyGate = gFtLoading ? 0 : gFtActive
         ? (gNotifyFlags | NClass.all | NClass.keymiss | NClass.newkey | NOTIFY_FT)
         : gNotifyFlags;
 }
@@ -210,7 +212,10 @@ pragma(inline, false) private void notifyKeyspaceEventSlow(int db, uint klass,
         scope const(char)[] event, scope const(char)[] key) @nogc nothrow
 {
     import core.stdc.stdio : snprintf;
+    import dreads.obj : RESP_DBS;
 
+    if (db >= RESP_DBS)
+        return; // what a broker does with its data is not for RESP clients
     immutable f = gNotifyGate;
     if (f & NOTIFY_FT)
     {

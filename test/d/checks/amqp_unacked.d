@@ -181,7 +181,7 @@ private void clean(ushort port, string when, Report rep)
         rep.fail(format("%s: something stays: %s", when, keys));
 }
 
-private string[] serverOptions(string unacked) { return ["--amqp-db", DB.to!string, "--amqp-durable-unacked", unacked]; }
+private string[] serverOptions(string unacked) { return ["--test-skins-in-reach", "yes", "--amqp-db", DB.to!string, "--amqp-durable-unacked", unacked]; }
 
 private void alone(Env e, string mode, ushort port, Report rep)
 {

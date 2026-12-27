@@ -509,6 +509,80 @@ public bool shuttingDown() @trusted nothrow @nogc
     return atomicLoad!(MemoryOrder.acq)(gShutdownPhase) != 0;
 }
 
+/// What the skins have among the databases of RESP goes to their own, where no RESP client gets: the queues
+/// of AMQP and the partitions of Kafka that v0.9.0 kept in database 0, and all of a skin that an option had
+/// put there. For the databases `dbs` of the shard this thread now stands for. Returns how many keys went.
+private uint freeSkins(Keyspace[] dbs) nothrow @trusted
+{
+    import dreads.obj : ObjType, RObj;
+    import std.algorithm : startsWith;
+
+    static immutable string[4] prefix = ["amq.", "mqtt.", "kafka.", "sqs."];
+    if (gConfig.skinsInReach)
+        return 0;
+    uint went, stayed;
+    foreach (uint k; 0 .. 4)
+    {
+        immutable was = gConfig.skinWas[k];
+        // unasked only what is a broker's beyond doubt, and that broker is on
+        immutable old = was < 0 && (k == 0 ? gConfig.amqpPort != 0 : k == 2 ? gConfig.kafkaPort != 0 : false);
+        if (was < 0 && !old)
+            continue;
+        auto from = &dbs[was < 0 ? 0 : was], to = &dbs[RESP_DBS + k];
+        ByteBuffer names; // each behind its length
+        foreach (name, ref v; *from)
+        {
+            bool its = name.startsWith(prefix[k]);
+            if (its && old)
+            {
+                bool ok;
+                its = v.type == ObjType.list && (k == 0 ? name.startsWith("amq.q.") && v.list.at(0, ok).startsWith("\x01AMQ")
+                        : name.startsWith("kafka.t."));
+            }
+            if (its)
+            {
+                immutable uint len = cast(uint) name.length;
+                names.append((cast(const(ubyte)*)&len)[0 .. 4]);
+                names.append(name);
+            }
+        }
+        for (size_t at = 0; at < names.length;)
+        {
+            immutable len = *cast(const(uint)*)(names.data.ptr + at); // (x86-64 and arm64 read it anywhere)
+            auto name = cast(const(char)[]) names.data[at + 4 .. at + 4 + len];
+            at += 4 + len;
+            auto src = from.lookup(name);
+            if (src is null)
+                continue;
+            auto there = to.lookup(name);
+            if (there !is null)
+            {
+                // messages came to the queue of the same name since: they are behind the older ones
+                if (k != 0 || src.type != ObjType.list || there.type != ObjType.list || !name.startsWith("amq.q."))
+                {
+                    stayed++;
+                    continue;
+                }
+                foreach (m; there.list)
+                    src.list.pushBack(m);
+                cast(void) to.del(name);
+            }
+            immutable ttl = src.expireAtMs;
+            from.disarmExpire(name, ttl);
+            RObj obj;
+            from.d.steal(name, obj);
+            to.d.set(name, obj);
+            to.armExpire(name, ttl);
+            went++;
+        }
+    }
+    if (went)
+        printf("dreads: %u key(s) of AMQP, MQTT, Kafka or SQS left the databases of RESP for their own\n", went);
+    if (stayed)
+        printf("dreads: %u key(s) of MQTT, Kafka or SQS stay among those of RESP: they have others of that name\n", stayed);
+    return went;
+}
+
 // Boot-time AOF setup (phase 2.6): discover the per-shard files, replay them
 // into the per-shard keyspaces, open the writers, and — when the shard count
 // CHANGED since the files were written (the `<path>.shards` sidecar) — re-route
@@ -543,10 +617,15 @@ private bool setupAof(const(char)[] path) nothrow
     // Search indexes are derived state: during the replay FT.CREATE registers
     // the definition only, and every index is rebuilt once the data is in.
     import dreads.ftindex : gFtLoading, ftAfterLoad;
+    import dreads.notify : syncNotifyGate;
 
     gFtLoading = true;
+    syncNotifyGate();
     scope (exit)
+    {
         gFtLoading = false;
+        syncNotifyGate();
+    }
     auto damaged = new bool[](n); // files to rewrite before they are appended to
     char[520] nb = void;
     long total = 0;
@@ -603,6 +682,8 @@ private bool setupAof(const(char)[] path) nothrow
         }
     }
     gFtLoading = false;
+    syncNotifyGate();
+    bool freed;
     foreach (uint i; 0 .. n)
     {
         gAllocShard = i;
@@ -612,13 +693,15 @@ private bool setupAof(const(char)[] path) nothrow
             gAllocShard = 0;
             tShard = 0;
         }
+        freed |= freeSkins(slice(i)) > 0;
         ftAfterLoad();
     }
     printf("dreads: AOF replayed %lld commands across %u shard(s)%s\n", total, n,
             relayout ? " (re-sharded)".ptr : "".ptr);
     gAofPath = path;
-    // (stray users: gather them in shard 0's file, once, with the same switch)
-    immutable bool rewriteAll = relayout || gAofStrayGlobals;
+    // (stray users: gather them in shard 0's file, once, with the same switch; and what has changed its
+    // database has to be there in the files before anything is logged behind it)
+    immutable bool rewriteAll = relayout || gAofStrayGlobals || freed;
     if (rewriteAll)
     {
         // each shard's own keys, in files beside the old ones; then all at once
@@ -1380,6 +1463,14 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         printf("dreads: port %u is already held by a live dreads instance\n", cast(uint) port);
         return 1;
     }
+    // (the log of raft is what all its nodes have applied: nothing changes its place in there at a start)
+    if (gConfig.raftNodeId != 0)
+        foreach (was; gConfig.skinWas)
+            if (was >= 0)
+            {
+                printf("dreads: with raft, the data of a skin cannot be taken from database %d: leave its -db option out, or go on with v0.13.0\n", was);
+                return 1;
+            }
     // ACL must be live BEFORE any AOF replay / raft catch-up: replayed
     // "ACL SETUSER … reset …" entries apply through gAclApplyHook.
     initAuthPw(); // libsodium (Argon2 builds); no-op otherwise
@@ -10886,7 +10977,7 @@ private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
                 repError(o, "ERR wrong number of arguments for 'select' command");
             else if (!parseLong(cmd.arr[1].str, n))
                 repError(o, "ERR value is not an integer or out of range");
-            else if (n < 0 || n >= RESP_DBS) // skin dbs (16-18) are not selectable
+            else if (n < 0 || n >= RESP_DBS) // skin dbs are not selectable
                 repError(o, "ERR DB index is out of range");
             else if (sharded())
             {

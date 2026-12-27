@@ -15,7 +15,7 @@ int run(Env e)
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * i), p = cast(ushort)(port + 10);
-        auto s = new Server(e.bin, format("%s/sqsold-%s", e.dir, mode), port, spread(mode) ~ ["--sqs-port", p.to!string, "--sqs-db", "5"]);
+        auto s = new Server(e.bin, format("%s/sqsold-%s", e.dir, mode), port, spread(mode) ~ ["--sqs-port", p.to!string, "--test-skins-in-reach", "yes", "--sqs-db", "5"]);
         scope (exit) s.stop();
         s.start(true).up;
         auto c = new Sqs(p, rep, true);

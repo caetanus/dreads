@@ -14,7 +14,7 @@ enum names = [
     "ft_shape_diff", "ft_stem_diff", "ft_text_diff", "ft_vec_diff", "ft_vec_persist", "function_persist", "glob_diff",
     "json_diff", "kafka_diff", "kafka_flex_fuzz", "kafka_fuzz", "kafka_golib_conformance", "kafka_many", "kafka_v2_fuzz",
     "lazyfree_sharded", "maxmemory_sharded", "mqtt_conformance", "mqtt_moves", "mqtt_persist", "mqtt_queue",
-    "multi_queue", "net_stream", "one_per_port", "raft_bigwrites", "raft_blocking", "raft_election", "raft_rejoin", "raft_expiry", "raft_failover",
+    "multi_queue", "net_stream", "one_per_port", "skin_dbs", "raft_bigwrites", "raft_blocking", "raft_election", "raft_rejoin", "raft_expiry", "raft_failover",
     "raft_history", "raft_maxmemory", "raft_pipeline", "raft_powerloss", "raft_replay", "raft_script", "raft_skins",
     "raft_slowdisk", "raft_snapdel", "raft_snapshot", "raft_spop", "raft_streams", "raft_tx", "reply_suppress",
     "resp3", "resp_diff", "restore_from", "script_atomic", "script_sharded", "shard_big_replies", "shard_memory",
