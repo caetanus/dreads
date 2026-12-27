@@ -9,9 +9,9 @@
 module dreads.sqs;
 
 import dreads.listen : listenTCP;
-import vibe.core.net : TCPConnection;
+import vibe.core.net : TCPConnection, WaitForDataStatus;
 import vibe.core.stream : IOMode;
-import core.time : seconds;
+import core.time : Duration, seconds;
 import dreads.mem : ByteBuffer;
 import dreads.config : gConfig;
 import dreads.tls : md5Hex, randHex;
@@ -152,7 +152,8 @@ private void onConn(TCPConnection conn) @trusted nothrow
 
             ByteBuffer out_;
             SqsErr err;
-            immutable ok = dispatch(action, req[hend .. $], out_, err);
+            immutable ok = dispatch(action, req[hend .. $], out_, err,
+                () => !conn.connected || conn.waitForDataEx(Duration.zero) == WaitForDataStatus.noMoreData);
             {
                 import dreads.amqp : gAmqpAofFlush;
 
@@ -190,7 +191,7 @@ private bool isHttp10(scope const(char)[] head) @safe @nogc nothrow
 }
 
 private bool dispatch(scope const(char)[] action, scope const(char)[] b, ref ByteBuffer o,
-        ref SqsErr err) @trusted
+        ref SqsErr err, scope bool delegate() gone) @trusted
 {
     if (action == "CreateQueue")
         return opCreateQueue(b, o);
@@ -212,7 +213,7 @@ private bool dispatch(scope const(char)[] action, scope const(char)[] b, ref Byt
     if (action == "SendMessageBatch")
         return opSendMessageBatch(b, o);
     if (action == "ReceiveMessage")
-        return opReceiveMessage(b, o);
+        return opReceiveMessage(b, o, err, gone);
     if (action == "DeleteMessage")
         return opDeleteMessage(b, o);
     if (action == "DeleteMessageBatch")
@@ -490,9 +491,12 @@ private bool opSendMessageBatch(scope const(char)[] b, ref ByteBuffer o) @truste
     return true;
 }
 
-private bool opReceiveMessage(scope const(char)[] b, ref ByteBuffer o) @trusted
+/// With WaitTimeSeconds an empty queue is waited for: what comes in wakes it (see dreads.amqpdry).
+/// `gone`: the client has hung up; a message taken for it would be away until its time is up.
+private bool opReceiveMessage(scope const(char)[] b, ref ByteBuffer o, ref SqsErr err, scope bool delegate() gone) @trusted
 {
-    import dreads.stream : nowMs;
+    import core.time : MonoTime;
+    import dreads.amqpdry : Dry;
 
     auto name = queueFromUrl(jsonStrRaw(b, "QueueUrl"));
     if (name.length == 0 || !queueExists(name))
@@ -507,7 +511,40 @@ private bool opReceiveMessage(scope const(char)[] b, ref ByteBuffer o) @trusted
         visTimeout = 0;
     if (visTimeout > 43200)
         visTimeout = 43200; // AWS max (12h); also prevents *1000 long overflow
+    immutable patience = jsonInt(b, "WaitTimeSeconds", 0);
+    if (patience < 0 || patience > 20)
+    {
+        err = SqsErr(400, "InvalidParameterValue",
+            "The value for parameter WaitTimeSeconds is invalid. Reason: Must be >= 0 and <= 20, if provided.", true);
+        return false;
+    }
 
+    o.append(`{"Messages":[`);
+    if (takeMessages(name, maxN, visTimeout, o) == 0 && patience > 0)
+    {
+        immutable until = MonoTime.currTime + patience.seconds;
+        ByteBuffer key;
+        key.append(Q_PREFIX);
+        key.append(name);
+        auto dry = new Dry([(cast(const(char)[]) key.data).idup]);
+        scope (exit)
+            dry.end();
+        // Not only when it is told: a FIFO queue may have messages whose group is free again, and a
+        // notice may be lost.
+        for (uint ticks = 1; MonoTime.currTime < until && !gone(); ticks++)
+            if ((dry.wait(gConfig.sqsDb) || ticks % 4 == 0) && !gone() && takeMessages(name, maxN, visTimeout, o))
+                break;
+    }
+    o.append("]}");
+    return true;
+}
+
+/// Append up to `maxN` messages, each in flight for `visTimeout` seconds from now. How many.
+private long takeMessages(scope const(char)[] name, long maxN, long visTimeout, ref ByteBuffer o) @trusted
+{
+    import dreads.stream : nowMs;
+
+    long taken;
     static ByteBuffer rb, val;
     // per-call (NOT static): these are re-read to build exec args across many
     // hops/parks; a sibling opReceiveMessage would clobber a shared TLS static
@@ -555,8 +592,6 @@ private bool opReceiveMessage(scope const(char)[] b, ref ByteBuffer o) @trusted
         });
     }
 
-    o.append(`{"Messages":[`);
-    bool first = true;
     foreach (_; 0 .. maxN)
     {
         const(char)[] rec;
@@ -630,9 +665,8 @@ private bool opReceiveMessage(scope const(char)[] b, ref ByteBuffer o) @trusted
         const(char)[][4] hset = ["hset", cast(const(char)[]) ifkey.data,
             cast(const(char)[]) handle[], cast(const(char)[]) val.data];
         exec(hset[], rb);
-        if (!first)
+        if (taken++)
             o.append(",");
-        first = false;
         o.append(`{"MessageId":"`);
         appendJsonStr(o, mid);
         o.append(`","ReceiptHandle":"`);
@@ -643,8 +677,7 @@ private bool opReceiveMessage(scope const(char)[] b, ref ByteBuffer o) @trusted
         appendJsonStr(o, body_);
         o.append(`"}`);
     }
-    o.append("]}");
-    return true;
+    return taken;
 }
 
 // FIFO: unlock the message's group (srem sqs.grp.<name> <group>) so the group's

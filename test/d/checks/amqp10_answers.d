@@ -260,7 +260,7 @@ private void check(ushort port, Report rep)
             got = ask(port, f[3], want, f[2] == "-" ? null : &after);
         catch (Exception x)
             got = "?? " ~ x.msg;
-        if (got.canFind("transfer"))
+        if (got.canFind("transfer") || got.canFind("in pieces"))
             sleep(30.msecs); // (what the client leaves gets back to its queue)
         if (rep is null)
             writeln(f[0], "\t", got);
