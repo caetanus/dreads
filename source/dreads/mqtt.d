@@ -35,7 +35,7 @@ import vibe.core.stream : IOMode;
 // holding a slice of a buffer another fiber can grow (the classic
 // append-during-write use-after-free).
 
-import core.atomic : atomicLoad, atomicStore, atomicOp, MemoryOrder;
+import core.atomic : atomicLoad, atomicStore, atomicOp, cas, MemoryOrder;
 
 import core.time : Duration, msecs, seconds, MonoTime, dur;
 
@@ -250,6 +250,7 @@ public final class MqttConn
     uint shardId; // the shard that owns this conn (set at accept)
     bool freezeReq; // owner-shard fiber: a cross-shard reconnect asked us to freeze
     shared bool frozen; // set by the owner once frozen — the reconnecting shard waits on it
+    shared Adopt adopt; // see there: whether that shard reads it still
     shared bool redirect; // this parked conn is now a short-lived redirect
     ubyte apart; // hot-path flag: 1 = a redirect, 2 = `moving` counts
     int movedTo = -1; // a redirect: to that shard
@@ -3814,6 +3815,14 @@ private bool mqttMigrateParked(MqttConn parked, MqttConn newc) nothrow @trusted
 /// ends `parked` itself after its redirect window, so we never write to it. Falls
 /// back to a fresh session (returns false) if there is no cross-shard path or the
 /// owner does not freeze in time.
+private enum Adopt : ubyte
+{
+    none, // nobody has come yet for the frozen session
+    reading, // the other shard is at it: it must stay
+    done,
+    over // nobody came in time: nobody may any more
+}
+
 private bool mqttResumeXShard(MqttConn newc) nothrow @trusted
 {
     import vibe.core.core : sleep;
@@ -3861,7 +3870,7 @@ private bool mqttResumeXShard(MqttConn newc) nothrow @trusted
         settled();
     gMqttResume(parked.shardId, newc.clientId);
     bool ok = false;
-    immutable deadline = MonoTime.currTime + dur!"msecs"(500);
+    immutable deadline = MonoTime.currTime + dur!"seconds"(5); // (without it the session is lost)
     while (MonoTime.currTime < deadline)
     {
         if (atomicLoad!(MemoryOrder.acq)(parked.frozen))
@@ -3877,14 +3886,8 @@ private bool mqttResumeXShard(MqttConn newc) nothrow @trusted
     }
     if (!ok)
         return false; // owner didn't freeze in time -> start a fresh session
-    // TODO(xshard-adopt-lifetime): the owner holds `parked` as a redirect for a
-    // FIXED ~1s window (mqttParkOrEnd's rdl = now + 1000ms), NOT an ownership/
-    // refcount handshake. If this fiber is descheduled >1s between the freeze and
-    // finishing mqttAdoptState's reads of parked.obox/heldQ/filters, the owner
-    // tears `parked` down and releases its obox -> use-after-free read here. The
-    // correct fix is an ownership/refcount handshake (adopter marks "adopting",
-    // owner waits for "adopted" before teardown), NOT a longer timeout. Latent,
-    // time-based, hard to trigger; left as-is pending that rework.
+    if (!cas(&parked.adopt, Adopt.none, Adopt.reading))
+        return false; // we were too slow, and it is gone
     mqttAdoptState(parked, newc); // parked is frozen (redirect: it sends on) -> safe to read
     auto mv = newc.moving;
     mv.here = true;
@@ -3906,6 +3909,7 @@ private bool mqttResumeXShard(MqttConn newc) nothrow @trusted
             mv.turned = MonoTime.currTime;
         }
     }
+    atomicStore!(MemoryOrder.rel)(parked.adopt, Adopt.done); // (nothing of it is read from here on)
     mv.until = MonoTime.currTime + dur!"msecs"(1500);
     newc.apart = 2;
     foreach (ref e; mv.early)
@@ -4046,6 +4050,14 @@ private bool mqttParkOrEnd(MqttConn c, bool cleanDisc) nothrow @trusted
                     if (MonoTime.currTime >= rdl)
                         break;
                 }
+                if (!cas(&c.adopt, Adopt.none, Adopt.over))
+                    while (atomicLoad!(MemoryOrder.acq)(c.adopt) != Adopt.done) // (its thread may have been stopped a while)
+                        cast(void) () @trusted {
+                            try
+                                return c.reconnectEvt.waitUninterruptible(dur!"msecs"(1), c.reconnectEvt.emitCount);
+                            catch (Exception)
+                                return 0;
+                        }();
                 c.sessionExpiry = 0; // teardown discards the record
                 return false;
             }
@@ -5393,12 +5405,6 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                         mqttDiscardParked(parked); // fresh session takes over
                     }
                     else if (parked is null && !c.cleanStart)
-                        // NOTE(xshard-double-session): if this returns false after
-                        // the owner was asked to freeze but didn't in time, the
-                        // keyspace session record can still make sessPresent=1 below
-                        // while the old shard's parked session lingers subscribed for
-                        // its ~1s redirect window -> transient double delivery. The
-                        // clean fix needs the ownership handshake above, so left as-is.
                         resumedOffline = mqttResumeXShard(c); // cross-shard resume
                     takeoverLocal(c.clientId, g);
                     try
