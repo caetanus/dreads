@@ -1,7 +1,12 @@
-/// Functions of the C library that druntime does not declare for musl, though musl has them.
+/// What the C library has and druntime does not declare: functions of musl, a flag of macOS.
 module dreads.posix;
 
 version (Posix):
+
+version (OSX)
+    enum O_CLOEXEC = 0x0100_0000;
+else
+    public import core.sys.posix.fcntl : O_CLOEXEC;
 
 version (CRuntime_Musl)
 {
