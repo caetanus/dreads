@@ -3390,6 +3390,9 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
                     }
                 }
             }
+            import dreads.amqp : a10ClaimExclusive, Names;
+
+            auto names = Names(!a10QueueExists(qn), qn, null);
             immutable there = a10QueueExists(qn);
             if (there && lockedOut(qn))
                 return;
@@ -3415,13 +3418,10 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
                     return no("409", w.length > PF.length ? w[PF.length .. $] : w);
                 }
             }
+            if (!there && (flags & 4))
+                a10ClaimExclusive(qn, c.connId); // op-10, like 0-9-1 declares: before anybody sees it
             immutable created = a10DeclareQueue(qn, flags, form.data);
-            if (created && (flags & 4))
-            {
-                import dreads.amqp : a10ClaimExclusive;
-
-                a10ClaimExclusive(qn, c.connId); // op-10, like 0-9-1 declares
-            }
+            names.release();
             bodyOut.clear();
             a10QueueInfoMap(bodyOut, qn, flags, a10QueueLen(qn));
             a10MgmtRespond(c, fchan, created ? "201" : "200", corrRaw, 1,
@@ -3518,6 +3518,9 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
             }
             if (typ != "direct" && typ != "fanout" && typ != "topic" && typ != "headers")
                 return no("400", say(said, "unknown exchange type '", typ, "'"));
+            import dreads.amqp : Names;
+
+            auto names = Names(!a10ExchangeExists(xn), xn, null);
             if (a10ExchangeExists(xn))
             {
                 if (!isExchange(xn, typ, flags, "", bodyOut))
