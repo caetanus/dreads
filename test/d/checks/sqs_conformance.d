@@ -11,6 +11,7 @@ import std.digest.md : md5Of;
 import std.exception : enforce;
 import std.json;
 import std.string : toLower, strip;
+import vibe.core.core : runTask;
 
 int run(Env e) { return conform(e, "sqs_conformance", "sqs", (p, s, r) => all(p, r, true)); }
 
@@ -199,6 +200,76 @@ private void all(ushort p, Report rep, bool every)
             comes(rep, "it comes to conf-late" ~ suffix, d, u, "later", t);
         };
     }
+
+    // WaitTimeSeconds: an empty queue is waited for, and what comes is there at once
+    JSONValue patient(string u, int secs, int visible = 30)
+    {
+        JSONValue b = ["QueueUrl": u];
+        b["WaitTimeSeconds"] = secs;
+        b["VisibilityTimeout"] = visible;
+        return b;
+    }
+    string[] had(JSONValue r) { return r["Messages"].array.map!(m => m["Body"].str).array; }
+    foreach (i; every ? iota(8).array : [0])
+        (int i) {
+            jobs ~= {
+                auto w = new Sqs(p, rep);
+                auto u = w.create(format("conf_patient%d", i));
+                auto t = clock;
+                rep.want("nothing after 1 s", had(w.ok("ReceiveMessage", patient(u, 1))), string[].init);
+                if (clock - t < 0.95 || clock - t > 1.5)
+                    rep.fail(format("WaitTimeSeconds 1 took %.2f s", clock - t));
+                double sentAt;
+                auto sender = runTask(() nothrow {
+                    try
+                    {
+                        sleep(300.msecs);
+                        sentAt = clock;
+                        (new Sqs(p, rep)).send(u, "at last");
+                    }
+                    catch (Exception x)
+                        rep.fail("a sender: " ~ x.msg);
+                });
+                rep.want("it came while it was waited for", had(w.ok("ReceiveMessage", patient(u, 10, 1))), ["at last"]);
+                if (clock - sentAt > 0.08)
+                    rep.fail(format("it was there %.0f ms after it was sent", (clock - sentAt) * 1000));
+                sender.join();
+                // a client that hangs up while it waits gets nothing: the next one does, at once
+                sleep(2500.msecs); // (it is back: its second is over)
+                rep.want("back", bodies(w.receive(u, 600)), ["at last"]);
+                auto x = new Wire(p);
+                x.write(Sqs.request("ReceiveMessage", patient(u, 10, 600)));
+                sleep(50.msecs);
+                x.close();
+                sleep(50.msecs);
+                w.send(u, "for the other");
+                sleep(150.msecs);
+                rep.want("not taken by who is gone", bodies(w.receive(u)), ["for the other"]);
+            };
+        }(i);
+    jobs ~= {
+        int st;
+        auto w = new Sqs(p, rep);
+        auto u = w.create("conf_impatient");
+        w.call("ReceiveMessage", patient(u, 21), st);
+        rep.want("WaitTimeSeconds 21", st, 400);
+        // the group of a FIFO queue is free again once its message is deleted
+        auto f = w.create("conf_wait.fifo", ["FifoQueue": "true"]);
+        foreach (k; 0 .. 2)
+            w.send(f, format("f%d", k), JSONValue(["MessageGroupId": "g", "MessageDeduplicationId": format("w%d", k)]));
+        auto one = w.receive(f, 600);
+        rep.want("one of the group", bodies(one), ["f0"]);
+        runTask(() nothrow {
+            try
+            {
+                sleep(200.msecs);
+                (new Sqs(p, rep)).remove(f, one[0]);
+            }
+            catch (Exception x)
+                rep.fail("a deleter: " ~ x.msg);
+        });
+        rep.want("the next of the group, waited for", had(w.ok("ReceiveMessage", patient(f, 5))), ["f1"]);
+    };
 
     timed("");
     if (every)
