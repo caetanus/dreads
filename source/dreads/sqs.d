@@ -23,6 +23,7 @@ import dreads.tls : md5Hex, randHex;
 public __gshared void delegate(scope const(char)[][] args, ref ByteBuffer reply) nothrow gSqsExec;
 
 private enum string Q_PREFIX = "sqs.q."; // the message list
+private enum string TK_PREFIX = "sqs.tk.{" ~ Q_PREFIX; // list, on the queue's shard ("}" ends it): on their way to be in flight
 private enum string IF_PREFIX = "sqs.if."; // in-flight (visibility) hash
 private enum string Q_REGISTRY = "sqs.queues"; // set of queue names
 private enum string AT_PREFIX = "sqs.at."; // hash of the queue's attributes, as JSON has them
@@ -500,6 +501,7 @@ private bool changeVisibility(ref const Queue q, scope const(char)[] j, ref SqsE
     val.append(q.name);
     const(char)[][3] back = ["lpush", cast(const(char)[]) val.data, rec];
     exec(back[], rb);
+    settled();
     const(char)[][3] del = ["hdel", cast(const(char)[]) key.data, handle];
     exec(del[], rb);
     if (respInt(cast(const(char)[]) rb.data) == 1)
@@ -622,6 +624,10 @@ private bool opDeleteQueue(scope const(char)[] b, ref ByteBuffer o) @trusted
         const(char)[][2] ad = ["del", cast(const(char)[]) key.data];
         exec(ad[], rb);
     }
+    key.clear();
+    transitKey(key, name);
+    const(char)[][2] at = ["del", cast(const(char)[]) key.data];
+    exec(at[], rb);
     o.append("{}");
     return true;
 }
@@ -1061,6 +1067,13 @@ private long takeMessages(ref const Queue q, scope const(char)[] b, long maxN, l
     grpkey.append(GRP_PREFIX);
     grpkey.append(name);
     immutable fifo = isFifo(name);
+    // The queue and what is in flight are on different shards. Were a message taken from the one and
+    // put into the other, a kill -9 could leave a log with the first and none with the second. So it
+    // goes through a list on the queue's shard; see mendQueue.
+    immutable transit = !fifo && gSqsManyLogs !is null && gSqsManyLogs();
+    ByteBuffer tkey;
+    if (transit)
+        transitKey(tkey, name);
 
     // FIFO delivery snapshots the queue once (LRANGE) and picks messages in
     // order, skipping any whose group is locked (has an in-flight message) or
@@ -1134,9 +1147,10 @@ private long takeMessages(ref const Queue q, scope const(char)[] b, long maxN, l
         return respInt(cast(const(char)[]) rb.data) >= 0 ? Now.there : Now.gone;
     }
 
-    bool removed(scope const(char)[] rec) // from the queue; false: somebody else did
+    bool removed(scope const(char)[] rec) // from the queue, or from the way; false: it was not there
     {
-        const(char)[][4] lrem = ["lrem", cast(const(char)[]) qkey.data, "1", rec];
+        settled();
+        const(char)[][4] lrem = ["lrem", cast(const(char)[])(transit ? tkey : qkey).data, "1", rec];
         exec(lrem[], rb);
         return respInt(cast(const(char)[]) rb.data) == 1;
     }
@@ -1185,8 +1199,10 @@ private long takeMessages(ref const Queue q, scope const(char)[] b, long maxN, l
         }
         else
         {
-            const(char)[][2] pop = ["lpop", cast(const(char)[]) qkey.data];
-            exec(pop[], rb);
+            const(char)[][5] pop = ["lpop", cast(const(char)[]) qkey.data, cast(const(char)[]) tkey.data, "LEFT", "RIGHT"];
+            if (transit)
+                pop[0] = "lmove";
+            exec(pop[0 .. transit ? 5 : 2], rb);
             rec = respBulk(cast(const(char)[]) rb.data);
             if (rec is null)
                 break; // queue empty
@@ -1203,11 +1219,6 @@ private long takeMessages(ref const Queue q, scope const(char)[] b, long maxN, l
         if (q.most > 0 && meta.count >= q.most && queueExists(q.dead[0 .. q.deadLen]))
         {
             // received often enough: to the dead-letter queue, where it begins again
-            if (fifo && !removed(rec))
-            {
-                unlockGroup(name, rec);
-                continue;
-            }
             ByteBuffer dkey;
             dkey.append(Q_PREFIX);
             dkey.append(q.dead[0 .. q.deadLen]);
@@ -1215,6 +1226,8 @@ private long takeMessages(ref const Queue q, scope const(char)[] b, long maxN, l
             appendRecord(val, mid, Meta(meta.md5, meta.sent, 0, 0, meta.attrs), group, body_);
             const(char)[][3] push = ["rpush", cast(const(char)[]) dkey.data, cast(const(char)[]) val.data];
             exec(push[], rb);
+            if (fifo || transit)
+                removed(rec); // (last, so that it is never nowhere)
             unlockGroup(name, rec);
             continue;
         }
@@ -1240,6 +1253,8 @@ private long takeMessages(ref const Queue q, scope const(char)[] b, long maxN, l
             unlockGroup(name, rec);
             continue;
         }
+        if (transit)
+            removed(rec);
         if (fifo)
             pass(scanPos - 1); // (one of a group at a time)
         if (taken++)
@@ -1372,6 +1387,10 @@ private bool opPurgeQueue(scope const(char)[] b, ref ByteBuffer o) @trusted
         const(char)[][2] ad = ["del", cast(const(char)[]) key.data];
         exec(ad[], rb);
     }
+    key.clear();
+    transitKey(key, name);
+    const(char)[][2] at = ["del", cast(const(char)[]) key.data];
+    exec(at[], rb);
     o.append("{}");
     return true;
 }
@@ -1502,6 +1521,7 @@ public void sqsVisibilitySweep() nothrow @trusted
             // unlock the message's group so it can be picked again
             const(char)[][3] rp = ["lpush", cast(const(char)[]) qkey.data, rec];
             exec(rp[], val);
+            settled();
             const(char)[][3] hd = ["hdel", cast(const(char)[]) ifkey.data, expHandles[i]];
             exec(hd[], val);
             if (respInt(cast(const(char)[]) val.data) == 1) // (or it was deleted meanwhile, and the group is another's)
@@ -1558,12 +1578,33 @@ public void sqsVisibilitySweep() nothrow @trusted
                 pj += rl2;
                 const(char)[][3] rp2 = ["rpush", cast(const(char)[]) qkey.data, rec];
                 exec(rp2[], val);
+                settled();
                 const(char)[][3] hd2 = ["hdel", cast(const(char)[]) dlkey.data, dueIds[i]];
                 exec(hd2[], val);
             }
         }
 
     });
+}
+
+/// Is there a log for each of several shards? (installed by the server)
+public __gshared bool function() nothrow gSqsManyLogs;
+
+/// What was put somewhere is in the log before it is taken from where it was. (What another shard has
+/// done is in its log when it answers; what this one has, not before its client is answered.)
+private void settled() @trusted nothrow
+{
+    import dreads.amqp : gAmqpAofFlush;
+
+    if (gSqsManyLogs !is null && gSqsManyLogs() && gAmqpAofFlush !is null)
+        gAmqpAofFlush();
+}
+
+private void transitKey(ref ByteBuffer k, scope const(char)[] name) @trusted nothrow
+{
+    k.append(TK_PREFIX);
+    k.append(name);
+    k.append("}");
 }
 
 private shared bool gReady; // see sqsBegin
@@ -1590,7 +1631,7 @@ private void mendQueue(scope const(char)[] name) nothrow @trusted
     import dreads.stream : nowMs;
 
     static ByteBuffer rb;
-    ByteBuffer dk, gk, ik, qk, ids, groups, away, there;
+    ByteBuffer dk, gk, ik, qk, tk, ids, groups, away, there;
     static void key(ref ByteBuffer k, string prefix, scope const(char)[] name) nothrow
     {
         k.append(prefix);
@@ -1610,6 +1651,34 @@ private void mendQueue(scope const(char)[] name) nothrow @trusted
     const(char)[][2] ia = ["hgetall", cast(const(char)[]) ik.data];
     exec(ia[], rb);
     away.append(rb.data);
+    // on its way to be in flight: it is, or else nobody was told of it
+    transitKey(tk, name);
+    const(char)[][4] ta = ["lrange", cast(const(char)[]) tk.data, "0", "-1"];
+    exec(ta[], rb);
+    there.append(rb.data);
+    size_t onTheWay;
+    respEachBulk(cast(const(char)[]) there.data, (scope const(char)[] r) {
+        const(char)[] m, d, g, x;
+        splitRecord(r, m, d, g, x);
+        bool arrived;
+        respEachPair(cast(const(char)[]) away.data, (scope const(char)[], scope const(char)[] v) {
+            const(char)[] m2, d2, g2, x2;
+            splitRecord(recordOf(v), m2, d2, g2, x2);
+            arrived = arrived || m2 == m;
+        });
+        onTheWay++;
+        if (arrived)
+            return;
+        const(char)[][3] back = ["lpush", cast(const(char)[]) qk.data, r];
+        exec(back[], rb);
+    });
+    if (onTheWay)
+    {
+        settled();
+        const(char)[][2] none = ["del", cast(const(char)[]) tk.data];
+        exec(none[], rb);
+    }
+    there.clear();
     // In flight and in the queue: it was on its way from one to the other, and nobody was told of it. One
     // of them goes, or it would come back after the other was deleted. (Both ways are at the front.)
     if (away.data.length > 4)
