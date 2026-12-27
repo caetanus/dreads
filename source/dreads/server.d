@@ -234,7 +234,8 @@ private extern (C) int accept4(int, void*, void*, int) nothrow @nogc; // glibc, 
 private void unixAcceptThread() nothrow
 {
     import core.stdc.errno : errno, EINTR;
-    import core.sys.posix.unistd : close, usleep;
+    import core.sys.posix.unistd : close;
+    import dreads.posix : usleep;
 
     enum SOCK_NONBLOCK_ = 0x800, SOCK_CLOEXEC_ = 0x80000;
     uint rr = 0;
@@ -1356,7 +1357,8 @@ private void awaitPort(ushort port) @trusted nothrow
         import core.sys.posix.arpa.inet : htons;
         import core.sys.posix.netinet.in_ : sockaddr_in, AF_INET;
         import core.sys.posix.sys.socket : bind, setsockopt, sockaddr, socket, SOCK_STREAM, SOL_SOCKET, SO_REUSEADDR;
-        import core.sys.posix.unistd : close, usleep;
+        import core.sys.posix.unistd : close;
+        import dreads.posix : usleep;
         import core.stdc.errno : errno, EADDRINUSE;
 
         if (port == 0)
@@ -1416,9 +1418,14 @@ private bool acquirePortLock(ushort port, scope const(char)[] lockPath) @trusted
             snprintf(path.ptr, path.length, "/var/run/dreadlock-%u.lck", cast(uint) port);
     }
     int fd = open(path.ptr, O_CREAT | O_RDWR, 420); // 0644
-    if (fd < 0)
-        return true; // can't create the lock file (e.g. /var/run not writable) —
-    // don't block startup on it; pass --lockfile= for an alternative location
+    if (fd < 0) // (no place for the file, as in a container that is not of root)
+    {
+        version (linux)
+            if (!acquirePortName(port))
+                return false;
+        awaitPort(port);
+        return true;
+    }
     enum LOCK_EX = 2, LOCK_NB = 4;
     if (flock(fd, LOCK_EX | LOCK_NB) != 0)
     {
@@ -1431,6 +1438,33 @@ private bool acquirePortLock(ushort port, scope const(char)[] lockPath) @trusted
     }
     else
         return true; // Windows: best-effort standalone, no advisory port lock
+}
+
+/// The same lock without a file: a socket name that only the kernel knows, of the same network as the port,
+/// and gone with who has it. False if another has it.
+version (linux) private bool acquirePortName(ushort port) @trusted nothrow @nogc
+{
+    import core.stdc.errno : EADDRINUSE, errno;
+    import core.stdc.stdio : snprintf;
+    import core.sys.posix.sys.socket : AF_UNIX, bind, sockaddr, socket, SOCK_STREAM;
+    import core.sys.posix.sys.un : sockaddr_un;
+    import core.sys.posix.unistd : close;
+
+    enum SOCK_CLOEXEC = 0x80000;
+    immutable fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return true;
+    sockaddr_un a;
+    a.sun_family = AF_UNIX;
+    immutable n = snprintf(cast(char*) a.sun_path.ptr + 1, a.sun_path.length - 1, "dreadlock-%u", cast(uint) port);
+    if (bind(fd, cast(sockaddr*)&a, cast(uint)(sockaddr_un.sun_path.offsetof + 1 + n)) == 0)
+    {
+        gPortLockFd = fd;
+        return true;
+    }
+    immutable taken = errno == EADDRINUSE;
+    close(fd);
+    return !taken;
 }
 
 public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lockPath = null)

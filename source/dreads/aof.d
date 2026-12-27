@@ -140,9 +140,10 @@ public struct Aof
         irMode = false;
         if (f !is null)
         {
-            import core.stdc.stdio : ftell;
+            import core.stdc.stdio : fseek, ftell, SEEK_END;
 
-            immutable long sz = ftell(f); // "ab" opens positioned at EOF
+            cast(void) fseek(f, 0, SEEK_END); // (opened with "ab", glibc is there already and musl is not)
+            immutable long sz = ftell(f);
             if (sz == 0)
             {
                 // fresh file: v2 header (magic + this build's table hash)
@@ -534,7 +535,8 @@ public struct Aof
         import core.stdc.errno : EINTR, errno;
         import core.stdc.stdio : SEEK_END;
         import core.sys.posix.sys.wait : waitpid, WEXITSTATUS, WIFEXITED;
-        import core.sys.posix.unistd : lseek, usleep;
+        import core.sys.posix.unistd : lseek;
+        import dreads.posix : usleep;
 
         int st = 1;
         int r;
@@ -561,7 +563,8 @@ public struct Aof
 
     version (Posix) private bool copyTail() @nogc nothrow
     {
-        import core.sys.posix.unistd : pread, write;
+        import core.sys.posix.unistd : write;
+        import dreads.posix : pread;
 
         ubyte[32 * 1024] b = void;
         for (;;)
@@ -960,7 +963,8 @@ version (Posix)
     {
         import core.stdc.signal : signal, SIG_DFL, SIGINT, SIGTERM;
         import core.sys.posix.stdio : fdopen;
-        import core.sys.posix.unistd : _exit, getppid, nice;
+        import core.sys.posix.unistd : _exit, getppid;
+        import dreads.posix : nice;
 
         cast(void) signal(SIGTERM, SIG_DFL);
         cast(void) signal(SIGINT, SIG_DFL);
@@ -1404,7 +1408,7 @@ private void cutTornTail(scope const(char)* zpath, ulong good) nothrow
     version (Posix)
     {
         import core.stdc.stdio : fseek, snprintf, SEEK_SET;
-        import core.sys.posix.unistd : truncate;
+        import dreads.posix : truncate;
 
         char[540] zcut = void;
         cast(void) snprintf(zcut.ptr, zcut.length, "%s.cut", zpath);
@@ -2294,7 +2298,7 @@ unittest // v2: kill-9 mid-record — the partial trailing record is tolerated
 
     { // truncate inside the LAST record's payload
         import core.stdc.stdio : fseek, ftell, SEEK_END;
-        import core.sys.posix.unistd : truncate;
+        import dreads.posix : truncate;
 
         auto fh = fopen(path.ptr, "rb");
         fseek(fh, 0, SEEK_END);
