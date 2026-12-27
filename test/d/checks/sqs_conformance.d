@@ -314,9 +314,11 @@ private void all(ushort p, Report rep, bool every)
     jobs ~= {
         int st;
         auto w = new Sqs(p, rep);
-        auto u = w.create("conf_attr", ["VisibilityTimeout": "7", "RedrivePolicy": `{"maxReceiveCount":"3"}`]);
+        w.create("conf_attr_dead");
+        immutable policy = `{"deadLetterTargetArn":"arn:aws:sqs:dreads:000000000000:conf_attr_dead","maxReceiveCount":"3"}`;
+        auto u = w.create("conf_attr", ["VisibilityTimeout": "7", "RedrivePolicy": policy]);
         rep.want("as it was made", attributes(w, u, ["VisibilityTimeout", "RedrivePolicy", "DelaySeconds"]),
-            ["VisibilityTimeout": "7", "RedrivePolicy": `{"maxReceiveCount":"3"}`, "DelaySeconds": "0"]);
+            ["VisibilityTimeout": "7", "RedrivePolicy": policy, "DelaySeconds": "0"]);
         rep.want("made again, the same", w.create("conf_attr", ["VisibilityTimeout": "7", "DelaySeconds": "0"]), u);
         rep.want("made again without a word", w.create("conf_attr"), u);
         JSONValue other = ["QueueName": "conf_attr"];
@@ -333,6 +335,8 @@ private void all(ushort p, Report rep, bool every)
         set("VisibilityTimeout", "43201", 400);
         set("DelaySeconds", "-1", 400);
         set("Nonsense", "1", 400);
+        set("RedrivePolicy", `{"deadLetterTargetArn":"arn:aws:sqs:dreads:000000000000:no_such","maxReceiveCount":"3"}`, 400);
+        set("RedrivePolicy", `{"deadLetterTargetArn":"arn:aws:sqs:dreads:000000000000:conf_attr_dead"}`, 400);
         set("MaximumMessageSize", "1024", 200);
         auto all = attributes(w, u, ["All"]);
         foreach (k, v; ["VisibilityTimeout": "7", "MaximumMessageSize": "1024", "ApproximateNumberOfMessages": "0", "ApproximateNumberOfMessagesDelayed": "0"])
@@ -419,6 +423,84 @@ private void all(ushort p, Report rep, bool every)
         w.call("CreateQueue", not, st);
         rep.want("FifoQueue without .fifo", st, 400);
     };
+
+    // a message has attributes, and says how it fared
+    JSONValue asked(string u, string[] names, int visible = 0)
+    {
+        JSONValue b = ["QueueUrl": u];
+        b["AttributeNames"] = ["All"];
+        b["MessageAttributeNames"] = names;
+        b["VisibilityTimeout"] = visible;
+        b["WaitTimeSeconds"] = 5;
+        return b;
+    }
+    jobs ~= {
+        int st;
+        auto w = new Sqs(p, rep);
+        auto u = w.create("conf_message_attr");
+        // (the digests are of what the documentation says, made here by hand)
+        static string digest(string[3][] some) // name, type, value; a type that begins with B is binary
+        {
+            static string part(string x)
+            {
+                immutable n = cast(uint) x.length;
+                return cast(string) [cast(char)(n >> 24), cast(char)(n >> 16 & 255), cast(char)(n >> 8 & 255), cast(char)(n & 255)] ~ x;
+            }
+            return md5(some.map!(x => part(x[0]) ~ part(x[1]) ~ (x[1][0] == 'B' ? "\2" : "\1") ~ part(x[2])).join);
+        }
+        JSONValue attrs = ["zeta": ["DataType": "String", "StringValue": "ação \"x\" 😀"]];
+        attrs["app.n"] = ["DataType": "Number.int", "StringValue": "42"];
+        attrs["app.raw"] = ["DataType": "Binary", "BinaryValue": "AAH/"];
+        JSONValue m = ["QueueUrl": u, "MessageBody": "with attributes"];
+        m["MessageAttributes"] = attrs;
+        string[3] n = ["app.n", "Number.int", "42"], raw = ["app.raw", "Binary", "\0\1\xff"], z = ["zeta", "String", "ação \"x\" 😀"];
+        immutable t = clock;
+        rep.want("digest of the attributes", w.ok("SendMessage", m)["MD5OfMessageAttributes"].str, digest([n, raw, z]));
+        JSONValue got(string[] names) { return w.ok("ReceiveMessage", asked(u, names))["Messages"][0]; }
+        auto a = got(["All"]);
+        rep.want("all the attributes", a["MessageAttributes"], attrs);
+        rep.want("their digest", a["MD5OfMessageAttributes"].str, digest([n, raw, z]));
+        rep.want("received once", a["Attributes"]["ApproximateReceiveCount"].str, "1");
+        auto b = got(["app.*"]);
+        rep.want("those that begin with app.", b["MessageAttributes"].object.keys.sort.array, ["app.n", "app.raw"]);
+        rep.want("the digest of those", b["MD5OfMessageAttributes"].str, digest([n, raw]));
+        rep.want("received twice", b["Attributes"]["ApproximateReceiveCount"].str, "2");
+        foreach (k; ["SentTimestamp", "ApproximateFirstReceiveTimestamp"])
+            rep.want(k, b["Attributes"][k].str, a["Attributes"][k].str);
+        rep.want("none asked for", "MessageAttributes" in got([]), null);
+        foreach (bad; [`{"DataType":"String"}`, `{"StringValue":"x"}`, `{"DataType":"Binary","BinaryValue":"*"}`, `"x"`])
+        {
+            m["MessageAttributes"] = JSONValue(["k": parseJSON(bad)]);
+            w.call("SendMessage", m, st);
+            rep.want("attribute " ~ bad, st, 400);
+        }
+    };
+    foreach (fifo; [false, true])
+        (bool fifo) {
+            jobs ~= {
+                // received twice, and not deleted: to the dead-letter queue, as it was
+                immutable end = fifo ? ".fifo" : "";
+                auto w = new Sqs(p, rep);
+                string[string] kind = fifo ? ["FifoQueue": "true"] : null;
+                auto dead = w.create("conf_dead" ~ end, kind);
+                kind["RedrivePolicy"] = format(`{"deadLetterTargetArn":"arn:aws:sqs:dreads:000000000000:conf_dead%s","maxReceiveCount":2}`, end);
+                auto u = w.create("conf_poison" ~ end, kind);
+                JSONValue more = ["MessageAttributes": ["k": ["DataType": "String", "StringValue": "v"]]];
+                if (fifo)
+                    more["MessageGroupId"] = "g";
+                w.send(u, "poison", more);
+                foreach (i; 1 .. 3)
+                    rep.want(format("received, %d%s", i, end), had(w.ok("ReceiveMessage", asked(u, [], 0))), ["poison"]);
+                auto x = asked(u, []);
+                x["WaitTimeSeconds"] = 2;
+                rep.want("not a third time" ~ end, had(w.ok("ReceiveMessage", x)), string[].init);
+                auto d = w.ok("ReceiveMessage", asked(dead, ["All"], 600));
+                rep.want("in the dead-letter queue" ~ end, had(d), ["poison"]);
+                rep.want("with its attributes" ~ end, d["Messages"][0]["MessageAttributes"]["k"]["StringValue"].str, "v");
+                w.send(u, "next", more); // (its group is free)
+                rep.want("the next one" ~ end, had(w.ok("ReceiveMessage", asked(u, [], 600))), ["next"]);
+            };
+        }(fifo);
 
     timed("");
     if (every)
