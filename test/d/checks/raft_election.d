@@ -19,6 +19,7 @@ private enum shim = q{
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 static int slow(const char *name, int fd) {
     char p[64], f[512], count[600];
@@ -27,7 +28,10 @@ static int slow(const char *name, int fd) {
     ssize_t n = readlink(p, f, sizeof f - 1);
     f[n > 0 ? n : 0] = 0;
     if (strstr(f, "raftmeta")) {
-        if (access(bad, F_OK) == 0) { errno = EIO; return -1; }
+        if (access(bad, F_OK) == 0) {
+            prctl(PR_SET_DUMPABLE, 0); /* it is to stop now: a dump takes up to 10 s on a busy disk */
+            errno = EIO; return -1;
+        }
         snprintf(count, sizeof count, "%.*s/syncs", (int)(strrchr(f, '/') - f), f);
         FILE *c = fopen(count, "a");
         fputc('.', c), fclose(c);
@@ -47,6 +51,7 @@ private bool one(Env e, string sh, ushort port, string so)
     immutable flag = e.dir.buildPath(format("relec-%d.bad", port));
     if (flag.exists)
         flag.remove;
+    Raft.usual = true;
     auto r = new Raft(e, "relec", port, sh, ["LD_PRELOAD": so, "BAD_FILE": flag]);
     scope (exit) r.stopAll();
     ulong term(int i) { return *cast(ulong*)(cast(ubyte[]) read(r.nodes[i].dir.buildPath("dreads.aof.raft.raftmeta"), 8)).ptr; }

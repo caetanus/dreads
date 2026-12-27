@@ -2163,17 +2163,17 @@ private void routeTo(scope const(char)[] ex, scope const(char)[] rkey,
         scope (exit)
             if (dests is &destStatic)
                 destBusy = false;
-        (*dests).length = 0;
+        // counted by hand: an array cut to 0 and appended to is allocated anew for each message, under
+        // the one lock the collector has for all threads
+        size_t nDests;
         void add(string q) nothrow
         {
-            foreach (d; *dests)
+            foreach (d; (*dests)[0 .. nDests])
                 if (d == q)
                     return; // this queue already matched another binding/path
-            try
-                *dests ~= q;
-            catch (Exception)
-            {
-            }
+            if (nDests == dests.length)
+                dests.length = nDests ? nDests * 2 : 16;
+            (*dests)[nDests++] = q;
         }
         // Exchange visited-set: expand each exchange AT MOST ONCE per publish so a
         // binding graph (a cycle A->B->A, or a diamond) can't blow up to N^depth
@@ -2192,9 +2192,10 @@ private void routeTo(scope const(char)[] ex, scope const(char)[] rkey,
         // exchange; add() dedups the queues. Reused TLS, seeded per publish.
         static const(char)[][] visited;
         static int[] visitedDepth;
+        size_t nVisited; // (both arrays have one length)
         size_t vindex(scope const(char)[] cx) nothrow
         {
-            foreach (k, v; visited)
+            foreach (k, v; visited[0 .. nVisited])
                 if (v == cx)
                     return k;
             return size_t.max;
@@ -2254,19 +2255,14 @@ private void routeTo(scope const(char)[] ex, scope const(char)[] rkey,
                     immutable idx = vindex(bd.queue);
                     if (idx == size_t.max)
                     {
-                        try
+                        if (nVisited == visited.length)
                         {
-                            visited ~= bd.queue;
-                            visitedDepth ~= nd;
+                            immutable more = nVisited ? nVisited * 2 : 16;
+                            visitedDepth.length = more;
+                            visited.length = more;
                         }
-                        catch (Exception)
-                        {
-                            // keep the parallel arrays the same length (a desync
-                            // would OOB visitedDepth[idx] under -release)
-                            if (visited.length > visitedDepth.length)
-                                visited.length = visitedDepth.length;
-                            continue;
-                        }
+                        visited[nVisited] = bd.queue;
+                        visitedDepth[nVisited++] = nd;
                     }
                     else if (nd < visitedDepth[idx])
                         visitedDepth[idx] = nd; // reached shallower: re-expand, more budget
@@ -2279,10 +2275,8 @@ private void routeTo(scope const(char)[] ex, scope const(char)[] rkey,
             }
         }
 
-        visited.length = 0;
-        visitedDepth.length = 0;
         collect(ex, 0);
-        foreach (q; *dests)
+        foreach (q; (*dests)[0 .. nDests])
             sink(q); // yields per queue; dests is stable (reentrants use destLocal)
     }
     catch (Exception)
@@ -2884,11 +2878,22 @@ private struct PendingPub
 {
     bool active;
     bool mandatory; // basic.publish mandatory bit: unroutable -> basic.return
-    string exchange;
-    string rkey;
+    ByteBuffer ex, rk; // not strings of the collector: its lock is one for all threads
     ulong bodySize;
     ByteBuffer payload;
     ByteBuffer props; // property-flags + property-list from the content header
+
+    /// They are those of this message only: who keeps them longer copies them.
+    const(char)[] exchange() return @trusted nothrow
+    {
+        return cast(const(char)[]) ex.data;
+    }
+
+    /// ditto
+    const(char)[] rkey() return @trusted nothrow
+    {
+        return cast(const(char)[]) rk.data;
+    }
 }
 
 // A transaction (tx.select) buffers publishes and settles on the channel and
@@ -5484,8 +5489,10 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 {
                     ch.pub.active = true;
                     ch.pub.mandatory = (pubBits & 1) != 0;
-                    ch.pub.exchange = ex.idup;
-                    ch.pub.rkey = rk.idup;
+                    ch.pub.ex.clear();
+                    ch.pub.ex.append(ex);
+                    ch.pub.rk.clear();
+                    ch.pub.rk.append(rk);
                     ch.pub.payload.clear();
                     ch.pub.bodySize = 0;
                 }
@@ -6845,7 +6852,7 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
         }
         try
         {
-            ch.txPubs ~= TxPub(ch.pub.exchange, ch.pub.rkey, mandatory, rec.data.idup);
+            ch.txPubs ~= TxPub(ch.pub.exchange.idup, ch.pub.rkey.idup, mandatory, rec.data.idup);
             ch.txBytes += takes;
         }
         catch (Exception)
@@ -6999,7 +7006,7 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
         string[8] seenAE;
         size_t nAE = 0;
         try
-            seenAE[nAE++] = ch.pub.exchange;
+            seenAE[nAE++] = cast(string) ch.pub.exchange; // (looked at in this call only)
         catch (Exception)
         {
         }
@@ -8120,18 +8127,25 @@ package int a10Publish(scope const(char)[] exchange, scope const(char)[] rkey,
     auto payload = recp.data.asChars;
     amqpCountPub();
     int routed = 0;
-    string[16] seen;
+    // names already served, copied (the walk's are gone once a push waits) and not by the collector:
+    // its lock is one for all threads
+    char[2048] seenArena = void;
+    size_t seenUsed = 0;
+    uint[64] seenOff = void;
+    uint[64] seenLen = void;
     size_t ns = 0;
     scope void delegate(scope const(char)[]) nothrow sink = (scope const(char)[] q) nothrow {
-        foreach (d; seen[0 .. ns])
-            if (d == q)
+        foreach (di; 0 .. ns)
+            if (seenArena[seenOff[di] .. seenOff[di] + seenLen[di]] == q)
                 return;
-        if (ns < seen.length)
-            try
-                seen[ns++] = q.idup; // RETAINED for dedup across the fanout: genuine copy
-            catch (Exception)
-            {
-            }
+        if (ns < seenOff.length && seenUsed + q.length <= seenArena.length)
+        {
+            seenArena[seenUsed .. seenUsed + q.length] = q[];
+            seenOff[ns] = cast(uint) seenUsed;
+            seenLen[ns] = cast(uint) q.length;
+            seenUsed += q.length;
+            ns++;
+        }
         if (!queueExists(q))
             return;
         static ByteBuffer kb10; // TLS

@@ -523,6 +523,10 @@ final class Raft
 {
     Server[] nodes;
 
+    /// Elections after 1 to 2 s without a leader, as servers have it by default. Else after 0.4 to 0.8:
+    /// most checks have several, and look at something else.
+    static bool usual;
+
     this(Env e, string name, ushort port, string shards, int count = 3, string[] opts...)
     {
         foreach (i; 0 .. count)
@@ -533,7 +537,8 @@ final class Raft
                     peers ~= format("%d@127.0.0.1:%d", j + 1, port + j + 100);
             nodes ~= new Server(e.bin, e.dir.buildPath(format("%s-%d", name, port + i)), cast(ushort)(port + i),
                     ["--shards", shards, "--raft-node-id", (i + 1).to!string, "--raft-port",
-                        (port + i + 100).to!string, "--raft-peers", peers.join(",")]
+                        (port + i + 100).to!string, "--raft-peers", peers.join(","),
+                        "--raft-election-timeout", usual ? "50" : "20"]
                     ~ opts.map!(o => o.startsWith("+") ? (port + i + o[1 .. $].to!int).to!string : o).array);
         }
         foreach (i, n; nodes)
