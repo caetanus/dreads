@@ -194,3 +194,58 @@ final class Sender : Link
         }
     }
 }
+
+/// One that declares by way of the management node.
+final class Manager : Link
+{
+    private uint asked;
+
+    this(ushort port)
+    {
+        super(port);
+        foreach (n, receives; [FALSE, TRUE])
+            send(list('\x12', text("manage"), uint_(n), receives, NULL, NULL, list('\x28', text("/management")),
+                    list('\x29', text("/management")), NULL, NULL, uint_(0), NULL, NULL, NULL,
+                    "\xC1" ~ cast(char)(1 + 8 + 1) ~ "\2" ~ symbol("paired") ~ TRUE)); // attach
+        until('\x12');
+        until('\x12');
+        send(list('\x13', uint_(0), uint_(2048), uint_(0), uint_(2048), uint_(1), uint_(0), uint_(1_000_000))); // flow
+    }
+
+    /// The status the server answers.
+    private string ask(string method, string path, string body_)
+    {
+        send(list('\x14', uint_(0), uint_(asked), binary(be32(asked)), uint_(0), TRUE) ~ list('\x73', text("n" ~ asked.to!string), NULL,
+                text(path), text(method), text("$me")) ~ "\0\x53\x77" ~ body_);
+        asked++;
+        auto p = until('\x14');
+        auto b = cast(immutable(ubyte)[]) p;
+        immutable at = b.countUntil(cast(immutable(ubyte)[]) "\0\x53\x73");
+        enforce(at >= 0, "AMQP 1.0: an answer without properties");
+        foreach (code; ["200", "201", "204", "400", "403", "404", "409"])
+            if (b[at .. $].canFind(cast(immutable(ubyte)[]) text(code)))
+                return code;
+        throw new Exception("AMQP 1.0: what answer is this? " ~ cut(p));
+    }
+
+    private static string fields(string[] f...)
+    {
+        immutable all = f.join;
+        return "\xD1" ~ be32(4 + all.length) ~ be32(f.length) ~ all;
+    }
+
+    /// Declare a queue; was it taken?
+    bool queue(string name, bool durable, bool exclusive, long maxLength = -1)
+    {
+        immutable r = ask("PUT", "/queues/" ~ name, fields(text("durable"), durable ? TRUE : FALSE, text("exclusive"),
+                exclusive ? TRUE : FALSE, text("arguments"), maxLength < 0 ? fields() : fields(text("x-max-length"),
+                "\x80\0\0\0\0" ~ be32(cast(size_t) maxLength))));
+        return r == "200" || r == "201";
+    }
+
+    /// ditto, an exchange
+    bool exchange(string name, string type)
+    {
+        return ask("PUT", "/exchanges/" ~ name, fields(text("type"), text(type), text("durable"), TRUE)) == "204";
+    }
+}
