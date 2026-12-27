@@ -926,11 +926,10 @@ private void a10Flush(A10Conn c) nothrow
             c.wlock.unlock();
         while (c.owes) // (more of them may come while the log is written)
         {
-            import dreads.amqp : gAmqpAofFlush;
+            import dreads.amqp : beforeReply;
 
             c.owes = false;
-            if (gAmqpAofFlush !is null)
-                gAmqpAofFlush();
+            beforeReply();
         }
         if (c.output.empty) // (while we waited)
             return;
