@@ -48,6 +48,14 @@ def sharded(*more, port=None):
                         break
                     except redis.ConnectionError:
                         time.sleep(0.005)
+            if "0" not in more:  # the first answers a moment before the last is there
+                for i in range(SHARDS):
+                    while True:
+                        try:
+                            socket.create_connection(("127.0.0.1", port + 1 + i)).close()
+                            break
+                        except ConnectionRefusedError:
+                            time.sleep(0.001)
             yield port
         finally:
             p.stdin.close()
