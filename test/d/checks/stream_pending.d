@@ -59,7 +59,7 @@ private State state(Client c, string k)
     return s;
 }
 
-private void same(string what, State want, State got, Report rep, bool times = true)
+private void same(string what, State want, State got, Report rep, bool seen = true)
 {
     if (want.what != got.what)
     {
@@ -67,8 +67,15 @@ private void same(string what, State want, State got, Report rep, bool times = t
         foreach (p; zip(got.what, want.what))
             rep.want(what, p[0], p[1]);
     }
-    else if (times && want.times.byKeyValue.any!(t => t.key !in got.times || got.times[t.key] - t.value > .3 || t.value - got.times[t.key] > .3))
-        rep.fail(what ~ ": the times moved");
+    else
+        foreach (id, t; want.times)
+        {
+            if (!seen && (id.endsWith(" seen") || id.endsWith(" active")))
+                continue; // (a log has these only as far as they come with a delivery)
+            if (id in got.times && got.times[id] - t <= .3 && t - got.times[id] <= .3)
+                continue;
+            return rep.fail(format("%s: the times moved: %s by %.1f s", what, id, got.times.get(id, 0) - t));
+        }
 }
 
 private T pick(T)(ref Rnd rnd, T[] from...) { return from[uniform(0, $, rnd)]; }
@@ -363,6 +370,7 @@ private void one(Server s, bool threads, ref Rnd rnd, Report rep)
     foreach (when; ["kill -9", "BGREWRITEAOF"])
     {
         before = all;
+        sleep(1.seconds); // (what is as of the restart shows)
         if (when == "BGREWRITEAOF")
         {
             c("BGREWRITEAOF");

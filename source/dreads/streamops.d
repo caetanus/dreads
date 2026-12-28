@@ -1086,6 +1086,31 @@ public void xgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
     repUnknownSubcommand(o, "XGROUP", sub);
 }
 
+/// What the log has of a XREADGROUP: with the time at which it was, as BLOCK. Nobody waits when a log is
+/// read, so that says nothing else there, and an older server that reads it takes no notice.
+private void logReadAt(ref ByteBuffer o, const(RVal)[] args, long count, bool noack, const(RVal)[] streams, ulong now) @nogc nothrow
+{
+    repArrayHeader(o, 4 + (count ? 2 : 0) + (noack ? 1 : 0) + 2 + 1 + streams.length);
+    repBulk(o, "XREADGROUP");
+    repBulk(o, "GROUP");
+    repBulk(o, args[1].str);
+    repBulk(o, args[2].str);
+    if (count)
+    {
+        repBulk(o, "COUNT");
+        repNumber(o, count);
+    }
+    if (noack)
+        repBulk(o, "NOACK");
+    repBulk(o, "BLOCK");
+    repNumber(o, now);
+    repBulk(o, "STREAMS");
+    foreach (ref a; streams)
+        repBulk(o, a.str);
+}
+
+private enum long READ_AT_MIN = 1_000_000_000_000; // (as a time to wait: 31 years)
+
 /// XREADGROUP GROUP g c [COUNT n] [NOACK] STREAMS key [key...] id [id...]
 public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Arena arena) @nogc nothrow
 {
@@ -1098,6 +1123,7 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
     auto cname = args[2].str;
     long count = 0;
     bool noack = false;
+    ulong now = nowMs();
     size_t i = 3;
     while (i < args.length && !eqICKeyword(args[i].str, "STREAMS"))
     {
@@ -1125,6 +1151,8 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
                 repError(o, "ERR timeout is not an integer or out of range");
                 return;
             }
+            if (ms >= READ_AT_MIN && ms <= now) // from the log: see logReadAt
+                now = ms;
             i += 2;
         }
         else
@@ -1170,7 +1198,6 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
         }
     }
 
-    auto now = nowMs();
     // first pass: which streams produce data? XREADGROUP `>` also registers the
     // consumer on the group even when there is nothing to deliver (so XINFO
     // CONSUMERS lists it), bumping its seen-time.
@@ -1209,6 +1236,7 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
         return;
     }
     propagationOverride.clear();
+    logReadAt(propagationOverride, args, count, noack, rest, now);
     repStreamsHeader(o, withData);
     foreach (k; 0 .. half)
     {
