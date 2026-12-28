@@ -60,7 +60,7 @@ package immutable Container[] gContainers = [
     Container("xinfo", [Sub("consumers", 4), Sub("groups", 3), Sub("help", 2), Sub("stream", -3)]),
 ];
 
-private immutable string[] gPlain = ["asking", "bgrewriteaof", "dbsize", "flushall", "flushdb", "reset",
+private immutable string[] gPlain = ["asking", "bgrewriteaof", "dbsize", "flushall", "flushdb", "monitor", "reset",
     "save", "wait"]; // (TIME, ROLE and LASTSAVE take more on purpose: see DRIFT.md)
 
 /// The commands `refusedForm` has something to say about.

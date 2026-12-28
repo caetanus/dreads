@@ -156,8 +156,9 @@ These exist but do not match Redis exactly:
   (XGROUP/XCLAIM). Events fire on the standalone path (not the Raft apply path),
   and `CONFIG SET notify-keyspace-events` is wired for standalone runtime changes.
 - **maxmemory/LRU**: accounting via jemalloc `stats.allocated` (Linux only —
-  inert elsewhere); approximate LRU samples 5 keys per eviction;
-  `allkeys-lfu`/`volatile-ttl` policies not implemented. Scripts honour the
+  inert elsewhere); approximate: `maxmemory-samples` (5) keys are looked at per
+  eviction, without a pool of candidates; LRU, LFU (`lfu-log-factor`,
+  `lfu-decay-time`), `volatile-ttl` and random. Scripts honour the
   deny-oom contract: over the limit, a legacy (no-shebang) script's write
   commands fail with `OOM command not allowed`, a `#!lua`-shebang script without
   `allow-oom` is refused outright, and `allow-oom`/`no-writes`/read-only runs

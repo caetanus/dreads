@@ -353,7 +353,7 @@ for only at the boundaries where another service or shard is involved.
   `SWAPDB`, `MOVE`, per-connection keyspace); transactions
   (`MULTI`/`EXEC`/`WATCH`); **blocking commands** (`BLPOP`, `BLMOVE`,
   `BZPOPMIN`, `BLMPOP`, `XREAD BLOCK`, ...) on fiber wakeups; `MONITOR`;
-  `maxmemory` with sampled LRU eviction (jemalloc-exact accounting);
+  `maxmemory` with sampled LRU, LFU, TTL or random eviction (jemalloc-exact accounting);
   redis.conf-style config with live `CONFIG GET/SET`; and Redis's exact error
   strings (`WRONGTYPE`, arity, `NOSCRIPT`, `BUSYGROUP`, ...), audited against
   Valkey source.

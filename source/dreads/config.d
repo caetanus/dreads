@@ -80,6 +80,9 @@ public struct Config
     bool persistScripts = true;
     string dir; // working directory (chdir at boot)
     ulong maxmemory = 0; // bytes; 0 = unlimited
+    uint maxmemorySamples = 5; // keys looked at to evict one
+    uint lfuLogFactor = 10; // how rarely more uses count
+    uint lfuDecayTime = 1; // minutes unused that take one from the count; 0: none
     string maxmemoryPolicy = "noeviction"; // noeviction | allkeys-lru | volatile-lru
     string rdbVersionCheck = "strict"; // strict | relaxed — RESTORE future-RDB-version policy
     long luaTimeLimitMs = 5000; // script execution budget; 0 = unlimited
@@ -379,7 +382,7 @@ private bool skinDb(const(char)[] value, uint own, ref Config cfg, ref uint db) 
 public bool applyDirective(string name, string value, ref Config cfg) nothrow
 {
     import std.conv : to;
-    import std.uni : toLower;
+    import std.uni : sicmp, toLower;
 
     string lname;
     try
@@ -608,15 +611,32 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
     case "maxmemory":
         return parseMemory(value, cfg.maxmemory);
     case "maxmemory-policy":
-        switch (value)
+        foreach (p; ["noeviction", "allkeys-lru", "volatile-lru", "allkeys-random", "allkeys-lfu",
+            "volatile-lfu", "volatile-random", "volatile-ttl"])
+            if (sicmp(p, value) == 0)
+            {
+                cfg.maxmemoryPolicy = p;
+                return true;
+            }
+        return false;
+    case "maxmemory-samples", "lfu-log-factor", "lfu-decay-time":
+        try
         {
-        case "noeviction", "allkeys-lru", "volatile-lru", "allkeys-random",
-            "allkeys-lfu", "volatile-lfu", "volatile-random", "volatile-ttl":
-            cfg.maxmemoryPolicy = value;
-            return true;
-        default:
-            return false;
+            immutable n = value.to!uint;
+            if (lname == "maxmemory-samples")
+            {
+                if (n < 1 || n > 64)
+                    return false;
+                cfg.maxmemorySamples = n;
+            }
+            else if (n > int.max)
+                return false;
+            else
+                (lname == "lfu-log-factor" ? cfg.lfuLogFactor : cfg.lfuDecayTime) = n;
         }
+        catch (Exception)
+            return false;
+        return true;
     case "lua-time-limit":
         try
             cfg.luaTimeLimitMs = value.to!long;
@@ -880,7 +900,7 @@ public bool isRuntimeSettable(string lname) nothrow
 {
     switch (lname)
     {
-    case "maxmemory", "maxmemory-policy", "lua-time-limit", "lua-memory-limit",
+    case "maxmemory", "maxmemory-policy", "maxmemory-samples", "lfu-log-factor", "lfu-decay-time", "lua-time-limit", "lua-memory-limit",
         "active-expire", "active-eviction", "notify-keyspace-events", "lazyfree-lazy-server-del",
         "appendonly", "import-mode", "replica-read-only", "slave-read-only",
         "save", "hz", "appendfsync",

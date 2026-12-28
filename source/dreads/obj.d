@@ -42,7 +42,81 @@ public enum ObjType : ubyte
 /// JUSTIFIED __gshared exception (share-nothing rule): word-size, and every
 /// writer stores the SAME wall-clock value — a torn/raced read is impossible
 /// (single store) and a stale-by-a-tick read is exactly what a coarse clock is.
+/// 0 while a policy that counts uses (LFU) is on: `lruSecs` then holds a count, see lfuTouch.
 public __gshared uint lruClock;
+
+/// What a key just made has in `lruSecs`. (Without it, it would be the first to be evicted.)
+public __gshared uint gFreshStamp;
+
+/// How LFU counts (lfu-log-factor, lfu-decay-time) and how many keys are looked at to evict one.
+public __gshared uint gLfuLogFactor = 10, gLfuDecayTime = 1;
+
+/// Under LFU `lruSecs` is the minute of the last use (16 bits) and, in the low byte, the count: it
+/// grows ever more rarely (1M uses fill it) and loses one for each lfu-decay-time minutes unused.
+/// What is above these is a time in seconds, from before the policy was changed.
+public enum uint LFU_STAMPS = 1 << 24;
+private enum LFU_NEW = 5; // so that a new key is not the first to go
+
+/// The clock of `lruSecs`, set each second and when the policy changes.
+public void setAccessClock(ulong ms, bool lfu) @nogc nothrow
+{
+    immutable secs = cast(uint)(ms / 1000);
+    gFreshStamp = lfu ? (secs / 60 & 0xFFFF) << 8 | LFU_NEW : secs;
+    lruClock = lfu ? 0 : secs;
+}
+
+/// The count in `stamp`, less what it lost since.
+public uint lfuCount(uint stamp) @nogc nothrow
+{
+    if (stamp >= LFU_STAMPS)
+        return LFU_NEW;
+    immutable idle = (gFreshStamp >> 8) - (stamp >> 8) & 0xFFFF;
+    immutable lost = gLfuDecayTime ? idle / gLfuDecayTime : 0, n = stamp & 0xFF;
+    return n > lost ? n - lost : 0;
+}
+
+/// `lruSecs` of a key with `stamp` after one more use.
+pragma(inline, false) public uint lfuTouched(uint stamp) @nogc nothrow
+{
+    static uint seed = 2_463_534_242; // (of each thread)
+    uint n = lfuCount(stamp);
+    if (n < 255)
+    {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        immutable above = n > LFU_NEW ? n - LFU_NEW : 0;
+        if (seed % (cast(ulong) above * gLfuLogFactor + 1) == 0)
+            n++;
+    }
+    return gFreshStamp & 0xFFFF00 | n;
+}
+
+unittest
+{
+    immutable clock = lruClock, fresh = gFreshStamp;
+    scope (exit)
+    {
+        lruClock = clock;
+        gFreshStamp = fresh;
+    }
+    setAccessClock(60_000UL * 70_000, true);
+    uint s = gFreshStamp;
+    assert(lruClock == 0 && s < LFU_STAMPS && lfuCount(s) == LFU_NEW);
+    foreach (_; 0 .. 100)
+        s = lfuTouched(s);
+    immutable some = lfuCount(s);
+    assert(some >= 7 && some <= 20);
+    foreach (_; 0 .. 100_000)
+        s = lfuTouched(s);
+    immutable many = lfuCount(s);
+    assert(many > 100 && many < 200);
+    setAccessClock(60_000UL * 70_010, true); // ten minutes later
+    assert(lfuCount(s) == many - 10);
+    assert(lfuCount(1_700_000_000) == LFU_NEW); // from before the policy
+    setAccessClock(1_700_000_000_000, false);
+    assert(lruClock == 1_700_000_000 && gFreshStamp == lruClock);
+}
 
 /// Whether the drop-soon active-expiration timer runs (mirrors
 /// Config.activeExpire). Off = lazy-only expiry — the fast default. Gates every
@@ -358,6 +432,7 @@ public struct RObj
     {
         RObj o;
         o.type = ObjType.str;
+        o.lruSecs = gFreshStamp;
         o.str = StrVal.of(v);
         return o;
     }
@@ -366,6 +441,7 @@ public struct RObj
     {
         RObj o;
         o.type = ObjType.str;
+        o.lruSecs = gFreshStamp;
         o.str = StrVal.ofInt(v);
         return o;
     }
@@ -376,6 +452,7 @@ public struct RObj
     {
         RObj o;
         o.type = t;
+        o.lruSecs = gFreshStamp;
         switch (t)
         {
         case ObjType.list:
@@ -979,7 +1056,10 @@ public struct Keyspace
             }
         }
         if (touch)
-            o.lruSecs = lruClock;
+        {
+            immutable at = lruClock;
+            o.lruSecs = at != 0 ? at : lfuTouched(o.lruSecs);
+        }
         return o;
     }
 
@@ -1033,7 +1113,11 @@ public struct Keyspace
     /// SET semantics: overwrites whatever type currently holds k.
     void setStr(scope const(char)[] k, scope const(char)[] v) @nogc nothrow
     {
-        if (d.set(k, RObj.ofStr(v)))
+        auto o = RObj.ofStr(v);
+        if (lruClock == 0) // (LFU: how often the key is used is not of the value)
+            if (auto old = d.get(k))
+                o.lruSecs = old.lruSecs;
+        if (d.set(k, o))
             dbAdd(k);
     }
 
@@ -1059,8 +1143,11 @@ public struct Keyspace
                 lookup(k);
                 return setStrGet!true(k, v, oldTtl, isNew);
             }
+        uint stamp = gFreshStamp;
         if (existed)
         {
+            if (lruClock == 0)
+                stamp = seen ? p.lruSecs : lfuTouched(p.lruSecs);
             oldTtl = p.expireAtMs;
             if (p.type == ObjType.str && p.str.overwriteSameLen(v))
             {
@@ -1070,6 +1157,7 @@ public struct Keyspace
                 // the free + construct below would leave them)
                 RObj kept;
                 kept.type = ObjType.str;
+                kept.lruSecs = stamp;
                 kept.str = p.str;
                 moveEmplace(kept, *p);
                 isNew = false;
@@ -1080,6 +1168,7 @@ public struct Keyspace
         else
             dbAdd(k);
         auto nv = RObj.ofStr(v);
+        nv.lruSecs = stamp;
         moveEmplace(nv, *p);
         isNew = !existed;
         return p;
