@@ -789,8 +789,7 @@ extern (C) private int luaAclCheckCmd(lua_State* L) nothrow @nogc
 /// thread with a registry.
 private bool aclAllows(ulong id, scope const(RVal)[] arr) nothrow @nogc
 {
-    import dreads.acl : aclUserById, aclUnrestricted, aclCanRunCmd, aclCmdIndex,
-        aclDeniedKey;
+    import dreads.acl : aclRefusal, aclUserById, aclUnrestricted;
 
     if (id == 0)
         return true;
@@ -806,7 +805,7 @@ private bool aclAllows(ulong id, scope const(RVal)[] arr) nothrow @nogc
     foreach (i, ch; nm)
         lc[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
     auto lname = cast(const(char)[]) lc[0 .. nm.length];
-    return aclCanRunCmd(u, aclCmdIndex(lname)) && aclDeniedKey(u, lname, arr) is null;
+    return aclRefusal(u, lname, arr, -1).kind is null;
 }
 
 /// loadstring stub: always nil (see the setglobal note).
@@ -1436,8 +1435,7 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
     // (SET, GET, …) and is checked transparently, keys and all.
     if (userId != 0 && arr.length > 0)
     {
-        import dreads.acl : aclUserById, aclUnrestricted, aclCanRunCmd, aclCmdIndex,
-            aclDeniedKey, aclCanAccessChannel, aclLogAdd;
+        import dreads.acl : aclLogAdd, aclRefusal, aclUserById, aclUnrestricted;
         import dreads.stream : nowMs;
 
         auto u = aclUserById(userId);
@@ -1468,38 +1466,27 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
                 foreach (i, ch; nm)
                     lbuf[i] = (ch >= 'A' && ch <= 'Z') ? cast(char)(ch + 32) : ch;
                 auto lname = cast(const(char)[]) lbuf[0 .. nm.length];
-                if (!aclCanRunCmd(u, aclCmdIndex(lname)))
+                const no = aclRefusal(u, lname, arr, ks.db);
+                if (no.kind !is null)
                 {
-                    logDenial("command", lname, u.name);
+                    logDenial(no.kind, no.what, u.name);
                     reply.clear();
                     static ByteBuffer eb; // TLS scratch for the message text
                     eb.clear();
-                    eb.append("NOPERM User ");
-                    eb.append(u.name);
-                    eb.append(" has no permissions to run the '");
-                    eb.append(lname);
-                    eb.append("' command");
-                    repError(reply, cast(const(char)[]) eb.data);
-                    return 0;
-                }
-                if (!u.root.allKeys)
-                {
-                    auto dk = aclDeniedKey(u, lname, arr);
-                    if (dk)
+                    if (no.kind == "command")
                     {
-                        logDenial("key", dk, u.name);
-                        reply.clear();
-                        repError(reply, "NOPERM No permissions to access a key");
-                        return 0;
+                        eb.append("NOPERM User ");
+                        eb.append(u.name);
+                        eb.append(" has no permissions to run the '");
+                        eb.append(no.what);
+                        eb.append("' command");
                     }
-                }
-                if (!u.root.allChannels && arr.length >= 2
-                        && (lname == "publish" || lname == "spublish")
-                        && !aclCanAccessChannel(u, arr[1].str))
-                {
-                    logDenial("channel", arr[1].str, u.name);
-                    reply.clear();
-                    repError(reply, "NOPERM No permissions to access a channel");
+                    else
+                    {
+                        eb.append(no.kind == "database" ? "NOPERM No permissions to access " : "NOPERM No permissions to access a ");
+                        eb.append(no.kind);
+                    }
+                    repError(reply, cast(const(char)[]) eb.data);
                     return 0;
                 }
             }

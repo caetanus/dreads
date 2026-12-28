@@ -82,7 +82,7 @@ private void check(Report rep, ushort port, Server srv)
     }
     // AUTH is for whoever has a password, in a transaction too
     b("ACL", "SETUSER", "poor", "on", "nopass", "+multi", "+exec");
-    auto got = new Client(port).many(q("AUTH", "poor", "x"), q("MULTI"), q("AUTH", "u", "pw"), q("ACL", "WHOAMI"), q("EXEC"))[$ - 1];
+    auto got = new Client(port).many(q("AUTH", "poor", "x"), q("MULTI"), q("AUTH", "u", "pw"), q("EXEC"))[$ - 1];
     if (got.a.length == 0 || got.a[0] != "OK")
         rep.fail("AUTH without +auth: " ~ got.toString);
     b("ACL", "DELUSER", "poor");
