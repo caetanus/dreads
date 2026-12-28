@@ -2824,8 +2824,8 @@ private bool evalFn2(ref Exec x, ENode* e, ref Row r, out AVal res) @nogc nothro
                 immutable ok = strptime(sb.ptr, fb.ptr, &tmv) !is null;
             else
             {
-                const(char)[] rest;
-                immutable ok = parseTime(av[0].s, av[1].s, tmv, rest);
+                size_t end;
+                immutable ok = parseTime(av[0].s, av[1].s, tmv, end);
             }
             if (!ok)
             {
