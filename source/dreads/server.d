@@ -32,7 +32,7 @@ import dreads.acl : AclUser, aclUser, aclInit, aclCheckPassword, aclGetOrCreate,
     aclDeniedKey, aclCanRunCmdSub, aclCmdHasSubRule, aclIsContainer, aclLogAdd,
     aclLogReset, gAclLogSend, aclNewUser, aclFreeUser, aclLogCount, aclLogAt, gAclLogMaxLen, gAclActive, aclDeniedDb,
     aclCanAccessDb, aclCanAccessKey, forEachCommandKey;
-import dreads.aclcat : cmdIx, gCmdCats;
+import dreads.aclcat : CMD_NAME_MAX, cmdIx, gCmdCats;
 import dreads.cluster : isForeign;
 import dreads.cmdform : gFormChecked, refusedForm;
 import dreads.authpw : initAuthPw;
@@ -59,7 +59,7 @@ import dreads.mem : Arena, ByteBuffer;
 import dreads.alloc : ConnAllocator;
 import emplace.vector : Vector;
 import emplace.smartptr : Shared, Weak;
-import dreads.notify : flushPendingNotify, gNotifyFlags, gNotifyGate, gNotifyDb, tEvicting;
+import dreads.notify : flushPendingNotify, gNotifyFlags, gNotifyGate, gNotifyDb, NClass, notifyKeyspaceEvent, tEvicting;
 import dreads.stream : nowMs;
 import dreads.obj : Keyspace, gDbs, NUM_DBS, RESP_DBS,
     ObjType, gBlockedClients, gConnectedClients,
@@ -4617,7 +4617,7 @@ private void shardDrainLoop() nothrow
                     // one-shot serve on OUR keyspace (cx.inExec ⇒ never parks);
                     // stats come from statBlockingReply inside the switch
                     auto name = cmd.arr[0].str;
-                    char[16] nbuf = void;
+                    char[CMD_NAME_MAX] nbuf = void;
                     bool served = false;
                     if (name.length <= nbuf.length)
                     {
@@ -6297,7 +6297,7 @@ private void remoteBlockServe(ubyte[] cmdBytes, uint reqShard, ShardPending* pen
             && cmd.type == RType.Array && cmd.arr.length > 0)
     {
         auto name = cmd.arr[0].str;
-        char[16] nbuf = void;
+        char[CMD_NAME_MAX] nbuf = void;
         if (name.length <= nbuf.length)
         {
             foreach (i, ch; name)
@@ -8788,7 +8788,7 @@ private int execUnitOwner(ref Conn c, ref Arena arena) nothrow
             if (qcmd.type != RType.Array || qcmd.arr.length == 0)
                 return -1;
             auto name = qcmd.arr[0].str;
-            char[16] nbuf = void;
+            char[CMD_NAME_MAX] nbuf = void;
             if (name.length > nbuf.length)
                 return -1;
             foreach (i, ch; name)
@@ -8860,7 +8860,7 @@ private void shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena, int 
             immutable size_t qs = qpos;
             cast(void) parseValue(c.multiQueue.data, qpos, arena, qcmd);
             auto name = qcmd.arr[0].str;
-            char[16] nbuf = void;
+            char[CMD_NAME_MAX] nbuf = void;
             foreach (i, ch; name)
                 nbuf[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
             auto qlname = cast(const(char)[]) nbuf[0 .. name.length];
@@ -9506,7 +9506,7 @@ version (DreadsDashboard)
             return false;
         char[32] b = void;
         auto name = cmd.arr[0].str;
-        if (name.length > 16) // (as in executeCommand)
+        if (name.length > CMD_NAME_MAX) // (as in executeCommand)
             return false;
         foreach (i, ch; name)
             b[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
@@ -10118,9 +10118,9 @@ private bool isDeferrableWrite(ref Conn c, const ref RVal cmd) nothrow
     if (cmd.type != RType.Array || cmd.arr.length == 0)
         return false;
     auto name = cmd.arr[0].str;
-    if (name.length == 0 || name.length > 16)
+    if (name.length == 0 || name.length > CMD_NAME_MAX)
         return false;
-    char[16] nbuf = void;
+    char[CMD_NAME_MAX] nbuf = void;
     foreach (i, ch; name)
         nbuf[i] = ch >= 'a' && ch <= 'z' ? cast(char)(ch - 32) : ch;
     return isWriteCommand(cast(string) nbuf[0 .. name.length]) && gReplicator.isLeader;
@@ -11048,7 +11048,7 @@ unittest
             assert(!gCmdIsContainer[i], cc.name);
             assert(!gCmdBlockingHop[i], cc.name);
             assert(broadcastKindOf(cast(int) i) == BroadcastKind.none, cc.name);
-            assert(cc.name.length <= 16, cc.name);
+            assert(cc.name.length <= CMD_NAME_MAX, cc.name);
         }
 }
 
@@ -12070,7 +12070,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
 {
     auto name = cmd.arr[0].str;
     auto args = cmd.arr[1 .. $];
-    char[16] nbuf = void;
+    char[CMD_NAME_MAX] nbuf = void;
     if (name.length > nbuf.length)
         return dispatch(cmd, *c.dbp, o, arena);
     // IR-1 (bytecode campaign): ONE lowercase pass + ONE hash lookup resolves
@@ -12078,7 +12078,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     // write/OOM classification all key off it. handleCommand usually hands both
     // in (resolved off its lastCmdBuf bookkeeping); the EXEC replay and other
     // internal callers let this head resolve them.
-    char[16] lnbuf = void;
+    char[CMD_NAME_MAX] lnbuf = void;
     const(char)[] lname;
     int opcode;
     if (preOpcode != int.min)
@@ -12190,7 +12190,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         // hop (the gSubTotal gate). RESP2 subscribe-mode conns fall through to
         // the switch's restriction error, malformed arity to the local error.
         if ((shardOpcode == cmdIx!"publish" || shardOpcode == cmdIx!"spublish")
-                && cmd.arr.length == 3 && !(c.totalSubs > 0 && !c.resp3)
+                && cmd.arr.length == 3 && !(c.totalSubs > 0 && !c.resp3 && !c.inExec)
                 && !(gConfig.clusterEnabled && isForeign(opcode, lname, cmd.arr))) // (see below)
         {
             import core.atomic : atomicLoad, MemoryOrder;
@@ -12212,12 +12212,12 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         {
             auto psub = cmd.arr[1].str;
             BroadcastKind pk = BroadcastKind.none;
-            if (eqICDebug(psub, "CHANNELS") || eqICDebug(psub, "SHARDCHANNELS"))
+            if ((eqICDebug(psub, "CHANNELS") || eqICDebug(psub, "SHARDCHANNELS")) && cmd.arr.length <= 3)
                 pk = BroadcastKind.unionArr;
             else if ((eqICDebug(psub, "NUMSUB") || eqICDebug(psub, "SHARDNUMSUB"))
                     && cmd.arr.length > 2)
                 pk = BroadcastKind.sumPairs;
-            else if (eqICDebug(psub, "NUMPAT"))
+            else if (eqICDebug(psub, "NUMPAT") && cmd.arr.length == 2)
                 pk = BroadcastKind.unionCount;
             if (pk != BroadcastKind.none)
             {
@@ -12303,7 +12303,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     // A RESP3 client may run ANY command while subscribed (push frames keep
     // messages out-of-band); a RESP2 client is restricted to the pub/sub verbs
     // plus PING/QUIT/RESET/HELLO (HELLO lets it upgrade to RESP3 and escape this).
-    if (c.totalSubs > 0 && !c.resp3)
+    if (c.totalSubs > 0 && !c.resp3 && !c.inExec) // (a transaction that subscribes goes on)
     {
         // In RESP2 subscribe mode a bare reply would be ambiguous with a pushed
         // message, so PING answers as a 2-element array ["pong", <arg or "">].
@@ -12329,7 +12329,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             foreach (ch; name)
                 o.appendByte(ch == '\r' || ch == '\n' ? ' ' : ch);
             o.append(
-                "': only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PING / QUIT / HELLO / RESET are allowed in this context\r\n");
+                "': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / HELLO / RESET are allowed in this context\r\n");
             return true;
         }
     }
@@ -12385,9 +12385,19 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     case "SUNSUBSCRIBE":
         {
             c.replyCmdExempt = true; // sunsubscribe confirmations bypass CLIENT REPLY OFF/SKIP
-            if (args.length == 0)
+            if (args.length == 0) // all of them
             {
-                subReply(o, "sunsubscribe", null, c.shardSub.subCount);
+                auto names = arena.allocArray!(const(char)[])(c.shardSub.channels.length);
+                size_t n;
+                foreach (k, ref u; c.shardSub.channels)
+                    names[n++] = arena.dupString(k);
+                if (n == 0)
+                    subReply(o, "sunsubscribe", null, 0);
+                foreach (nm; names[0 .. n])
+                {
+                    gShardPubSub.unsubscribe(&c.shardSub, nm);
+                    subReply(o, "sunsubscribe", nm, c.shardSub.subCount);
+                }
                 return true;
             }
             foreach (ref a; args)
@@ -12774,7 +12784,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             if (evalErrored && gTotalErrorReplies == evalPrev)
                 statErrorReply(cast(const(char)[]) o.data[evalOut .. $]);
             {
-                char[16] lc = void;
+                char[CMD_NAME_MAX] lc = void;
                 foreach (i, ch; name)
                     lc[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
                 statCall(aclCmdIndex(cast(const(char)[]) lc[0 .. name.length]), evalErrored);
@@ -15680,6 +15690,7 @@ private void blockingPop(ref Conn c, const(RVal)[] args, bool fromLeft,
                 obj.list.popFront();
             else
                 obj.list.popBack();
+            notifyKeyspaceEvent(NClass.list, fromLeft ? "lpop" : "rpop", k.str);
             c.dbp.delIfEmpty(k.str, obj);
             logEffect(fromLeft ? "LPOP" : "RPOP", k.str);
             return; // scope(exit) wakes the next front if the list still has data
@@ -15783,6 +15794,7 @@ private void blockingZPop(ref Conn c, const(RVal)[] args, bool popMax,
                 return 0;
             });
             obj.zset.remove(victim);
+            notifyKeyspaceEvent(NClass.zset, popMax ? "zpopmax" : "zpopmin", k.str);
             c.dbp.delIfEmpty(k.str, obj);
             logEffect(popMax ? "ZPOPMAX" : "ZPOPMIN", k.str);
             return; // scope(exit) wakes the next front if the zset still has data
@@ -16105,7 +16117,7 @@ private void statBlockingReply(scope const(char)[] uname, ref ByteBuffer o,
     immutable errored = o.length > outBefore && o.data[outBefore] == '-';
     if (errored && gTotalErrorReplies == errPrev)
         statErrorReply(cast(const(char)[]) o.data[outBefore .. $]);
-    char[16] lc = void; // aclCmdIndex wants the lowercase name
+    char[CMD_NAME_MAX] lc = void; // aclCmdIndex wants the lowercase name
     immutable n = uname.length <= lc.length ? uname.length : lc.length;
     foreach (i; 0 .. n)
     {
@@ -17652,6 +17664,8 @@ package void pubsubIntrospect(const(RVal)[] args, ref ByteBuffer o) nothrow
     {
     case "CHANNELS":
         {
+            if (args.length > 2)
+                return repUnknownSubcommand(o, "PUBSUB", sub);
             auto pat = args.length > 1 ? args[1].str : null;
             size_t n = 0;
             gPubSub.eachChannel(pat, (ch, cnt) { n++; return 0; });
@@ -17676,6 +17690,8 @@ package void pubsubIntrospect(const(RVal)[] args, ref ByteBuffer o) nothrow
         }
     case "SHARDCHANNELS":
         {
+            if (args.length > 2)
+                return repUnknownSubcommand(o, "PUBSUB", sub);
             auto pat = args.length > 1 ? args[1].str : null;
             size_t n = 0;
             gShardPubSub.eachChannel(pat, (ch, cnt) { n++; return 0; });

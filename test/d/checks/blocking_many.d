@@ -136,11 +136,9 @@ private void elsewhere(Report rep, string mode, ushort port)
         "MOVE in a script": [push, q("EVAL", "return redis.call('MOVE', KEYS[1], 1)", 1, "l")],
         "a script that selects": [q("EVAL", "redis.call('SELECT', 1) return redis.call('RPUSH', KEYS[1], 'v')", 1, "l")],
         "a transaction that selects": [q("MULTI"), q("SELECT", 1), push, q("SELECT", 0), q("EXEC")]];
-    if (mode.endsWith("1")) // (with shards these are refused)
-    {
-        ways["COPY"] = [push, q("COPY", "l", "l", "DB", 1), q("DEL", "l")];
+    ways["COPY"] = [push, q("COPY", "l", "l", "DB", 1), q("DEL", "l")];
+    if (mode.endsWith("1")) // (with shards it is refused)
         ways["SWAPDB"] = [push, q("SWAPDB", 0, 1)];
-    }
     if (mode == "T4") // (no scripts there)
     {
         ways.remove("MOVE in a script");

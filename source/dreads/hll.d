@@ -10,6 +10,7 @@ import core.stdc.math : log;
 import core.stdc.string : memcmp, memcpy, memset;
 
 import dreads.mem : ByteBuffer;
+import dreads.notify : NClass, notifyKeyspaceEvent;
 import dreads.obj : Keyspace, ObjType, RObj;
 import dreads.resp;
 
@@ -126,7 +127,7 @@ private char[] hllFor(ref Keyspace ks, scope const(char)[] key, bool create,
         RObj no;
         no.type = ObjType.str;
         no.str.setRaw(newHll());
-        ks.d.set(key, no);
+        ks.put(key, no);
         return ks.lookup(key).str.rawMut();
     }
     char[24] sb = void;
@@ -166,6 +167,8 @@ public void pfadd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc n
             changed = true;
         }
     }
+    if (changed)
+        notifyKeyspaceEvent(NClass.str, "pfadd", args[0].str);
     repInt(o, changed ? 1 : 0);
 }
 
@@ -244,5 +247,6 @@ public void pfmerge(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc
                 setReg(dst2, cast(uint) i, r);
         }
     }
+    notifyKeyspaceEvent(NClass.str, "pfadd", args[0].str);
     repSimple(o, "OK");
 }
