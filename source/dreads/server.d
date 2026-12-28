@@ -92,6 +92,42 @@ private @property bool gDirectRead() @trusted nothrow @nogc
     return gDirectReadState == 1;
 }
 
+/// See Config.exitWithStdin.
+private void endWithStdin() @trusted nothrow
+{
+    version (Posix)
+    {
+        static void watch() nothrow
+        {
+            import core.stdc.errno : EINTR, errno;
+            import core.sys.posix.signal : kill, SIGTERM;
+            import core.sys.posix.unistd : getpid, read;
+
+            ubyte[256] b = void;
+            for (;;)
+            {
+                immutable n = read(0, b.ptr, b.length);
+                if (n == 0 || (n < 0 && errno != EINTR))
+                    break;
+            }
+            kill(getpid(), SIGTERM);
+        }
+
+        try
+        {
+            import core.thread : Thread;
+
+            auto t = new Thread(&watch);
+            t.isDaemon = true;
+            t.start();
+        }
+        catch (Exception)
+            assert(false, "the thread that watches the standard input did not start");
+    }
+}
+
+version (Posix)
+{
 /// Redis `unixsocket`: serve RESP on an AF_UNIX path as well. AF_UNIX has no
 /// SO_REUSEPORT fan-out, so one accept thread takes every connection and deals
 /// the fds round-robin to the shards; each shard adopts its fds on its OWN event
@@ -212,40 +248,6 @@ private void listenUnixSocket(string path, uint perm) @trusted nothrow
 
 import core.sys.posix.sys.types : mode_t;
 import core.sys.posix.sys.un : sockaddr_un;
-
-/// See Config.exitWithStdin.
-private void endWithStdin() @trusted nothrow
-{
-    version (Posix)
-    {
-        static void watch() nothrow
-        {
-            import core.stdc.errno : EINTR, errno;
-            import core.sys.posix.signal : kill, SIGTERM;
-            import core.sys.posix.unistd : getpid, read;
-
-            ubyte[256] b = void;
-            for (;;)
-            {
-                immutable n = read(0, b.ptr, b.length);
-                if (n == 0 || (n < 0 && errno != EINTR))
-                    break;
-            }
-            kill(getpid(), SIGTERM);
-        }
-
-        try
-        {
-            import core.thread : Thread;
-
-            auto t = new Thread(&watch);
-            t.isDaemon = true;
-            t.start();
-        }
-        catch (Exception)
-            assert(false, "the thread that watches the standard input did not start");
-    }
-}
 
 /// shards == 1: vibe's listenTCP straight on the AF_UNIX address.
 private void listenUnixVibe(string path, ref const sockaddr_un un, uint perm) @trusted nothrow
@@ -369,6 +371,15 @@ private void serveAdopted(int fd) @trusted nothrow
     __traits(getMember, conn, "m_context") = ctx;
     serveClient(conn);
 }
+}
+else
+    private void listenUnixSocket(string path, uint perm) @trusted nothrow
+    {
+        import core.stdc.stdio : fprintf, stderr;
+
+        fprintf(stderr, "dreads: no unix sockets on this system: %.*s is not listened on\n",
+                cast(int) path.length, path.ptr);
+    }
 
 /// Experiment (DREADS_BATCH_PREFETCH=0 disables): before a read chunk's
 /// commands run, prefetch the keyspace slot of each one's first argument, so a
@@ -2194,35 +2205,78 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
 private shared bool gAmqpStop;
 private shared uint gAmqpStopped; // threads that are done
 private shared uint gMqttOut, gMqttStopped; // and MQTT's: its clients are out, their queues written
-private __gshared typeof(imported!"core.sys.posix.signal".sigaction_t.init)[2] gOldStop; // SIGTERM, SIGINT
+version (Posix)
+{
+    import core.sys.posix.signal : sigaction_t;
+
+    private __gshared sigaction_t[2] gOldStop; // SIGTERM, SIGINT
+}
+else
+    private __gshared typeof(imported!"core.stdc.signal".signal(0, null))[2] gOldStop; // SIGTERM, SIGINT
+
+/// The handler that was there before ours gets `sig`, and what comes after it.
+private void raiseOldStop(int sig) nothrow @nogc @trusted
+{
+    import core.stdc.signal : SIGTERM, raise;
+
+    auto was = &gOldStop[sig == SIGTERM ? 0 : 1];
+    version (Posix)
+    {
+        import core.sys.posix.signal : sigaction;
+
+        sigaction(sig, was, null);
+    }
+    else
+    {
+        import core.stdc.signal : signal;
+
+        signal(sig, *was);
+    }
+    raise(sig);
+}
 
 private extern (C) void onStopSignal(int sig) nothrow @nogc
 {
-    import core.sys.posix.signal : SIGTERM, raise, sigaction;
+    if (atomicLoad(gAmqpStop))
+        return raiseOldStop(sig); // asked twice: now
+    atomicStore(gAmqpStop, true);
+    version (Windows) // (there a handler serves once)
+    {
+        import core.stdc.signal : signal;
 
-    if (!atomicLoad(gAmqpStop))
-        return atomicStore(gAmqpStop, true);
-    sigaction(sig, &gOldStop[sig == SIGTERM ? 0 : 1], null); // asked twice: now
-    raise(sig);
+        signal(sig, &onStopSignal);
+    }
 }
 
 private void stopAmqpFirst() nothrow @trusted
 {
-    import core.sys.posix.signal : SA_RESTART, SIGINT, SIGTERM, sigaction, sigaction_t, sigemptyset;
+    import core.stdc.signal : SIGINT, SIGTERM;
 
-    sigaction_t sa;
-    sa.sa_handler = &onStopSignal;
-    sa.sa_flags = SA_RESTART;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGTERM, &sa, &gOldStop[0]);
-    sigaction(SIGINT, &sa, &gOldStop[1]);
+    version (Posix)
+    {
+        import core.sys.posix.signal : SA_RESTART, sigaction, sigemptyset;
+
+        sigaction_t sa;
+        sa.sa_handler = &onStopSignal;
+        sa.sa_flags = SA_RESTART;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGTERM, &sa, &gOldStop[0]);
+        sigaction(SIGINT, &sa, &gOldStop[1]);
+    }
+    else
+    {
+        import core.stdc.signal : signal;
+
+        gOldStop[0] = signal(SIGTERM, &onStopSignal);
+        gOldStop[1] = signal(SIGINT, &onStopSignal);
+    }
 }
 
 /// Every thread, every 50 ms once the signal came.
 private void amqpStopTick() nothrow @trusted
 {
     import core.atomic : atomicOp;
-    import core.sys.posix.signal : SIGTERM, raise, sigaction;
+    import core.stdc.signal : SIGTERM;
 
     import dreads.amqp : amqpStop, amqpStopped;
     import dreads.mqtt : mqttStop, mqttStopped, mqttStopWrite;
@@ -2268,8 +2322,7 @@ private void amqpStopTick() nothrow @trusted
     // (5 s: without a majority a raft node cannot give anything back)
     if (tShard == 0 && (atomicLoad(gAmqpStopped) >= all && atomicLoad(gMqttStopped) >= all || ticks > 100))
     {
-        sigaction(SIGTERM, &gOldStop[0], null);
-        raise(SIGTERM);
+        raiseOldStop(SIGTERM);
     }
 }
 
@@ -9181,7 +9234,7 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
 
         scriptCmdDrain(tShard); // redis.call on this shard's keys
     });
-    if (gUnixAdopt.length > tShard)
+    version (Posix) if (gUnixAdopt.length > tShard)
         runTask(() nothrow { unixAdoptLoop(); }); // unix-socket fds dealt to this shard
 }
 
@@ -12653,7 +12706,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
                 }
             myAof().flush();
             myAof().fsyncNow();
-            if (gConfig.unixSocket.length)
+            version (Posix) if (gConfig.unixSocket.length)
             {
                 import core.sys.posix.unistd : unlink;
                 import std.string : toStringz;

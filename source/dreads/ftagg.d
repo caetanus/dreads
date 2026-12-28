@@ -2533,7 +2533,16 @@ private bool evalFn(ref Exec x, ENode* e, ref Row r, out AVal res) @nogc nothrow
 private bool evalFn2(ref Exec x, ENode* e, ref Row r, out AVal res) @nogc nothrow @trusted
 {
     import core.stdc.time : tm, time_t, strftime;
-    import core.sys.posix.time : gmtime_r;
+    version (Posix)
+        import core.sys.posix.time : gmtime_r;
+    else
+        static tm* gmtime_r(const time_t* t, tm* to) @nogc nothrow
+        {
+            import core.stdc.time : gmtime;
+
+            auto g = gmtime(t); // (Windows: a buffer for each thread; null = out of range)
+            return g is null ? null : &(*to = *g);
+        }
 
     auto fn = cast(F) e.fn;
     if (fn == F.exists)
@@ -2811,13 +2820,19 @@ private bool evalFn2(ref Exec x, ENode* e, ref Row r, out AVal res) @nogc nothro
             fb[0 .. av[1].s.length] = av[1].s[];
             fb[av[1].s.length] = 0;
             tm tmv;
-            auto end = strptime(sb.ptr, fb.ptr, &tmv);
-            if (end is null)
+            version (Posix)
+                immutable ok = strptime(sb.ptr, fb.ptr, &tmv) !is null;
+            else
+            {
+                const(char)[] rest;
+                immutable ok = parseTime(av[0].s, av[1].s, tmv, rest);
+            }
+            if (!ok)
             {
                 res = mkNul();
                 return true;
             }
-            res = mkNum(cast(double) timegm(&tmv));
+            res = mkNum(cast(double) toSeconds(tmv));
             return true;
         }
     case F.day, F.hour, F.minute, F.month, F.dayofweek, F.dayofmonth, F.dayofyear,
@@ -2851,7 +2866,7 @@ private bool evalFn2(ref Exec x, ENode* e, ref Row r, out AVal res) @nogc nothro
                 case F.month:
                     tmv.tm_mday = 1;
                     tmv.tm_hour = tmv.tm_min = tmv.tm_sec = 0;
-                    v = cast(double) timegm(&tmv);
+                    v = cast(double) toSeconds(tmv);
                     break;
                 case F.dayofweek:
                     v = tmv.tm_wday;
@@ -2934,8 +2949,20 @@ private bool evalFn2(ref Exec x, ENode* e, ref Row r, out AVal res) @nogc nothro
     }
 }
 
-extern (C) private char* strptime(const(char)* s, const(char)* fmt, void* tm) @nogc nothrow;
-extern (C) private long timegm(void* tm) @nogc nothrow;
+version (Posix)
+{
+    extern (C) private char* strptime(const(char)* s, const(char)* fmt, void* tm) @nogc nothrow;
+    extern (C) private long timegm(void* tm) @nogc nothrow;
+
+    private long toSeconds(ref typeof(imported!"core.stdc.time".tm.init) t) @nogc nothrow
+    {
+        return timegm(&t);
+    }
+}
+else
+{
+    import dreads.timeparse : parseTime, toSeconds = utcSeconds;
+}
 
 private bool geoPair(scope const(char)[] s, out double lon, out double lat, ref Exec x) @nogc nothrow
 {
