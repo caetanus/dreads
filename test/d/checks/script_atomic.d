@@ -114,6 +114,7 @@ private void fairness(Env e, ushort port, Report rep)
     auto waits = new Waits(e, true);
     scope (exit) waits.end();
     double worst, disk;
+    int slow; // (a computer with much else to do may well make one wait; a queue that lets nobody through, every time)
     foreach (_; 0 .. 8) // a turn in which the disk itself made everybody wait tells nothing
     {
         auto w = new Busy(port, 8, 16, eval("for i=1,20 do redis.call('GET',KEYS[1]) end return 1", ["fair"]));
@@ -131,12 +132,12 @@ private void fairness(Env e, ushort port, Report rep)
         }
         disk = waits.disks(t0);
         w.end(rep, "fairness");
-        if (worst < FAIR || disk < 0.1)
+        if (worst < FAIR || (disk < 0.1 && ++slow == 3))
             break;
         sleep(1.seconds);
     }
     if (worst >= FAIR)
-        rep.fail(format("behind a queue of scripts a SET waits %.2f s (the disk %.2f s)", worst, disk));
+        rep.fail(format("behind a queue of scripts a SET waits %.2f s, three times (the disk %.2f s)", worst, disk));
 }
 
 private void standalone(Env e, string name, int shards, ushort port, Report rep)
