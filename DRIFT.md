@@ -171,7 +171,8 @@ These exist but do not match Redis exactly:
 - **INFO** exposes the sections needed by the current blackbox tail (clients,
   memory, stats, persistence, multi-DB keyspace), but is not a full Redis INFO
   mirror yet (notably Errorstats/Commandstats are still roadmap). `SAVE`/
-  `BGSAVE`/`LASTSAVE` are fsync-backed (no RDB files); `BGREWRITEAOF` is
+  `BGSAVE`/`LASTSAVE` are fsync-backed (no RDB files); `CONFIG SET appendonly yes`
+  puts the files of an earlier log aside as `<file>.before`; `BGREWRITEAOF` is
   written by a child process, one per shard, and at once if the log is in the old format.
 - **Memory model**: small hashes/sets/zsets use dreads' own contiguous
   listpack/intset-style encodings and spill to the full structures past the

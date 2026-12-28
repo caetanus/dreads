@@ -422,7 +422,8 @@ for only at the boundaries where another service or shard is involved.
     per-EVAL clock, and **effects replication** (each `redis.call` write reaches
     the log in its propagation form).
 - **Persistence (AOF) + Raft**: `--appendonly[=path]` logs writes as RESP,
-  `fflush` per batch, `fsync` every second, replay on boot. Time/randomness are
+  `fflush` per batch, `fsync` every second (`appendfsync always`: before each answer),
+  replay on boot. Time/randomness are
   logged **resolved** — `EXPIRE`→absolute `PEXPIREAT`, `XADD *`→generated ID,
   `SPOP`→`SREM` — so replay is deterministic. That same log is the substrate for
   **Raft replication** (`vendor/raft`): leader election, log replication,
