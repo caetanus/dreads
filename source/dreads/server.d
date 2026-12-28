@@ -9229,7 +9229,10 @@ private void flushShardPending(ref Conn c, ref ByteBuffer o,
         immutable s = cast(uint) bsf(t);
         if (c.hopBatch[s].length)
         {
+            if (gThreadsPolicy)
+                tSending = &c; // (they run in there, now)
             shardEnqueue(s, c.hopBatch[s].data, null, tShard, ShardMsg.cmd);
+            tSending = null;
             c.hopBatch[s].clear();
         }
         shardWake(s);
@@ -13097,14 +13100,16 @@ private bool handleTimed(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
     return keep;
 }
 
+private Conn* tSending; // TLS: whose staged commands run in inlineEnqueue
+
 private const(RVal)* tNoted; // TLS: the last one that dispatch found slow
 
 /// See dreads.commands.gSlowHook.
 private void slowHere(const(RVal)[] cmd, ulong took) nothrow
 {
     tNoted = cmd.ptr;
-    auto c = tInDrain ? null : gCmdConn;
-    if (c is null || !c.inExec && (c.lastOpcode < 0 || !isWord(cmd[0].str, gCmdCats[c.lastOpcode].name)))
+    auto c = tInDrain ? null : tSending !is null ? tSending : gCmdConn;
+    if (c is null || c !is tSending && !c.inExec && (c.lastOpcode < 0 || !isWord(cmd[0].str, gCmdCats[c.lastOpcode].name)))
         slowlogNote(cmd, took, null, null);
     else
         slowlogNote(cmd, took, c.addr[], c.clientName[]);
