@@ -560,6 +560,9 @@ final class Raft
     /// most checks have several, and look at something else.
     static bool usual;
 
+    /// If set: the port by which node `from` reaches node `to`, whose raft port is `port`.
+    static ushort delegate(int from, int to, ushort port) via;
+
     this(Env e, string name, ushort port, string shards, int count = 3, string[] opts...)
     {
         foreach (i; 0 .. count)
@@ -567,7 +570,7 @@ final class Raft
             string[] peers;
             foreach (j; 0 .. count)
                 if (j != i)
-                    peers ~= format("%d@127.0.0.1:%d", j + 1, port + j + 100);
+                    peers ~= format("%d@127.0.0.1:%d", j + 1, via is null ? port + j + 100 : via(i, j, cast(ushort)(port + j + 100)));
             nodes ~= new Server(e.bin, e.dir.buildPath(format("%s-%d", name, port + i)), cast(ushort)(port + i),
                     ["--shards", shards, "--raft-node-id", (i + 1).to!string, "--raft-port",
                         (port + i + 100).to!string, "--raft-peers", peers.join(","),
