@@ -14,7 +14,7 @@ import vibe.core.net : TCPConnection, WaitForDataStatus;
 import vibe.core.stream : IOMode;
 import core.atomic : atomicLoad, atomicOp, atomicStore, cas, MemoryOrder;
 import core.time : Duration, msecs, seconds;
-import vibe.core.core : sleep;
+import vibe.core.core : sleep, yield;
 import std.array : staticArray;
 import dreads.mem : ByteBuffer;
 import dreads.config : gConfig;
@@ -499,17 +499,10 @@ private bool changeVisibility(ref const Queue q, scope const(char)[] j, ref SqsE
         // (only if it is there still: it may have been deleted meanwhile)
         const(char)[][7] set = ["hsetex", cast(const(char)[]) key.data, "FXX", "FIELDS", "1", handle, cast(const(char)[]) val.data];
         exec(set[], rb);
+        dueBy(q.name, IN_FLIGHT, nowMs() + secs * 1000);
         return respInt(cast(const(char)[]) rb.data) == 1 || gone();
     }
-    val.append(Q_PREFIX);
-    val.append(q.name);
-    const(char)[][3] back = ["lpush", cast(const(char)[]) val.data, rec];
-    exec(back[], rb);
-    settled();
-    const(char)[][3] del = ["hdel", cast(const(char)[]) key.data, handle];
-    exec(del[], rb);
-    if (respInt(cast(const(char)[]) rb.data) == 1)
-        unlockGroup(q.name, rec);
+    comeBack(q.name, handle, rec);
     return true;
 }
 
@@ -1279,6 +1272,7 @@ private long takeMessages(ref const Queue q, scope const(char)[] b, long maxN, l
         const(char)[][4] hset = ["hset", cast(const(char)[]) ifkey.data,
             cast(const(char)[]) handle[], cast(const(char)[]) val.data];
         exec(hset[], rb);
+        dueBy(name, IN_FLIGHT, deadline);
         if ((fifo || transit) && !removed(rec)) // (last, so that it is never nowhere)
         {
             // (the queue was purged, or mended: we led before, and lead again)
@@ -1463,6 +1457,7 @@ private void sendOne(scope const(char)[] name, scope const(char)[] body_,
         const(char)[][4] a = ["hset", cast(const(char)[]) key.data,
             cast(const(char)[]) did[], cast(const(char)[]) dval.data];
         exec(a[], rb);
+        dueBy(name, DELAYED, nowMs() + delaySeconds * 1000);
         return;
     }
     key.clear();
@@ -1473,15 +1468,113 @@ private void sendOne(scope const(char)[] name, scope const(char)[] body_,
 }
 
 // ---------------------------------------------------------------------------
-// Visibility sweep — re-push in-flight messages past their deadline. Called by
-// a per-shard timer; only acts on queues whose key belongs to this shard.
+// Visibility sweep: what was in flight, or delayed, for long enough is in the queue again. Called by a timer
+// of one shard, for all queues.
 // ---------------------------------------------------------------------------
+
+private enum uint IN_FLIGHT = 0, DELAYED = 1;
+private enum uint DUES = 4096;
+
+/// When something may be due in a queue, at the earliest; 0: unknown. The hashes themselves, with all that
+/// is in flight, are read only then. Queues that share a place are looked at together.
+private shared long[DUES] gDue;
+
+private uint dueAt(scope const(char)[] name, uint kind) @nogc nothrow @safe
+{
+    uint h = 2_166_136_261 ^ kind;
+    foreach (c; name)
+        h = (h ^ c) * 16_777_619;
+    return (h ^ h >> 15) % DUES;
+}
+
+/// To be told after it was written: who sweeps forgets the time first and reads then.
+private void dueBy(scope const(char)[] name, uint kind, long ms) @nogc nothrow @trusted
+{
+    auto at = &gDue[dueAt(name, kind)];
+    for (long was = atomicLoad(*at); ms < was;)
+        if (cas(at, &was, ms))
+            return;
+}
+
+/// A message is in its queue again, at the front. If it is not in flight any more (it was deleted meanwhile,
+/// or another brought it back) that was one too many.
+private void comeBack(scope const(char)[] name, scope const(char)[] handle, scope const(char)[] rec) nothrow @trusted
+{
+    static ByteBuffer rb;
+    ByteBuffer qkey, ifkey;
+    qkey.append(Q_PREFIX);
+    qkey.append(name);
+    ifkey.append(IF_PREFIX);
+    ifkey.append(name);
+    const(char)[][3] push = ["lpush", cast(const(char)[]) qkey.data, rec];
+    exec(push[], rb);
+    settled();
+    const(char)[][3] del = ["hdel", cast(const(char)[]) ifkey.data, handle];
+    exec(del[], rb);
+    if (respInt(cast(const(char)[]) rb.data) == 1)
+        return unlockGroup(name, rec);
+    const(char)[][4] not = ["lrem", cast(const(char)[]) qkey.data, "1", rec];
+    exec(not[], rb);
+}
+
+/// Go through what is in flight, or delayed, and call `dg` with what is due.
+private void eachDue(scope const(char)[] name, uint kind, scope const(char)[] key, long now,
+        scope void delegate(scope const(char)[] id, scope const(char)[] rec) nothrow dg) nothrow @trusted
+{
+    ByteBuffer all, rb;
+    const(char)[][2] get = ["hgetall", key];
+    exec(get[], all);
+    auto d = cast(const(char)[]) all.data;
+    if (d.length == 0 || d[0] != '*' && d[0] != '%')
+        return dueBy(name, kind, now); // (an error: again in a second)
+    long next = long.max;
+    uint n;
+    static long time(ref scope const(char)[] v) nothrow // `v`: time, record; the record is left
+    {
+        long t;
+        while (v.length && v[0] != SEP)
+        {
+            t = t * 10 + (v[0] - '0');
+            v = v[1 .. $];
+        }
+        if (v.length)
+            v = v[1 .. $];
+        return t;
+    }
+
+    respEachPair(d, (scope const(char)[] id, scope const(char)[] v) {
+        immutable t = time(v);
+        if (v.length == 0)
+            return;
+        if (t > now)
+        {
+            if (t < next)
+                next = t;
+            return;
+        }
+        // (with many it takes a while: it may be gone, or have more time)
+        const(char)[][3] again = ["hget", key, id];
+        exec(again[], rb);
+        auto w = respBulk(cast(const(char)[]) rb.data);
+        if (w is null || time(w) != t)
+            return; // (who gave it more has told)
+        dg(id, v);
+        if (++n % 32 == 0)
+            try
+                yield();
+            catch (Exception)
+            {
+            }
+    });
+    dueBy(name, kind, next);
+}
 
 public void sqsVisibilitySweep() nothrow @trusted
 {
     import dreads.stream : nowMs;
 
     static bool running; // (it yields: it may take longer than until the next one)
+    static ulong term; // in which we looked last
     if (gSqsExec is null || running || !atomicLoad(gReady))
         return;
     running = true;
@@ -1491,136 +1584,53 @@ public void sqsVisibilitySweep() nothrow @trusted
     scope (exit)
         stepOut();
     immutable now = nowMs();
-    static ByteBuffer rb, ifkey, qkey, names, val;
+    immutable t = gSqsTerm is null ? 0 : gSqsTerm();
+    static bool[DUES] look;
+    static uint turn;
+    immutable all = turn++ % 60 == 0 || t != term; // (another may have led meanwhile)
+    foreach (i, ref l; look) // before the names are read: a queue made later tells its time later
+    {
+        l = all || atomicLoad(gDue[i]) <= now;
+        if (l)
+            atomicStore(gDue[i], long.max);
+    }
+    term = t;
+    static ByteBuffer names;
     const(char)[][2] la = ["smembers", Q_REGISTRY];
     exec(la[], names);
-    // copy the names out: exec reuses TLS buffers on the per-message calls below
-    static ByteBuffer namesCopy;
-    namesCopy.clear();
-    namesCopy.append(names.data);
-
-    respEachBulk(cast(const(char)[]) namesCopy.data, (scope const(char)[] name) {
-        // (one shard sweeps for all, on whichever they are)
-        ifkey.clear();
-        ifkey.append(IF_PREFIX);
-        ifkey.append(name);
-        const(char)[][2] hg = ["hgetall", cast(const(char)[]) ifkey.data];
-        exec(hg[], rb);
-        // parse field/value pairs; collect expired handles + their records
-        static const(char)[][256] expHandles;
-        static ByteBuffer expRecs; // packed: [u16 len][bytes]...
-        size_t nExp = 0;
-        expRecs.clear();
-        respEachPair(cast(const(char)[]) rb.data, (scope const(char)[] handle, scope const(char)[] v) {
-            if (nExp >= expHandles.length)
-                return;
-            // v = deadlineMs\x1frecord
-            size_t sep = 0;
-            while (sep < v.length && v[sep] != SEP)
-                sep++;
-            if (sep >= v.length)
-                return;
-            long dl = 0;
-            foreach (c; v[0 .. sep])
-                if (c >= '0' && c <= '9')
-                    dl = dl * 10 + (c - '0');
-            if (dl > now)
-                return; // still invisible
-            expHandles[nExp++] = handle;
-            auto rec = v[sep + 1 .. $];
-            expRecs.appendByte(cast(char)(rec.length >> 24));
-            expRecs.appendByte(cast(char)(rec.length >> 16));
-            expRecs.appendByte(cast(char)(rec.length >> 8));
-            expRecs.appendByte(cast(char)(rec.length & 0xFF));
-            expRecs.append(rec);
-        });
-        // re-push each expired record to the queue front, then drop the handle
-        qkey.clear();
-        qkey.append(Q_PREFIX);
-        qkey.append(name);
-        auto packed = cast(const(char)[]) expRecs.data;
-        size_t pi = 0;
-        foreach (i; 0 .. nExp)
+    auto d = cast(const(char)[]) names.data;
+    if (d.length == 0 || d[0] != '*' && d[0] != '~')
+    {
+        foreach (i, l; look)
+            if (l)
+                atomicStore(gDue[i], 0);
+        return;
+    }
+    respEachBulk(d, (scope const(char)[] name) {
+        ByteBuffer key, qkey, rb;
+        if (look[dueAt(name, IN_FLIGHT)])
         {
-            if (pi + 4 > packed.length)
-                break;
-            immutable rl = (cast(size_t) cast(ubyte) packed[pi] << 24)
-                | (cast(size_t) cast(ubyte) packed[pi + 1] << 16)
-                | (cast(size_t) cast(ubyte) packed[pi + 2] << 8) | cast(ubyte) packed[pi + 3];
-            pi += 4;
-            if (pi + rl > packed.length)
-                break;
-            auto rec = packed[pi .. pi + rl];
-            pi += rl;
-            // re-deliver at the FRONT so ordering is preserved (FIFO), and
-            // unlock the message's group so it can be picked again
-            const(char)[][3] rp = ["lpush", cast(const(char)[]) qkey.data, rec];
-            exec(rp[], val);
-            settled();
-            const(char)[][3] hd = ["hdel", cast(const(char)[]) ifkey.data, expHandles[i]];
-            exec(hd[], val);
-            if (respInt(cast(const(char)[]) val.data) == 1) // (or it was deleted meanwhile, and the group is another's)
-                unlockGroup(name, rec);
+            key.append(IF_PREFIX);
+            key.append(name);
+            eachDue(name, IN_FLIGHT, cast(const(char)[]) key.data, now,
+                (scope const(char)[] handle, scope const(char)[] rec) { comeBack(name, handle, rec); });
         }
-
         throwOutOld(name, now);
-
-        // Delay queues: promote delayed messages whose visibility time arrived.
-        static ByteBuffer dlkey, dlall;
-        dlkey.clear();
-        dlkey.append(DL_PREFIX);
-        dlkey.append(name);
-        const(char)[][2] dhg = ["hgetall", cast(const(char)[]) dlkey.data];
-        exec(dhg[], dlall);
-        static const(char)[][256] dueIds;
-        static ByteBuffer dueRecs; // packed [u16 len][bytes]
-        size_t nDue = 0;
-        dueRecs.clear();
-        respEachPair(cast(const(char)[]) dlall.data, (scope const(char)[] id, scope const(char)[] v) {
-            if (nDue >= dueIds.length)
-                return;
-            size_t sep = 0;
-            while (sep < v.length && v[sep] != SEP)
-                sep++;
-            if (sep >= v.length)
-                return;
-            long va = 0;
-            foreach (c; v[0 .. sep])
-                if (c >= '0' && c <= '9')
-                    va = va * 10 + (c - '0');
-            if (va > now)
-                return; // not visible yet
-            dueIds[nDue++] = id;
-            auto rec = v[sep + 1 .. $];
-            dueRecs.appendByte(cast(char)(rec.length >> 24));
-            dueRecs.appendByte(cast(char)(rec.length >> 16));
-            dueRecs.appendByte(cast(char)(rec.length >> 8));
-            dueRecs.appendByte(cast(char)(rec.length & 0xFF));
-            dueRecs.append(rec);
-        });
+        if (look[dueAt(name, DELAYED)])
         {
-            auto packed2 = cast(const(char)[]) dueRecs.data;
-            size_t pj = 0;
-            foreach (i; 0 .. nDue)
-            {
-                if (pj + 4 > packed2.length)
-                    break;
-                immutable rl2 = (cast(size_t) cast(ubyte) packed2[pj] << 24)
-                    | (cast(size_t) cast(ubyte) packed2[pj + 1] << 16)
-                    | (cast(size_t) cast(ubyte) packed2[pj + 2] << 8) | cast(ubyte) packed2[pj + 3];
-                pj += 4;
-                if (pj + rl2 > packed2.length)
-                    break;
-                auto rec = packed2[pj .. pj + rl2];
-                pj += rl2;
-                const(char)[][3] rp2 = ["rpush", cast(const(char)[]) qkey.data, rec];
-                exec(rp2[], val);
+            key.clear();
+            key.append(DL_PREFIX);
+            key.append(name);
+            qkey.append(Q_PREFIX);
+            qkey.append(name);
+            eachDue(name, DELAYED, cast(const(char)[]) key.data, now, (scope const(char)[] id, scope const(char)[] rec) {
+                const(char)[][3] push = ["rpush", cast(const(char)[]) qkey.data, rec];
+                exec(push[], rb);
                 settled();
-                const(char)[][3] hd2 = ["hdel", cast(const(char)[]) dlkey.data, dueIds[i]];
-                exec(hd2[], val);
-            }
+                const(char)[][3] del = ["hdel", cast(const(char)[]) key.data, id];
+                exec(del[], rb);
+            });
         }
-
     });
 }
 
