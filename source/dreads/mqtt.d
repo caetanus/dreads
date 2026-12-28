@@ -1,5 +1,6 @@
 module dreads.mqtt;
 
+import dreads.fair : letOthers;
 import dreads.tls;
 import dreads.ws;
 import vibe.core.stream : IOMode;
@@ -4320,7 +4321,10 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
         // up transparently.
         bool alive;
         try
+        {
+            letOthers(&c.tcp);
             alive = c.tcp.waitForData(c.readDeadline);
+        }
         catch (Exception)
             alive = false;
         if (!alive)

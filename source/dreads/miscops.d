@@ -77,41 +77,37 @@ public void lpos(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
         return;
     }
     auto len = obj is null ? 0 : obj.list.length;
-    auto found = arena.allocArray!long(len);
+    immutable most = !hasCount ? 1 : count == 0 || count > len ? len : cast(size_t) count;
+    auto found = arena.allocArray!long(most);
     size_t nfound = 0;
     bool fromTail = rank < 0;
     auto skip = (fromTail ? -rank : rank) - 1;
     long scanned = 0;
     if (obj !is null)
     {
-        // walk in the search direction, index reported from the head
-        obj.list.walkRange(0, len, (v) { return 0; }); // (kept simple below)
-        long idx = fromTail ? cast(long) len - 1 : 0;
-        while (idx >= 0 && idx < cast(long) len)
+        // in the search direction; the index is from the head
+        auto want = args[1].str;
+        int look(const(char)[] v) @nogc nothrow
         {
             if (maxlen && scanned == maxlen)
-                break;
-            bool ok;
-            auto v = obj.list.at(idx, ok);
+                return 1;
+            immutable at = fromTail ? cast(long) len - 1 - scanned : scanned;
             scanned++;
-            if (ok && v == args[1].str)
+            if (v != want)
+                return 0;
+            if (skip > 0)
             {
-                if (skip > 0)
-                    skip--;
-                else
-                {
-                    found[nfound++] = idx;
-                    if (!hasCount || (count != 0 && nfound == cast(size_t) count))
-                    {
-                        if (!hasCount)
-                            break;
-                        if (count != 0 && nfound == cast(size_t) count)
-                            break;
-                    }
-                }
+                skip--;
+                return 0;
             }
-            idx += fromTail ? -1 : 1;
+            found[nfound++] = at;
+            return nfound == most;
         }
+
+        if (fromTail)
+            obj.list.walkBack(&look);
+        else
+            obj.list.opApply(&look);
     }
     if (!hasCount)
     {

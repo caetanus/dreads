@@ -146,7 +146,9 @@ private void crowd(ushort p, void delegate() kill, ushort delegate() next, Repor
         });
         work(iota(12).array, clock + 5, true);
         killer.join();
-        rep.want("clients were at it when it was killed", gone.length > before && gone.length < GROUPS * EACH, true);
+        if (gone.length <= before || gone.length >= GROUPS * EACH)
+            rep.fail(format("killed %d times, %s: clients were not at it, %d were deleted before, %d now, of %d", round,
+                    fifo ? "FIFO" : "no FIFO", before, gone.length, GROUPS * EACH));
         before = gone.length;
         p = next();
     }

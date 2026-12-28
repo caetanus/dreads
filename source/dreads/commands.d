@@ -6371,7 +6371,9 @@ private void setStore(ref Keyspace ks, const(RVal)[] args, char op,
     else
     {
         RObj obj = RObj.empty(ObjType.set);
-        obj.set = tmp; // ownership moves into the keyspace
+        import std.algorithm.mutation : swap;
+
+        swap(obj.set, tmp); // ownership moves into the keyspace
         ks.put(args[0].str, obj);
         notifyKeyspaceEvent(NClass.set,
                 op == 'I' ? "sinterstore" : (op == 'U' ? "sunionstore" : "sdiffstore"), args[0].str);

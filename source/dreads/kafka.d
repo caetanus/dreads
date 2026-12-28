@@ -27,6 +27,7 @@ module dreads.kafka;
 import vibe.core.net : TCPConnection;
 import vibe.core.sync : TaskMutex;
 
+import dreads.fair : letOthers;
 import dreads.mem : ByteBuffer, tByteBufferOom;
 import dreads.kafkagroup : KGOP_JOIN, KGOP_JOIN_POLL, KGOP_SYNC, KGOP_HEARTBEAT,
     KGOP_LEAVE, KGOP_DESCRIBE, KGOP_COMMIT_CHECK, KG_NONE, KG_WAIT,
@@ -850,7 +851,10 @@ public void serveKafkaClient(TCPConnection tcp, bool tls = false) nothrow
         {
         bool alive;
         try
+        {
+            letOthers(&tcp);
             alive = tcp.waitForData();
+        }
         catch (Exception)
             alive = false;
         if (!alive)
