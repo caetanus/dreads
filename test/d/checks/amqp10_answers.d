@@ -152,17 +152,43 @@ private string ask(ushort port, string bytes, string want, scope string delegate
         }
     }
 
+    string buf, piece;
+    bool gone;
+    /// Takes what has come, or comes in `time`.
+    WaitForDataStatus take(Duration time)
+    {
+        auto w = s.waitForDataEx(time);
+        if (w == WaitForDataStatus.timeout)
+            return w;
+        ubyte[8192] t = void;
+        try
+        {
+            immutable n = w == WaitForDataStatus.dataAvailable ? s.read(t[], IOMode.once) : 0;
+            gone = n == 0;
+            buf ~= cast(string) t[0 .. n];
+        }
+        catch (Exception)
+            gone = true;
+        return w;
+    }
+
+    enum FLOW = "005313", DISPOSITION = "005315", TRANSFER = "\0\x53\x14";
+    bool asked;
     foreach (i, part; bytes.split(","))
     {
         if (i)
             sleep(40.msecs);
+        // (what is said of a message has to follow it: a busy machine takes longer to bring it)
+        if (asked && part.canFind(DISPOSITION) && want.canFind("transfer h"))
+            for (immutable t = MonoTime.currTime; !gone && !buf.canFind(TRANSFER) && MonoTime.currTime - t < 1.seconds;)
+                take(100.msecs);
         send(unhex(part));
+        asked |= part.canFind(FLOW);
     }
     immutable last = LAST[0 .. 3] ~ cast(char) LAST.length ~ LAST[4 .. $];
     send(last);
-    string buf, piece;
     string[] r;
-    bool gone, answered;
+    bool answered;
     string all() { return r.dup.sort.join(" | "); }
     immutable t0 = MonoTime.currTime;
     while (!gone && MonoTime.currTime - t0 < 3.seconds) // (it may send empty frames for ever)
@@ -188,18 +214,8 @@ private string ask(ushort port, string bytes, string want, scope string delegate
         if (r.length && r[$ - 1].startsWith("close"))
             break; // (it hangs up in a while)
         immutable done = want !is null && all == want.findSplitBefore(" // ")[0];
-        auto w = s.waitForDataEx(done ? 10.msecs : want is null ? 200.msecs : 1500.msecs);
-        if (w == WaitForDataStatus.timeout)
+        if (take(done ? 10.msecs : want is null ? 200.msecs : 1500.msecs) == WaitForDataStatus.timeout)
             break;
-        ubyte[8192] t = void;
-        try
-        {
-            immutable n = w == WaitForDataStatus.dataAvailable ? s.read(t[], IOMode.once) : 0;
-            gone = n == 0;
-            buf ~= cast(string) t[0 .. n];
-        }
-        catch (Exception)
-            gone = true;
     }
     if (gone)
         r ~= "~GONE";
