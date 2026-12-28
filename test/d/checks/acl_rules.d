@@ -2,8 +2,8 @@
 /// [MODE,...]
 ///
 /// Who may only write (%W~k) or only read (%R~k) a key, for the commands on keys, as Redis 8 has it: run for real
-/// by such a user, and asked with ACL DRYRUN, with the same answer. The refusals say which rule. All of it is there
-/// after a kill -9.
+/// by such a user, and asked with ACL DRYRUN, with the same answer. The refusals say which rule. A command is allowed
+/// that the user's rules, or one of the selectors `(rules)`, allow whole. All of it is there after a kill -9.
 module checks.acl_rules;
 
 import lib, raw;
@@ -83,6 +83,42 @@ private void allBut(Client admin, ushort port, bool scripts, Report rep)
     rep.want("its own database", c("EVAL", "return redis.call('GET', KEYS[1])", 1, "k").toString.startsWith("-NOPERM"), false);
 }
 
+/// Of the root and the selectors one has to allow all of a command.
+private void selectors(Client admin, ushort port, bool scripts, Report rep)
+{
+    enum KEY = "-NOPERM No permissions to access a key", CMD = "-NOPERM User sel has no permissions to run the '%s' command";
+    auto c = new Client(port);
+    scope (exit) c.close;
+    c("AUTH", "sel", "x");
+    foreach (t; only(tuple(q("GET", "{k}read1"), "nil", ""), tuple(q("SET", "{k}write1", "v"), "OK", ""),
+            tuple(q("GET", "{k}write1"), KEY, "{k}write1"), tuple(q("SET", "{k}read1", "v"), KEY, "{k}read1"),
+            tuple(q("COPY", "{k}read1", "{k}write1"), KEY, "{k}write1"), tuple(q("MGET", "{k}read1", "{k}read2", "{k}write1"), KEY, "{k}write1"),
+            tuple(q("STRLEN", "{k}own"), CMD.format("strlen"), ""), tuple(q("LLEN", "{k}own"), ":0", ""),
+            tuple(q("LLEN", "{k}read1"), KEY, "{k}read1"),
+            tuple(q("PUBLISH", "news", "m"), ":0", ""), tuple(q("PUBLISH", "else", "m"), "-NOPERM No permissions to access a channel", "else")))
+    {
+        immutable what = "selectors: " ~ t[0].join(" ");
+        rep.want(what, c(t[0]).toString.replace(":", ""), t[1].replace(":", ""));
+        c("MULTI");
+        rep.want(what ~ ", in MULTI", c(t[0]).toString, t[1][0] == '-' ? t[1] : "QUEUED");
+        rep.want(what ~ ", EXEC", c("EXEC").toString.startsWith("-EXECABORT"), t[1][0] == '-');
+        immutable dry = admin(q("ACL", "DRYRUN", "sel") ~ t[0]).toString;
+        rep.want(what ~ ", DRYRUN", dry, t[1][0] != '-' ? "OK" : t[1].canFind("run the") ? t[1]["-NOPERM ".length .. $]
+                : format("User sel has no permissions to access the '%s' %s", t[2], t[1].endsWith("key") ? "key" : "channel"));
+        if (scripts)
+            rep.want(what ~ ", in a script", admin2(port, t[0]).startsWith("-NOPERM"), t[1][0] == '-');
+    }
+}
+
+/// The same command from a script of the user "selx": as "sel", and may run scripts.
+private string admin2(ushort port, string[] cmd)
+{
+    auto c = new Client(port);
+    scope (exit) c.close;
+    c("AUTH", "selx", "x");
+    return c(q("EVAL", "return redis.call(unpack(ARGV))", "1", "{k}") ~ cmd).toString;
+}
+
 int run(Env e)
 {
     int bad;
@@ -126,6 +162,17 @@ int run(Env e)
         foreach (rule; [q("w", "%W~*"), q("r", "%R~*"), q("n", "~other")])
             c("ACL", "SETUSER", rule[0], "on", "nopass", "+@all", rule[1]);
         c("ACL", "SETUSER", "ch", "on", "nopass", "+@all", "~*", "&c*", "resetdbs");
+        rep.want("a selector in pieces", c("ACL", "SETUSER", "u", "(~a", "+get)", "(", ")").toString, "OK");
+        rep.want("two selectors", c("ACL", "LIST").a.map!(x => x.s).canFind!(x => x.endsWith("(~a resetchannels -@all +get) (resetchannels -@all)")), true);
+        rep.want("no selectors", c("ACL", "SETUSER", "u", "clearselectors").toString ~ c("ACL", "LIST").a.map!(x => x.s).canFind!(x => x.canFind("(")).to!string,
+                "OKfalse");
+        foreach (bad_; ["(foo)", "(on)", "(>pw)", "((~a))", "(reset)"])
+            rep.want("SETUSER " ~ bad_, set(bad_), refused(bad_, "Syntax error"));
+        rep.want("a selector without an end", set("(~a", "+get"), "-ERR Unmatched parenthesis in acl selector starting at '(~a'.");
+        enum SELECTORS = q("~{k}own", "+llen", "(%R~{k}read* +@all -llen -strlen)", "(%W~{k}write* +@write)", "(+publish &news)");
+        c(q("ACL", "SETUSER", "sel", "on", "nopass", "+multi", "+exec") ~ SELECTORS);
+        c(q("ACL", "SETUSER", "selx", "on", "nopass", "+eval") ~ SELECTORS);
+        selectors(c, e.port, !mode.startsWith("t"), rep);
         whoMay(c, e.port, rep);
         rep.want("DRYRUN, a channel", c("ACL", "DRYRUN", "ch", "PUBLISH", "d", "m").toString, "User ch has no permissions to access the 'd' channel");
         rep.want("DRYRUN, another", c("ACL", "DRYRUN", "ch", "PUBLISH", "c1", "m").toString, "OK");
@@ -146,6 +193,7 @@ int run(Env e)
                 c = new Client(e.port);
             }
         }
+        selectors(c, e.port, !mode.startsWith("t"), rep);
         whoMay(c, e.port, rep);
         allBut(c, e.port, !mode.startsWith("t"), rep); // (threads have no scripts)
         bad |= rep.end(mode);
