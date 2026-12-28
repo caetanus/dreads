@@ -28,7 +28,7 @@ import vibe.core.task : Task;
 import dreads.acl : AclUser, aclUser, aclInit, aclCheckPassword, aclGetOrCreate,
     aclApplyRule, aclDelUser, aclEachUser, aclCatNames, aclCmdIndex, aclCanRunCmd,
     aclUnrestricted, aclDescribeCommands, aclDescribeKeys, aclDescribeChannels,
-    aclEncodeCanonicalSetuser, aclApplyCanonical, aclCanAccessChannel, aclKeyDenied,
+    aclEncodeCanonicalSetuser, aclApplyCanonical, aclCanAccessChannel, aclDbToken, aclSubExists, aclCmdDeniedChannel, aclEveryChannel,
     aclDeniedKey, aclCanRunCmdSub, aclCmdHasSubRule, aclIsContainer, aclLogAdd,
     aclLogReset, gAclLogSend, aclNewUser, aclFreeUser, aclLogCount, aclLogAt, gAclLogMaxLen, gAclActive, aclDeniedDb,
     aclCanAccessDb, aclCanAccessKey, forEachCommandKey;
@@ -3768,7 +3768,7 @@ private void killConn(Conn* c) nothrow
 // pardoned.
 private void aclKillRevokedSubscribers(const(AclUser)* u) nothrow
 {
-    if (u is null || u.root.allChannels)
+    if (u is null || aclEveryChannel(u))
         return; // gaining allchannels can never revoke an existing subscription
     Vector!ulong ids;
     snapshotConnIds(ids);
@@ -10200,7 +10200,7 @@ private bool aclNextState(scope const(RVal)[] arr, ref ByteBuffer canon, ref Byt
             size_t pos = 0;
             if (parseValue(was.data, pos, a, w) == ParseStatus.ok)
                 foreach (ref r; w.arr[3 .. $])
-                    cast(void) aclApplyRule(u, r.str, err);
+                    cast(void) aclApplyRule(u, r.str, err, true);
         }
         foreach (ref r; arr[3 .. $])
             if (!aclApplyRule(u, r.str, err))
@@ -10496,26 +10496,6 @@ private void aclLogCommand(scope const(RVal)[] arr, ref ByteBuffer o) nothrow
     }
 }
 
-// Channel ACL for the pub/sub commands: which args are channels depends on the
-// command (PUBLISH/SPUBLISH → arg 1; SUBSCRIBE/SSUBSCRIBE/PSUBSCRIBE → args 1..).
-// PSUBSCRIBE patterns match literally, plain channels glob-match. Returns the
-// first denied channel (for the ACL LOG object) or null. Called from the
-// top-level enforcement block so it also gates a channel at MULTI queue time.
-private const(char)[] aclCmdDeniedChannel(const(AclUser)* u, scope const(char)[] lname,
-        scope const(RVal)[] arr) @trusted nothrow @nogc
-{
-    if (lname == "publish" || lname == "spublish")
-        return (arr.length >= 2 && !aclCanAccessChannel(u, arr[1].str)) ? arr[1].str : null;
-    if (lname == "subscribe" || lname == "ssubscribe" || lname == "psubscribe")
-    {
-        immutable isPat = lname[0] == 'p';
-        foreach (i; 1 .. arr.length)
-            if (!aclCanAccessChannel(u, arr[i].str, isPat))
-                return arr[i].str;
-    }
-    return null;
-}
-
 // Record a denied attempt in the ACL LOG with a minimal client-info (the suite
 // greps `cmd=<name>`). Context is multi inside a transaction, else toplevel.
 private void aclLogViolation(ref Conn c, string reason, scope const(char)[] obj,
@@ -10678,7 +10658,7 @@ private bool aclDenies(ref Conn c, const ref RVal cmd,
     }
     // channel-pattern ACL for pub/sub — checked before the switch AND before
     // MULTI queuing, so an unauthorized channel is rejected at queue time.
-    if (!c.user.root.allChannels)
+    if (!aclEveryChannel(c.user))
     {
         auto dch = aclCmdDeniedChannel(c.user, lname, cmd.arr);
         if (dch !is null)
@@ -11145,6 +11125,11 @@ private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
             switch (su)
             {
             case "WHOAMI":
+                if (cmd.arr.length != 2)
+                {
+                    repError(o, "ERR wrong number of arguments for 'acl|whoami' command");
+                    return true;
+                }
                 repBulk(o, c.user !is null ? c.user.name : "default");
                 return true;
             case "DRYRUN":
@@ -11190,6 +11175,15 @@ private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
                         repError(o, cast(const(char)[]) de.data);
                         return true;
                     }
+                    import dreads.cmdarity : gCmdArity;
+                    import dreads.commands : arityErr;
+
+                    immutable arity = gCmdArity[tci];
+                    if (arity > 0 && targ.length != arity || arity < 0 && targ.length < -arity)
+                    {
+                        arityErr(o, tlname);
+                        return true;
+                    }
                     // subcommand / first-arg
                     char[32] dsb = void;
                     const(char)[] dsub;
@@ -11200,6 +11194,14 @@ private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
                         dsub = cast(const(char)[]) dsb[0 .. targ[1].str.length];
                     }
                     de.clear();
+                    if (dsub.length && aclIsContainer(tlname) && !aclSubExists(tlname, dsub))
+                    {
+                        de.append("ERR Command '");
+                        de.append(tname);
+                        de.append("' not found");
+                        repError(o, cast(const(char)[]) de.data);
+                        return true;
+                    }
                     if (!aclCanRunCmdSub(du, tci, dsub))
                     {
                         de.append("User ");
@@ -11215,11 +11217,21 @@ private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
                         repBulk(o, cast(const(char)[]) de.data);
                         return true;
                     }
-                    if (!du.root.allKeys && aclKeyDenied(du, tlname, targ))
+                    const(char)[] refused = aclDeniedKey(du, tlname, targ);
+                    string kind = "key";
+                    if (refused is null)
+                    {
+                        refused = aclCmdDeniedChannel(du, tlname, targ);
+                        kind = "channel";
+                    }
+                    if (refused !is null)
                     {
                         de.append("User ");
                         de.append(du.name);
-                        de.append(" has no permissions to access one of the keys used as arguments");
+                        de.append(" has no permissions to access the '");
+                        de.append(refused);
+                        de.append("' ");
+                        de.append(kind);
                         repBulk(o, cast(const(char)[]) de.data);
                         return true;
                     }
@@ -11240,7 +11252,13 @@ private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
                         return true;
                     }
                     static ByteBuffer db; // TLS scratch for describe strings
-                    repMapHeader(o, 6);
+                    immutable someDbs = aclDbToken(u, db); // (Redis has no such rule: said only of who has it)
+                    repMapHeader(o, 6 + someDbs);
+                    if (someDbs)
+                    {
+                        repBulk(o, "databases");
+                        repBulk(o, cast(const(char)[]) db.data);
+                    }
                     repBulk(o, "flags");
                     repSetHeader(o, 1 + (u.nopass ? 1 : 0));
                     repBulk(o, u.enabled ? "on" : "off");
@@ -11328,6 +11346,12 @@ private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
                         }
                         lb.append(" ");
                         aclDescribeChannels(u, lb, true); // LIST form: resetchannels prefix
+                        static ByteBuffer dbs; // TLS
+                        if (aclDbToken(u, dbs))
+                        {
+                            lb.append(" ");
+                            lb.append(cast(const(char)[]) dbs.data);
+                        }
                         lb.append(" ");
                         aclDescribeCommands(u, lb);
                         repBulk(o, cast(const(char)[]) lb.data);
@@ -11652,6 +11676,7 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
         immutable at = o.length;
         if (aclDenies(c, cmd, name, o))
         {
+            c.multiDirty |= c.inMulti; // (as any command that is refused when it is queued)
             if (c.shardPendCount > 0)
                 behindPending(c, o, at);
             return true;

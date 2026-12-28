@@ -444,16 +444,46 @@ private void allowAll(ref AclPerm p, bool allow) @nogc nothrow @safe
 
 // --- rule parsing ------------------------------------------------------------
 
-/// Apply one ACL rule token to a user. Returns false (and leaves an error in
-/// `err`) on a malformed rule. Argon2id hashing of `>pass` happens here (a
-/// control-plane cost, ~tens of ms — SETUSER is an admin command).
-bool aclApplyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] err) @trusted
+private enum NO_SUCH_PASSWORD = "The password you are trying to remove from the user does not exist";
+private enum UNKNOWN_COMMAND = "Unknown command or category name in ACL";
+private enum BAD_HASH = "The password hash must be exactly 64 characters and contain only lowercase hexadecimal characters";
+
+/// Apply one ACL rule token to a user. Returns false on a rule that is not valid, with the
+/// whole error in `err` (good until the next call). `logged`: from a log or a snapshot, where
+/// what an older version took has to stay as it was.
+bool aclApplyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] err, bool logged = false) @trusted
+{
+    static ByteBuffer whole; // TLS
+
+    const(char)[] why = "Syntax error";
+    if (applyRule(u, tok, why, logged))
+        return true;
+    whole.clear();
+    whole.append("ERR Error in ACL SETUSER modifier '");
+    foreach (ch; tok)
+        whole.appendByte(ch == '\r' || ch == '\n' ? ' ' : ch);
+    whole.append("': ");
+    whole.append(why);
+    err = cast(const(char)[]) whole.data;
+    return false;
+}
+
+/// Argon2id hashing of `>pass` happens here (a control-plane cost, ~tens of ms — SETUSER is an
+/// admin command).
+private bool applyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] err, bool logged) @trusted
 {
     import dreads.authpw : hashPassword, verifyPassword;
 
     if (tok.length == 0)
         return true;
-    // lowercase small keywords into a stack buffer for the switch
+    char[24] low = void;
+    const given = tok;
+    if (tok.length <= low.length) // the words, in any case
+    {
+        foreach (i, ch; tok)
+            low[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
+        tok = low[0 .. tok.length];
+    }
     if (tok == "on") { u.enabled = true; return true; }
     if (tok == "off") { u.enabled = false; return true; }
     if (tok == "nopass") { u.nopass = true; clearPasswords(u); return true; }
@@ -490,6 +520,7 @@ bool aclApplyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] err) @t
     if (tok == "sanitize-payload" || tok == "nosanitize-payload"
             || tok == "skip-sanitize-payload" || tok == "clearselectors")
         return true;
+    tok = given;
 
     if (tok.length > 6 && tok[0 .. 6] == "scram=")
     {
@@ -509,7 +540,7 @@ bool aclApplyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] err) @t
             }
         if (np != 5)
         {
-            err = "ERR Error in ACL SETUSER modifier 'scram=': malformed";
+            err = "malformed";
             return false;
         }
         parts[np++] = rest[st .. $];
@@ -518,7 +549,7 @@ bool aclApplyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] err) @t
         {
             if (ch < '0' || ch > '9')
             {
-                err = "ERR Error in ACL SETUSER modifier 'scram=': malformed";
+                err = "malformed";
                 return false;
             }
             iter = iter * 10 + (ch - '0');
@@ -546,7 +577,7 @@ bool aclApplyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] err) @t
             u.scram512Server[] = v512[0 .. 64];
         if (!ok)
         {
-            err = "ERR Error in ACL SETUSER modifier 'scram=': malformed";
+            err = "malformed";
             return false;
         }
         u.scramIter = iter;
@@ -587,9 +618,7 @@ bool aclApplyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] err) @t
             // re-hash on replay — deterministic, and Argon2 is too slow to redo).
             if (!isSha256Hex(h) && !(h.length >= 7 && h[0 .. 7] == "$argon2"))
             {
-                err = "ERR Error in ACL SETUSER modifier '#': Invalid password hash"
-                    ~ " provided. It must be exactly 64 characters and contain"
-                    ~ " only lowercase hexadecimal characters";
+                err = BAD_HASH;
                 return false;
             }
             u.nopass = false;
@@ -602,27 +631,27 @@ bool aclApplyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] err) @t
             if (verifyPassword(tok[1 .. $], u.passwords[i]))
             {
                 removePasswordAt(u, i);
-                break;
+                return true;
             }
-        return true;
+        err = NO_SUCH_PASSWORD;
+        return false;
     case '!':
         {
             // remove a password by its (SHA-256 hex) hash
             auto h = tok[1 .. $];
             if (!isSha256Hex(h))
             {
-                err = "ERR Error in ACL SETUSER modifier '!': Invalid password hash"
-                    ~ " provided. It must be exactly 64 characters and contain"
-                    ~ " only lowercase hexadecimal characters";
+                err = BAD_HASH;
                 return false;
             }
             foreach (i; 0 .. u.passwords.length)
                 if (u.passwords[i] == h)
                 {
                     removePasswordAt(u, i);
-                    break;
+                    return true;
                 }
-            return true;
+            err = NO_SUCH_PASSWORD;
+            return false;
         }
     case '+':
         if (!applyCmdRule(u, tok[1 .. $], true, err))
@@ -630,29 +659,44 @@ bool aclApplyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] err) @t
         u.root.addCmdRuleNorm(tok);
         return true;
     case '-':
+        if (!logged && isFirstArgRule(tok[1 .. $]))
+        {
+            err = UNKNOWN_COMMAND; // (one can be given, not taken: Redis has it so)
+            return false;
+        }
         if (!applyCmdRule(u, tok[1 .. $], false, err))
             return false;
         u.root.addCmdRuleNorm(tok);
         return true;
     case '~':
-        {
-            import dreads.commands : globNeedsFull;
-
-            u.root.keyPats.put(KeyPat(cast(const(char)[]) mallocDup(tok[1 .. $]), true, true,
-                    globNeedsFull(tok[1 .. $])));
-        }
-        return true;
+        return addKeyPat(u, tok[1 .. $], true, true, err, logged);
     case '%':
-        return applyKeyPatWithFlags(u, tok[1 .. $], err);
+        return applyKeyPatWithFlags(u, tok[1 .. $], err, logged);
     case '&':
         // dreads extension: `&!pattern` DENIES a channel (even under allchannels).
         if (tok.length >= 2 && tok[1] == '!')
+        {
+            foreach (i; 0 .. u.root.denyChanPats.length)
+                if (u.root.denyChanPats[i] == tok[2 .. $])
+                    return true;
             u.root.denyChanPats.put(cast(const(char)[]) mallocDup(tok[2 .. $]));
+        }
         else
+        {
+            if (u.root.allChannels && !logged)
+            {
+                err = "Adding a pattern after the * pattern (or the 'allchannels' flag) is not valid and does not have any effect."
+                    ~ " Try 'resetchannels' to start with an empty list of channels";
+                return false;
+            }
+            foreach (i; 0 .. u.root.chanPats.length)
+                if (u.root.chanPats[i] == tok[1 .. $])
+                    return true;
             u.root.chanPats.put(cast(const(char)[]) mallocDup(tok[1 .. $]));
+        }
         return true;
     default:
-        err = "ERR Error in ACL SETUSER modifier: Syntax error";
+        err = "Syntax error";
         return false;
     }
 }
@@ -667,7 +711,7 @@ private bool applyDbRule(AclUser* u, scope const(char)[] list,
 
     if (list.length == 0 || list[0] == ',' || list[$ - 1] == ',')
     {
-        err = "ERR Error in ACL SETUSER modifier: Syntax error";
+        err = "Syntax error";
         return false;
     }
     ushort mask;
@@ -680,7 +724,7 @@ private bool applyDbRule(AclUser* u, scope const(char)[] list,
         auto tok = list[i .. j];
         if (tok.length == 0) // empty token between commas
         {
-            err = "ERR Error in ACL SETUSER modifier: Syntax error";
+            err = "Syntax error";
             return false;
         }
         long v;
@@ -688,7 +732,7 @@ private bool applyDbRule(AclUser* u, scope const(char)[] list,
         {
             if (ch < '0' || ch > '9')
             {
-                err = "ERR Error in ACL SETUSER modifier: Syntax error";
+                err = "Syntax error";
                 return false;
             }
             v = v * 10 + (ch - '0');
@@ -697,7 +741,7 @@ private bool applyDbRule(AclUser* u, scope const(char)[] list,
         }
         if (v >= NUM_DBS)
         {
-            err = "ERR Error in ACL SETUSER modifier: The provided database ID is out of range";
+            err = "The provided database ID is out of range";
             return false;
         }
         mask |= cast(ushort)(1 << cast(uint) v);
@@ -712,7 +756,10 @@ private bool applyCmdRule(AclUser* u, scope const(char)[] spec, bool allow,
         ref const(char)[] err) @trusted
 {
     if (spec.length == 0)
+    {
+        err = UNKNOWN_COMMAND;
         return false;
+    }
     if (spec[0] == '@')
     {
         // category names are case-insensitive (@HASH == @hash)
@@ -727,7 +774,7 @@ private bool applyCmdRule(AclUser* u, scope const(char)[] spec, bool allow,
         }
         if (bit == 0)
         {
-            err = "ERR Error in ACL SETUSER modifier: Unknown command or category name in ACL";
+            err = UNKNOWN_COMMAND;
             return false;
         }
         allowCategory(u.root, bit, allow);
@@ -745,15 +792,20 @@ private bool applyCmdRule(AclUser* u, scope const(char)[] spec, bool allow,
         }
     char[64] lb = void;
     if (name.length > lb.length)
+    {
+        err = UNKNOWN_COMMAND;
         return false;
+    }
     foreach (i, ch; name)
         lb[i] = (ch >= 'A' && ch <= 'Z') ? cast(char)(ch + 32) : ch;
     auto idx = aclCmdIndex(lb[0 .. name.length]);
     if (idx < 0)
     {
-        err = "ERR Error in ACL SETUSER modifier: Unknown command or category name in ACL";
+        err = UNKNOWN_COMMAND;
         return false;
     }
+    if (sub.length == 0 && name.length < spec.length) // "get|"
+        return false;
     if (sub.length)
     {
         // sub may hold a further '|'. First segment = the subcommand/first-arg.
@@ -776,12 +828,12 @@ private bool applyCmdRule(AclUser* u, scope const(char)[] spec, bool allow,
             // (config|get|appendonly) is an unsupported first-arg of a subcommand
             if (!aclSubExists(lb[0 .. name.length], slow))
             {
-                err = "ERR Error in ACL SETUSER modifier: Unknown command or category name in ACL";
+                err = UNKNOWN_COMMAND;
                 return false;
             }
             if (seg < sub.length)
             {
-                err = "ERR Error in ACL SETUSER modifier: Allowing first-arg of a"
+                err = "Allowing first-arg of a"
                     ~ " subcommand is not supported";
                 return false;
             }
@@ -792,7 +844,7 @@ private bool applyCmdRule(AclUser* u, scope const(char)[] spec, bool allow,
             // '|' would be two first-args — unsupported → "Unknown command…".
             if (seg < sub.length)
             {
-                err = "ERR Error in ACL SETUSER modifier: Unknown command or category name in ACL";
+                err = UNKNOWN_COMMAND;
                 return false;
             }
         }
@@ -832,8 +884,44 @@ bool aclIsContainer(scope const(char)[] cmd) @trusted nothrow @nogc
     return false;
 }
 
+/// `cmd|arg` of a command that has no subcommands (select|0)?
+private bool isFirstArgRule(scope const(char)[] spec) @trusted nothrow @nogc
+{
+    char[32] low = void;
+    foreach (i, ch; spec)
+    {
+        if (ch == '|')
+            return !aclIsContainer(low[0 .. i]);
+        if (i == low.length)
+            break;
+        low[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
+    }
+    return false;
+}
+
+private bool addKeyPat(AclUser* u, scope const(char)[] pat, bool r, bool w, ref const(char)[] err, bool logged) @trusted
+{
+    import dreads.commands : globNeedsFull;
+
+    if (u.root.allKeys && r && w && !logged)
+    {
+        err = "Adding a pattern after the * pattern (or the 'allkeys' flag) is not valid and does not have any effect."
+            ~ " Try 'resetkeys' to start with an empty list of patterns";
+        return false;
+    }
+    foreach (i; 0 .. u.root.keyPats.length)
+        if (u.root.keyPats[i].pat == pat) // the same again: what it may, added up
+        {
+            u.root.keyPats[i].read |= r;
+            u.root.keyPats[i].write |= w;
+            return true;
+        }
+    u.root.keyPats.put(KeyPat(cast(const(char)[]) mallocDup(pat), r, w, globNeedsFull(pat)));
+    return true;
+}
+
 private bool applyKeyPatWithFlags(AclUser* u, scope const(char)[] spec,
-        ref const(char)[] err) @trusted
+        ref const(char)[] err, bool logged) @trusted
 {
     // %[RW]~pattern
     bool r, w;
@@ -846,22 +934,16 @@ private bool applyKeyPatWithFlags(AclUser* u, scope const(char)[] spec,
             w = true;
         else
         {
-            err = "ERR Error in ACL SETUSER modifier: Syntax error";
+            err = "Syntax error";
             return false;
         }
     }
     if (i >= spec.length || spec[i] != '~' || (!r && !w))
     {
-        err = "ERR Error in ACL SETUSER modifier: Syntax error";
+        err = "Syntax error";
         return false;
     }
-    {
-        import dreads.commands : globNeedsFull;
-
-        u.root.keyPats.put(KeyPat(cast(const(char)[]) mallocDup(spec[i + 1 .. $]), r, w,
-                globNeedsFull(spec[i + 1 .. $])));
-    }
-    return true;
+    return addKeyPat(u, spec[i + 1 .. $], r, w, err, logged);
 }
 
 private void clearPasswords(AclUser* u) @nogc nothrow @trusted
@@ -1380,6 +1462,56 @@ int commandRouteSlot(int i, scope const(char)[] lname, scope const(RVal)[] arr) 
     return slot; // -1 if no keys found (keyless-in-practice), else the common slot
 }
 
+/// What a user has to be allowed on the keys of a command, where the tables of dreads.aclkeys say
+/// more than that: they have as read all that depends on the value, and a user is asked for it only
+/// where the reply tells something of the value. As in Redis: `%W~k` is enough for SET k v and
+/// LPUSH k v, and any of the two for STRLEN k.
+private enum KeyUse : ubyte { asListed, read, write, either }
+
+private immutable KeyUse[gCmdCats.length] gKeyUse = () {
+    KeyUse[gCmdCats.length] t;
+    void all(string[] names, KeyUse use)
+    {
+        foreach (n; names)
+        {
+            immutable i = aclCmdIndex(n);
+            assert(i >= 0, n);
+            t[i] = use;
+        }
+    }
+    all(["append", "setrange", "expire", "pexpire", "expireat", "pexpireat", "persist", "lpush", "rpush", "lpushx", "rpushx",
+            "lset", "lrem", "ltrim", "linsert", "sadd", "srem", "hset", "hmset", "hsetnx", "hdel", "hexpire", "hpexpire", "hexpireat",
+            "hpexpireat", "hpersist", "hsetex", "zadd", "zrem", "zremrangebyrank", "zremrangebyscore", "zremrangebylex", "geoadd",
+            "pfadd", "xadd", "xdel", "xtrim", "xack", "xackdel", "xdelex", "xclaim", "xautoclaim", "xsetid", "json.set", "json.del",
+            "json.forget", "json.merge", "json.clear", "json.arrappend", "json.arrinsert", "json.arrtrim", "json.strappend"], KeyUse.write);
+    all(["strlen", "exists", "touch", "type", "object", "memory", "llen", "scard", "sismember", "hlen", "hexists", "hstrlen", "zcard",
+            "xlen", "watch", "json.type", "json.arrlen", "json.objlen", "json.strlen"], KeyUse.either);
+    all(["pfcount"], KeyUse.read);
+    return t;
+}();
+
+private KeyUse keyUse(scope const(char)[] name, scope const(RVal)[] arr) @trusted nothrow @nogc
+{
+    import dreads.aclcat : cmdIx;
+
+    immutable i = aclCmdIndex(name);
+    if (i == cmdIx!"set") // (only with GET it says what was there)
+    {
+        foreach (ref a; arr[arr.length < 3 ? $ : 3 .. $])
+            if (kwLit(a.str, "get"))
+                return KeyUse.asListed;
+        return KeyUse.write;
+    }
+    if (i == cmdIx!"bitfield") // GET type offset, and nothing else
+    {
+        for (size_t at = 2; at < arr.length; at += 3)
+            if (!kwLit(arr[at].str, "get"))
+                return KeyUse.asListed;
+        return KeyUse.read;
+    }
+    return i < 0 ? KeyUse.asListed : gKeyUse[i];
+}
+
 /// The first key this command touches that the user CANNOT access, or null if
 /// all are allowed (used both for enforcement and for the ACL LOG object name).
 const(char)[] aclDeniedKey(const(AclUser)* u, scope const(char)[] name, scope const(RVal)[] arr) @trusted nothrow @nogc
@@ -1387,7 +1519,13 @@ const(char)[] aclDeniedKey(const(AclUser)* u, scope const(char)[] name, scope co
     if (u.root.allKeys)
         return null;
     const(char)[] denied = null;
+    immutable uses = keyUse(name, arr);
     cast(void) forEachCommandKey!((scope const(char)[] key, bool needR, bool needW) {
+        if (uses != KeyUse.asListed)
+        {
+            needR = uses == KeyUse.read;
+            needW = uses == KeyUse.write;
+        }
         if (!aclCanAccessKey(u, key, needR, needW))
         {
             denied = key;
@@ -1454,7 +1592,7 @@ const(char)[] aclDeniedDb(const(AclUser)* u, return const(char)[] cmdLower,
             if (argDb(arr[2].str, d) && !aclCanAccessDb(u, d))
                 return arr[2].str;
         }
-        return null;
+        goto default; // (and where it comes from)
     case "swapdb": // SWAPDB idx1 idx2 → both args are db-ids
         foreach (i; 1 .. (argc < 3 ? argc : 3))
         {
@@ -1475,7 +1613,7 @@ const(char)[] aclDeniedDb(const(AclUser)* u, return const(char)[] cmdLower,
                 break;
             }
         }
-        return null;
+        goto default;
     case "flushall": // whole-db command: needs access to EVERY database
         return cmdLower; // object = command name (Valkey uses argv[0])
     default:
@@ -1535,6 +1673,75 @@ bool aclCanAccessChannel(const(AclUser)* u, scope const(char)[] channel,
             return true;
     }
     return false;
+}
+
+// Channel ACL for the pub/sub commands: which args are channels depends on the
+// command (PUBLISH/SPUBLISH → arg 1; SUBSCRIBE/SSUBSCRIBE/PSUBSCRIBE → args 1..).
+// PSUBSCRIBE patterns match literally, plain channels glob-match. Returns the
+// first denied channel (for the ACL LOG object) or null. Called from the
+// top-level enforcement block so it also gates a channel at MULTI queue time.
+const(char)[] aclCmdDeniedChannel(const(AclUser)* u, scope const(char)[] lname,
+        scope const(RVal)[] arr) @trusted nothrow @nogc
+{
+    if (lname == "publish" || lname == "spublish")
+        return (arr.length >= 2 && !aclCanAccessChannel(u, arr[1].str)) ? arr[1].str : null;
+    if (lname == "subscribe" || lname == "ssubscribe" || lname == "psubscribe")
+    {
+        immutable isPat = lname[0] == 'p';
+        foreach (i; 1 .. arr.length)
+            if (!aclCanAccessChannel(u, arr[i].str, isPat))
+                return arr[i].str;
+    }
+    return null;
+}
+
+/// All channels, without one excepted (`&!x`).
+bool aclEveryChannel(const(AclUser)* u) @nogc nothrow @safe
+{
+    return u.root.allChannels && u.root.denyChanPats.length == 0;
+}
+
+/// Why a user may not run a command.
+struct AclRefusal
+{
+    string kind; // command, key, channel or database; null: he may
+    const(char)[] what; // good until the next call
+}
+
+/// All that a user's rules say of a command (`name` LOWERCASE) in database `db` (-1: any).
+AclRefusal aclRefusal(const(AclUser)* u, scope return const(char)[] name, scope return const(RVal)[] arr, int db) @trusted nothrow @nogc
+{
+    static ByteBuffer obj; // TLS
+
+    immutable idx = aclCmdIndex(name);
+    char[32] sb = void;
+    const(char)[] sub;
+    if (arr.length >= 2 && arr[1].str.length <= sb.length)
+    {
+        foreach (i, ch; arr[1].str)
+            sb[i] = (ch >= 'A' && ch <= 'Z') ? cast(char)(ch + 32) : ch;
+        sub = sb[0 .. arr[1].str.length];
+    }
+    if (!aclCanRunCmdSub(u, idx, sub))
+    {
+        obj.clear();
+        obj.append(name);
+        if (sub.length && (aclIsContainer(name) || aclCmdHasSubRule(u, idx)))
+        {
+            obj.append("|");
+            obj.append(sub);
+        }
+        return AclRefusal("command", cast(const(char)[]) obj.data);
+    }
+    if (auto k = aclDeniedKey(u, name, arr))
+        return AclRefusal("key", k);
+    if (!aclEveryChannel(u))
+        if (auto ch = aclCmdDeniedChannel(u, name, arr))
+            return AclRefusal("channel", ch);
+    if (db >= 0)
+        if (auto d = aclDeniedDb(u, name, arr, db))
+            return AclRefusal("database", d);
+    return AclRefusal.init;
 }
 
 /// Snapshot the user's password hashes as isolated immutable strings, so the
@@ -1687,7 +1894,7 @@ void aclEncodeCanonicalSetuser(const(AclUser)* u, ref ByteBuffer o) @trusted not
     if (u.hasScram)
         n++;
     n += u.root.allKeys ? 1 : u.root.keyPats.length;
-    n += u.root.allChannels ? 1 : u.root.chanPats.length;
+    n += (u.root.allChannels ? 1 : u.root.chanPats.length) + u.root.denyChanPats.length;
     if (!u.root.allDbs)
         n++; // db= / resetdbs token
     n += 1 + u.root.cmdRules.length; // command base + delta tokens
@@ -1771,6 +1978,13 @@ void aclEncodeCanonicalSetuser(const(AclUser)* u, ref ByteBuffer o) @trusted not
             tb.append(u.root.chanPats[i]);
             repBulk(o, cast(const(char)[]) tb.data);
         }
+    foreach (i; 0 .. u.root.denyChanPats.length)
+    {
+        tb.clear();
+        tb.append("&!");
+        tb.append(u.root.denyChanPats[i]);
+        repBulk(o, cast(const(char)[]) tb.data);
+    }
     if (aclDbToken(u, tb))
         repBulk(o, cast(const(char)[]) tb.data);
     repBulk(o, u.root.cmdBaseAll ? "+@all" : "-@all");
@@ -1807,7 +2021,7 @@ AclUser* aclApplyCanonical(const(RVal)[] args, ulong id = 0) @trusted nothrow
         foreach (ref r; args[2 .. $])
         {
             try
-                cast(void) aclApplyRule(u, r.str, err); // canonical never uses `>` (no hashing)
+                cast(void) aclApplyRule(u, r.str, err, true); // canonical never uses `>` (no hashing)
             catch (Exception)
             {
             }
@@ -1970,7 +2184,7 @@ size_t aclUserCount() @nogc nothrow
 /// on/off is deliberately NOT consulted (it gates AUTH, not authed perms).
 bool aclUnrestricted(const(AclUser)* u) @nogc nothrow @safe
 {
-    if (!u.root.allKeys || !u.root.allChannels)
+    if (!u.root.allKeys || !aclEveryChannel(u) || !u.root.allDbs || u.root.subRules.length)
         return false;
     foreach (w; u.root.allowed)
         if (w != ulong.max)
@@ -2363,6 +2577,9 @@ unittest
     assert(!aclApplyRule(v, "db=1,", err));
     assert(!aclApplyRule(v, "db=1,,2", err));
     assert(!aclApplyRule(v, "db=x", err));
+    // what an older version took and has in its log stays as it was
+    assert(aclApplyRule(v, "~*", err) && !aclApplyRule(v, "~x", err) && aclApplyRule(v, "~x", err, true));
+    assert(!aclApplyRule(v, "-select|0", err) && aclApplyRule(v, "-select|0", err, true));
 }
 
 unittest // registry: default user, get/create/del, unrestricted predicate
