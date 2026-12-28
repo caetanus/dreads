@@ -139,6 +139,10 @@ These exist but do not match Redis exactly:
   the `aclfile` directive, subcommand-arg validation
   (`+get|foo`), `ACL CAT <category>` command listing, subscriber-kill on channel
   revoke, blocked-command ACL re-check, ACL v2 selectors.
+- **`SLOWLOG`** times a command where it runs. Of one that another shard served for the client's own, the
+  address and the name of the client are empty. `SET`, and commands that never take long (`GET`, `INCR`…),
+  are timed only when `slowlog-log-slower-than` is below 1000. `COMMANDLOG` has the type `slow`; its other two are empty.
+  A blocking command (`BLPOP`…) is not recorded; one with the wrong number of arguments is.
 - **`CONFIG SET requirepass`** changes the user `default` on every shard and in the log, so it outlives a
   restart (Redis forgets it without CONFIG REWRITE). The option given at the start comes before the log;
   with raft, change it on every node too.

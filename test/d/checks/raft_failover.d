@@ -10,7 +10,7 @@ module checks.raft_failover;
 import lib;
 import core.atomic;
 import core.sys.posix.signal : SIGCONT, SIGSTOP;
-import std.file : exists, getSize, timeLastModified;
+import std.file : exists, getSize, mkdirRecurse, rmdirRecurse, timeLastModified;
 import std.path : buildPath;
 
 private enum CONNS = 40, DEPTH = 200, KEYS = 64;
@@ -137,6 +137,13 @@ private bool one(Env e, string sh, ushort port)
 
 int run(Env e)
 {
+    // In memory: some hundred MB are to be written in time, and the disk may be busy with what others write.
+    if ("/dev/shm".exists)
+        e.dir = format("/dev/shm/dreads-failover-%d", e.port);
+    scope (exit)
+        if (e.dir.startsWith("/dev/shm/") && e.dir.exists)
+            e.dir.rmdirRecurse;
+    e.dir.mkdirRecurse;
     bool ok = true;
     foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"]) // one after the other: they measure time
         ok &= one(e, s, cast(ushort)(e.port + 10 * i));
