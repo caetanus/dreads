@@ -271,6 +271,8 @@ private final class Policy
         rep.want("SCAN", seen.length, 100);
         rep.want("KEYS", a("KEYS", "*").a.length, 100);
         rep.want("EVAL is refused", a("EVAL", "return 1", 0).s.canFind("not supported"), true);
+        rep.want("maxmemory is refused", a("CONFIG", "SET", "maxmemory", "1mb").s.canFind("not supported"), true);
+        rep.want("maxmemory", a("CONFIG", "GET", "maxmemory").a[1].s, "0");
         rep.want("FT is refused", a("FT.SEARCH", "i", "x").s.canFind("not supported"), true);
         ck("a mixed transaction", a.atomic(q("SET", "x1", 1), q("MGET", "x1", "i5"), q("BLPOP", "nil", 0)), "[OK, [1, 5], nil]");
         a("SET", "e", 1, "PX", 60);

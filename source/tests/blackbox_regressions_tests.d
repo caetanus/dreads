@@ -1016,7 +1016,7 @@ version (unittest)
     unittest
     {
         import dreads.config : gConfig;
-        import dreads.obj : lruClock;
+        import dreads.obj : setAccessClock;
 
         Keyspace ks;
         auto savedPolicy = gConfig.maxmemoryPolicy;
@@ -1024,9 +1024,12 @@ version (unittest)
         {
             ks.d.free();
             gConfig.maxmemoryPolicy = savedPolicy;
+            setAccessClock(0, false);
         }
 
+        setAccessClock(1_700_000_000_000, false);
         ks.run("SET", "k", "v");
+        ks.run("OBJECT", "IDLETIME", "k").should.equal(":0\r\n"); // (just made, not idle since 1970)
 
         // non-LFU: IDLETIME is an int, FREQ errors
         gConfig.maxmemoryPolicy = "noeviction";
@@ -1035,6 +1038,7 @@ version (unittest)
 
         // LFU: FREQ is an int, IDLETIME errors
         gConfig.maxmemoryPolicy = "allkeys-lfu";
+        setAccessClock(1_700_000_000_000, true);
         ks.run("OBJECT", "FREQ", "k").should.startWith(":");
         ks.run("OBJECT", "IDLETIME", "k").should.startWith("-ERR An LFU maxmemory policy is selected");
 
@@ -1047,10 +1051,10 @@ version (unittest)
 
         // RESTORE IDLETIME backdates last-access so OBJECT IDLETIME reports it
         gConfig.maxmemoryPolicy = "allkeys-lru";
+        setAccessClock(1_700_000_000_000, false);
         ks.run("DEL", "k");
         ks.run("RESTORE", "k", "0", dumped, "IDLETIME", "1000").should.equal("+OK\r\n");
-        immutable reply = ks.run("OBJECT", "IDLETIME", "k"); // ":<idle>\r\n", idle ~ 1000
-        reply.should.startWith(":");
+        ks.run("OBJECT", "IDLETIME", "k").should.equal(":1000\r\n");
     }
 
     // MIGRATE argument parsing (option 2: DUMP here -> RESTORE onto the target

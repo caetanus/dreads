@@ -728,14 +728,12 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                     // LRU and LFU share lruSecs: FREQ seeds the counter directly,
                     // IDLETIME backdates the last-access clock so OBJECT IDLETIME
                     // reports the requested idle seconds.
-                    if (freq >= 0)
-                        ro.lruSecs = cast(uint) freq;
-                    else if (idle >= 0)
-                    {
-                        import dreads.obj : lruClock;
+                    import dreads.obj : gFreshStamp, LFU_STAMPS, lruClock;
 
-                        ro.lruSecs = cast(uint)(lruClock > idle ? lruClock - idle : 0);
-                    }
+                    if (freq >= 0 && lruClock == 0)
+                        ro.lruSecs = gFreshStamp & 0xFFFF00 | cast(uint)(freq > 255 ? 255 : freq);
+                    else if (idle >= 0 && lruClock != 0)
+                        ro.lruSecs = cast(uint)(lruClock > LFU_STAMPS + idle ? lruClock - idle : LFU_STAMPS);
                 }
             // propagate: DEL key ; <rebuild commands> ; [PEXPIREAT key absMs]
             propagationOverride.clear();
@@ -5279,8 +5277,12 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             const(char)[] pat;
             long count;
             const(char)[] typeName;
-            if (!parseLong(args[0].str, cursor) || cursor < 0
-                    || !parseScanOpts(args[1 .. $], pat, count, false, null, &typeName))
+            if (!parseLong(args[0].str, cursor) || cursor < 0)
+            {
+                repError(o, "ERR invalid cursor");
+                break;
+            }
+            if (!parseScanOpts(args[1 .. $], pat, count, false, null, &typeName))
             {
                 repError(o, "ERR syntax error");
                 break;
@@ -6964,6 +6966,17 @@ private void memoryCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @n
             arityErr(o, "memory usage");
             return;
         }
+        long samples; // (all is counted, whatever it says)
+        if (args.length > 2 && (args.length != 4 || !eqICKeyword(args[2].str, "SAMPLES")))
+        {
+            repError(o, "ERR syntax error");
+            return;
+        }
+        if (args.length > 2 && (!parseLong(args[3].str, samples) || samples < 0))
+        {
+            repError(o, samples < 0 ? "ERR syntax error" : "ERR value is not an integer or out of range");
+            return;
+        }
         auto obj = ks.lookup(args[1].str);
         if (obj is null)
         {
@@ -7050,6 +7063,11 @@ private void memoryCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @n
         repMapHeader(o, 1);
         repBulk(o, "keys.count");
         repInt(o, cast(long) ks.length);
+        return;
+    }
+    if (eqICKeyword(args[0].str, "PURGE")) // (nothing to give back by hand)
+    {
+        repSimple(o, "OK");
         return;
     }
     if (args.length && eqICKeyword(args[0].str, "HELP"))
@@ -7219,7 +7237,7 @@ public bool parseMigrateArgs(const(RVal)[] arr, out MigrateArgs m) @nogc nothrow
 
 /// An LFU maxmemory policy ("allkeys-lfu" / "volatile-lfu") tracks access
 /// frequency rather than recency.
-private bool isLfuPolicy(scope const(char)[] p) @nogc nothrow
+public bool isLfuPolicy(scope const(char)[] p) @nogc nothrow
 {
     return p.length >= 3 && p[$ - 3 .. $] == "lfu";
 }
@@ -7257,19 +7275,23 @@ private void objectCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @n
         repInt(o, 1);
     else if (eqICKeyword(sub, "IDLETIME"))
     {
-        import dreads.obj : lruClock;
+        import dreads.obj : LFU_STAMPS, lruClock;
 
         if (lfu)
-            repError(o, "ERR An LFU maxmemory policy is selected, idle time not tracked. Please note that when switching between maxmemory policies at runtime LFU and LRU data will take some time to adjust.");
+            repError(o, "ERR An LFU maxmemory policy is selected, idle time not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.");
         else
-            repInt(o, lruClock >= obj.lruSecs ? lruClock - obj.lruSecs : 0);
+            repInt(o, lruClock >= obj.lruSecs && obj.lruSecs >= LFU_STAMPS ? lruClock - obj.lruSecs : 0);
     }
     else if (eqICKeyword(sub, "FREQ"))
     {
         if (!lfu)
-            repError(o, "ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between maxmemory policies at runtime LFU and LRU data will take some time to adjust.");
+            repError(o, "ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.");
         else
-            repInt(o, obj.lruSecs);
+        {
+            import dreads.obj : lfuCount;
+
+            repInt(o, lfuCount(obj.lruSecs));
+        }
     }
     else
         repUnknownSubcommand(o, "OBJECT", sub);
