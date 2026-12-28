@@ -87,6 +87,34 @@ int run(Env e)
             rep.want("again, open in the log", answers, true);
             rep.want("open in the log", first("other"), CLOSED);
         }
+        {
+            // changed while it runs: who is in stays in, whoever comes needs the new one, on every shard
+            auto c = new Client(port), old = new Client(port);
+            string set(string pass) { return c("CONFIG", "SET", "requirepass", pass, "maxmemory", "7gb").toString; }
+            immutable pass = "a \r\n>b";
+            foreach (x; [c, old])
+                x("AUTH", "other");
+            rep.want("CONFIG SET", set(pass), "OK");
+            rep.want("what else it set", c("CONFIG", "GET", "maxmemory").toString, "[maxmemory, 7516192768]");
+            rep.want("CONFIG GET of it", c("CONFIG", "GET", "requirepass").a[1].s, pass);
+            rep.want("who was in", old("GET", "k").toString, "v");
+            rep.want("the new one", all(pass), CLOSED);
+            rep.want("the one before", ask(port, q("AUTH", "other"))[0].err, true);
+            rep.want("with a value that is refused", c("CONFIG", "SET", "requirepass", "no", "maxmemory", "x").err, true);
+            rep.want("then all is as it was", all(pass), CLOSED);
+            rep.want("hashed in the list", c("ACL", "LIST").toString.canFind(pass), false);
+            rep.want("none", set(""), "OK");
+            rep.want("then nobody is asked", ask(port, q("GET", "k"))[0], "v");
+            rep.want("CONFIG GET of none", c("CONFIG", "GET", "requirepass").a[1].s, "");
+            rep.want("again", set("last"), "OK");
+            c.close;
+            old.close;
+            s.stop(9);
+            s.opts = opts;
+            s.start;
+            rep.want("and without the option", answers, true);
+            rep.want("what was set is in the log", first("last"), CLOSED);
+        }
         s.stop;
         bad |= rep.end(mode);
     }
