@@ -1126,10 +1126,11 @@ private void clearDocs(FtIndex* ix) @nogc nothrow @trusted
 // KeyspaceAllocator owns (vector sets: single-thread allocator, this shard's)
 // are torn down first, on the loop. Small indexes are freed inline. Drops are
 // rare: a mutex-guarded list, one thread for every shard, started on first use.
+// (Without pthreads, on Windows, all are freed inline.)
 
 private enum size_t REAP_MIN_DOCS = 1024;
 
-private __gshared
+version (Posix) private __gshared
 {
     import core.sys.posix.pthread : pthread_mutex_t, pthread_cond_t, pthread_t;
 
@@ -1143,7 +1144,7 @@ private __gshared
     ulong gReaped; // indexes the reaper has freed (tests)
 }
 
-private extern (C) void* reaperMain(void*) @nogc nothrow @trusted
+version (Posix) private extern (C) void* reaperMain(void*) @nogc nothrow @trusted
 {
     import core.sys.posix.pthread : pthread_mutex_lock, pthread_mutex_unlock, pthread_cond_wait;
 
@@ -1162,7 +1163,7 @@ private extern (C) void* reaperMain(void*) @nogc nothrow @trusted
 }
 
 /// Free a dropped (unregistered) index: off the loop when it is big.
-private void dropIndexMemory(FtIndex* ix) @nogc nothrow @trusted
+version (Posix) private void dropIndexMemory(FtIndex* ix) @nogc nothrow @trusted
 {
     import core.sys.posix.pthread : pthread_mutex_lock, pthread_mutex_unlock, pthread_cond_signal,
         pthread_create;
@@ -1203,7 +1204,7 @@ private void dropIndexMemory(FtIndex* ix) @nogc nothrow @trusted
 }
 
 /// Indexes the reaper thread has freed so far.
-ulong ftReapedCount() @nogc nothrow @trusted
+version (Posix) ulong ftReapedCount() @nogc nothrow @trusted
 {
     import core.sys.posix.pthread : pthread_mutex_lock, pthread_mutex_unlock;
 
@@ -1211,6 +1212,16 @@ ulong ftReapedCount() @nogc nothrow @trusted
     auto n = gReaped;
     pthread_mutex_unlock(&gReapMtx);
     return n;
+}
+
+version (Posix) {} else
+{
+    private alias dropIndexMemory = freeIndex;
+
+    ulong ftReapedCount() @nogc nothrow
+    {
+        return 0;
+    }
 }
 
 private void freeIndex(FtIndex* ix) @nogc nothrow @trusted
