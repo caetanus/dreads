@@ -12,7 +12,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # LDC pinned to the dev toolchain (bumpable). install.sh drops it under ~/dlang.
 ARG LDC_VERSION=1.42.0
-RUN curl -fsS https://dlang.org/install.sh | bash -s "ldc-${LDC_VERSION}"
+# (Not `curl | bash`: with the download failed that succeeds, and there is no compiler in the next step.)
+RUN curl -fsS --retry 5 --retry-all-errors https://dlang.org/install.sh -o /tmp/install.sh \
+    && bash /tmp/install.sh "ldc-${LDC_VERSION}" \
+    && test -x /root/dlang/ldc-${LDC_VERSION}/bin/dub && rm /tmp/install.sh
 ENV PATH=/root/dlang/ldc-${LDC_VERSION}/bin:${PATH}
 
 WORKDIR /src
