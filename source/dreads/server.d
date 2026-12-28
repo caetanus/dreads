@@ -11031,11 +11031,13 @@ pragma(inline, false) private bool serveThreadsChunk(C)(C c, ref ByteBuffer inb,
         bool walkedGroup = false;
         size_t gn = 0;
         auto gst = ParseStatus.ok;
+        RVal pc;
+        size_t cs;
         immutable groupStart = pos;
         while (gn < TGROUP)
         {
-            immutable cs = pos;
-            RVal pc;
+            cs = pos;
+            pc = RVal.init;
             gst = parseValue(inb.data, pos, arena, pc);
             if (gst != ParseStatus.ok)
                 break;
@@ -11114,12 +11116,18 @@ pragma(inline, false) private bool serveThreadsChunk(C)(C c, ref ByteBuffer inb,
                 }
             }
         }
+        if (gst == ParseStatus.quoted && keep) // (behind those that came before it)
+        {
+            keep = typedCommand(*c, pc, pos - cs, outb, arena);
+            continue;
+        }
         arena.reset();
         if (gst == ParseStatus.incomplete)
             break;
-        if (gst == ParseStatus.protocolError)
+        if (gst == ParseStatus.protocolError || gst == ParseStatus.unbalanced)
         {
-            repError(outb, "ERR Protocol error");
+            repError(outb, gst == ParseStatus.unbalanced
+                    ? "ERR Protocol error: unbalanced quotes in request" : "ERR Protocol error");
             keep = false;
             break;
         }
@@ -11401,7 +11409,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 c.replyCmdExempt = false;
                 gCmdConn = c; // publish-to-self during this command trails its reply
                 gImportSourceActive = c.importSource; // gate expired-key visits
-                keep = handleCommand(*c, cmd, buf[start .. p], outb, arena);
+                keep = handleApart(*c, cmd, buf[start .. p], outb, arena);
                 gCmdConn = null;
                 gImportSourceActive = false;
                 postCommand(*c, outb, replyPre);
@@ -11625,10 +11633,16 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
     // written before the close instead of being dropped against a dead socket.
 }
 
+/// A command that does not come from the loop of its policy.
+private bool handleApart(ref Conn c, const ref RVal cmd, scope const(ubyte)[] raw, ref ByteBuffer outb, ref Arena arena) nothrow
+{
+    return gThreadsPolicy ? handleCommandThreads(c, cmd, raw, outb, arena) : handleCommand(c, cmd, raw, outb, arena);
+}
+
 /// What the loop above does with a command, for one typed as a line with quotes (apart from it: that loop is
 /// what every command pays for). The last item of `cmd` is the same as RESP, which logs and shards get.
 pragma(inline, false)
-private bool typedCommand(ref Conn c, ref RVal cmd, size_t netIn, ref ByteBuffer outb, ref Arena arena)
+private bool typedCommand(ref Conn c, ref RVal cmd, size_t netIn, ref ByteBuffer outb, ref Arena arena) nothrow
 {
     auto raw = cast(const(ubyte)[]) cmd.arr[$ - 1].str;
     cmd.arr = cmd.arr[0 .. $ - 1];
@@ -11638,7 +11652,7 @@ private bool typedCommand(ref Conn c, ref RVal cmd, size_t netIn, ref ByteBuffer
     c.replyCmdExempt = false;
     gCmdConn = &c;
     gImportSourceActive = c.importSource;
-    immutable keep = handleCommand(c, cmd, raw, outb, arena);
+    immutable keep = handleApart(c, cmd, raw, outb, arena);
     gCmdConn = null;
     gImportSourceActive = false;
     postCommand(c, outb, replyPre);
