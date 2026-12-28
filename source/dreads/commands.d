@@ -3348,6 +3348,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             import core.atomic : atomicLoad, MemoryOrder;
             import dreads.obj : gBlockedClients, gConnectedClients, gDbs, gExpiredKeys, gExpiredFields,
                 gEvictedKeys, gPauseUntilMs, gPauseAll;
+            import dreads.limits : gRejectedConnections;
             import dreads.stream : nowMs;
 
             static ByteBuffer ib; // TLS scratch: INFO payload
@@ -3370,9 +3371,9 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             if (gBlockingKeysHook !is null)
                 gBlockingKeysHook(bkeys, bnokey);
             auto n = snprintf(b.ptr, b.length,
-                    "# Clients\r\nconnected_clients:%lld\r\nblocked_clients:%lld\r\npaused_reason:%s\r\n"
+                    "# Clients\r\nconnected_clients:%lld\r\nmaxclients:%llu\r\nblocked_clients:%lld\r\npaused_reason:%s\r\n"
                     ~ "paused_actions:%s\r\npaused_timeout_milliseconds:%lld\r\n",
-                    gConnectedClients, atomicLoad!(MemoryOrder.raw)(gBlockedClients),
+                    gConnectedClients, gConfig.maxclients, atomicLoad!(MemoryOrder.raw)(gBlockedClients),
                     reason.ptr, actions.ptr, premain);
             ib.append(b[0 .. n]);
             n = snprintf(b.ptr, b.length,
@@ -3393,9 +3394,10 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
 
                 n = snprintf(b.ptr, b.length,
                         "# Stats\r\nexpired_keys:%llu\r\nexpired_fields:%llu\r\nexpired_subkeys:0\r\n"
-                        ~ "evicted_keys:%llu\r\ntotal_error_replies:%llu\r\nmigrate_cached_sockets:%zu\r\n",
+                        ~ "evicted_keys:%llu\r\ntotal_error_replies:%llu\r\nmigrate_cached_sockets:%zu\r\n"
+                        ~ "rejected_connections:%llu\r\n",
                         gExpiredKeys, gExpiredFields, gEvictedKeys, gTotalErrorReplies,
-                        migrateCachedCount());
+                        migrateCachedCount(), atomicLoad!(MemoryOrder.raw)(gRejectedConnections));
                 ib.append(b[0 .. n]);
                 long trackers;
                 size_t keys, readers, prefixes;
