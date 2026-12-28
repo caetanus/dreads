@@ -1,13 +1,15 @@
-# Valkey suite → native UT port ("contrabando")
+# What of Valkey's test suite our unit tests cover
 
-Bringing Valkey's `tests/unit/**/*.tcl` COVERAGE into `dub test` as native
-in-process unittests (harness: `ks.run("CMD", args...)` → RESP reply, drives real
-dispatch, no server). Server-only scenarios (protocol framing, multi-client,
-keyspace push over the wire, replication, DEBUG-internals, config-limits) stay in
-the blackbox sweep. Credit: THIRD_PARTY_NOTICES (Valkey BSD-3). One file per turn;
-each real behaviour diff found becomes a fix, not a skip.
+dreads has no code of Valkey. Its tests are another matter: what a client may expect of a server that speaks
+this protocol is written down best in Valkey's `tests/unit/**/*.tcl`. The scenarios and the answers expected
+there are written anew in D here, and run in `dub test` against our own dispatch, with no server
+(`ks.run("CMD", args...)`). Where we differed, we changed the server and not the test. The licence (BSD 3-Clause)
+and the notice are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-## Ported to UT
+What takes a server (framing, several clients, pushes, replication, limits of the configuration) is run as it
+is, by Valkey's own runner against a live dreads.
+
+## In our unit tests
 - [x] `type/incr` → `valkey_incr_tests.d` (4 tests: int paths, errors, INCRBYFLOAT ±)
 - [x] `type/string` → `valkey_string_tests.d` (5 tests: set/get/mget/getset, mset/msetnx, extended SET NX/XX/GET, append/strlen/setrange/getrange, LCS)
 - [x] `bitfield` → `valkey_bitfield_tests.d` (4 tests: set/get, #idx, overflow wrap/sat, RO)
