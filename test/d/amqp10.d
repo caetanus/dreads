@@ -134,6 +134,14 @@ final class Receiver : Link
         send(list('\x13', uint_(0), uint_(2048), uint_(0), uint_(2048), uint_(0), uint_(0), uint_(credit))); // flow
     }
 
+    /// Wait until the server has said that it knows of our credit (while nothing is on its way to us).
+    void ready(uint credit)
+    {
+        send(list('\x13', uint_(0), uint_(2048), uint_(0), uint_(2048), uint_(0), uint_(cast(uint) ids.length), uint_(credit),
+                NULL, FALSE, TRUE)); // flow, to be answered
+        until('\x13');
+    }
+
     /// Wait for one more.
     void next()
     {
