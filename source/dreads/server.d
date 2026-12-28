@@ -17737,7 +17737,7 @@ private void statBlockingReply(scope const(char)[] uname, ref ByteBuffer o,
 /// wake on any XADD via gKeyActivity — the group's lastDelivered cursor serializes
 /// who gets which entry, so no per-key FIFO hand-off is needed). Unlike XREAD it
 /// is a WRITE — a served pass advances the cursor and registers the PEL, so it is
-/// logged (rewritten without BLOCK, exactly what the non-blocking path logs).
+/// logged (see logReadAt), exactly as the non-blocking path does.
 private void xreadgroupBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
         ulong timeoutMs, ref ByteBuffer o, ref Arena arena) nothrow
 {
@@ -17787,7 +17787,8 @@ private void xreadgroupBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
                 myAof().append(propagationOverride.data);
             noteWriteInside(cmd2); // (it gives the ones who wait nothing to read)
         }
-        propagationOverride.clear();
+        scope (exit)
+            propagationOverride.clear();
         // a real error (NOGROUP, WRONGTYPE, bad id) surfaces immediately
         if (rep.length > 0 && rep[0] == '-')
         {
@@ -17799,7 +17800,7 @@ private void xreadgroupBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
             // served: a `>` delivery advanced the cursor + PEL — reply, log, wake
             o.append(attempt.data);
             if (myAof().enabled)
-                myAof().append(synth.data);
+                myAof().append(propagationOverride.empty ? synth.data : propagationOverride.data);
             noteWrite(cmd2);
             return;
         }
