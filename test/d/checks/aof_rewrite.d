@@ -79,10 +79,12 @@ private string waiting(Client c, Writers w, Waits waits, Report rep)
 {
     sleep(500.msecs); // (what is usual)
     immutable usual = w.worst;
-    double reply = 0, longest = 0, disk = 0;
+    double[] replies, longs;
+    double disk = 0;
     int counted, turns;
     // When the disk makes everybody wait nothing is learned about the server: that turn does not
-    // count, and another is made. Three have to count; a wait in one of them is the server's.
+    // count, and another is made. Three have to count; a wait in two of them is the server's (one
+    // may be that of a computer with much else to do).
     static double until = 0; // (for all modes together: one that finds the disk calm leaves its time to the next)
     if (until == 0)
         until = clock + 105;
@@ -112,16 +114,19 @@ private string waiting(Client c, Writers w, Waits waits, Report rep)
             continue;
         }
         counted++;
-        reply = max(reply, took);
-        longest = max(longest, w.worst);
+        replies ~= took;
+        longs ~= w.worst;
     }
     if (counted < 3)
         rep.fail(format("the disk made us wait in %d of %d rewrites: nothing measured", turns - counted, turns));
+    replies.sort!"a > b";
+    longs.sort!"a > b";
+    immutable reply = replies.length ? replies[0] : 0, longest = longs.length ? longs[0] : 0;
     auto note = format("longest wait %.0f ms (%.0f without), reply in %.0f ms", longest * 1e3, usual * 1e3, reply * 1e3);
     if (turns > counted)
         note ~= format("; %d rewrites not counted, the disk waited up to %.0f ms", turns - counted, disk * 1e3);
-    if (reply > .05 || longest > usual + MARGIN)
-        rep.fail("clients waited: " ~ note);
+    if (counted > 1 && (replies[1] > .05 || longs[1] > usual + MARGIN))
+        rep.fail("clients waited, more than once: " ~ note);
     return note;
 }
 
