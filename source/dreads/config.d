@@ -166,6 +166,8 @@ public struct Config
     ulong maxclients = 10_000;
     uint timeout = 0; // seconds without a command after which a client is let go (0: never)
     uint tcpKeepalive = 300; // see limits.keepAlive
+    long slowlogLogSlowerThan = 10_000; // microseconds; 0: every command, -1: none (see dreads.slowlog)
+    long slowlogMaxLen = 128, slowlogEntryMaxArgc = 32, slowlogEntryMaxStringLen = 128;
     ulong autoAofRewritePercentage = 100; // the log is rewritten when it grew by this much (0: never)...
     ulong autoAofRewriteMinSize = 64UL * 1024 * 1024; // ...and has at least this
     ulong protoMaxBulkLen = 512UL * 1024 * 1024;
@@ -853,6 +855,18 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
         catch (Exception)
             return false;
         return true;
+    case "slowlog-log-slower-than", "slowlog-max-len", "slowlog-entry-max-argc", "slowlog-entry-max-string-len":
+        try
+        {
+            immutable n = value.to!long;
+            if (n < (name == "slowlog-log-slower-than" ? -1 : name == "slowlog-entry-max-argc" ? 2 : 0))
+                return false;
+            (name == "slowlog-log-slower-than" ? cfg.slowlogLogSlowerThan : name == "slowlog-max-len" ? cfg.slowlogMaxLen
+                    : name == "slowlog-entry-max-argc" ? cfg.slowlogEntryMaxArgc : cfg.slowlogEntryMaxStringLen) = n;
+        }
+        catch (Exception)
+            return false;
+        return true;
     case "auto-aof-rewrite-percentage":
         try
         {
@@ -961,6 +975,7 @@ public bool isRuntimeSettable(string lname) nothrow
         "tracking-table-max-keys", "stream-node-max-entries", "stream-node-max-bytes",
         "proto-max-bulk-len", "client-query-buffer-limit", "auto-aof-rewrite-percentage", "auto-aof-rewrite-min-size",
         "maxclients", "timeout", "tcp-keepalive", "requirepass",
+        "slowlog-log-slower-than", "slowlog-max-len", "slowlog-entry-max-argc", "slowlog-entry-max-string-len",
         "rdb-version-check", "hll-sparse-max-bytes", "aof-use-rdb-preamble":
         return true;
     default:

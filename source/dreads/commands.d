@@ -175,7 +175,7 @@ public bool plainIncr(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, int
 {
     import dreads.det : freezeClock;
 
-    if (cmd.type != RType.Array || cmd.arr.length != 2 || cmd.arr[0].type != RType.BulkString
+    if (cmd.type != RType.Array || cmd.arr.length != gPlainArgs[1] || cmd.arr[0].type != RType.BulkString
             || cmd.arr[1].type != RType.BulkString)
         return false;
     freezeClock(0);
@@ -188,9 +188,10 @@ public bool plainIncr(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, int
 /// GET key and SET key value, exactly as `dispatch` serves them. They have a small
 /// function of their own among the hot ones: inside that huge switch they moved with
 /// every change to it, now and then onto cache sets the rest of the path uses.
-/// False: not one of them, nothing was done.
+/// False: not in that form, nothing was done. (Which of them it is, is the caller's to ask:
+/// the others need not come here to be sent back.)
 @hotText
-public bool dispatchPlain(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, int idx) @nogc nothrow
+public bool dispatchPlain(bool isGet)(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o) @nogc nothrow
 {
     import dreads.det : freezeClock;
 
@@ -199,16 +200,13 @@ public bool dispatchPlain(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o,
         return a.type == RType.BulkString || a.type == RType.SimpleString;
     }
 
-    immutable isGet = idx == cmdIx!"get";
-    if (!isGet && idx != cmdIx!"set")
-        return false;
-    if (cmd.type != RType.Array || cmd.arr.length != (isGet ? 2 : 3)
+    if (cmd.type != RType.Array || cmd.arr.length != gPlainArgs[isGet]
             || !text(cmd.arr[0]) || !text(cmd.arr[1]) || (!isGet && !text(cmd.arr[2])))
         return false;
     freezeClock(0);
     gNotifyDb = ks.db;
     auto key = cmd.arr[1].str;
-    if (isGet)
+    static if (isGet)
     {
         bool wrong;
         auto obj = ks.lookupTyped(key, ObjType.str, wrong);
@@ -218,23 +216,80 @@ public bool dispatchPlain(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o,
             repNullBulk(o);
         else
             repStrVal(o, obj.str);
-        return true;
     }
-    repSimple(o, "OK");
-    ulong oldTtl;
-    bool isNew;
-    auto obj = ks.setStrGet!false(key, cmd.arr[2].str, oldTtl, isNew);
-    if (oldTtl != 0)
-        ks.retimeExpire(key, oldTtl, 0);
-    obj.expireAtMs = 0;
-    notifyKeyspaceEvent(NClass.str, "set", key);
+    else
+    {
+        repSimple(o, "OK");
+        ulong oldTtl;
+        bool isNew;
+        auto obj = ks.setStrGet!false(key, cmd.arr[2].str, oldTtl, isNew);
+        if (oldTtl != 0)
+            ks.retimeExpire(key, oldTtl, 0);
+        obj.expireAtMs = 0;
+        notifyKeyspaceEvent(NClass.str, "set", key);
+    }
     return true;
+}
+
+/// The words of a plain SET, and of GET and INCR. None has as many while every command is timed: dispatch does it.
+private __gshared size_t[2] gPlainArgs = [3, 2];
+
+/// Told of a command that took long, and how many ticks.
+public __gshared void function(const(RVal)[] cmd, ulong took) nothrow gSlowHook;
+
+/// The words from which on a command is timed: 0 for those that can take long whatever is asked (on how
+/// much data there is it depends), 100 for the others, which take long only for all they are given.
+private enum ubyte[gCmdCats.length] TIMED_FROM = () {
+    import dreads.aclcat : AclCat;
+
+    ubyte[gCmdCats.length] t;
+    foreach (i, c; gCmdCats)
+        t[i] = (c.cats & AclCat.slow) != 0 && c.name != "set" ? 0 : 100;
+    return t;
+}();
+
+public __gshared ubyte[gCmdCats.length] gTimedFrom = TIMED_FROM;
+
+/// Whether every command is to be timed.
+public void timeAll(bool all) @trusted @nogc nothrow
+{
+    static immutable some = TIMED_FROM;
+    foreach (i, ref n; gTimedFrom)
+        n = all ? 0 : some[i];
+    gPlainArgs[0] = all ? size_t.max : 3;
+    gPlainArgs[1] = all ? size_t.max : 2;
 }
 
 /// Executes one client command, appending the reply to o.
 /// Returns false when the connection should be closed (QUIT).
+/// (Inlined, so that a command that is not timed does not pay for one more call.)
+pragma(inline, true)
 public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref Arena arena,
         ulong applyTime = 0, int knownIdx = -1) @nogc nothrow
+{
+    import dreads.slowlog : gSlowTicks, ticks;
+
+    immutable timed = knownIdx < 0 || cmd.arr.length >= gTimedFrom[knownIdx];
+    immutable from = timed ? ticks() : 0;
+    immutable keep = dispatchIn(cmd, ks, o, arena, applyTime, knownIdx);
+    if (timed)
+    {
+        immutable took = ticks() - from;
+        if (took > gSlowTicks)
+            wasSlow(cmd, took);
+    }
+    return keep;
+}
+
+pragma(inline, false)
+public void wasSlow(const ref RVal cmd, ulong took) @nogc nothrow
+{
+    if (gSlowHook !is null && cmd.type == RType.Array && cmd.arr.length)
+        (cast(void function(const(RVal)[], ulong) nothrow @nogc) gSlowHook)(cmd.arr, took);
+}
+
+public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref Arena arena,
+        ulong applyTime, int knownIdx) @nogc nothrow
 {
     // freeze the clock for this command: wall time now, or the logged time
     // when replaying a committed raft entry (deterministic apply on replicas)
@@ -4709,26 +4764,53 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
         }
     case cmdIx!"slowlog":
         {
+            import dreads.slowlog : slowlogGet, slowlogLen, slowlogReset;
+
+            long most = 10;
             if (args.length >= 1 && eqICKeyword(args[0].str, "RESET"))
+            {
+                (cast(void function() nothrow @nogc)&slowlogReset)();
                 repSimple(o, "OK");
+            }
             else if (args.length >= 1 && eqICKeyword(args[0].str, "LEN"))
-                repInt(o, 0);
+                repInt(o, (cast(long function() nothrow @nogc)&slowlogLen)());
             else if (args.length >= 1 && eqICKeyword(args[0].str, "HELP"))
                 repHelp!"SLOWLOG"(o);
+            else if (args.length >= 2 && (!parseLong(args[1].str, most) || most < -1))
+                repError(o, "ERR count should be greater than or equal to -1");
             else
-                repArrayHeader(o, 0); // GET
+                (cast(void function(long, ref ByteBuffer) nothrow @nogc)&slowlogGet)(most, o);
             break;
         }
-    case cmdIx!"commandlog": // Valkey 8's generalized SLOWLOG; nothing is logged yet
+    case cmdIx!"commandlog": // Valkey 8's: SLOWLOG is its type `slow`; those of big requests and answers are empty
         {
-            if (args.length >= 1 && eqICKeyword(args[0].str, "RESET"))
-                repSimple(o, "OK");
-            else if (args.length >= 1 && eqICKeyword(args[0].str, "LEN"))
-                repInt(o, 0);
+            import dreads.slowlog : slowlogGet, slowlogLen, slowlogReset;
+
+            // GET count type, LEN type, RESET type
+            immutable get = args.length == 3 && eqICKeyword(args[0].str, "GET");
+            immutable len = args.length == 2 && eqICKeyword(args[0].str, "LEN");
+            if (get || len || args.length == 2 && eqICKeyword(args[0].str, "RESET"))
+            {
+                auto type = args[$ - 1].str;
+                immutable slow = eqICKeyword(type, "SLOW");
+                long most;
+                if (!slow && !eqICKeyword(type, "LARGE-REQUEST") && !eqICKeyword(type, "LARGE-REPLY"))
+                    repError(o, "ERR type should be one of the following: slow, large-request, large-reply");
+                else if (get && (!parseLong(args[1].str, most) || most < -1))
+                    repError(o, "ERR count should be greater than or equal to -1");
+                else if (get)
+                    (cast(void function(long, ref ByteBuffer) nothrow @nogc)&slowlogGet)(slow ? most : 0, o);
+                else if (len)
+                    repInt(o, slow ? (cast(long function() nothrow @nogc)&slowlogLen)() : 0);
+                else
+                {
+                    if (slow)
+                        (cast(void function() nothrow @nogc)&slowlogReset)();
+                    repSimple(o, "OK");
+                }
+            }
             else if (args.length >= 1 && eqICKeyword(args[0].str, "HELP"))
                 repHelp!"COMMANDLOG"(o);
-            else if (args.length >= 1 && eqICKeyword(args[0].str, "GET"))
-                repArrayHeader(o, 0);
             else
                 repUnknownSubcommand(o, "COMMANDLOG", args.length ? args[0].str : "");
             break;

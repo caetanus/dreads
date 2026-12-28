@@ -34,7 +34,7 @@ import dreads.acl : AclUser, aclUser, aclInit, aclCheckPassword, aclGetOrCreate,
     aclCanAccessDb, aclCanAccessKey, forEachCommandKey;
 import dreads.aclcat : CMD_NAME_MAX, cmdIx, gCmdCats;
 import dreads.cluster : isForeign;
-import dreads.cmdform : gFormChecked, refusedForm;
+import dreads.cmdform : gFormChecked, isWord, refusedForm;
 import dreads.authpw : initAuthPw;
 import dreads.aof : Aof, aofLoad, aofRewrite, aofShardFile;
 import dreads.commands : dispatch, dispatchPlain, globMatch, globMatchAny, isWriteCommand, isPausedByWrite,
@@ -56,6 +56,7 @@ private bool heldByWritePause(scope const(char)[] uname, const ref RVal cmd) @no
 import dreads.config : applyDirective, gConfig, isRuntimeSettable, isCompatModeParam, parseMemory;
 import dreads.tls : SSL_CTX, TlsClientAuth, TlsConn, tlsServerCtx, gTlsCtx;
 import dreads.mem : Arena, ByteBuffer;
+import dreads.slowlog : gSlowEvery, gSlowTicks, slowlogNote, slowlogSettle, slowlogStart, ticks;
 import dreads.alloc : ConnAllocator;
 import emplace.vector : Vector;
 import emplace.smartptr : Shared, Weak;
@@ -1879,6 +1880,13 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         if (aofPath !is null && !setupAof(aofPath))
             return 1;
         aclRequirePass(); // before the first client, and before the shards copy the users
+        {
+            import dreads.commands : gSlowHook;
+
+            gSlowHook = &slowHere;
+            slowlogStart(); // (what the log had is not looked at)
+            laneSettle();
+        }
 
         if (gConfig.clusterEnabled)
         {
@@ -2585,6 +2593,8 @@ bool replyOff, replySkipNext, replyCmdExempt;
     void*[PIPELINE_CAP] pendingWrites;
     size_t pendingCount;
     bool inExec;
+    bool timing; // handleTimed is at it
+
     bool multiHasScript; // the queued transaction calls scripts
     bool scriptCaller; // synthetic conn of a broadcast redis.call (HOP_SCRIPT)
     // Sharding pipeline (independent of raft): a keyed command whose owner is any
@@ -4525,7 +4535,8 @@ private void shardDrainLoop() nothrow
                     else
                     {
                         immutable errPrev = gTotalErrorReplies;
-                        if (!dispatchPlain(cmd, *myKeyspace(db), reply, opcode))
+                        if (!(opcode == cmdIx!"get" ? dispatchPlain!true(cmd, *myKeyspace(db), reply)
+                                : opcode == cmdIx!"set" && dispatchPlain!false(cmd, *myKeyspace(db), reply)))
                             cast(void) dispatchWrite(cmd, *myKeyspace(db), reply, arena, 0, opcode);
                         // commandstats/errorstats on the OWNER (phase 2.5c): the
                         // requester's executeCommand returns at the hop, before
@@ -4716,7 +4727,12 @@ private void shardDrainLoop() nothrow
                         cast(void) dispatch(cmd, *myKeyspace(db), reply, arena);
                 }
                 else if (opcode == cmdIx!"debug")
+                {
+                    immutable from = ticks();
                     debugCmd(cx, cmd.arr[1 .. $], reply); // SLEEP only (see router)
+                    if (ticks() - from > gSlowTicks)
+                        slowHere(cmd.arr, ticks() - from);
+                }
                 else if (gConfig.maxmemory && refusedByMaxmemory(opcode, reply))
                 {
                 }
@@ -11102,7 +11118,7 @@ unittest
     assert(rawNameWord("ab") != rawNameWord("ba") && rawNameWord("INCRBY12") != rawNameWord("INCRBY21"));
 }
 
-private __gshared byte gExpressLaneState; // 0 unknown, 1 on, 2 off (DREADS_EXPRESS_LANE=0)
+private __gshared byte gExpressLaneState; // 0 unknown, 1 on, 2 off (DREADS_EXPRESS_LANE=0), 3 off while every command is timed
 
 @hotText
 private @property bool gExpressLane() @trusted nothrow @nogc
@@ -11115,6 +11131,19 @@ private @property bool gExpressLane() @trusted nothrow @nogc
         gExpressLaneState = (v !is null && v[0] == '0') ? 2 : 1;
     }
     return gExpressLaneState == 1;
+}
+
+/// (`gSlowEvery` may have changed)
+private void laneSettle() @trusted nothrow @nogc
+{
+    import dreads.commands : timeAll;
+
+    cast(void) gExpressLane; // (known now)
+    if (gExpressLaneState != 2)
+        gExpressLaneState = gSlowEvery ? 3 : 1;
+    timeAll(gSlowEvery);
+    foreach (i, ref t; gTimedNow)
+        t = gSlowEvery || gTimedHere[i];
 }
 
 // THE EXPRESS LANE. True when `cmd` is a pure data command AND every gate that
@@ -11204,6 +11233,53 @@ private bool handleCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] 
         }
     }
     return handleCommandFull(c, cmd, rawCmd, o, arena);
+}
+
+/// Those that run on the connection's thread and call others. (dispatch times the rest: where the keys are.)
+private immutable bool[gCmdCats.length] gTimedHere = () {
+    bool[gCmdCats.length] t;
+    foreach (i, c; gCmdCats)
+        foreach (name; ["eval", "evalsha", "eval_ro", "evalsha_ro", "fcall", "fcall_ro", "debug"])
+            t[i] |= c.name == name;
+    return t;
+}();
+
+private __gshared bool[gCmdCats.length] gTimedNow = gTimedHere; // or all (see laneSettle)
+
+pragma(inline, false)
+private bool handleTimed(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd, ref ByteBuffer o,
+        ref Arena arena, int op, scope const(char)[] execs = null) nothrow // execs: its name, if EXEC runs it
+{
+    import dreads.aclcat : cmdIx;
+
+    c.timing = true;
+    scope (exit)
+        c.timing = false;
+    immutable own = gTimedHere[op], pend = c.shardPendCount, multi = c.inMulti && execs is null;
+    immutable from = ticks();
+    tNoted = null;
+    immutable keep = execs is null ? handleCommandFull(c, cmd, rawCmd, o, arena)
+        : executeCommand(c, cmd, rawCmd, o, arena, op, execs);
+    immutable took = ticks() - from;
+    // (not what only queued, waited, went to another shard, or was timed there; nor EXEC: what it ran is noted)
+    if (took > gSlowTicks && !gCmdBlockingHop[op] && op != cmdIx!"exec" && !(multi && !gAnsweredHere[op])
+            && c.shardPendCount <= pend && tNoted !is cmd.arr.ptr
+            && op != cmdIx!"slowlog" && op != cmdIx!"commandlog" && (own || !sharded() || gAnsweredHere[op] || !gUnitCmd[op]))
+        slowlogNote(cmd.arr, took, c.addr[], c.clientName[]);
+    return keep;
+}
+
+private const(RVal)* tNoted; // TLS: the last one that dispatch found slow
+
+/// See dreads.commands.gSlowHook.
+private void slowHere(const(RVal)[] cmd, ulong took) nothrow
+{
+    tNoted = cmd.ptr;
+    auto c = tInDrain ? null : gCmdConn;
+    if (c is null || !c.inExec && (c.lastOpcode < 0 || !isWord(cmd[0].str, gCmdCats[c.lastOpcode].name)))
+        slowlogNote(cmd, took, null, null);
+    else
+        slowlogNote(cmd, took, c.addr[], c.clientName[]);
 }
 
 // A command owned by THIS shard while cross-shard replies sit ahead of it in
@@ -11863,6 +11939,8 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
     }
     auto lname = cast(const(char)[]) c.lastCmdBuf[0 .. c.lastCmdLen];
     immutable int opcode = opcodeV;
+    if (expect(opcode >= 0 && gTimedNow[opcode], false) && !c.timing)
+        return handleTimed(c, cmd, rawCmd, o, arena, opcode);
     // stash the raw arg[1] token so a container command can render as
     // `container|subcommand` in CLIENT LIST. Only a container's is ever shown
     // (appendConnInfo tests aclIsContainer), so a data command skips the copy;
@@ -12212,6 +12290,8 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         if (opcode >= 0 && gFormChecked[opcode]
                 && refusedForm(opcode, lname, cmd.arr, gConfig.clusterEnabled, false, o))
             return true; // (EXEC's)
+        if (opcode >= 0 && gTimedNow[opcode] && !c.timing)
+            return handleTimed(c, cmd, rawCmd, o, arena, opcode, lname);
     }
     // The uppercase name, built on first use: a pure data command (the hot
     // path) never asks for it, so it no longer pays the copy per command.
@@ -13172,8 +13252,9 @@ private bool runDataCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     gWriteNoOp = false; // a write command may flag itself a no-op (SETBIT/BITFIELD)
     import dreads.aclcat : cmdIx;
 
-    bool keep = dispatchPlain(cmd, *c.dbp, o, cidx)
-        || (cidx == cmdIx!"incr" || cidx == cmdIx!"decr") && plainIncr(cmd, *c.dbp, o, cidx);
+    bool keep = cidx == cmdIx!"get" ? dispatchPlain!true(cmd, *c.dbp, o)
+        : cidx == cmdIx!"set" ? dispatchPlain!false(cmd, *c.dbp, o)
+        : (cidx == cmdIx!"incr" || cidx == cmdIx!"decr") && plainIncr(cmd, *c.dbp, o, cidx);
     if (!keep)
     {
         keep = dispatch(cmd, *c.dbp, o, arena, 0, cidx); // integer dispatch: no re-resolution
@@ -13699,6 +13780,18 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
                 auto n = snprintf(b.ptr, b.length, "%llu", gConfig.streamNodeMaxBytes);
                 repBulk(o, b[0 .. n]);
                 break;
+            case "slowlog-log-slower-than":
+                repLong(o, b, gConfig.slowlogLogSlowerThan);
+                break;
+            case "slowlog-max-len":
+                repLong(o, b, gConfig.slowlogMaxLen);
+                break;
+            case "slowlog-entry-max-argc":
+                repLong(o, b, gConfig.slowlogEntryMaxArgc);
+                break;
+            case "slowlog-entry-max-string-len":
+                repLong(o, b, gConfig.slowlogEntryMaxStringLen);
+                break;
             case "auto-aof-rewrite-percentage":
                 repLong(o, b, gConfig.autoAofRewritePercentage);
                 break;
@@ -13861,6 +13954,8 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             cast(void) applyOne(n, values[i], gConfig, false);
         accessClock(); // (the policy may count uses now)
         aofSyncPolicy();
+        slowlogSettle();
+        laneSettle();
         import dreads.notify : parseNotifyFlags, notifyFlagsToString;
         import dreads.obj : gActiveExpire, gActiveEviction;
 
@@ -13931,6 +14026,10 @@ private static immutable CfgMeta[] gCfgMeta = [
     {"appendfsync", "enum", ["always", "everysec", "no"]},
     {"appendfilename", "string"},
     {"aof-use-rdb-preamble", "bool"},
+    {"slowlog-log-slower-than", "numeric", null, true, -1, long.max},
+    {"slowlog-max-len", "numeric", null, true, 0, long.max},
+    {"slowlog-entry-max-argc", "numeric", null, true, 2, long.max},
+    {"slowlog-entry-max-string-len", "numeric", null, true, 0, long.max},
     {"auto-aof-rewrite-percentage", "numeric", null, true, 0, int.max},
     {"auto-aof-rewrite-min-size", "numeric", null, true, 0, long.max},
     {"acllog-max-len", "numeric", null, true, 0, long.max},
