@@ -163,6 +163,9 @@ public struct Config
     long streamNodeMaxEntries = 100;
     long trackingTableMaxKeys = 1_000_000; // CLIENT TRACKING: keys remembered (0: no limit)
     ulong streamNodeMaxBytes = 4096;
+    ulong maxclients = 10_000;
+    uint timeout = 0; // seconds without a command after which a client is let go (0: never)
+    uint tcpKeepalive = 300; // see limits.keepAlive
     ulong autoAofRewritePercentage = 100; // the log is rewritten when it grew by this much (0: never)...
     ulong autoAofRewriteMinSize = 64UL * 1024 * 1024; // ...and has at least this
     ulong protoMaxBulkLen = 512UL * 1024 * 1024;
@@ -828,6 +831,28 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
         return parseLongCfg(value, cfg.streamNodeMaxEntries);
     case "stream-node-max-bytes":
         return parseMemory(value, cfg.streamNodeMaxBytes);
+    case "maxclients":
+        try
+        {
+            immutable n = value.to!ulong;
+            if (n == 0 || n > uint.max)
+                return false;
+            cfg.maxclients = n;
+        }
+        catch (Exception)
+            return false;
+        return true;
+    case "timeout", "tcp-keepalive":
+        try
+        {
+            immutable n = value.to!uint;
+            if (n > int.max)
+                return false;
+            (name == "timeout" ? cfg.timeout : cfg.tcpKeepalive) = n;
+        }
+        catch (Exception)
+            return false;
+        return true;
     case "auto-aof-rewrite-percentage":
         try
         {
@@ -935,6 +960,7 @@ public bool isRuntimeSettable(string lname) nothrow
         "zset-max-listpack-value", "zset-max-ziplist-value",
         "tracking-table-max-keys", "stream-node-max-entries", "stream-node-max-bytes",
         "proto-max-bulk-len", "client-query-buffer-limit", "auto-aof-rewrite-percentage", "auto-aof-rewrite-min-size",
+        "maxclients", "timeout", "tcp-keepalive",
         "rdb-version-check", "hll-sparse-max-bytes", "aof-use-rdb-preamble":
         return true;
     default:
@@ -992,7 +1018,7 @@ public bool isCompatModeParam(string lname) nothrow
     switch (lname)
     {
     case "bind", "unixsocket", "hash-seed", "rename-command",
-        "tcp-backlog", "tcp-keepalive", "timeout",
+        "tcp-backlog",
         "repl-diskless-sync", "repl-diskless-load", "rdb-key-save-delay",
         "propagation-error-behavior", "latency-tracking", "io-threads":
         return true;
