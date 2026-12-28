@@ -128,19 +128,26 @@ private void whole(ushort port, Report rep)
 /// A consumer that comes before the others and goes must leave them the queue.
 private void gone(ushort port, Report rep)
 {
+    enum queue = "prio";
     auto see = new Amqp(port), low = new Amqp(port);
     scope (exit)
     {
         see.cut();
         low.cut();
     }
-    see.queue("prio");
-    low.consume("prio", 100);
+    see.queue(queue);
+    low.consume(queue, 100);
     foreach (way; ["detach", "end", "cut"])
     {
-        auto high = new Receiver(port, "prio", 100, 5);
-        see.post("", "prio", "to the higher");
-        high.next();
+        auto high = new Receiver(port, queue, 100, 5);
+        scope (exit) high.cut();
+        high.ready(100); // (without credit it is not the first)
+        see.post("", queue, "to the higher");
+        try
+            high.next();
+        catch (Exception x)
+            return rep.fail(format("%s: the one with a higher priority has nothing, the lower one %s, in the queue %d (before the %s)",
+                    x.msg, low.got.map!(m => m.body_), see.queue(queue, Decl(true)), way));
         high.settle(high.ids.length - 1, high.ids.length - 1, Outcome.accepted);
         rep.want("the lower one meanwhile", low.got.length, 0);
         if (way == "detach")
@@ -149,22 +156,32 @@ private void gone(ushort port, Report rep)
             high.end();
         else
             high.cut();
-        see.post("", "prio", "to the lower");
+        see.post("", queue, "to the lower");
         if (!low.expect(1, 2.seconds))
             return rep.fail(format("after the %s of one with a higher priority (AMQP 1.0) nobody is fed", way));
         low.ack(low.got[0].tag);
         low.got = null;
-        high.cut();
     }
     // one that has no room leaves the rest to the others
-    auto high = new Receiver(port, "prio", 2, 5);
+    auto high = new Receiver(port, queue, 2, 5);
     scope (exit) high.cut();
+    high.ready(2);
     foreach (i; 0 .. 6)
-        see.post("", "prio", i.to!string);
+        see.post("", queue, i.to!string);
     high.next();
     high.next();
     low.expect(4, 2.seconds);
     rep.want("to the lower when the higher has no credit", low.got.map!(m => m.body_).array, ["2", "3", "4", "5"]);
+    low.got = null;
+    // from when the server says that it knows of new credit it is the first again
+    foreach (i; 0 .. 5)
+    {
+        sleep(3.msecs); // (it is known to have none)
+        high.ready(1);
+        see.post("", queue, "again");
+        high.next();
+        rep.want("the lower one after new credit", low.got.length, 0);
+    }
 }
 
 int run(Env e)

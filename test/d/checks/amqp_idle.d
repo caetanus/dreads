@@ -5,6 +5,7 @@ module checks.amqp_idle;
 import lib, amqp, amqp10;
 import raw : spread;
 import std.file : readText;
+import std.string : strip;
 
 private enum N = 200; // consumers of a kind
 
@@ -13,6 +14,19 @@ private double used(Server s)
 {
     auto f = readText(format("/proc/%d/stat", s.id)).findSplitAfter(") ")[1].split;
     return (f[11].to!double + f[12].to!double) / 100;
+}
+
+/// How many times they went to sleep: what they do, whatever else the computer has to do.
+private long slept(Server s)
+{
+    import std.file : dirEntries, SpanMode;
+
+    long n;
+    foreach (t; dirEntries(format("/proc/%d/task", s.id), SpanMode.shallow))
+        foreach (l; readText(t.name ~ "/status").splitter('\n'))
+            if (l.startsWith("voluntary_ctxt_switches:"))
+                n += l.findSplitAfter(":")[1].strip.to!long;
+    return n;
 }
 
 private void check(Server s, ushort port, Report rep)
@@ -44,13 +58,16 @@ private void check(Server s, ushort port, Report rep)
     void costs(string kind)
     {
         sleep(500.msecs);
-        immutable was = s.used;
+        immutable was = s.used, slept = s.slept;
         sleep(2.seconds);
         immutable share = (s.used - was) / 2;
-        if (share > .1)
+        note(format("%d consumers of an empty queue (%s): %.1f%% of a core, awake %d times a second", N, kind, share * 100, (s.slept - slept) / 2));
+        // (8 to 15% as it is, more or less with what else the computer does; 150% when each looks again and again)
+        if (share > .3)
             rep.fail(format("%d consumers of an empty queue (%s) keep %.0f%% of a core busy", N, kind, share * 100));
     }
 
+    costs("no");
     foreach (queue; ["plain", "prio"])
     {
         foreach (_; 0 .. N)

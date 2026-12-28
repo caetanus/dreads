@@ -550,6 +550,7 @@ private struct A10Link
     int prio; // attach properties "rabbitmq:priority" (consumer preference)
     ulong number; // among the consumers of its queue
     Line line; // which of those is fed
+    bool told; // its line, that we have no credit
     immutable(ubyte)[] srcFilterRaw; // client source filter-set (echoed back:
     // stream consumers refuse an attach whose source drops their filters)
     // --- STREAM consumption (v2): non-destructive positional reads ---
@@ -1431,6 +1432,8 @@ private void a10HandleFlow(A10Conn c, ushort fchan, ref A10Dec fields, uint nf) 
         }
         now &= !l.drain; // (or it is answered when there is nothing more)
     }
+    if (l.line !is null && l.outCredit > 0 && ps.window > 0)
+        l.line.room(l.number, true, l.told); // (before it is answered: from then on it goes first)
     if (now)
         a10SendFlow(c, fchan, ps, l);
     wakeLinks(c);
@@ -4475,7 +4478,6 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle, string rkey,
             ByteBuffer pay;
             ByteBuffer outd;
             ByteBuffer msg;
-            bool told; // that we have no credit
             scope (exit)
                 a10Flush(cc);
             scope (exit)
@@ -4540,7 +4542,7 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle, string rkey,
                         continue;
                     }
                     if (line !is null)
-                        line.room(number, false, told);
+                        line.room(number, false, pl5.told);
                     a10Flush(cc);
                     try
                         sleep(1.msecs);
@@ -4556,7 +4558,7 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle, string rkey,
                 if (ps5.unsettled.length >= A10_MAX_UNSETTLED_PER_SESSION)
                 {
                     if (line !is null)
-                        line.room(number, false, told);
+                        line.room(number, false, pl5.told);
                     a10Flush(cc);
                     try
                         sleep(1.msecs);
@@ -4566,7 +4568,7 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle, string rkey,
                 }
                 if (line !is null)
                 {
-                    line.room(number, true, told);
+                    line.room(number, true, pl5.told);
                     if (!line.mine(number, prio))
                     {
                         a10Flush(cc);

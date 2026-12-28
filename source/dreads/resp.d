@@ -36,7 +36,9 @@ public enum ParseStatus : ubyte
 {
     ok,
     incomplete,
-    protocolError
+    protocolError,
+    unbalanced, // a quote of an inline command that is not closed, or with something right after it
+    quoted, // ok: an inline command with quotes. After its arguments, one more: the same command as RESP, which they are in
 }
 
 // Redis's own limits: 512MB per bulk string, 1M elements per multibulk.
@@ -306,6 +308,15 @@ private ParseStatus parseInline(scope const(ubyte)[] buf, ref size_t pos,
         return c == ' ' || c == '\t';
     }
 
+    foreach (c; buf[pos .. stop])
+        if (c == '"' || c == '\'')
+        {
+            immutable st = parseQuoted(buf[pos .. stop], arena, val);
+            if (st == ParseStatus.quoted)
+                pos = nl + 1;
+            return st;
+        }
+
     size_t count = 0, i = pos;
     while (i < stop) // count whitespace-separated tokens
     {
@@ -338,6 +349,124 @@ private ParseStatus parseInline(scope const(ubyte)[] buf, ref size_t pos,
     val.arr = items;
     pos = nl + 1; // consume through the newline
     return ParseStatus.ok;
+}
+
+/// An inline command with quotes. In "" there are \n \r \t \b \a \xHH, and any other character after a \ is
+/// itself; in '' only \' is. What a line has thus is not what goes to a log or to another shard: the command
+/// is written anew, as RESP (the last item), and its arguments are slices of that.
+private ParseStatus parseQuoted(scope const(ubyte)[] line, ref Arena arena, out RVal val) @nogc nothrow
+{
+    static int hex(ubyte c) @nogc nothrow
+    {
+        return c >= '0' && c <= '9' ? c - '0' : (c | 0x20) >= 'a' && (c | 0x20) <= 'f' ? (c | 0x20) - 'a' + 10 : -1;
+    }
+
+    static bool space(ubyte c) @nogc nothrow
+    {
+        return c == ' ' || (c >= '\t' && c <= '\r');
+    }
+
+    /// The next argument, to `to` (what is not counted only, if null). False: there is none; `bad`: it is wrong.
+    static bool next(scope const(ubyte)[] line, ref size_t i, ubyte* to, out size_t n, out bool bad) @nogc nothrow
+    {
+        while (i < line.length && space(line[i]))
+            i++;
+        if (i == line.length)
+            return false;
+        void put(ubyte c)
+        {
+            if (to !is null)
+                to[n] = c;
+            n++;
+        }
+
+        while (i < line.length && line[i] != ' ' && line[i] != '\t' && line[i] != '\r')
+        {
+            immutable q = line[i];
+            if (q != '"' && q != '\'')
+            {
+                put(q);
+                i++;
+                continue;
+            }
+            for (i++;; i++)
+            {
+                if (i == line.length)
+                {
+                    bad = true;
+                    return false;
+                }
+                ubyte c = line[i];
+                if (c == q)
+                    break;
+                if (c == '\\' && i + 1 < line.length && (q == '"' || line[i + 1] == '\''))
+                {
+                    c = line[++i];
+                    if (q == '"' && c == 'x' && i + 2 < line.length && hex(line[i + 1]) >= 0 && hex(line[i + 2]) >= 0)
+                    {
+                        c = cast(ubyte)(hex(line[i + 1]) << 4 | hex(line[i + 2]));
+                        i += 2;
+                    }
+                    else if (q == '"')
+                        c = c == 'n' ? '\n' : c == 'r' ? '\r' : c == 't' ? '\t' : c == 'b' ? '\b' : c == 'a' ? '\a' : c;
+                }
+                put(c);
+            }
+            i++;
+            if (i < line.length && !space(line[i]))
+            {
+                bad = true;
+                return false;
+            }
+            return true;
+        }
+        return true;
+    }
+
+    size_t i, n, argc, total;
+    bool bad;
+    char[20] num = void;
+    while (next(line, i, null, n, bad))
+    {
+        argc++;
+        total += n + 5 + num.length - formatLong(num, n);
+    }
+    if (bad)
+        return ParseStatus.unbalanced;
+    auto items = arena.allocArray!RVal(argc + 1);
+    total += 3 + num.length - formatLong(num, argc);
+    auto o = arena.allocArray!ubyte(total);
+    size_t at;
+    void head(char t, size_t v)
+    {
+        o[at++] = t;
+        immutable from = formatLong(num, v);
+        foreach (c; num[from .. $])
+            o[at++] = c;
+        o[at++] = '\r';
+        o[at++] = '\n';
+    }
+
+    head('*', argc);
+    i = 0;
+    foreach (ref it; items[0 .. argc])
+    {
+        immutable from = i;
+        cast(void) next(line, i, null, n, bad);
+        head('$', n);
+        i = from;
+        cast(void) next(line, i, o.ptr + at, n, bad);
+        it.type = RType.BulkString;
+        it.str = cast(const(char)[]) o[at .. at + n];
+        at += n;
+        o[at++] = '\r';
+        o[at++] = '\n';
+    }
+    items[argc].type = RType.BulkString;
+    items[argc].str = cast(const(char)[]) o;
+    val.type = RType.Array;
+    val.arr = items;
+    return ParseStatus.quoted;
 }
 
 // ---------------------------------------------------------------------------
@@ -678,7 +807,7 @@ version (unittest)
         size_t pos = 0;
         auto st = parseValue(cast(const(ubyte)[]) input, pos, arena, v);
         assert(st == expected);
-        if (expected == ParseStatus.ok)
+        if (expected == ParseStatus.ok || expected == ParseStatus.quoted)
             assert(pos == (expectedConsumed == size_t.max ? input.length : expectedConsumed));
         else
             assert(pos == 0);
@@ -779,6 +908,40 @@ unittest // inline commands (Redis inline protocol): non-'*' line -> whitespace 
 
     // no terminator yet -> incomplete, not a protocol error
     cast(void) parseOne("SET k v", a, ParseStatus.incomplete);
+}
+
+unittest // inline commands with quotes: the arguments, and the same as RESP
+{
+    Arena a;
+    static struct Case
+    {
+        string line;
+        string[] args;
+    }
+
+    foreach (c; [
+        Case(`SET k "a b"`, ["SET", "k", "a b"]), Case(`SET k ""`, ["SET", "k", ""]),
+        Case(`SET 'it\'s' "\x41\n\t\q\"\\"`, ["SET", "it's", "A\n\tq\"\\"]),
+        Case(`  "SET"  '\n'  x"y z" `, ["SET", `\n`, "xy z"]), Case(`PING "\xZZ"`, ["PING", "xZZ"]),
+    ])
+    {
+        auto v = parseOne(c.line ~ "\r\n", a, ParseStatus.quoted);
+        auto resp = v.arr[$ - 1].str;
+        v.arr = v.arr[0 .. $ - 1];
+        assert(v.arr.length == c.args.length);
+        foreach (i, x; v.arr)
+        {
+            assert(x.str == c.args[i]);
+            assert(x.str.ptr >= resp.ptr && x.str.ptr + x.str.length < resp.ptr + resp.length);
+        }
+        RVal again;
+        size_t pos;
+        assert(parseValue(cast(const(ubyte)[]) resp, pos, a, again) == ParseStatus.ok && pos == resp.length);
+        foreach (i, x; again.arr)
+            assert(x.str == c.args[i]);
+    }
+    foreach (l; [`SET k "a`, `SET k 'a`, `SET k "a"b`, `SET k "a\"`, `"`])
+        cast(void) parseOne(l ~ "\r\n", a, ParseStatus.unbalanced);
 }
 
 unittest // pipelined inline commands parse one at a time; inline + RESP interleave

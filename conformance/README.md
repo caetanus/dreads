@@ -1,7 +1,8 @@
-# Laundered upstream conformance suites
+# The brokers' own test suites, run against dreads
 
-Adapted ("laundered") copies of upstream broker test suites so they run against
-dreads' protocol skins. Each keeps the upstream tests byte-identical wherever
+Test suites of other brokers and clients, adapted so that they run against
+dreads' protocol skins (whose they are, and under which licence:
+[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)). Each keeps the upstream tests byte-identical wherever
 possible; only the broker-management plumbing (node boot, rabbitmqctl, TLS
 certs from the CT harness) is replaced or dropped, with every exclusion
 justified in-file. Companion harnesses already converged: pika
@@ -12,7 +13,7 @@ blocking_adapter_test (82/82) for AMQP, Paho v5/v3 (27/27, 10/10 — needs the
 
 The upstream `deps/amqp_client/test/system_SUITE.erl` from rabbitmq-server
 v3.13.x, network group only (the direct group runs inside the broker's Erlang
-VM — impossible against a non-Erlang broker). Laundering: static connection
+VM — impossible against a non-Erlang broker). Adapted: static connection
 config (127.0.0.1:5672 guest/guest) instead of CT node boot; ssl /
 resource-alarm / remote-socket-rpc cases dropped (justified in-file); a 60s
 timetrap so a hang costs one minute, not CT's 30-minute default.
@@ -62,7 +63,7 @@ checkAcksWithAutomaticRecovery, checkListenersWithAutoRecoveryConnection,
 topologyRecoveryBindingFailure, topologyRecoveryConsumerFailure,
 topologyRecoveryRetry — the same management-plane dependency that excluded
 five whole classes from the suite. The 7 skips are justified in-file
-(restartingExpiry x3 laundering + upstream version gates).
+(restartingExpiry x3 adapted + upstream version gates).
 
 Original baseline for reference: 298 tests, 135 pass / 117 fail / 46 error / 6 skip.
 Biggest fail clusters (all real conformance targets): DeadLetterExchange,
@@ -76,7 +77,7 @@ server-properties — its absence NPE'd every java BrokerTestCase setUp.
 ## kafka-librdkafka — librdkafka's own test suite
 
 librdkafka's tests/ (177 numbered C tests, confluentinc/librdkafka master) run
-natively against an external broker — near-zero laundering: `test.conf` points
+natively against an external broker — next to nothing adapted: `test.conf` points
 bootstrap.servers at dreads' Kafka skin, and `driver.sh` runs each test in an
 ISOLATED runner process (the stock runner aborts the batch on one timeout),
 5-way parallel, 90s cap per test, `-Q` quick mode.
@@ -118,7 +119,7 @@ speed multiplier 0.5 in test.conf falsely times out — driver.sh now runs that
 SLOW list serially at the end under multiplier 2; all of them pass at
 real-time pacing.
 
-Laundering patch: `rmq-java/restarting-expiry-laundering.patch` — restartingExpiry
+The patch: `rmq-java/restarting-expiry-laundering.patch` — restartingExpiry
 needs a management-plane broker restart; without it the test used to leave its
 durable queue behind and poison the whole TTL class with legitimate 405/406s.
 The patch cleans up over a fresh connection and skips the test. Apply with

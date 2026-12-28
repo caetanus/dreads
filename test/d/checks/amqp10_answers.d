@@ -261,7 +261,12 @@ private void check(ushort port, Report rep)
         catch (Exception x)
             got = "?? " ~ x.msg;
         if (got.canFind("transfer") || got.canFind("in pieces"))
-            sleep(30.msecs); // (what the client leaves gets back to its queue)
+        {
+            // what the client leaves gets back to its queue, once the server knows that it left
+            sleep(30.msecs);
+            foreach (q; ["q", "d", "dl", "one", "qq"])
+                eventually(() { c.queue(q, Decl(true, false, false, true)); return c.consumers == 0; }, 3.seconds, 5.msecs);
+        }
         if (rep is null)
             writeln(f[0], "\t", got);
         else if (got != want && ++wrong > 10)
