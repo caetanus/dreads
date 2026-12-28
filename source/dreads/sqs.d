@@ -8,6 +8,7 @@
 // AOF for free.
 module dreads.sqs;
 
+import dreads.fair : letOthers;
 import dreads.amqp : gManyLogs, settled;
 import dreads.listen : listenTCP;
 import vibe.core.net : TCPConnection, WaitForDataStatus;
@@ -96,6 +97,7 @@ private void onConn(TCPConnection conn) @trusted nothrow
             {
                 if (n == buf.length)
                     return cast(void) writeErr(conn, 431, "InvalidRequest", "The headers are too long.", true);
+                letOthers(&conn);
                 if (!conn.waitForData(n ? REST : IDLE))
                     return;
                 immutable r = conn.read(buf[n .. $], IOMode.once);

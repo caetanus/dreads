@@ -1,5 +1,6 @@
 module dreads.amqp;
 
+import dreads.fair : letOthers;
 import dreads.tls : TlsLeg, legPump, legTake, legDrainInto, legSend;
 
 // AMQP 0-9-1 frontend — the SECOND non-RESP skin over the sharded core.
@@ -4291,7 +4292,10 @@ public void serveAmqpClient(TCPConnection tcp, bool tls = false) nothrow
         {
             bool alive;
             try
+            {
+                letOthers(&tcp);
                 alive = tcp.waitForData();
+            }
             catch (Exception)
                 alive = false;
             if (!alive)
