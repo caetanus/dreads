@@ -124,12 +124,12 @@ public __gshared AofSync gAofSync = AofSync.everysec;
 private void aofGiveUp(string what) @nogc nothrow
 {
     import core.stdc.errno : errno;
+    import core.stdc.stdlib : _Exit;
     import core.stdc.string : strerror;
-    import core.sys.posix.unistd : _exit;
 
     cast(void) fprintf(stderr, "dreads: cannot %.*s the append only file with appendfsync always: %s; exiting\n",
             cast(int) what.length, what.ptr, strerror(errno));
-    _exit(1);
+    _Exit(1);
 }
 
 public struct Aof
