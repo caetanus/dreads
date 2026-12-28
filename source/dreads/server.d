@@ -26,7 +26,7 @@ import vibe.core.sync : LocalManualEvent, TaskMutex, createManualEvent;
 import vibe.core.task : Task;
 
 import dreads.acl : AclUser, aclUser, aclInit, aclCheckPassword, aclGetOrCreate,
-    aclApplyRule, aclDelUser, aclEachUser, aclCatNames, aclCmdIndex, aclCanRunCmd,
+    aclApplyRule, aclApplyRules, aclRefusal, aclDescribePerm, aclDelUser, aclEachUser, aclCatNames, aclCmdIndex, aclCanRunCmd,
     aclUnrestricted, aclDescribeCommands, aclDescribeKeys, aclDescribeChannels,
     aclEncodeCanonicalSetuser, aclApplyCanonical, aclCanAccessChannel, aclDbToken, aclSubExists, aclCmdDeniedChannel, aclEveryChannel,
     aclDeniedKey, aclCanRunCmdSub, aclCmdHasSubRule, aclIsContainer, aclLogAdd,
@@ -8627,18 +8627,7 @@ private int execUnitOwner(ref Conn c, ref Arena arena) nothrow
 /// it for real says so (aclDenies).
 private bool aclAllowsKeyed(ref Conn c, const ref RVal cmd, int opc, scope const(char)[] lname) nothrow
 {
-    if (opc < 0 || !c.authed)
-        return false;
-    char[32] sb = void;
-    const(char)[] sub;
-    if (cmd.arr.length >= 2 && cmd.arr[1].str.length <= sb.length)
-    {
-        foreach (i, ch; cmd.arr[1].str)
-            sb[i] = (ch >= 'A' && ch <= 'Z') ? cast(char)(ch + 32) : ch;
-        sub = cast(const(char)[]) sb[0 .. cmd.arr[1].str.length];
-    }
-    return aclCanRunCmdSub(c.user, opc, sub) && aclDeniedKey(c.user, lname, cmd.arr) is null
-        && (c.user.root.allDbs || aclDeniedDb(c.user, lname, cmd.arr, c.dbp.db) is null);
+    return opc >= 0 && c.authed && aclRefusal(c.user, opc, lname, cmd.arr, c.dbp.db).kind is null;
 }
 
 /// Second half: ship it to `owner`, with the watched keys that live there.
@@ -10202,12 +10191,11 @@ private bool aclNextState(scope const(RVal)[] arr, ref ByteBuffer canon, ref Byt
                 foreach (ref r; w.arr[3 .. $])
                     cast(void) aclApplyRule(u, r.str, err, true);
         }
-        foreach (ref r; arr[3 .. $])
-            if (!aclApplyRule(u, r.str, err))
-            {
-                repError(o, err); // "ERR Error in ACL SETUSER modifier…"
-                return false;
-            }
+        if (!aclApplyRules(u, arr[3 .. $], err))
+        {
+            repError(o, err); // "ERR Error in ACL SETUSER modifier…"
+            return false;
+        }
     }
     catch (Exception)
     {
@@ -10602,86 +10590,39 @@ private bool aclDenies(ref Conn c, const ref RVal cmd,
     // any real ACL user. `expect(..., false)`: in real traffic a client almost
     // never issues a command it lacks, so the deny path is cold.
     immutable cidx = aclCmdIndex(lname);
-    // per-subcommand ACL: lowercase arg[1] (e.g. CLIENT KILL → "kill")
-    char[32] sb = void;
-    const(char)[] sub;
-    if (cmd.arr.length >= 2 && cmd.arr[1].str.length <= sb.length)
+    static bool always(int i) @nogc nothrow
     {
-        foreach (i, ch; cmd.arr[1].str)
-            sb[i] = (ch >= 'A' && ch <= 'Z') ? cast(char)(ch + 32) : ch;
-        sub = cast(const(char)[]) sb[0 .. cmd.arr[1].str.length];
+        return i == cmdIx!"auth" || i == cmdIx!"hello" || i == cmdIx!"reset" || i == cmdIx!"quit";
     }
-    if (expect(!(c.authed && aclCanRunCmdSub(c.user, cidx, sub)), false))
+
+    if (!c.authed)
     {
-        immutable alwaysOk = lname == "auth" || lname == "hello"
-            || lname == "reset" || lname == "quit";
-        if (!alwaysOk)
-        {
-            if (!c.authed)
-            {
-                statRejected(cidx);
-                repError(o, "NOAUTH Authentication required.");
-                return true;
-            }
-            // object = command, or command|sub when under sub-ACL
-            static ByteBuffer ob; // TLS
-            ob.clear();
-            ob.append(lname);
-            if (sub.length && (aclIsContainer(lname) || aclCmdHasSubRule(c.user, cidx)))
-            {
-                ob.append("|");
-                ob.append(sub);
-            }
-            auto obj = cast(const(char)[]) ob.data;
-            statRejected(cidx);
-            aclLogViolation(c, "command", obj, lname);
-            static ByteBuffer eb; // TLS
-            eb.clear();
-            eb.append("NOPERM User ");
-            eb.append(c.user.name);
-            eb.append(" has no permissions to run the '");
-            eb.append(obj);
-            eb.append("' command");
-            repError(o, cast(const(char)[]) eb.data);
-            return true;
-        }
-    }
-    // key-pattern ACL: the command is allowed — now reject it if it touches a
-    // key outside the user's ~patterns (allkeys users skip).
-    auto dk = aclDeniedKey(c.user, lname, cmd.arr);
-    if (dk !is null)
-    {
+        if (always(cidx))
+            return false;
         statRejected(cidx);
-        aclLogViolation(c, "key", dk, lname);
-        repError(o, "NOPERM No permissions to access a key");
+        repError(o, "NOAUTH Authentication required.");
         return true;
     }
-    // channel-pattern ACL for pub/sub — checked before the switch AND before
-    // MULTI queuing, so an unauthorized channel is rejected at queue time.
-    if (!aclEveryChannel(c.user))
+    const no = aclRefusal(c.user, cidx, lname, cmd.arr, c.dbp.db);
+    if (expect(no.kind is null, true) || always(cidx))
+        return false;
+    statRejected(cidx);
+    aclLogViolation(c, no.kind, no.what, lname);
+    if (no.kind == "command")
     {
-        auto dch = aclCmdDeniedChannel(c.user, lname, cmd.arr);
-        if (dch !is null)
-        {
-            statRejected(cidx);
-            aclLogViolation(c, "channel", dch, lname);
-            repError(o, "NOPERM No permissions to access a channel");
-            return true;
-        }
+        static ByteBuffer eb; // TLS
+        eb.clear();
+        eb.append("NOPERM User ");
+        eb.append(c.user.name);
+        eb.append(" has no permissions to run the '");
+        eb.append(no.what);
+        eb.append("' command");
+        repError(o, cast(const(char)[]) eb.data);
     }
-    // database ACL (`db=`): restrict which DBs the user may touch.
-    if (!c.user.root.allDbs)
-    {
-        auto ddb = aclDeniedDb(c.user, lname, cmd.arr, c.dbp.db);
-        if (ddb !is null)
-        {
-            statRejected(cidx);
-            aclLogViolation(c, "database", ddb, lname);
-            repError(o, "NOPERM No permissions to access database");
-            return true;
-        }
-    }
-    return false;
+    else
+        repError(o, no.kind == "key" ? "NOPERM No permissions to access a key"
+                : no.kind == "channel" ? "NOPERM No permissions to access a channel" : "NOPERM No permissions to access database");
+    return true;
 }
 
 // age-seconds as a float string ("0.001"), from a millisecond delta.
@@ -11184,54 +11125,35 @@ private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
                         arityErr(o, tlname);
                         return true;
                     }
-                    // subcommand / first-arg
                     char[32] dsb = void;
-                    const(char)[] dsub;
-                    if (targ.length >= 2 && targ[1].str.length <= dsb.length)
-                    {
-                        foreach (i, ch; targ[1].str)
-                            dsb[i] = (ch >= 'A' && ch <= 'Z') ? cast(char)(ch + 32) : ch;
-                        dsub = cast(const(char)[]) dsb[0 .. targ[1].str.length];
-                    }
                     de.clear();
-                    if (dsub.length && aclIsContainer(tlname) && !aclSubExists(tlname, dsub))
+                    if (targ.length >= 2 && aclIsContainer(tlname))
                     {
-                        de.append("ERR Command '");
-                        de.append(tname);
-                        de.append("' not found");
-                        repError(o, cast(const(char)[]) de.data);
-                        return true;
-                    }
-                    if (!aclCanRunCmdSub(du, tci, dsub))
-                    {
-                        de.append("User ");
-                        de.append(du.name);
-                        de.append(" has no permissions to run the '");
-                        de.append(tlname);
-                        if (dsub.length && (aclIsContainer(tlname) || aclCmdHasSubRule(du, tci)))
+                        bool known = targ[1].str.length <= dsb.length;
+                        if (known)
                         {
-                            de.append("|");
-                            de.append(dsub);
+                            foreach (i, ch; targ[1].str)
+                                dsb[i] = (ch >= 'A' && ch <= 'Z') ? cast(char)(ch + 32) : ch;
+                            known = aclSubExists(tlname, dsb[0 .. targ[1].str.length]);
                         }
-                        de.append("' command");
-                        repBulk(o, cast(const(char)[]) de.data);
-                        return true;
+                        if (!known)
+                        {
+                            de.append("ERR Command '");
+                            de.append(tname);
+                            de.append("' not found");
+                            repError(o, cast(const(char)[]) de.data);
+                            return true;
+                        }
                     }
-                    const(char)[] refused = aclDeniedKey(du, tlname, targ);
-                    string kind = "key";
-                    if (refused is null)
-                    {
-                        refused = aclCmdDeniedChannel(du, tlname, targ);
-                        kind = "channel";
-                    }
-                    if (refused !is null)
+                    const no = aclRefusal(du, tlname, targ, c.dbp.db);
+                    if (no.kind !is null)
                     {
                         de.append("User ");
                         de.append(du.name);
-                        de.append(" has no permissions to access the '");
-                        de.append(refused);
+                        de.append(no.kind == "command" ? " has no permissions to run the '" : " has no permissions to access the '");
+                        de.append(no.what);
                         de.append("' ");
-                        de.append(kind);
+                        de.append(no.kind);
                         repBulk(o, cast(const(char)[]) de.data);
                         return true;
                     }
@@ -11268,20 +11190,37 @@ private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
                     repArrayHeader(o, u.passwords.length);
                     foreach (i; 0 .. u.passwords.length)
                         repBulk(o, u.passwords[i]);
-                    repBulk(o, "commands");
-                    db.clear();
-                    aclDescribeCommands(u, db);
-                    repBulk(o, cast(const(char)[]) db.data);
-                    repBulk(o, "keys");
-                    db.clear();
-                    aclDescribeKeys(u, db);
-                    repBulk(o, cast(const(char)[]) db.data);
-                    repBulk(o, "channels");
-                    db.clear();
-                    aclDescribeChannels(u, db);
-                    repBulk(o, cast(const(char)[]) db.data);
+                    static void perm(const(AclUser)* u, ref ByteBuffer db, ref ByteBuffer o) nothrow @nogc
+                    {
+                        repBulk(o, "commands");
+                        db.clear();
+                        aclDescribeCommands(u, db);
+                        repBulk(o, cast(const(char)[]) db.data);
+                        repBulk(o, "keys");
+                        db.clear();
+                        aclDescribeKeys(u, db);
+                        repBulk(o, cast(const(char)[]) db.data);
+                        repBulk(o, "channels");
+                        db.clear();
+                        aclDescribeChannels(u, db);
+                        repBulk(o, cast(const(char)[]) db.data);
+                    }
+
+                    perm(u, db, o);
                     repBulk(o, "selectors");
-                    repArrayHeader(o, 0); // ACL v2 selectors: Phase 2
+                    repArrayHeader(o, u.selectors.length);
+                    foreach (i; 0 .. u.selectors.length)
+                    {
+                        auto sel = u.selectors[i];
+                        immutable some = aclDbToken(sel, db);
+                        repMapHeader(o, 3 + some);
+                        if (some)
+                        {
+                            repBulk(o, "databases");
+                            repBulk(o, cast(const(char)[]) db.data);
+                        }
+                        perm(sel, db, o);
+                    }
                     return true;
                 }
             case "SETUSER":
@@ -11336,24 +11275,14 @@ private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
                             lb.append(" #");
                             lb.append(u.passwords[i]);
                         }
-                        // keys section is omitted entirely when the user has no
-                        // key access (no `~*`, no patterns) — Valkey emits nothing
-                        // there, so a blank one would leave a stray double space.
-                        if (u.root.allKeys || u.root.keyPats.length)
-                        {
-                            lb.append(" ");
-                            aclDescribeKeys(u, lb);
-                        }
                         lb.append(" ");
-                        aclDescribeChannels(u, lb, true); // LIST form: resetchannels prefix
-                        static ByteBuffer dbs; // TLS
-                        if (aclDbToken(u, dbs))
+                        aclDescribePerm(u, lb);
+                        foreach (i; 0 .. u.selectors.length)
                         {
-                            lb.append(" ");
-                            lb.append(cast(const(char)[]) dbs.data);
+                            lb.append(" (");
+                            aclDescribePerm(u.selectors[i], lb);
+                            lb.append(")");
                         }
-                        lb.append(" ");
-                        aclDescribeCommands(u, lb);
                         repBulk(o, cast(const(char)[]) lb.data);
                         return 0;
                     });

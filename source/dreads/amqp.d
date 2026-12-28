@@ -4792,7 +4792,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
 
                     auto aup = cast(const(AclUser)*) c.aclAuth;
                     if (aup !is null && !aup.root.allKeys && aup.root.keyPats.length == 0
-                            && !aup.root.allChannels && aup.root.chanPats.length == 0)
+                            && !aup.root.allChannels && aup.root.chanPats.length == 0 && aup.selectors.length == 0)
                     {
                         connectionClose(c, o, 530, "NOT_ALLOWED - access to vhost '/' refused", 10, 40);
                         return true;
