@@ -82,7 +82,7 @@ private Pipeline make(ref Random rnd, ref string[string] db)
 private void one(Env e, string mode, ushort port, Report rep)
 {
     auto s = new Server(e.bin, format("%s/suppress-%d", e.dir, port), port, mode == "raft"
-            ? ["--raft-node-id", "1", "--raft-peers", format("1=127.0.0.1:%d", port + 100), "--raft-port", (port + 100).to!string] : spread(mode));
+            ? ["--raft-node-id", "1", "--raft-peers", format("1@127.0.0.1:%d", port + 100), "--raft-port", (port + 100).to!string] : spread(mode));
     scope (exit) s.stop();
     s.start(true).up;
     // (a raft node takes writes once it leads)

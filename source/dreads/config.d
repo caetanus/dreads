@@ -120,8 +120,8 @@ public struct Config
     string raftSecret;
     // sharding (phase 2a): static slot-range topology. Each node owns a slot
     // range and MOVED-redirects the rest. cluster-nodes lists the whole map:
-    // "lo-hi@host:port,lo-hi@host:port,..."; this node is the entry whose
-    // host:port matches its own (matched by port on 127.0.0.1 for local runs).
+    // "lo-hi@host:port,lo-hi@host:port,..."; this node is the entry with its
+    // port (of several, the one at an address of ours: see peers.whichIsUs).
     bool clusterEnabled = false;
     string clusterNodes;
     // cluster-proxy: forward a foreign key's command to its owner node and relay
@@ -398,7 +398,7 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
         catch (Exception)
             return false;
         return true;
-    case "shard-announce-ip":
+    case "shard-announce-ip", "cluster-announce-ip":
         cfg.shardAnnounceIp = value;
         return true;
     case "shard-port-base":
@@ -937,8 +937,24 @@ public bool isRefusedDirective(scope const(char)[] name) pure
     return name.toLower.among("aclfile", "user", "rename-command") != 0;
 }
 
+/// Directives that make the server what it is among others: where it listens, how it is divided, which nodes
+/// are with it. With one that is wrong there would be another server, not this one with a lesser setting.
+public bool mustBeRight(scope const(char)[] name, scope const(char)[] value = null) pure
+{
+    import std.algorithm : among, canFind, startsWith;
+    import std.uni : toLower;
+
+    auto n = name.toLower;
+    if (n.startsWith("raft-") || n.among("shards", "threads", "cluster-enabled", "cluster-nodes", "tls-port",
+            "mqtt-port", "amqp-port", "kafka-port", "sqs-port", "management-port", "shard-port-base"))
+        return true;
+    return n == "port" && !value.canFind("://"); // (Kubernetes gives this to who is near a service "dreads")
+}
+
 unittest
 {
+    assert(mustBeRight("Raft-peer", "x") && mustBeRight("port", "99999") && !mustBeRight("port", "tcp://10.0.0.1:6379"));
+    assert(!mustBeRight("cluster-node-timeout", "x") && !mustBeRight("hz", "x"));
     assert(isRefusedDirective("aclfile") && isRefusedDirective("User") && !isRefusedDirective("save"));
     Config c;
     assert(applyDirective("requirepass", "a b", c) && c.requirePass == "a b");

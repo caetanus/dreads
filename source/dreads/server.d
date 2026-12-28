@@ -19,7 +19,7 @@ import core.stdc.stdio : printf;
 import core.time : seconds, msecs;
 
 import vibe.core.core : runEventLoop, runTask, setTimer, yield;
-import dreads.listen : listenTCP;
+import dreads.listen : listenTCP, tryListenTCP;
 import vibe.core.net : TCPConnection, connectTCP, TCPListenOptions;
 import vibe.core.stream : IOMode;
 import vibe.core.sync : LocalManualEvent, TaskMutex, createManualEvent;
@@ -263,7 +263,7 @@ private void listenUnixVibe(string path, ref const sockaddr_un un, uint perm) @t
     *na.sockAddrUnix = un;
     try
     {
-        cast(void) listenTCP(delegate(TCPConnection conn) @trusted nothrow {
+        cast(void) tryListenTCP(delegate(TCPConnection conn) @trusted nothrow {
             serveClient(conn);
         }, na, TCPListenOptions.defaults);
         if (perm)
@@ -1978,12 +1978,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     setRunId();
     if (port != 0) // (0 = no TCP, as in Redis)
     {
-        import dreads.listen : cannotListen;
-
-        try
-            listenTCP(port, delegate(TCPConnection conn) @trusted nothrow { serveClient(conn); }, listenOpts);
-        catch (Exception e)
-            cannotListen("any address,", port, e);
+        listenTCP(port, delegate(TCPConnection conn) @trusted nothrow { serveClient(conn); }, listenOpts);
         printf("dreads listening on port %u\n", cast(uint) port);
     }
     if (gConfig.exitWithStdin)
@@ -1994,7 +1989,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         // theirs in shardThreadEntry
         import dreads.shard : gShardCount;
 
-        cast(void) listenTCP(gConfig.shardPortBase, delegate(TCPConnection conn) @trusted nothrow {
+        listenTCP(gConfig.shardPortBase, delegate(TCPConnection conn) @trusted nothrow {
             serveClient(conn);
         }, TCPListenOptions.reuseAddress);
         printf("dreads shard ports %u..%u (one per shard)\n", cast(uint) gConfig.shardPortBase,
@@ -2004,7 +1999,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         listenUnixSocket(gConfig.unixSocket, gConfig.unixSocketPerm);
     if (gConfig.tlsPort != 0)
     {
-        cast(void) listenTCP(gConfig.tlsPort, delegate(TCPConnection conn) @trusted nothrow {
+        listenTCP(gConfig.tlsPort, delegate(TCPConnection conn) @trusted nothrow {
             serveClient(conn, true);
         }, listenOpts);
         printf("dreads TLS listening on port %u\n", cast(uint) gConfig.tlsPort);
@@ -2032,19 +2027,19 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         gMqttExec = (scope const(char)[][] args, ref ByteBuffer reply) nothrow {
             amqpDataExec(args, reply, cast(int) gConfig.mqttDb); // persistent-session state, MQTT's db
         };
-        cast(void) listenTCP(gConfig.mqttPort, delegate(TCPConnection conn) @trusted nothrow {
+        listenTCP(gConfig.mqttPort, delegate(TCPConnection conn) @trusted nothrow {
             skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn); });
         }, listenOpts);
         if (gConfig.mqttTlsPort != 0)
-            cast(void) listenTCP(gConfig.mqttTlsPort, delegate(TCPConnection conn) @trusted nothrow {
+            listenTCP(gConfig.mqttTlsPort, delegate(TCPConnection conn) @trusted nothrow {
                 skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, true); });
             }, listenOpts);
         if (gConfig.mqttWsPort != 0)
-            cast(void) listenTCP(gConfig.mqttWsPort, delegate(TCPConnection conn) @trusted nothrow {
+            listenTCP(gConfig.mqttWsPort, delegate(TCPConnection conn) @trusted nothrow {
                 skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, false, true); }); // MQTT over WebSocket
             }, listenOpts);
         if (gConfig.mqttWssPort != 0)
-            cast(void) listenTCP(gConfig.mqttWssPort, delegate(TCPConnection conn) @trusted nothrow {
+            listenTCP(gConfig.mqttWssPort, delegate(TCPConnection conn) @trusted nothrow {
                 skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, true, true); }); // MQTT over WebSocket over TLS
             }, listenOpts);
         gMqttFanout = (scope const(char)[] topic, scope const(char)[] payload,
@@ -2065,11 +2060,11 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         import dreads.amqp : serveAmqpClient;
 
         amqpInstallHooks();
-        cast(void) listenTCP(gConfig.amqpPort, delegate(TCPConnection conn) @trusted nothrow {
+        listenTCP(gConfig.amqpPort, delegate(TCPConnection conn) @trusted nothrow {
             skinServe(conn, () nothrow { if (amqpBackWait()) serveAmqpClient(conn); });
         }, listenOpts);
         if (gConfig.amqpTlsPort != 0)
-            cast(void) listenTCP(gConfig.amqpTlsPort, delegate(TCPConnection conn) @trusted nothrow {
+            listenTCP(gConfig.amqpTlsPort, delegate(TCPConnection conn) @trusted nothrow {
                 skinServe(conn, () nothrow { if (amqpBackWait()) serveAmqpClient(conn, true); });
             }, listenOpts);
         printf("dreads AMQP skin on port %u\n", cast(uint) gConfig.amqpPort);
@@ -2137,11 +2132,11 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
                     || strcmp(ac, "off") == 0))
                 gKafkaAutoCreate = false; // registry mode (Inspector: sees missing topics)
         }
-        cast(void) listenTCP(gConfig.kafkaPort, delegate(TCPConnection conn) @trusted nothrow {
+        listenTCP(gConfig.kafkaPort, delegate(TCPConnection conn) @trusted nothrow {
             skinServe(conn, () nothrow { serveKafkaClient(conn); }, true);
         }, listenOpts);
         if (gConfig.kafkaTlsPort != 0)
-            cast(void) listenTCP(gConfig.kafkaTlsPort, delegate(TCPConnection conn) @trusted nothrow {
+            listenTCP(gConfig.kafkaTlsPort, delegate(TCPConnection conn) @trusted nothrow {
                 skinServe(conn, () nothrow { serveKafkaClient(conn, true); }, true);
             }, listenOpts);
         printf("dreads Kafka skin on port %u\n", cast(uint) gConfig.kafkaPort);
@@ -2157,7 +2152,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             if (gKafkaShardPorts && gShardCount > 1)
             {
                 immutable ushort p0 = cast(ushort)(gConfig.kafkaPort + 1);
-                cast(void) listenTCP(p0, delegate(TCPConnection conn) @trusted nothrow {
+                listenTCP(p0, delegate(TCPConnection conn) @trusted nothrow {
                     skinServe(conn, () nothrow { serveKafkaClient(conn); }, true);
                 }, TCPListenOptions.reuseAddress);
                 printf("dreads Kafka shard 0 on port %u\n", cast(uint) p0);
@@ -2396,18 +2391,15 @@ private void initReplication()
     if (gConfig.raftNodeId == 0)
         return;
     PeerAddress[] peers;
-    foreach (spec; gConfig.raftPeers.split(","))
     {
-        if (spec.length == 0)
-            continue;
-        auto at = spec.split("@");
-        auto hp = at[1].split(":");
-        try
-            peers ~= PeerAddress(at[0].to!uint, hp[0].idup, hp[1].to!ushort);
-        catch (Exception)
-        {
-            printf("dreads: bad raft-peers entry\n");
-        }
+        import dreads.peers : cannotStart, Peer, readPeers;
+
+        Peer[] all;
+        string wrong;
+        if (!readPeers(gConfig.raftPeers, gConfig.raftNodeId, all, wrong))
+            cannotStart("raft-peers: not ID@host:port with an ID of its own", wrong);
+        foreach (ref p; all)
+            peers ~= PeerAddress(p.id, p.host, p.port);
     }
     Config cfg;
     cfg.self = gConfig.raftNodeId;
@@ -2443,7 +2435,11 @@ private void initReplication()
         if (raftAuthInit(gConfig.raftSecret))
             gReplicator.auth = true;
         else
-            printf("dreads: raft-secret set but libsodium init failed — auth DISABLED\n");
+        {
+            import dreads.peers : cannotStart;
+
+            cannotStart("raft-secret: libsodium does not start, so messages cannot be signed");
+        }
     }
     gReplicator.start();
     printf("dreads: raft node %u active on port %u (%zu peers)\n",
@@ -9095,17 +9091,17 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
     try
     {
         if (port != 0)
-            cast(void) listenTCP(port, delegate(TCPConnection conn) @trusted nothrow {
+            listenTCP(port, delegate(TCPConnection conn) @trusted nothrow {
                 serveClient(conn);
             }, sopts);
         // THIS shard's own port: a slot-aware client reaches the owner of
         // its keys directly (see Config.shardPortBase)
         if (gConfig.shardPortBase != 0)
-            cast(void) listenTCP(cast(ushort)(gConfig.shardPortBase + sid),
+            listenTCP(cast(ushort)(gConfig.shardPortBase + sid),
                     delegate(TCPConnection conn) @trusted nothrow { serveClient(conn); },
                     TCPListenOptions.reuseAddress);
         if (gConfig.tlsPort != 0)
-            cast(void) listenTCP(gConfig.tlsPort, delegate(TCPConnection conn) @trusted nothrow {
+            listenTCP(gConfig.tlsPort, delegate(TCPConnection conn) @trusted nothrow {
                 serveClient(conn, true);
             }, sopts);
     }
@@ -9118,19 +9114,19 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
 
         try
         {
-            cast(void) listenTCP(gConfig.mqttPort, delegate(TCPConnection conn) @trusted nothrow {
+            listenTCP(gConfig.mqttPort, delegate(TCPConnection conn) @trusted nothrow {
                 skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn); });
             }, sopts);
             if (gConfig.mqttTlsPort != 0)
-                cast(void) listenTCP(gConfig.mqttTlsPort, delegate(TCPConnection conn) @trusted nothrow {
+                listenTCP(gConfig.mqttTlsPort, delegate(TCPConnection conn) @trusted nothrow {
                     skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, true); });
                 }, sopts);
             if (gConfig.mqttWsPort != 0)
-                cast(void) listenTCP(gConfig.mqttWsPort, delegate(TCPConnection conn) @trusted nothrow {
+                listenTCP(gConfig.mqttWsPort, delegate(TCPConnection conn) @trusted nothrow {
                     skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, false, true); });
                 }, sopts);
             if (gConfig.mqttWssPort != 0)
-                cast(void) listenTCP(gConfig.mqttWssPort, delegate(TCPConnection conn) @trusted nothrow {
+                listenTCP(gConfig.mqttWssPort, delegate(TCPConnection conn) @trusted nothrow {
                     skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, true, true); });
                 }, sopts);
         }
@@ -9144,11 +9140,11 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
 
         try
         {
-            cast(void) listenTCP(gConfig.amqpPort, delegate(TCPConnection conn) @trusted nothrow {
+            listenTCP(gConfig.amqpPort, delegate(TCPConnection conn) @trusted nothrow {
                 skinServe(conn, () nothrow { if (amqpBackWait()) serveAmqpClient(conn); });
             }, sopts);
             if (gConfig.amqpTlsPort != 0)
-                cast(void) listenTCP(gConfig.amqpTlsPort, delegate(TCPConnection conn) @trusted nothrow {
+                listenTCP(gConfig.amqpTlsPort, delegate(TCPConnection conn) @trusted nothrow {
                     skinServe(conn, () nothrow { if (amqpBackWait()) serveAmqpClient(conn, true); });
                 }, sopts);
         }
@@ -9162,11 +9158,11 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
 
         try
         {
-            cast(void) listenTCP(gConfig.kafkaPort, delegate(TCPConnection conn) @trusted nothrow {
+            listenTCP(gConfig.kafkaPort, delegate(TCPConnection conn) @trusted nothrow {
                 skinServe(conn, () nothrow { serveKafkaClient(conn); }, true);
             }, sopts);
             if (gConfig.kafkaTlsPort != 0)
-                cast(void) listenTCP(gConfig.kafkaTlsPort, delegate(TCPConnection conn) @trusted nothrow {
+                listenTCP(gConfig.kafkaTlsPort, delegate(TCPConnection conn) @trusted nothrow {
                     skinServe(conn, () nothrow { serveKafkaClient(conn, true); }, true);
                 }, sopts);
             // THIS shard's dedicated port, advertised as node `sid`. The shared
@@ -9176,7 +9172,7 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
             if (gConfig.kafkaShardPorts)
             {
                 immutable ushort ps = cast(ushort)(gConfig.kafkaPort + 1 + sid);
-                cast(void) listenTCP(ps, delegate(TCPConnection conn) @trusted nothrow {
+                listenTCP(ps, delegate(TCPConnection conn) @trusted nothrow {
                     skinServe(conn, () nothrow { serveKafkaClient(conn); }, true);
                 }, TCPListenOptions.reuseAddress);
             }
@@ -13193,10 +13189,16 @@ private void raftCmdHere(const(RVal)[] args, ref ByteBuffer o) nothrow
         // id@host:port
         try
         {
-            auto at = (cast(string) args[1].str).split("@");
-            auto hp = at[1].split(":");
-            auto id = at[0].to!uint;
-            auto p = PeerAddress(id, hp[0].idup, hp[1].to!ushort);
+            import dreads.peers : Peer, readPeer;
+
+            Peer given;
+            if (!readPeer(args[1].str.idup, given))
+            {
+                repError(o, "ERR usage: RAFT ADDNODE id@host:port");
+                return;
+            }
+            immutable id = given.id;
+            auto p = PeerAddress(id, given.host, given.port);
             NodeId[] target;
             foreach (m; gReplicator.members)
                 target ~= m;
