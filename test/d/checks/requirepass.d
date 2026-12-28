@@ -90,17 +90,17 @@ int run(Env e)
         {
             // changed while it runs: who is in stays in, whoever comes needs the new one, on every shard
             auto c = new Client(port), old = new Client(port);
-            string set(string pass) { return c("CONFIG", "SET", "requirepass", pass, "maxmemory", "7gb").toString; }
+            string set(string pass) { return c("CONFIG", "SET", "requirepass", pass, "timeout", "1000").toString; }
             immutable pass = "a \r\n>b";
             foreach (x; [c, old])
                 x("AUTH", "other");
             rep.want("CONFIG SET", set(pass), "OK");
-            rep.want("what else it set", c("CONFIG", "GET", "maxmemory").toString, "[maxmemory, 7516192768]");
+            rep.want("what else it set", c("CONFIG", "GET", "timeout").toString, "[timeout, 1000]");
             rep.want("CONFIG GET of it", c("CONFIG", "GET", "requirepass").a[1].s, pass);
             rep.want("who was in", old("GET", "k").toString, "v");
             rep.want("the new one", all(pass), CLOSED);
             rep.want("the one before", ask(port, q("AUTH", "other"))[0].err, true);
-            rep.want("with a value that is refused", c("CONFIG", "SET", "requirepass", "no", "maxmemory", "x").err, true);
+            rep.want("with a value that is refused", c("CONFIG", "SET", "requirepass", "no", "timeout", "x").err, true);
             rep.want("then all is as it was", all(pass), CLOSED);
             rep.want("hashed in the list", c("ACL", "LIST").toString.canFind(pass), false);
             rep.want("none", set(""), "OK");
