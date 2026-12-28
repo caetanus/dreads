@@ -104,10 +104,28 @@ private static immutable ulong[256] crcTable = () {
 }();
 
 /// Redis/Valkey CRC64 (seed 0), used for the DUMP payload footer.
+/// [k][b]: the byte `b` with `k` bytes of 0 behind it.
+private immutable ulong[256][8] crcTables = () {
+    ulong[256][8] t;
+    t[0] = crcTable;
+    foreach (k; 1 .. 8)
+        foreach (b; 0 .. 256)
+            t[k][b] = t[0][t[k - 1][b] & 0xff] ^ (t[k - 1][b] >> 8);
+    return t;
+}();
+
 ulong crc64(ulong crc, scope const(ubyte)[] s) @nogc nothrow
 {
+    while (s.length >= 8) // eight bytes at once: what each of them adds is known beforehand
+    {
+        immutable x = crc ^ (() @trusted => *cast(const(ulong)*) s.ptr)();
+        crc = crcTables[7][x & 0xff] ^ crcTables[6][x >> 8 & 0xff] ^ crcTables[5][x >> 16 & 0xff]
+            ^ crcTables[4][x >> 24 & 0xff] ^ crcTables[3][x >> 32 & 0xff] ^ crcTables[2][x >> 40 & 0xff]
+            ^ crcTables[1][x >> 48 & 0xff] ^ crcTables[0][x >> 56];
+        s = s[8 .. $];
+    }
     foreach (b; s)
-        crc = crcTable[(crc ^ b) & 0xff] ^ (crc >> 8);
+        crc = crcTables[0][(crc ^ b) & 0xff] ^ (crc >> 8);
     return crc;
 }
 
@@ -1847,6 +1865,18 @@ private bool decodeZsetBinary(ref RdbReader r, scope const(char)[] key, ref Byte
 {
     assert(crc64(0, cast(const(ubyte)[]) "123456789") == 0xe9c6d914c4b8d9caUL);
     assert(crc64(0, cast(const(ubyte)[]) "") == 0);
+    {
+        ubyte[100] b;
+        foreach (i, ref x; b)
+            x = cast(ubyte)(i * 37 + 11);
+        foreach (n; 0 .. b.length + 1) // the same in one go as byte by byte
+        {
+            ulong c;
+            foreach (i; 0 .. n)
+                c = crc64(c, b[i .. i + 1]);
+            assert(crc64(0, b[0 .. n]) == c);
+        }
+    }
 }
 
 @system unittest // length varint + string + double round-trip through the primitives

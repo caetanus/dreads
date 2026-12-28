@@ -257,31 +257,10 @@ public struct ZSet
             scope const(char)[] max, bool maxExcl, bool maxPosInf,
             scope int delegate(const(char)[] m, double s) @nogc nothrow dg) const @nogc nothrow
     {
-        if (header is null)
-            return 0;
-        for (auto n = cast(ZNode*) header.levels[0].forward; n !is null; n = n.levels[0].forward)
-        {
-            if (!minNegInf)
-            {
-                auto c = cmpMember(n.member, min);
-                if (c < 0 || (c == 0 && minExcl))
-                    continue;
-            }
-            if (!maxPosInf)
-            {
-                auto c = cmpMember(n.member, max);
-                if (c > 0 || (c == 0 && maxExcl))
-                    break;
-            }
-            auto r = dg(n.member, n.score);
-            if (r)
-                return r;
-        }
-        return 0;
+        return walkLexFrom(min, minExcl, minNegInf, max, maxExcl, maxPosInf, dg);
     }
 
-    /// Like walkLexRange but descends the skiplist to the lower bound instead of
-    /// scanning from the head — O(log n + hits). Assumes uniform scores (the set
+    /// Descends the skiplist to the lower bound — O(log n + hits). Assumes uniform scores (the set
     /// is used as a plain ordered string set, e.g. the pub/sub channel index).
     int walkLexFrom(scope const(char)[] min, bool minExcl, bool minNegInf,
             scope const(char)[] max, bool maxExcl, bool maxPosInf,
