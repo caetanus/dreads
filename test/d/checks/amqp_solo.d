@@ -183,6 +183,30 @@ private void gone(ushort port, Report rep)
     }
 }
 
+/// The same between two of AMQP 1.0, and as soon as the lower one is there: it may be asking right now.
+private void soon(ushort port, Report rep)
+{
+    auto see = new Amqp(port);
+    scope (exit) see.cut();
+    foreach (round; 0 .. 20)
+    {
+        immutable queue = format("soon%d", round); // (another shard's, or our own)
+        see.queue(queue);
+        auto low = new Receiver(port, queue, 100);
+        scope (exit) low.cut();
+        low.ready(100);
+        sleep(round.msecs / 2);
+        auto high = new Receiver(port, queue, 1, 5);
+        scope (exit) high.cut();
+        high.ready(1);
+        see.post("", queue, "to the higher");
+        try
+            high.next();
+        catch (Exception x)
+            return rep.fail(format("AMQP 1.0, round %d: %s: the one with a higher priority has nothing", round, x.msg));
+    }
+}
+
 int run(Env e)
 {
     bool ok = true;
@@ -193,7 +217,7 @@ int run(Env e)
         auto s = new Server(e.bin, format("%s/amqp_solo%s", e.dir, shards), port, "--shards", shards, "--amqp-port", at.to!string, "--appendonly", "yes");
         scope (exit) s.stop();
         s.start(true).up;
-        static foreach (f; [&check, &alone, &whole, &gone])
+        static foreach (f; [&check, &alone, &whole, &gone, &soon])
             try
                 f(at, rep);
             catch (Exception x)

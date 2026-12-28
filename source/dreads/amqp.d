@@ -8659,6 +8659,16 @@ package void a10Requeue(scope const(char)[] q, scope const(ubyte)[] blob, ulong 
     }
 }
 
+/// Back to the front of its queue, as if it had never been taken.
+package void a10GiveBack(scope const(char)[] q, scope const(ubyte)[] blob, ulong id) nothrow @trusted
+{
+    if (!queueExists(q))
+        return;
+    ByteBuffer key;
+    queueKeyPrio(q, recordPrio(q, blob), key);
+    toFront(key.data.asChars, id, blob.asChars);
+}
+
 /// Requeue with EXTRA header-table entries spliced in (1.0 modified-state
 /// annotations land in the 0-9-1 headers table; x-* keys re-emit as
 /// annotations on the next 1.0 delivery). Prepend-wins on key collision.
@@ -9150,6 +9160,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                 // blocks, never per batch — and it turns a deep backlog into a
                 // few large writes instead of one write per 64 messages.
                 int burst = 0;
+                bool late; // what came is no longer for this one
                 while (burst < 64)
                 {
                     if (!na && (chanN >= limit
@@ -9179,6 +9190,12 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                         }
                         if (batchLeft == 0)
                             break; // queue empty
+                        // While we asked, one that goes first may have been told that it does.
+                        if (batchLeft > 0 && !line.mine(number, myPrio))
+                        {
+                            late = true;
+                            break;
+                        }
                         qttl = queueTtl(qq);
                     }
                     if (batchLeft > 0)
@@ -9296,6 +9313,8 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                     emitContent(ob, chn, pay.data, cc.frameMax);
                     burst++;
                 }
+                if (late)
+                    continue; // (it is given back there)
                 if (burst == 0)
                 {
                     // queue is dry: THIS is the moment to hit the socket, then
