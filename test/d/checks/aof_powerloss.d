@@ -28,8 +28,9 @@ private void writers(Server s, Report rep, ref string[string] told, bool rewrite
                     else if (w % 3 == 1)
                         cmds = iota(8).map!(j => q("SET", k(j), v)).array;
                     else
-                        cmds = [q("MULTI"), q("SET", k(0), v), q("SET", k(1), v), q("EXEC"),
-                            q("EVAL", "return redis.call('SET', KEYS[1], ARGV[1])", 1, k(2), v)];
+                        cmds = [q("MULTI"), q("SET", k(0), v), q("SET", k(1), v), q("EXEC"), // (T mode has no scripts)
+                            s.opts.canFind("--threads") ? q("SET", k(2), v)
+                                : q("EVAL", "return redis.call('SET', KEYS[1], ARGV[1])", 1, k(2), v)];
                     foreach (r; c.many(cmds))
                         if (r.err)
                             throw new Exception(r.toString);
