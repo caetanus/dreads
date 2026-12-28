@@ -166,7 +166,7 @@ Each is off by default; a single `--amqp-port` / `--mqtt-port` / `--kafka-port` 
 
 "Compatible" is what every broker claims. These are the **upstream projects' own
 suites** — the tests RabbitMQ, Eclipse and Confluent wrote for their own
-software — run unmodified against dreads. Laundering is limited to the
+software — run against dreads. The tests are as they wrote them; what was adapted is the
 broker-management plumbing (node boot, `rabbitmqctl`, CT certs), justified
 in-file; results and runner logs are versioned under **[conformance/](conformance/)**.
 

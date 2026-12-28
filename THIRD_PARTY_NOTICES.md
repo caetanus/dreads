@@ -1,8 +1,10 @@
 # Third-Party Notices
 
 This project (`dreads`) is an independent, from-scratch implementation. It is
-not a fork of Redis or Valkey and shares no source code with them, with one
-deliberate, narrowly-scoped exception documented below.
+not a fork of Redis or Valkey and shares no source code with them. What it reproduces
+of Valkey (texts of errors, a file format, scenarios of tests) is named below, and so
+are the libraries that it is linked with and the test suites of others that it is run
+against.
 
 ## Lua — vendored interpreter (MIT)
 
@@ -83,3 +85,37 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 Upstream: https://github.com/valkey-io/valkey (BSD 3-Clause).
+
+## Libraries in the program
+
+None has its source in this repository: dub, the system or the `build.sh` in `vendor/` gets them, and they are
+used as they are (Lua apart, above). `draft` (`vendor/raft`) and `emplace` (`vendor/emplace`) are our own, MIT.
+
+| library | licence |
+|---|---|
+| vibe-core, eventcore, vibe-container | MIT |
+| automem | BSD 3-Clause |
+| stdx-allocator, taggedalgebraic, during | Boost 1.0 |
+| libsodium, and libsodiumd (its D binding) | ISC |
+| OpenSSL 3 and later | Apache 2.0 |
+| jemalloc | BSD 2-Clause |
+| LZ4 (the library) | BSD 2-Clause |
+| Zstandard | BSD 3-Clause (or GPLv2: we take the first) |
+| Snappy | BSD 3-Clause |
+| zlib | zlib |
+| the runtime and the standard library of D | Boost 1.0 |
+| in the page of the dashboard: preact, uPlot, Prism, CodeJar | MIT |
+
+For the unit tests only: unit-threaded (BSD 3-Clause), fluent-asserts (MIT), test_allocator (BSD).
+
+## Test suites of others
+
+These are not part of dreads, and are in no program or image of ours: they are run against it from outside.
+
+- `conformance/rmq-erlang-ct/test/dreads_system_SUITE.erl` is `system_SUITE.erl` of RabbitMQ's Erlang client,
+  Copyright (c) 2007-2025 Broadcom, adapted. **Mozilla Public License 2.0**: that file stays under it, whatever the
+  licence of the rest; its text is at https://mozilla.org/MPL/2.0/.
+- `conformance/rmq-java/` has a list of tests and a patch for the RabbitMQ Java client, Copyright (c) 2007-2026
+  Broadcom, under MPL 2.0, GPLv2 or **Apache 2.0**, of which we take the last.
+- The rest (Valkey's own runner, pika, Paho, librdkafka, qpid-proton, rhea, franz-go) is fetched where it is run.
+  No code of theirs is here: only how to run them, and their results.

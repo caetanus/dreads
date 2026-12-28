@@ -1,6 +1,6 @@
 module tests.valkey_hash_tests;
 
-// Valkey unit/type/hash.tcl ported to native in-process UT (the "contrabando":
+// Valkey unit/type/hash.tcl as native in-process unit tests (see TEST-COVERAGE.md:
 // bring Valkey's test COVERAGE into `dub test`, re-expressed against dreads'
 // dispatch — NOT a copy of the tcl, and no server needed). Valkey is BSD-3; the
 // scenarios are credited in THIRD_PARTY_NOTICES. Expected reply bytes were
