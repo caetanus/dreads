@@ -9810,8 +9810,13 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                     RVal cmd;
                     size_t cmdStart = pos;
                     auto st = parseValue(inb.data, pos, arena, cmd);
-                    if (st == ParseStatus.incomplete)
+                    if (st != ParseStatus.ok)
                     {
+                        if (st == ParseStatus.quoted)
+                        {
+                            keep = typedCommand(*c, cmd, pos - cmdStart, outb, arena);
+                            continue;
+                        }
                         // Reclaim this parse's speculative allocations. The parser
                         // re-parses the whole buffer from scratch on the next read,
                         // so nothing allocated here is needed. Without this reset a
@@ -9819,11 +9824,10 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                         // + trickle) grows the arena ~MAX_ARRAY RVals (~24MB) PER
                         // read — unbounded, unauthenticated OOM.
                         arena.reset();
-                        break;
-                    }
-                    if (st == ParseStatus.protocolError)
-                    {
-                        repError(outb, "ERR Protocol error");
+                        if (st == ParseStatus.incomplete)
+                            break;
+                        repError(outb, st == ParseStatus.unbalanced
+                                ? "ERR Protocol error: unbalanced quotes in request" : "ERR Protocol error");
                         keep = false;
                         break;
                     }
@@ -9885,6 +9889,30 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
     // NOTE: the socket is closed in the scope(exit) above, AFTER shutdownOutput
     // drains the output queue — so a final reply (QUIT's +OK on a subscriber) is
     // written before the close instead of being dropped against a dead socket.
+}
+
+/// What the loop above does with a command, for one typed as a line with quotes (apart from it: that loop is
+/// what every command pays for). The last item of `cmd` is the same as RESP, which logs and shards get.
+pragma(inline, false)
+private bool typedCommand(ref Conn c, ref RVal cmd, size_t netIn, ref ByteBuffer outb, ref Arena arena)
+{
+    auto raw = cast(const(ubyte)[]) cmd.arr[$ - 1].str;
+    cmd.arr = cmd.arr[0 .. $ - 1];
+    gRespProto = c.resp3 ? 3 : 2;
+    c.totNetIn += netIn;
+    immutable replyPre = outb.length;
+    c.replyCmdExempt = false;
+    gCmdConn = &c;
+    gImportSourceActive = c.importSource;
+    immutable keep = handleCommand(c, cmd, raw, outb, arena);
+    gCmdConn = null;
+    gImportSourceActive = false;
+    postCommand(c, outb, replyPre);
+    if (gNotifyGate)
+        flushPendingNotify();
+    flushTracking(c.id);
+    arena.reset();
+    return keep;
 }
 
 // True when `cmd` is a raft write that may be pipelined (fired without blocking
