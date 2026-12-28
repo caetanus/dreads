@@ -4715,6 +4715,14 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle, string rkey,
                     ps5 = ps5r;
                     pl5 = pl5r;
                 }
+                // while we asked, one that goes first may have been told that it does
+                if (got && !linkStream && line !is null && !line.mine(number, prio))
+                {
+                    import dreads.amqp : a10GiveBack;
+
+                    a10GiveBack(linkRkey, cast(const(ubyte)[]) pay.data, keptId);
+                    continue;
+                }
                 if (!got)
                 {
                     if (pl5.drain)

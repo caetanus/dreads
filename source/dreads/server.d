@@ -12320,16 +12320,27 @@ private bool aclNextState(scope const(RVal)[] arr, ref ByteBuffer canon, ref Byt
     return true;
 }
 
+/// The command that makes `pass` the password of the user "default"; none lets everybody in.
+private void passCommand(ref ByteBuffer b, scope const(char)[] pass) nothrow
+{
+    repArrayHeader(b, 5);
+    foreach (w; ["ACL", "SETUSER", "default", "resetpass"])
+        repBulk(b, w);
+    if (pass.length == 0)
+        return repBulk(b, "nopass");
+    ByteBuffer rule;
+    rule.appendByte('>');
+    rule.append(pass);
+    repBulk(b, cast(const(char)[]) rule.data);
+}
+
 /// The option `requirepass`, over whatever the log or a snapshot had for the user "default".
 private void aclRequirePass() nothrow
 {
     if (gConfig.requirePass.length == 0)
         return;
-    immutable(char)[][5] words = ["ACL", "SETUSER", "default", "resetpass", ">" ~ gConfig.requirePass];
     ByteBuffer b, canon, e;
-    repArrayHeader(b, words.length);
-    foreach (w; words)
-        repBulk(b, w);
+    passCommand(b, gConfig.requirePass);
     Arena arena;
     RVal cmd;
     size_t pos = 0;
@@ -14402,6 +14413,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             immutable was = gConfig.appendonly;
             immutable at = o.length;
             configCmd(args, o);
+            afterWait(c); // (for a password)
             if (gConfig.appendonly != was)
                 switchAof(c, at, o);
             return true;
@@ -15728,6 +15740,16 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             repError(o, "ERR CONFIG SET failed (possibly related to argument 'appendonly') - with threads > 1 only at the start");
             return;
         }
+        foreach (i, n; names)
+            if (n == "requirepass")
+            {
+                // a change of the user "default", as any other: everywhere, and in the log
+                ByteBuffer cmd, reply;
+                passCommand(cmd, values[i]);
+                aclChange(cmd.data, reply);
+                if (reply.length && reply.data[0] == '-')
+                    return o.append(reply.data);
+            }
         foreach (i, n; names)
             cast(void) applyOne(n, values[i], gConfig, false);
         accessClock(); // (the policy may count uses now)
