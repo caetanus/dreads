@@ -4,11 +4,7 @@
 /// ("live": a file system may well keep a rename and lose the bytes). [SHARDS]
 module checks.raft_powerloss;
 
-import lib;
-import std.file;
-import std.path : baseName, buildPath, dirName;
-import std.process : execute;
-import std.string : split, splitLines;
+import lib, power;
 
 int run(Env e)
 {
@@ -21,21 +17,11 @@ int run(Env e)
 
 private void once(Env e, Report rep, string how, ushort port, string sh)
 {
-    immutable so = thisExePath.dirName.buildPath("powerloss.so");
-    if (!so.exists)
-        throw new Exception("no " ~ so);
     auto r = new Raft(e, "power-" ~ how, port, sh);
     scope (exit) r.stopAll();
     // (again, with the library)
-    string disk(Server n) { return n.dir ~ ".disk"; }
     r.stopAll();
-    foreach (n; r.nodes)
-    {
-        if (disk(n).exists)
-            disk(n).rmdirRecurse;
-        disk(n).mkdirRecurse;
-        n.env = ["LD_PRELOAD": so, "POWERLOSS": disk(n)];
-    }
+    r.nodes.each!onDisk;
     foreach (n; r.nodes[0 .. 2])
         n.start(true);
     string[string] told;
@@ -61,20 +47,7 @@ private void once(Env e, Report rep, string how, ushort port, string sh)
     r.stopAll(); // the power goes
     foreach (n; r.nodes)
     {
-        string[string] names;
-        if (how == "live")
-            foreach (f; dirEntries(n.dir, SpanMode.shallow).filter!(f => f.isFile))
-                names[f.name.baseName] = identity(f.name);
-        else if (disk(n).buildPath("names").exists)
-            foreach (l; disk(n).buildPath("names").readText.splitLines)
-                names[l.split(" ")[0]] = l.split(" ")[1];
-        n.dir.rmdirRecurse;
-        n.dir.mkdirRecurse;
-        foreach (name, id; names)
-            if (disk(n).buildPath(id).exists)
-                copy(disk(n).buildPath(id), n.dir.buildPath(name));
-            else
-                write(n.dir.buildPath(name), "");
+        cutPower(n, how);
         n.env = null;
         n.start();
     }
@@ -86,13 +59,4 @@ private void once(Env e, Report rep, string how, ushort port, string sh)
         auto got = r.client(i).many(keys.map!(k => q("GET", k)).array);
         rep.want(format("%s: writes lost on node %d", how, i), iota(keys.length).count!(j => got[j].toString != told[keys[j]]), 0);
     }
-}
-
-/// What powerloss.d calls the file.
-private string identity(string f)
-{
-    // (birth time: GNU stat gives it as seconds with a fraction)
-    auto s = execute(["stat", "-c", "%i %.9W", f], ["LC_ALL": "C"]).output.split;
-    auto t = s[1].split(".");
-    return format("%s.%s.%d", s[0], t[0], t[1].to!uint);
 }

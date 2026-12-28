@@ -4,7 +4,7 @@
 	"targetType": "executable",
 	"targetPath": "../../bin",
 	"preBuildCommands": ["mkdir -p ../../bin && ldc2 -betterC -shared -O1 powerloss.d -od=.dub -of=../../bin/powerloss.so"],
-	"sourceFiles": ["main.d", "lib.d", "amqp.d", "amqp10.d", "amqpraw.d", "ftdiff.d", "ftwords.d", "kafka.d", "kafkav2.d", "modes.d", "mqtt.d", "raw.d", "refdiff.d", "searchdiff.d", "skin.d", "sqs.d", "state.d", "threads.d", "wire.d"],
+	"sourceFiles": ["main.d", "lib.d", "amqp.d", "amqp10.d", "amqpraw.d", "ftdiff.d", "ftwords.d", "kafka.d", "kafkav2.d", "modes.d", "mqtt.d", "power.d", "raw.d", "refdiff.d", "searchdiff.d", "skin.d", "sqs.d", "state.d", "threads.d", "wire.d"],
 	"sourcePaths": ["checks"],
 	"importPaths": ["."],
 	"stringImportPaths": ["../../source/dreads/stem", "data"],
