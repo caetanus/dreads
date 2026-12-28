@@ -1412,6 +1412,7 @@ private void a10HandleFlow(A10Conn c, ushort fchan, ref A10Dec fields, uint nf) 
     {
         if (echo)
             a10SendFlow(c, fchan, ps, null);
+        wakeLinks(c); // (the window)
         return;
     }
     auto l = num(f[4]) in ps.links;
@@ -1428,6 +1429,7 @@ private void a10HandleFlow(A10Conn c, ushort fchan, ref A10Dec fields, uint nf) 
         {
             l.drain = false;
             a10SendFlow(c, fchan, ps, l, true);
+            wakeLinks(c);
             return;
         }
         now &= !l.drain; // (or it is answered when there is nothing more)
@@ -4545,7 +4547,10 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle, string rkey,
                         line.room(number, false, pl5.told);
                     a10Flush(cc);
                     try
-                        sleep(1.msecs);
+                        if (dry is null)
+                            sleep(1.msecs);
+                        else
+                            dry.idle(); // (a flow wakes it, and whatever ends it)
                     catch (Exception)
                         return;
                     continue;

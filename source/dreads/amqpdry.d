@@ -111,6 +111,15 @@ final class Dry
         evt.emit();
     }
 
+    /// It could not take anything: until `wake`, or a TICK.
+    void idle()
+    {
+        immutable seen = evt.emitCount;
+        if (!look)
+            cast(void) evt.wait(TICK, seen);
+        look = false;
+    }
+
     /// The queue was empty: until something comes into it, or a TICK. True: it was told.
     bool wait(uint db)
     {
