@@ -65,6 +65,7 @@ import dreads.obj : Keyspace, gDbs, NUM_DBS, RESP_DBS,
     ObjType, gBlockedClients, gConnectedClients,
     gImportSourceActive;
 import dreads.dict : Dict, Unit;
+import dreads.fair : letOthers;
 import dreads.pubsub : PubSub, Subscriber, RcMsg, rcFromBytes, rcData, rcRetain, rcRelease, rcAsPush,
     pubsubTapArm, pubsubTapDrain, pubsubTapExpire, pubsubTapPending;
 import dreads.replicator : gApplyWriter, gReplicator;
@@ -73,6 +74,7 @@ import dreads.resp;
 import dreads.scripting : evalCommand, scriptCommand, scriptSetPendingUser;
 
 private enum READ_CHUNK = 16 * 1024;
+private enum READ_MOST = 4 * READ_CHUNK;
 
 /// RESP reads bypass vibe's per-connection read buffer (DREADS_DIRECT_READ=0
 /// restores it, for A/B). Read once, lazily: server.d sits in a module-ctor
@@ -4031,6 +4033,7 @@ private void waitOver(Conn* c, scope const(RVal)[] keys, scope const(char)[] mov
 // unregisters it). Safe to call from a different fiber on the one event loop.
 private void killConn(Conn* c) nothrow
 {
+    unregisterConn(c.id); // from now on it is not there, whenever its fiber gets to know
     try
         c.tcp.close();
     catch (Exception)
@@ -10037,6 +10040,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
             // Plain TCP skips the readiness wait: readDirect below waits AND
             // reads in one step, straight into inb (TLS and the
             // DREADS_DIRECT_READ=0 fallback keep vibe's buffered path).
+            letOthers(c);
             immutable direct = c.tls is null && gDirectRead;
             immutable ws = direct ? WaitForDataStatus.dataAvailable : tcp.waitForDataEx();
             if (ws == WaitForDataStatus.noMoreData)
@@ -10054,6 +10058,10 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 if (direct)
                 {
                     auto space = inb.freeSpace(READ_CHUNK);
+                    // (what a big value left room for is not to be filled with small commands: they
+                    // are all served before anybody else is)
+                    if (space.length > READ_MOST && inb.length < READ_CHUNK)
+                        space = space[0 .. READ_MOST];
                     n = readDirect(tcp, space);
                     if (n == 0)
                         break; // peer disconnected

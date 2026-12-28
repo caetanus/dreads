@@ -9,6 +9,7 @@
 /// monotonic clocks for dead-peer, hold replies until their flush.
 module dreads.amqp10;
 
+import dreads.fair : letOthers;
 import dreads.tls : TlsLeg, legPump, legTake, legSend;
 
 import vibe.core.net : TCPConnection;
@@ -4936,6 +4937,7 @@ private bool a10ReadExact(A10Conn c, scope ubyte[] dst) nothrow
         {
             if ((c.acked || !c.output.empty) && !c.tcp.dataAvailableForRead)
                 a10Flush(c);
+            letOthers(&c.tcp);
             if (!c.tcp.waitForData())
                 return false;
             auto n = c.tcp.leastSize;
