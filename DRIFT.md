@@ -168,6 +168,8 @@ These exist but do not match Redis exactly:
   `BGSAVE`/`LASTSAVE` are fsync-backed (no RDB files); `CONFIG SET appendonly yes`
   puts the files of an earlier log aside as `<file>.before`; `BGREWRITEAOF` is
   written by a child process, one per shard, and at once if the log is in the old format.
+  It starts by itself as in Redis (`auto-aof-rewrite-percentage`, `auto-aof-rewrite-min-size`: the
+  latter for the files of all shards together), one shard at a time.
 - **Memory model**: small hashes/sets/zsets use dreads' own contiguous
   listpack/intset-style encodings and spill to the full structures past the
   configured thresholds. The encodings are Redis-shaped for `OBJECT ENCODING`,

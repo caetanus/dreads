@@ -1019,6 +1019,50 @@ private bool startRewrite() nothrow
     return true;
 }
 
+private ref Aof rewriteLog() nothrow @nogc @trusted
+{
+    return myAof();
+}
+
+/// Once a second: a log that has grown enough is rewritten (auto-aof-rewrite-*), one at a time. Without it the
+/// disk fills up, however little the data is.
+private void autoRewriteTick() nothrow @trusted
+{
+    static long next, wait = 60; // after one that failed
+    immutable percent = gConfig.autoAofRewritePercentage;
+    if (percent == 0 || tDeferHops || !rewriteLog().enabled || aofRewriting()) // (a script half done: later)
+        return;
+    immutable long size = rewriteLog().fileSize;
+    if (rewriteLog().baseSize < 0)
+    {
+        // It was there when we started: what it would have without what was overwritten is not known. Not
+        // more than itself, nor much more than the data in memory; if that is too little, one rewrite tells.
+        immutable long data = keyspaceSize();
+        rewriteLog().baseSize = size < data ? size : data;
+    }
+    immutable long base = rewriteLog().baseSize > 0 ? rewriteLog().baseSize : 1;
+    if (size < gConfig.autoAofRewriteMinSize / gAofs.length || (size - base) / (base / 100.0) < percent)
+        return;
+    immutable now = nowMs() / 1000;
+    if (rewriteLog().lastRewriteOk)
+        wait = 60;
+    else if (now < next)
+        return;
+    next = now + wait;
+    wait = wait < 1800 ? wait * 2 : 3600;
+    printf("dreads: the append only file has %lld MB and had %lld: rewriting it\n", size >> 20, base >> 20);
+    if (!startRewrite())
+        printf("dreads: AOF rewrite failed\n");
+}
+
+/// Bytes of the data whose log this thread keeps.
+private ulong keyspaceSize() nothrow @nogc @trusted
+{
+    import dreads.mem : usedMemory;
+
+    return usedMemory();
+}
+
 private bool aofRewriting() nothrow @nogc @trusted
 {
     foreach (ref a; gAofs)
@@ -1028,8 +1072,10 @@ private bool aofRewriting() nothrow @nogc @trusted
 }
 
 /// INFO persistence.
-public void aofInfo(out bool enabled, out bool rewriting, out bool lastOk) nothrow @nogc @trusted
+public void aofInfo(out bool enabled, out bool rewriting, out bool lastOk, out long size, out long base) nothrow @nogc @trusted
 {
+    size = rewriteLog().fileSize;
+    base = rewriteLog().baseSize < 0 ? 0 : rewriteLog().baseSize;
     enabled = gAofs.length && gAofs[0].enabled;
     rewriting = aofRewriting();
     lastOk = true;
@@ -1939,6 +1985,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         }, true);
         cast(void) setTimer(1.seconds, delegate() @trusted nothrow {
             maintEvictionTick(); // clock pin + LRU clock + eviction + AOF fsync
+            autoRewriteTick();
             releaseIdleMigrateConns(); // close MIGRATE sockets idle > 10s
         }, true);
         if (gConfig.amqpPort != 0)
@@ -8255,6 +8302,7 @@ private void mergeBroadcast(BroadcastKind kind, ShardPending*[] pend, ref ByteBu
 //     key-owner shard must still appear) with their numeric fields summed.
 // Everything else (versions, config mirrors, paused state) keeps the base value.
 private immutable string[] INFO_SUM_FIELDS = [
+    "aof_current_size", "aof_base_size",
     "connected_clients", "used_memory", "mem_clients_normal", "expired_keys",
     "expired_fields", "evicted_keys", "total_error_replies",
     "migrate_cached_sockets", "acl_access_denied_auth", "acl_access_denied_cmd",
@@ -9209,7 +9257,7 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
             }
             maintExpireTick();
         }, true);
-        cast(void) setTimer(1.seconds, () @trusted nothrow { maintEvictionTick(); }, true);
+        cast(void) setTimer(1.seconds, () @trusted nothrow { maintEvictionTick(); autoRewriteTick(); }, true);
         if (gConfig.amqpPort != 0)
             cast(void) setTimer(50.msecs, () @trusted nothrow { amqpTtlTick(); }, true);
         if (gConfig.mqttPort != 0)
@@ -13396,7 +13444,7 @@ private void repConfigRefused(ref ByteBuffer o, string name, string value, bool 
     if (twice)
         o.append("duplicate parameter");
     else if (name == "maxmemory" || name == "lua-memory-limit" || name == "proto-max-bulk-len"
-            || name == "client-query-buffer-limit" || name == "stream-node-max-bytes")
+            || name == "auto-aof-rewrite-min-size" || name == "client-query-buffer-limit" || name == "stream-node-max-bytes")
         o.append("argument must be a memory value");
     else if (name == "notify-keyspace-events")
         o.append("Invalid event class character. Use 'Ag$lshzxeKEtmdn'.");
@@ -13574,6 +13622,12 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             case "stream-node-max-bytes":
                 auto n = snprintf(b.ptr, b.length, "%llu", gConfig.streamNodeMaxBytes);
                 repBulk(o, b[0 .. n]);
+                break;
+            case "auto-aof-rewrite-percentage":
+                repLong(o, b, gConfig.autoAofRewritePercentage);
+                break;
+            case "auto-aof-rewrite-min-size":
+                repLong(o, b, gConfig.autoAofRewriteMinSize);
                 break;
             case "proto-max-bulk-len":
                 auto n = snprintf(b.ptr, b.length, "%llu", gConfig.protoMaxBulkLen);
@@ -13779,6 +13833,8 @@ private static immutable CfgMeta[] gCfgMeta = [
     {"appendfsync", "enum", ["always", "everysec", "no"]},
     {"appendfilename", "string"},
     {"aof-use-rdb-preamble", "bool"},
+    {"auto-aof-rewrite-percentage", "numeric", null, true, 0, int.max},
+    {"auto-aof-rewrite-min-size", "numeric", null, true, 0, long.max},
     {"acllog-max-len", "numeric", null, true, 0, long.max},
     {"active-expire", "bool"},
     {"active-eviction", "bool"},

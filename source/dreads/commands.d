@@ -3433,11 +3433,17 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                     import dreads.server : aofInfo;
 
                     bool on, busy, lastOk;
-                    aofInfo(on, busy, lastOk);
+                    long size, base;
+                    aofInfo(on, busy, lastOk, size, base);
                     n = snprintf(b.ptr, b.length, "aof_enabled:%d\r\naof_rewrite_in_progress:%d\r\n"
                             ~ "aof_last_bgrewrite_status:%s\r\naof_last_write_status:ok\r\n",
                             on ? 1 : 0, busy ? 1 : 0, lastOk ? "ok".ptr : "err".ptr);
                     ib.append(b[0 .. n]);
+                    if (on)
+                    {
+                        n = snprintf(b.ptr, b.length, "aof_current_size:%lld\r\naof_base_size:%lld\r\n", size, base);
+                        ib.append(b[0 .. n]);
+                    }
                 }
             }
             // Per-command stats. Counters are real (calls/rejected/failed); usec
