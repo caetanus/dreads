@@ -165,6 +165,40 @@ public struct Aof
         return f !is null;
     }
 
+    /// What the file had after its last rewrite; -1: not known (a log that was already there).
+    long baseSize = -1;
+
+    /// Bytes in the file.
+    long fileSize() @nogc nothrow
+    {
+        if (f is null)
+            return 0;
+        version (Posix)
+        {
+            import core.sys.posix.sys.stat : fstat, stat_t;
+
+            stat_t st;
+            return fstat(fileno(f), &st) == 0 ? st.st_size : 0;
+        }
+        else
+        {
+            import core.stdc.stdio : fseek, ftell, SEEK_END;
+
+            cast(void) fseek(f, 0, SEEK_END);
+            immutable n = ftell(f);
+            return n < 0 ? 0 : n;
+        }
+    }
+
+    // In the old format, or where there is no fork: here and now.
+    private bool rewriteHere(scope const(char)[] path, Keyspace[] dbs, bool emitGlobals) nothrow
+    {
+        lastRewriteOk = aofRewrite(this, path, dbs, emitGlobals);
+        if (lastRewriteOk)
+            baseSize = fileSize();
+        return lastRewriteOk;
+    }
+
     bool open(scope const(char)[] path) @nogc nothrow
     {
         char[512] zpath = void;
@@ -174,6 +208,7 @@ public struct Aof
         zpath[path.length] = 0;
         f = fopen(zpath.ptr, "ab");
         irMode = false;
+        baseSize = -1;
         if (f !is null)
         {
             import core.stdc.stdio : fseek, ftell, SEEK_END;
@@ -550,7 +585,7 @@ public struct Aof
             char[512] zpath = void;
             char[520] ztmp = void;
             if (!irMode)
-                return lastRewriteOk = aofRewrite(this, path, dbs, emitGlobals);
+                return rewriteHere(path, dbs, emitGlobals);
             flush();
             if (!pending.empty || !rewriteNames(path, zpath, ztmp))
                 return false;
@@ -578,7 +613,7 @@ public struct Aof
             return false;
         }
         else
-            return lastRewriteOk = aofRewrite(this, path, dbs, emitGlobals);
+            return rewriteHere(path, dbs, emitGlobals);
     }
 
     version (Posix) private void rewriteThread() nothrow
@@ -664,6 +699,7 @@ public struct Aof
                 f = n;
                 dirty = true;
                 unlockFile();
+                baseSize = fileSize();
             }
             else
             {

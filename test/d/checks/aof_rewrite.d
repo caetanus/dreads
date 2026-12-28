@@ -188,7 +188,7 @@ private bool dying(int pid)
 
 private string one(Env e, string mode, ushort port, Report rep)
 {
-    auto s = new Server(e.bin, format("%s/aofrw-%s", e.dir, mode), port, ["--appendonly", "yes"]
+    auto s = new Server(e.bin, format("%s/aofrw-%s", e.dir, mode), port, ["--appendonly", "yes", "--auto-aof-rewrite-percentage", "0"]
             ~ (mode == "1" ? [] : mode[0] == 'T' ? ["--threads", mode[1 .. $]] : ["--shards", mode]));
     auto waits = new Waits(e, false);
     scope (exit)
