@@ -108,17 +108,18 @@ public struct Group
 {
     StreamID lastDelivered;
     long entriesRead; // XGROUP CREATE ENTRIESREAD; -1 = unknown, feeds XINFO lag
-    PelEntry* pel;
-    size_t plen;
-    size_t pcap;
+    private PelEntry* pel; // the first; before it are `pskip` places that are free: what is acknowledged is
+    private size_t plen; // mostly the oldest
+    private size_t pskip;
+    private size_t pcap; // with those
     HashMap!(ConsumerInfo, KeyspaceAllocator) consumers;
 
     void free() @nogc nothrow @trusted
     {
         if (pel !is null)
-            KeyspaceAllocator.instance.deallocate((cast(void*) pel)[0 .. pcap * PelEntry.sizeof]);
+            KeyspaceAllocator.instance.deallocate((cast(void*)(pel - pskip))[0 .. pcap * PelEntry.sizeof]);
         pel = null;
-        plen = pcap = 0;
+        plen = pcap = pskip = 0;
         consumers.free();
     }
 
@@ -208,19 +209,58 @@ public struct Group
             pel[i].deliveryCount = deliveryCount;
             return;
         }
-        if (plen == pcap)
+        if (pskip && i <= plen / 2) // towards the free places
         {
-            immutable ncap = pcap ? pcap * 2 : 8;
-            void[] blk = pel is null ? null : (cast(void*) pel)[0 .. pcap * PelEntry.sizeof];
-            immutable ok = reallocate(KeyspaceAllocator.instance, blk, ncap * PelEntry.sizeof);
-            assert(ok, "out of memory");
-            pel = cast(PelEntry*) blk.ptr;
-            pcap = ncap;
+            pel--;
+            pskip--;
+            plen++;
+            memmove(pel, pel + 1, i * PelEntry.sizeof);
+            pel[i] = PelEntry(id, consumer, nowMillis, deliveryCount);
+            return;
         }
+        if (pskip && pskip + plen == pcap)
+        {
+            memmove(pel - pskip, pel, plen * PelEntry.sizeof);
+            pel -= pskip;
+            // (with few of them free it would soon be so again: room is made below)
+            immutable few = pskip < pcap / 4;
+            pskip = 0;
+            if (few)
+                morePending();
+        }
+        if (plen == pcap)
+            morePending();
         if (i < plen)
             memmove(&pel[i + 1], &pel[i], (plen - i) * PelEntry.sizeof);
         pel[i] = PelEntry(id, consumer, nowMillis, deliveryCount);
         plen++;
+    }
+
+    private void morePending() @nogc nothrow
+    {
+        assert(pskip == 0);
+        immutable ncap = pcap ? pcap * 2 : 8;
+        void[] blk = pel is null ? null : (cast(void*) pel)[0 .. pcap * PelEntry.sizeof];
+        immutable ok = reallocate(KeyspaceAllocator.instance, blk, ncap * PelEntry.sizeof);
+        assert(ok, "out of memory");
+        pel = cast(PelEntry*) blk.ptr;
+        pcap = ncap;
+    }
+
+    /// Takes out all of the consumer `name`; how many there were.
+    size_t pelRemoveOf(scope const(char)[] name) @nogc nothrow
+    {
+        size_t keep;
+        foreach (i; 0 .. plen)
+            if (pel[i].consumer != name)
+            {
+                if (keep != i)
+                    pel[keep] = pel[i];
+                keep++;
+            }
+        immutable gone = plen - keep;
+        plen = keep;
+        return gone;
     }
 
     ptrdiff_t pelFind(StreamID id) const @nogc nothrow
@@ -234,9 +274,20 @@ public struct Group
         auto i = pelFind(id);
         if (i < 0)
             return false;
-        if (cast(size_t) i + 1 < plen)
-            memmove(&pel[i], &pel[i + 1], (plen - i - 1) * PelEntry.sizeof);
         plen--;
+        if (cast(size_t) i < plen / 2)
+        {
+            memmove(pel + 1, pel, i * PelEntry.sizeof);
+            pel++;
+            pskip++;
+        }
+        else
+            memmove(&pel[i], &pel[i + 1], (plen - i) * PelEntry.sizeof);
+        if (plen == 0)
+        {
+            pel -= pskip;
+            pskip = 0;
+        }
         return true;
     }
 }
@@ -635,4 +686,53 @@ unittest // multiple field pairs are copied and retrievable
         return 0;
     });
     assert(checked);
+}
+
+unittest // the pending entries do what an array does, from whichever side they go
+{
+    import std.random : Random, uniform;
+    import std.algorithm : canFind, countUntil, filter, sort;
+    import std.array : array;
+
+    auto rnd = Random(3);
+    static immutable names = ["a", "b", "c"];
+    foreach (round; 0 .. 40)
+    {
+        Group g;
+        scope (exit)
+            g.free();
+        PelEntry[] a;
+        ulong next = 1000;
+        foreach (step; 0 .. 1500)
+        {
+            immutable k = uniform(0, 100, rnd);
+            if (k < 50 || a.length == 0)
+            {
+                immutable id = StreamID(k < 45 ? next++ : uniform(0, next, rnd), 1);
+                immutable who = names[uniform(0, 3, rnd)];
+                immutable at = a.countUntil!(x => x.id == id);
+                if (at >= 0)
+                    a[at].consumer = who;
+                else
+                    a ~= PelEntry(id, who, 1, 1);
+                g.pelSet(id, who, 1, 1);
+                a.sort!((x, y) => x.id < y.id);
+            }
+            else if (k < 99)
+            {
+                immutable i = k < 85 ? uniform(0, a.length < 4 ? a.length : 4, rnd) : uniform(0, a.length, rnd);
+                assert(g.pelRemove(a[i].id));
+                assert(!g.pelRemove(a[i].id));
+                a = a[0 .. i] ~ a[i + 1 .. $];
+            }
+            else
+            {
+                immutable who = names[uniform(0, 3, rnd)], n = a.length;
+                a = a.filter!(x => x.consumer != who).array;
+                assert(g.pelRemoveOf(who) == n - a.length);
+            }
+            assert(g.pending == a);
+            assert(g.pskip + g.plen <= g.pcap);
+        }
+    }
 }

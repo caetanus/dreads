@@ -22,6 +22,12 @@ private void repWrongTypeB(ref ByteBuffer o) @nogc nothrow
     repError(o, "WRONGTYPE Operation against a key holding the wrong kind of value");
 }
 
+private ulong wordAt(scope const(char)[] s, size_t i) @nogc nothrow @trusted
+{
+    assert(i + 8 <= s.length);
+    return *cast(const(ulong)*)(s.ptr + i); // (unaligned is allowed where we run)
+}
+
 private ubyte bitAt(scope const(char)[] s, ulong bit) @nogc nothrow
 {
     auto byteIdx = bit >> 3;
@@ -232,10 +238,15 @@ public void bitcount(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nog
     ulong bit = fromBit;
     while (bit <= toBit && (bit & 7) != 0) // leading partial byte
         n += bitAt(s, bit++);
-    while (bit + 8 <= toBit + 1) // whole bytes
+    if (bit <= toBit) // whole bytes
     {
-        n += popcnt(cast(uint) cast(ubyte) s[cast(size_t)(bit >> 3)]);
-        bit += 8;
+        immutable end = cast(size_t)((toBit + 1) >> 3);
+        size_t i = cast(size_t)(bit >> 3);
+        for (; i + 8 <= end; i += 8)
+            n += popcnt(wordAt(s, i));
+        for (; i < end; i++)
+            n += popcnt(cast(uint) cast(ubyte) s[i]);
+        bit = cast(ulong) i << 3;
     }
     while (bit <= toBit) // trailing bits
         n += bitAt(s, bit++);
@@ -322,8 +333,13 @@ public void bitpos(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
             return;
         }
     }
-    foreach (bit; fromBit .. toBit + 1)
+    immutable none = wantOne ? 0UL : ulong.max; // eight bytes that have none
+    for (ulong bit = fromBit; bit <= toBit; bit++)
     {
+        while ((bit & 7) == 0 && bit + 64 <= toBit + 1 && wordAt(s, cast(size_t)(bit >> 3)) == none)
+            bit += 64;
+        if (bit > toBit)
+            break;
         if (bitAt(s, bit) == (wantOne ? 1 : 0))
         {
             repInt(o, cast(long) bit);
