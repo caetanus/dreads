@@ -1512,7 +1512,9 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
 
     int cidx = -1;
     {
-        char[16] up = void, lo = void;
+        import dreads.aclcat : CMD_NAME_MAX;
+
+        char[CMD_NAME_MAX] up = void, lo = void;
         auto nm = arr.length ? arr[0].str : null;
         if (nm.length && nm.length <= up.length)
         {

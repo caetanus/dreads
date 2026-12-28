@@ -6,6 +6,7 @@ module dreads.miscops;
 import dreads.commands : gWriteNoOp, eqICKeyword, parseDouble, parseLong;
 import dreads.dict : StrVal;
 import dreads.mem : Arena, ByteBuffer;
+import dreads.notify : NClass, notifyKeyspaceEvent;
 import dreads.obj : Keyspace, ObjType, RObj;
 import dreads.resp;
 
@@ -192,6 +193,7 @@ public void lmpop(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc n
             else
                 obj.list.popBack();
         }
+        notifyKeyspaceEvent(NClass.list, fromLeft ? "lpop" : "rpop", k.str);
         ks.delIfEmpty(k.str, obj);
         return;
     }
@@ -486,9 +488,17 @@ public void sortCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
             }
         }
         if (stored == 0)
-            gWriteNoOp = !ks.del(storeKey);
+        {
+            if (ks.del(storeKey))
+                notifyKeyspaceEvent(NClass.generic, "del", storeKey);
+            else
+                gWriteNoOp = true;
+        }
         else
-            ks.d.set(storeKey, lst);
+        {
+            ks.put(storeKey, lst);
+            notifyKeyspaceEvent(NClass.list, "sortstore", storeKey);
+        }
         repInt(o, cast(long) stored);
         return;
     }

@@ -7,7 +7,7 @@ else
     {
         import core.stdc.stdio : fwrite, stdout;
 
-        import dreads.config : gConfig, loadConfig, applyDirective, dreadsVersion, isRefusedDirective,
+        import dreads.config : gConfig, loadConfig, applyDirective, dreadsVersion, isRefusedDirective, mustBeRight,
             redisCompatVersion;
         import dreads.logo : logo, enableAnsi;
         import dreads.server : runServer;
@@ -22,6 +22,13 @@ else
         {
             stderr.writeln("dreads: ", name, " is not supported, and without it the server would be more open than",
                     " you asked for. Not starting. (Users and what each may do: ACL SETUSER, kept in the log.)");
+            return 1;
+        }
+
+        int wrong(scope const(char)[] name, scope const(char)[] value)
+        {
+            stderr.writeln("dreads: ", name, " ", value, ": there is no such option or it cannot have this value. ",
+                    "Not starting: it would be another server than you asked for.");
             return 1;
         }
 
@@ -88,8 +95,12 @@ else
                 if (isRefusedDirective(directive))
                     return refused(directive);
                 if (!applyDirective(directive, value, gConfig))
+                {
+                    if (mustBeRight(directive, value))
+                        return wrong(directive, value);
                     stderr.writeln("dreads: ignoring unknown/invalid env: ",
                         name, "=", value);
+                }
             }
         }
 
@@ -133,7 +144,11 @@ else
                 if (isRefusedDirective(name))
                     return refused(name);
                 if (!applyDirective(name, value, gConfig))
+                {
+                    if (mustBeRight(name, value))
+                        return wrong(name, value);
                     stderr.writeln("dreads: ignoring unknown/invalid option: --", name, " ", value);
+                }
             }
             else
             {
@@ -144,17 +159,21 @@ else
                 {
                     if (arg.exists)
                     {
-                        string no;
+                        string no, bad;
                         immutable read = loadConfig(arg, gConfig, (line) {
                             import std.array : split;
 
                             auto w = line.split;
                             if (w.length && isRefusedDirective(w[0]))
                                 no = w[0].idup;
+                            else if (w.length && mustBeRight(w[0], line))
+                                bad = line.idup;
                             stderr.writeln("dreads: ignoring config line: ", line);
                         });
                         if (no.length)
                             return refused(no);
+                        if (bad.length)
+                            return wrong(bad, null);
                         if (!read)
                         {
                             stderr.writeln("dreads: cannot read config: ", arg);

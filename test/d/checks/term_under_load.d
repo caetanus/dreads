@@ -64,7 +64,7 @@ private void one(Env e, string mode, ushort port, Report rep)
 {
     immutable raft = mode.startsWith("raft");
     auto s = new Server(e.bin, format("%s/term-%d", e.dir, port), port, [mode.startsWith("T") ? "--threads" : "--shards", mode[$ - 1 .. $]] ~ (raft
-            ? ["--raft-node-id", "1", "--raft-peers", format("1=127.0.0.1:%d", port + 100), "--raft-port", (port + 100).to!string]
+            ? ["--raft-node-id", "1", "--raft-peers", format("1@127.0.0.1:%d", port + 100), "--raft-port", (port + 100).to!string]
             : ["--appendonly", "yes"]));
     scope (exit) s.stop();
     void begin(bool wipe)

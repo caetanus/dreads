@@ -1311,8 +1311,12 @@ final class Replicator
             auto w = new RaftWorker(gReplicator);
             w.run();
         }
-        catch (Exception)
+        catch (Exception e)
         {
+            // Without this thread no write would ever be answered.
+            import dreads.listen : cannotListen;
+
+            cannotListen("any address, raft", gReplicator.raftPort, e);
         }
     }
 }

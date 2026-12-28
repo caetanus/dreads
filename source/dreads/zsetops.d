@@ -353,7 +353,7 @@ public void zrangestore(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, r
     RObj obj = RObj.empty(ObjType.zset);
     foreach (ref h; hits)
         obj.zset.add(h.s, h.m);
-    ks.d.set(args[0].str, obj);
+    ks.put(args[0].str, obj);
     notifyKeyspaceEvent(NClass.zset, "zrangestore", args[0].str);
     repInt(o, cast(long) hits.length);
 }
@@ -582,6 +582,7 @@ public void zmpop(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
             });
             obj.zset.remove(victim);
         }
+        notifyKeyspaceEvent(NClass.zset, popMax ? "zpopmax" : "zpopmin", k.str);
         ks.delIfEmpty(k.str, obj);
         return;
     }
@@ -849,7 +850,7 @@ public void zsetCombine(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
         }
         else
         {
-            ks.d.set(dst, acc); // ownership moves
+            ks.put(dst, acc); // ownership moves
             notifyKeyspaceEvent(NClass.zset,
                     op == 'U' ? "zunionstore" : (op == 'I' ? "zinterstore" : "zdiffstore"), dst);
         }

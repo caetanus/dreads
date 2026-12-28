@@ -24,7 +24,7 @@ version (DreadsDashboard):
 import core.atomic : atomicOp, atomicLoad, atomicFence;
 import core.time : seconds, msecs;
 
-import dreads.listen : listenTCP;
+import dreads.listen : listenTCP, tryListenTCP;
 import vibe.core.net : TCPConnection, TCPListener;
 import vibe.core.stream : IOMode;
 import vibe.core.sync : createSharedManualEvent, ManualEvent;
@@ -608,13 +608,19 @@ private void dashThreadEntry() nothrow
     gAllocShard = DASH_ALLOC_SLOT; // never shard 0's freelists (see dreads.alloc)
     try
     {
-        listenTCP(gDashPort,
-            delegate(TCPConnection conn) @trusted nothrow { onDashConn(conn); },
-            gConfig.dashboardBind);
+        auto serve = delegate(TCPConnection conn) @trusted nothrow { onDashConn(conn); };
+        if (gConfig.dashboardPort != 0)
+            listenTCP(gDashPort, serve, gConfig.dashboardBind);
+        else // (nobody asked for this one: we go on without the panel)
+            tryListenTCP(gDashPort, serve, gConfig.dashboardBind);
         gDashStop.wait(); // keep the task alive; yields so the loop handles accepts
     }
-    catch (Exception)
+    catch (Exception e)
     {
+        import core.stdc.stdio : fprintf, stderr;
+
+        fprintf(stderr, "dreads: no dashboard on port %u: %.*s\n", cast(uint) gDashPort,
+                cast(int) e.msg.length, e.msg.ptr);
     }
 }
 

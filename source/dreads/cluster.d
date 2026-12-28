@@ -12,46 +12,28 @@ module dreads.cluster;
 
 import dreads.config : gConfig;
 import dreads.mem : ByteBuffer;
+import dreads.peers : cannotStart, isOfThisMachine, readSlots, SlotRange, whichIsUs;
 import dreads.resp;
 import dreads.slots : keyToSlot, SLOTS;
 
-struct ClusterNode
-{
-    ushort lo, hi; // inclusive slot range
-    string host;
-    ushort port;
-}
+alias ClusterNode = SlotRange;
 
 __gshared ClusterNode[] gNodes; // full topology (all shards)
 __gshared int gSelfIndex = -1; // this node's entry in gNodes (-1 = not clustered)
 
-/// Parse `cluster-nodes` and locate self by port. Called at boot when
-/// cluster-enabled. Malformed entries are skipped.
+/// Reads `cluster-nodes` and finds which one we are. With a map we do not understand, or that we are not
+/// in, we do not start: we would take every slot.
 void initCluster()
 {
-    import std.array : split;
-    import std.conv : to;
-
     if (!gConfig.clusterEnabled || gConfig.clusterNodes.length == 0)
         return;
-    foreach (spec; gConfig.clusterNodes.split(","))
-    {
-        if (spec.length == 0)
-            continue;
-        try
-        {
-            auto at = spec.split("@"); // "lo-hi" @ "host:port"
-            auto rng = at[0].split("-");
-            auto hp = at[1].split(":");
-            gNodes ~= ClusterNode(rng[0].to!ushort, rng[1].to!ushort, hp[0].idup, hp[1].to!ushort);
-        }
-        catch (Exception)
-        {
-        }
-    }
-    foreach (i, ref n; gNodes)
-        if (n.port == gConfig.port)
-            gSelfIndex = cast(int) i;
+    string wrong;
+    if (!readSlots(gConfig.clusterNodes, gNodes, wrong))
+        cannotStart("cluster-nodes: not FIRST-LAST@host:port with slots of its own", wrong);
+    gSelfIndex = whichIsUs(gNodes, gConfig.port, gConfig.shardAnnounceIp, (h) => isOfThisMachine(h));
+    if (gSelfIndex < 0)
+        cannotStart("cluster-nodes: which one is this server? One of them must have its port; if several do, "
+                ~ "cluster-announce-ip says which address is ours");
 }
 
 @property bool active() @nogc nothrow

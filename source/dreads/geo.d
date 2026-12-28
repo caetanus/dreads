@@ -11,6 +11,7 @@ import core.stdc.stdlib : qsort;
 
 import dreads.commands : gWriteNoOp, eqICKeyword, parseDouble, parseLong;
 import dreads.mem : Arena, ByteBuffer;
+import dreads.notify : NClass, notifyKeyspaceEvent;
 import dreads.obj : Keyspace, ObjType, RObj;
 import dreads.resp;
 
@@ -174,6 +175,8 @@ public void geoadd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
             changed++;
     }
     gWriteNoOp = changed == 0;
+    if (changed)
+        notifyKeyspaceEvent(NClass.zset, "zadd", args[0].str);
     repInt(o, ch ? changed : added);
 }
 
@@ -551,21 +554,25 @@ private void emitHits(ref ByteBuffer o, const(GeoHit)[] hits, const ref SearchSp
     }
 }
 
-private void storeHits(ref Keyspace ks, scope const(char)[] dest,
+private void storeHits(ref Keyspace ks, scope const(char)[] dest, string event,
         const(GeoHit)[] hits, bool storeDist, double unit, ref ByteBuffer o) @nogc nothrow
 {
     import dreads.zset : ZSet;
 
     if (hits.length == 0)
     {
-        gWriteNoOp = !ks.del(dest);
+        if (ks.del(dest))
+            notifyKeyspaceEvent(NClass.generic, "del", dest);
+        else
+            gWriteNoOp = true;
         repInt(o, 0);
         return;
     }
     RObj obj = RObj.empty(ObjType.zset);
     foreach (ref h; hits)
         obj.zset.add(storeDist ? h.dist / unit : cast(double) h.bits, h.member);
-    ks.d.set(dest, obj);
+    ks.put(dest, obj);
+    notifyKeyspaceEvent(NClass.zset, event, dest);
     repInt(o, cast(long) hits.length);
 }
 
@@ -688,7 +695,7 @@ public void geosearchstore(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o
         repNoMember(o, sp.member);
         return;
     }
-    storeHits(ks, args[0].str, hits, storeDist, sp.unit, o);
+    storeHits(ks, args[0].str, "geosearchstore", hits, storeDist, sp.unit, o);
 }
 
 /// GEORADIUS[_RO] key lon lat radius unit [opts] and
@@ -758,9 +765,9 @@ public void georadius(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
         return;
     }
     if (sp.storeKey.length)
-        storeHits(ks, sp.storeKey, hits, false, sp.unit, o);
+        storeHits(ks, sp.storeKey, "georadiusstore", hits, false, sp.unit, o);
     else if (sp.storeDistKey.length)
-        storeHits(ks, sp.storeDistKey, hits, true, sp.unit, o);
+        storeHits(ks, sp.storeDistKey, "georadiusstore", hits, true, sp.unit, o);
     else
     {
         gWriteNoOp = true; // GEORADIUS without STORE only reads
