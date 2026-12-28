@@ -95,6 +95,29 @@ private void check(Server s, ushort port, Report rep)
     }
 
     foreach (_; 0 .. N)
+        rs ~= new Receiver(port, "ten", 0);
+    costs("AMQP 1.0, without credit");
+    see.post("", "ten", "x");
+    double[] waits;
+    foreach (i, r; rs[0 .. 20]) // (has it at once when it gives credit)
+    {
+        immutable t = clock;
+        r.credit(1);
+        r.next();
+        waits ~= clock - t;
+        r.settle(0, 0, Outcome.released);
+        if (i % 2)
+            r.cut();
+        else
+            r.detach();
+    }
+    if (waits.sort[$ / 2] > .02)
+        rep.fail(format("AMQP 1.0: a message comes %.0f ms after the credit for it", waits[$ / 2] * 1e3));
+    foreach (r; rs)
+        r.cut();
+    rs = null;
+    see.purge("ten");
+    foreach (_; 0 .. N)
         rs ~= new Receiver(port, "ten", 100);
     costs("AMQP 1.0");
     foreach (r; rs[1 .. $])
