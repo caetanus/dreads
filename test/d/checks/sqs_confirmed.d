@@ -7,7 +7,6 @@ import lib;
 import checks.sqs_conformance : Sqs;
 import raw : spread;
 import std.json;
-import vibe.core.core : runTask;
 
 private enum N = 200;
 private enum ROUNDS = 3;
@@ -95,7 +94,7 @@ private void crowd(ushort p, void delegate() kill, ushort delegate() next, Repor
     bool[string] asked, gone; // to be deleted; deleted, as the server has said
     double[string] at;
     double all = double.infinity; // when the last was asked for
-    size_t before;
+    size_t before, goal = size_t.max; // the server is killed once so many are gone, while the others are at it
     void work(int[] who, double until, bool killed) // receive and delete
     {
         void delegate()[] jobs;
@@ -117,6 +116,11 @@ private void crowd(ushort p, void delegate() kill, ushort delegate() next, Repor
                             x.remove(url, m);
                             gone[b] = true;
                             at[b] = clock;
+                            if (gone.length >= goal)
+                            {
+                                goal = size_t.max;
+                                kill();
+                            }
                         }
                 }
                 catch (Exception e)
@@ -128,24 +132,13 @@ private void crowd(ushort p, void delegate() kill, ushort delegate() next, Repor
 
     foreach (round; 0 .. 4)
     {
-        auto killer = runTask(() nothrow {
-            try
-            {
-                if (raft)
-                    eventually(() => gone.length >= before + 30 + 5 * round, 5.seconds, 1.msecs);
-                else
-                {
-                        sleep(((fifo ? 40 : 15) + 7 * round).msecs);
-                    eventually(() => gone.length > before, 3.seconds, 1.msecs); // (the machine may be busy)
-                }
-                kill();
-            }
-            catch (Exception)
-            {
-            }
-        });
+        goal = before + (raft ? 30 + 5 * round : GROUPS * EACH / 8 + 7 * round);
         work(iota(12).array, clock + 5, true);
-        killer.join();
+        if (goal != size_t.max)
+        {
+            goal = size_t.max;
+            kill();
+        }
         if (gone.length <= before || gone.length >= GROUPS * EACH)
             rep.fail(format("killed %d times, %s: clients were not at it, %d were deleted before, %d now, of %d", round,
                     fifo ? "FIFO" : "no FIFO", before, gone.length, GROUPS * EACH));
