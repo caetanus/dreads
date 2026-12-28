@@ -219,9 +219,9 @@ frames (heartbeats, votes, replies, single-command batches) are sent plaintext.
   (`raft-join yes`). InstallSnapshot (§7) IS supported: `RAFT COMPACT` (and
   auto-compaction past a log threshold) collapses dead history into a snapshot
   and discards the log; a joining node whose needed entries were compacted
-  catches up via snapshot transfer. Remaining membership gaps: no PreVote
-  (a partitioned server rejoining can still bump terms), single-shot snapshot
-  (not chunked — a multi-GB snapshot is one message), and the disruptive-
+  catches up via snapshot transfer. A server that was cut off asks before it has
+  an election (PreVote), so it does not depose the leader when it comes back.
+  A snapshot goes in chunks. Remaining membership gap: the disruptive-
   removed-server edge is only handled by the not-in-config election guard.
 
 ## Roadmap beyond parity
