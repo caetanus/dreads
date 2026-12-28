@@ -1,0 +1,12 @@
+{
+    "name": "dreads/client",
+    "description": "phpredis and Predis for dreads and for Redis alike: they find the shard of a key by themselves, and there is a real server for unit tests",
+    "type": "library",
+    "license": "MIT",
+    "keywords": ["redis", "dreads", "phpredis", "predis"],
+    "require": { "php": ">=8.1" },
+    "require-dev": { "ext-redis": ">=6.0", "predis/predis": "^3.0", "phpunit/phpunit": "^11.0 || ^12.0" },
+    "suggest": { "ext-redis": "for Dreads\\Redis", "predis/predis": "for Dreads\\Predis\\Client" },
+    "autoload": { "psr-4": { "Dreads\\": "src/" } },
+    "autoload-dev": { "psr-4": { "Dreads\\Tests\\": "tests/" } }
+}

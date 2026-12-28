@@ -4458,10 +4458,11 @@ private void shardDrainLoop() nothrow
                     gWriteNoOp = false;
                     if (opcode == cmdIx!"client")
                     {
-                        // server-layer hop: only CLIENT UNBLOCK is broadcast
-                        // (see executeCommand); serve it on THIS shard's registry.
+                        // server-layer hop: UNBLOCK, LIST and KILL are broadcast (see
+                        // executeCommand); serve it on THIS shard's registry.
                         tHopTrack = 0;
-                        auto wp = drainClientUnblock(cmd, reply);
+                        immutable part = clientPart(cmd.arr[1 .. $], reply);
+                        auto wp = part ? null : drainClientUnblock(cmd, reply);
                         if (wp !is null)
                         {
                             // cancelled a REMOTE park: defer the :1 until the
@@ -7755,6 +7756,7 @@ enum BroadcastKind : ubyte
     firstReply, // every shard answers the same: the first reply (an error first)
     sortedUnion, // FT.TAGVALS — the union of the bulk arrays, sorted, deduped
     ftSpell, // FT.SPELLCHECK — the shards' words and counts merged (ftindex)
+    clientLines, // CLIENT LIST — the shards' lines as they are, by id
 }
 
 // CTFE opcode → BroadcastKind (indexed by aclCmdIndex, like gRouteFirstKey).
@@ -8284,6 +8286,9 @@ private void mergeBroadcast(BroadcastKind kind, ShardPending*[] pend, ref ByteBu
         foreach (p; pend)
             total += parseRespInt(p.data);
         repInt(o, total);
+        break;
+    case BroadcastKind.clientLines:
+        mergeClientLines(pend, o);
         break;
     case BroadcastKind.gateOk:
         // propagate the first error, else +OK
@@ -13837,6 +13842,10 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
                 return true;
             }
         }
+        bool closing; // CLIENT KILL of the one that asks
+        if (shardOpcode == cmdIx!"client" && cmd.arr.length >= 2
+                && clientEverywhere(c, cmd.arr[1 .. $], o, closing))
+            return !closing;
         // PUBLISH / SPUBLISH (phase 2.5c): subscribers register on their OWN
         // router's TLS PubSub, so a publish must reach every shard; each shard
         // delivers locally and replies its receiver count, sumInt merges the
@@ -18860,7 +18869,7 @@ private bool parseClientFilter(ref ClientFilter fl, const(RVal)[] args, ref Byte
     return true;
 }
 
-private bool matchesFilter(ref ClientFilter fl, Conn* p, Conn* self, long now) @nogc nothrow
+private bool matchesFilter(ref ClientFilter fl, Conn* p, ulong self, long now) @nogc nothrow
 {
     if (fl.ids.length)
     {
@@ -18933,7 +18942,7 @@ private bool matchesFilter(ref ClientFilter fl, Conn* p, Conn* self, long now) @
         if (idle < fl.minIdle)
             return false;
     }
-    if (fl.skipme && p is self)
+    if (fl.skipme && p.id == self)
         return false;
     return true;
 }
@@ -18948,13 +18957,18 @@ private bool clientList(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothro
     immutable now = nowMs();
     Vector!ulong ids;
     snapshotConnIds(ids);
+    {
+        import std.algorithm.sorting : sort;
+
+        sort(ids[]); // the oldest first
+    }
     foreach (id; ids[])
     {
         auto s = connById(id);
         if (s.isNull)
             continue;
         auto p = &s.get();
-        if (matchesFilter(fl, p, &c, now))
+        if (matchesFilter(fl, p, c.id, now))
             appendConnInfo(p, lb);
     }
     repVerbatim(o, "txt", cast(const(char)[]) lb.data);
@@ -19005,7 +19019,7 @@ private bool clientKill(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothro
         if (s.isNull)
             continue;
         auto p = &s.get();
-        if (!matchesFilter(fl, p, &c, now))
+        if (!matchesFilter(fl, p, c.id, now))
             continue;
         killed++;
         if (p is &c)
@@ -19021,6 +19035,141 @@ private bool clientKill(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothro
         return false; // close self after the count reply flushes
     }
     return true;
+}
+
+/// CLIENT LIST and CLIENT KILL with shards: each looks through its own connections, and the one that asks is
+/// dealt with here. False: neither, or in error, which clientCmd says.
+private bool clientEverywhere(ref Conn c, const(RVal)[] args, ref ByteBuffer o, out bool closing) nothrow
+{
+    import dreads.aclcat : cmdIx;
+    import dreads.mem : Arena;
+    import dreads.resp : parseValue, ParseStatus;
+    import dreads.stream : nowMs;
+
+    immutable list = eqICDebug(args[0].str, "LIST");
+    if (!list && (!eqICDebug(args[0].str, "KILL") || args.length == 1))
+        return false;
+    immutable byAddr = !list && args.length == 2;
+    ByteBuffer raw, got;
+    scope (exit)
+    {
+        raw.release();
+        got.release();
+    }
+    ClientFilter fl;
+    fl.skipme = !list;
+    if (!byAddr)
+    {
+        if (!parseClientFilter(fl, args[1 .. $], got))
+            return false;
+        closing = !list && matchesFilter(fl, &c, c.id, nowMs());
+    }
+    char[24] id = void;
+    repArrayHeader(raw, 3 + args.length);
+    repBulk(raw, "CLIENT");
+    repBulk(raw, "PART");
+    repBulk(raw, id[0 .. snprintfLong(id[], cast(long) c.id)]);
+    foreach (ref a; args)
+        repBulk(raw, a.str);
+    Arena ar;
+    RVal part; // (a hop's arguments must point into its raw bytes)
+    size_t pos = 0;
+    if (parseValue(raw.data, pos, ar, part) != ParseStatus.ok)
+        return closing = false;
+    if (c.shardPendCount > 0)
+        flushShardPending(c, o); // what was asked before is answered before
+    broadcastCommand(c, cmdIx!"client", cast(uint) c.dbp.db, part, raw.data,
+            list ? BroadcastKind.clientLines : BroadcastKind.sumInt, got);
+    if (list)
+        repVerbatim(o, "txt", cast(const(char)[]) got.data);
+    else if (!byAddr)
+        repInt(o, parseRespInt(got.data) + closing);
+    else if (parseRespInt(got.data) > 0)
+        repSimple(o, "OK");
+    else
+        repError(o, "ERR No such client");
+    if (closing)
+    {
+        c.user = null;
+        c.authed = false;
+    }
+    return true;
+}
+
+/// This shard's share of it: PART, who asks, then the command. False: something else.
+private bool clientPart(const(RVal)[] args, ref ByteBuffer reply) nothrow
+{
+    import dreads.stream : nowMs;
+
+    if (args.length < 3 || !eqICDebug(args[0].str, "PART"))
+        return false;
+    long asker;
+    cast(void) parseLong(args[1].str, asker);
+    immutable list = eqICDebug(args[2].str, "LIST");
+    args = args[3 .. $];
+    immutable byAddr = !list && args.length == 1;
+    ClientFilter fl;
+    fl.skipme = !list;
+    if (!byAddr)
+        cast(void) parseClientFilter(fl, args, reply); // (it was right where it came from)
+    long killed;
+    immutable now = nowMs();
+    Vector!ulong ids;
+    snapshotConnIds(ids);
+    foreach (id; ids[])
+    {
+        auto s = connById(id);
+        if (s.isNull)
+            continue;
+        auto p = &s.get();
+        if (byAddr ? p.addr[] != args[0].str : !matchesFilter(fl, p, cast(ulong) asker, now))
+            continue;
+        if (list)
+            appendConnInfo(p, reply);
+        else if (p.id != cast(ulong) asker) // (that one closes itself, after its answer)
+        {
+            killConn(p);
+            killed++;
+        }
+    }
+    if (!list)
+        repInt(reply, killed);
+    return true;
+}
+
+/// The oldest connection first, whatever shard it is on.
+private void mergeClientLines(ShardPending*[] pend, ref ByteBuffer o) nothrow
+{
+    import std.algorithm.sorting : sort;
+
+    static struct Line
+    {
+        long id;
+        const(char)[] text;
+    }
+
+    Vector!Line lines;
+    foreach (p; pend)
+    {
+        auto d = cast(const(char)[]) p.data;
+        size_t at = 0;
+        foreach (i, ch; d)
+            if (ch == '\n')
+            {
+                Line l;
+                l.text = d[at .. i + 1];
+                size_t e = 3; // id=N
+                while (e < l.text.length && l.text[e] >= '0' && l.text[e] <= '9')
+                    e++;
+                if (e > 3)
+                    cast(void) parseLong(l.text[3 .. e], l.id);
+                lines.put(l);
+                at = i + 1;
+            }
+    }
+    sort!((a, b) => a.id < b.id)(lines[]);
+    foreach (ref l; lines[])
+        o.append(l.text);
 }
 
 private bool eqICDebug(scope const(char)[] s, scope const(char)[] upper) @nogc nothrow

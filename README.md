@@ -429,6 +429,12 @@ for only at the boundaries where another service or shard is involved.
   deterministic apply, failover, dynamic membership (joint consensus) and
   `InstallSnapshot` compaction, all verified on a live cluster.
 
+**Clients that know the shards.** With `--shard-port-base PORT`, shard *i* also listens on `PORT + i`, and a
+client that asks (`DREADS SHARDS`) learns where each one is and saves the hop. [clients/](clients) has such
+clients for Python, Go, Rust, Ruby and PHP. Each is the library that the language already has for Redis, under
+another import, and works with any Redis too. Where the shards are reached by another address than the one that a
+client came by, say which: `--shard-announce-ip ADDRESS`.
+
 ## Build & run
 
 Requirements: a D compiler (LDC recommended for release), dub, a C toolchain +
@@ -450,6 +456,15 @@ Each instance takes a per-port `flock` on `$XDG_RUNTIME_DIR/dreadlock-<port>.lck
 (override with `--lockfile=<path>`) and refuses to start if a live instance
 already holds that port — `SO_REUSEPORT` is kept for instant restarts but can no
 longer silently co-bind and split traffic.
+
+**Who gets in.** `--requirepass SECRET` asks everyone for a password, and `--bind 127.0.0.1` listens on those
+addresses only (every port that has no option of its own for it, those of the other protocols included). An option
+about access that dreads does not have (`aclfile`, `user`, `rename-command`) stops it from starting, instead of
+leaving it more open than it was meant to be.
+
+**For unit tests**, a real server instead of an imitation: `--port 0 --unixsocket PATH --exit-with-stdin yes` opens
+no TCP port, and ends when whoever holds its standard input does, however that ends. The [clients](clients) do it
+in one line.
 
 Day-to-day builds go through [reggae](https://github.com/atilaneves/reggae)
 (faster incremental builds):

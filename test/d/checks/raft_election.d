@@ -7,7 +7,7 @@
 module checks.raft_election;
 
 import lib;
-import std.file : exists, getSize, mkdirRecurse, read, remove, write;
+import std.file : exists, getSize, mkdirRecurse, read, remove, rmdirRecurse, write;
 import std.path : buildPath;
 import std.process : execute;
 
@@ -91,6 +91,12 @@ private bool one(Env e, string sh, ushort port, string so)
 
 int run(Env e)
 {
+    // In memory: the slow disk is ours. That of the machine, when it was busy, came on top of it.
+    if ("/dev/shm".exists)
+        e.dir = format("/dev/shm/dreads-election-%d", e.port);
+    scope (exit)
+        if (e.dir.startsWith("/dev/shm/") && e.dir.exists)
+            e.dir.rmdirRecurse;
     e.dir.mkdirRecurse;
     immutable src = e.dir.buildPath("slowsync-d.c"), so = e.dir.buildPath("slowsync-d.so");
     write(src, shim);

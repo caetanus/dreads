@@ -1,0 +1,63 @@
+[package]
+name = "dreads-client"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "The redis crate for dreads and for Redis alike: finds the shard of a key by itself, and has a real server for unit tests"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/caetanus/dreads"
+keywords = ["redis", "dreads", "database"]
+
+[dependencies]
+redis = { version = "1.8.6", default-features = false }
+r2d2 = { version = "0.8", optional = true }
+bb8 = { version = "0.9", optional = true }
+tokio = { version = "1", default-features = false, features = ["sync"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[features]
+# those of redis, by the same names
+default = ["acl", "streams", "geospatial", "script", "num-bigint"]
+r2d2 = ["dep:r2d2", "redis/r2d2"]
+bb8 = ["dep:bb8", "redis/bb8", "aio"]
+acl = ["redis/acl"]
+geospatial = ["redis/geospatial"]
+num-bigint = ["redis/num-bigint"]
+script = ["redis/script"]
+streams = ["redis/streams"]
+aio = ["dep:tokio", "redis/aio"]
+ahash = ["redis/ahash"]
+bigdecimal = ["redis/bigdecimal"]
+bloom = ["redis/bloom"]
+bytes = ["redis/bytes"]
+cache-aio = ["aio", "redis/cache-aio"]
+cluster = ["redis/cluster"]
+cluster-async = ["aio", "redis/cluster-async"]
+connection-manager = ["aio", "redis/connection-manager"]
+entra-id = ["aio", "redis/entra-id"]
+hashbrown = ["redis/hashbrown"]
+json = ["redis/json"]
+rust_decimal = ["redis/rust_decimal"]
+sentinel = ["redis/sentinel"]
+smol-comp = ["aio", "redis/smol-comp"]
+smol-native-tls-comp = ["aio", "redis/smol-native-tls-comp"]
+smol-rustls-comp = ["aio", "redis/smol-rustls-comp"]
+tls-native-tls = ["redis/tls-native-tls"]
+tls-rustls = ["redis/tls-rustls"]
+tls-rustls-insecure = ["redis/tls-rustls-insecure"]
+tls-rustls-webpki-roots = ["redis/tls-rustls-webpki-roots"]
+token-based-authentication = ["redis/token-based-authentication"]
+tokio-comp = ["aio", "redis/tokio-comp"]
+tokio-native-tls-comp = ["aio", "redis/tokio-native-tls-comp"]
+tokio-rustls-comp = ["aio", "redis/tokio-rustls-comp"]
+uuid = ["redis/uuid"]
+vector-sets = ["redis/vector-sets"]
+# redis::testing: a server of one's own
+testing = []
+
+[[test]]
+name = "client"
+required-features = ["testing", "tokio-comp", "connection-manager", "r2d2", "bb8"]

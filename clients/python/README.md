@@ -15,7 +15,8 @@ scripts, pub/sub, `redis.exceptions`. It works with threads, with gevent and wit
 A dreads with `--shards N --shard-port-base PORT` has a port for each shard. The client asks for their
 addresses (`DREADS SHARDS`) in the background, and from then on sends a command about one key to the shard
 that owns it. The rest (several keys, pipelines, transactions, pub/sub) goes by the usual port, where dreads
-finds the owner itself. With a Redis, with TLS, through a port mapping that hides the shards, or with
+finds the owner itself. (Keys of several shards in one command are `CROSSSLOT` there, as in Redis Cluster:
+`{tags}` keep them together.) With a Redis, with TLS, through a port mapping that hides the shards, or with
 `DREADS_CLIENT_SMART=0`, it is redis-py and no more.
 
 `--shard-announce-ip HOST` where clients reach the server by another address than its own.
