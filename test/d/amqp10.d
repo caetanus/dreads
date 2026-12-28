@@ -142,6 +142,12 @@ final class Receiver : Link
         until('\x13');
     }
 
+    /// ditto, without an answer
+    void credit(uint credit)
+    {
+        send(list('\x13', uint_(0), uint_(2048), uint_(0), uint_(2048), uint_(0), uint_(cast(uint) ids.length), uint_(credit)));
+    }
+
     /// Wait for one more.
     void next()
     {
