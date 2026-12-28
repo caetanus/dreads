@@ -49,6 +49,10 @@ template cmdIx(string lower)
     }();
 }
 
+/// The space for a command's name: no known one is longer. (Where only 16 bytes were kept, GEORADIUSBYMEMBER
+/// went around the log, raft and the owner of its key.)
+enum size_t CMD_NAME_MAX = 24;
+
 /// All top-level commands with their categories; array index is the
 /// command's ACL bit index (see aclCmdIndex).
 immutable CmdCats[] gCmdCats = [
@@ -450,3 +454,10 @@ uint aclCatBit(scope const(char)[] name) @safe nothrow @nogc
     default: return 0;
     }
 }
+
+static assert(() {
+    foreach (ref c; gCmdCats)
+        if (c.name.length > CMD_NAME_MAX)
+            return false;
+    return true;
+}());

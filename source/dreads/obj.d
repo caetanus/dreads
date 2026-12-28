@@ -1110,6 +1110,13 @@ public struct Keyspace
         return d.get(k);
     }
 
+    /// `v` under `k`, whatever was there; `v` is the keyspace's from here on.
+    void put(scope const(char)[] k, ref RObj v) @nogc nothrow
+    {
+        if (d.set(k, v))
+            dbAdd(k);
+    }
+
     /// SET semantics: overwrites whatever type currently holds k.
     void setStr(scope const(char)[] k, scope const(char)[] v) @nogc nothrow
     {

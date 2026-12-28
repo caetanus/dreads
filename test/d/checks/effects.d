@@ -39,6 +39,7 @@ SET k abc ; GETEX k PERSIST ; 0
 SET k abc PX 90000 ; GETEX k PERSIST ; 1
 SET k abc ; GETEX k EX 90 ; 1
 SET k abc ; GETEX k PXAT 4000000000000 ; 1
+SET k abc ; GETEX k PXAT 1 ; 1
 - ; GETDEL k ; 0
 SET k abc ; GETDEL k ; 1
 SET k abc ; COPY k:n k ; 0
@@ -116,6 +117,9 @@ ZADD k 1 a 2 b ; ZREMRANGEBYRANK k 0 0 ; 1
 ZADD k 1 a ; ZUNIONSTORE k 1 k:n ; 1
 GEOADD k 1 1 a ; GEOADD k 1 1 a ; 0
 GEOADD k 1 1 a ; GEORADIUS k 1 1 10 km ; 0
+GEOADD k:g 1 1 a ; GEORADIUS k:g 1 1 10 km STORE k ; 1
+GEOADD k:g 1 1 a ; GEORADIUSBYMEMBER k:g a 10 km STORE k ; 1
+GEOADD k:g 1 1 a ; GEORADIUSBYMEMBER_RO k:g a 10 km ; 0
 XADD k 1-1 f v ; XDEL k 5-5 ; 0
 XADD k 1-1 f v ; XTRIM k MAXLEN 10 ; 0
 XADD k 1-1 f v ; XTRIM k MAXLEN 0 ; 1
@@ -151,7 +155,7 @@ private string[] how(string mode, ushort port, bool again)
     if (mode == "4to3")
         return options(again ? "3" : "4");
     if (mode.startsWith("raft"))
-        return options(mode == "raft" ? "1" : mode[4 .. $]) ~ ["--raft-node-id", "1", "--raft-peers", format("1=127.0.0.1:%d", port + 100),
+        return options(mode == "raft" ? "1" : mode[4 .. $]) ~ ["--raft-node-id", "1", "--raft-peers", format("1@127.0.0.1:%d", port + 100),
             "--raft-port", (port + 100).to!string];
     return options(mode);
 }

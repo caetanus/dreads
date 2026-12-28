@@ -181,7 +181,7 @@ public bool plainIncr(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, int
     freezeClock(0);
     gNotifyDb = ks.db;
     immutable up = idx == cmdIx!"incr";
-    incrDecr(ks, cmd.arr[1].str, up ? 1 : -1, up ? "incrby" : "decrby", o);
+    incrDecr(ks, cmd.arr[1].str, up ? 1 : -1, o);
     return true;
 }
 
@@ -883,6 +883,8 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                 ks.retimeExpire(args[0].str, oldTtl, newTtl);
             obj.expireAtMs = newTtl;
             notifyKeyspaceEvent(NClass.str, "set", args[0].str);
+            if (absExpire >= 0)
+                notifyKeyspaceEvent(NClass.generic, "expire", args[0].str);
             if (args.length > 2)
                 propagateSet(args[0].str, args[1].str, obj.expireAtMs);
             break;
@@ -916,6 +918,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             ks.retimeExpire(args[0].str, oldTtl, cast(ulong) absMs);
             obj.expireAtMs = cast(ulong) absMs;
             notifyKeyspaceEvent(NClass.str, "set", args[0].str);
+            notifyKeyspaceEvent(NClass.generic, "expire", args[0].str);
             propagateSet(args[0].str, args[2].str, obj.expireAtMs);
             repSimple(o, "OK");
             break;
@@ -979,13 +982,28 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             {
                 ks.retimeExpire(args[0].str, obj.expireAtMs, 0);
                 obj.expireAtMs = 0;
+                notifyKeyspaceEvent(NClass.generic, "persist", args[0].str);
                 propagatePersist(args[0].str);
             }
             else if (absMs >= 0)
             {
                 immutable ulong newAt = absMs == 0 ? 1 : cast(ulong) absMs;
+                if (absMs <= cast(long) detNow() && !gImportMode) // as EXPIRE does: it goes now
+                {
+                    import dreads.obj : gExpiredKeys;
+
+                    ks.del(args[0].str);
+                    gExpiredKeys++;
+                    notifyKeyspaceEvent(NClass.expired, "expired", args[0].str);
+                    propagationOverride.clear();
+                    repArrayHeader(propagationOverride, 2);
+                    repBulk(propagationOverride, "DEL");
+                    repBulk(propagationOverride, args[0].str);
+                    break;
+                }
                 ks.retimeExpire(args[0].str, obj.expireAtMs, newAt);
                 obj.expireAtMs = newAt;
+                notifyKeyspaceEvent(NClass.generic, "expire", args[0].str);
                 propagatePexpireat(args[0].str, obj.expireAtMs);
             }
             break;
@@ -1153,7 +1171,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             if (args.length != 1)
                 arityErr(o, "incr");
             else
-                incrDecr(ks, args[0].str, 1, "incrby", o);
+                incrDecr(ks, args[0].str, 1, o);
             break;
         }
     case cmdIx!"decr":
@@ -1161,7 +1179,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             if (args.length != 1)
                 arityErr(o, "decr");
             else
-                incrDecr(ks, args[0].str, -1, "decrby", o);
+                incrDecr(ks, args[0].str, -1, o);
             break;
         }
     case cmdIx!"incrby":
@@ -1183,8 +1201,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                 repError(o, "ERR decrement would overflow");
                 break;
             }
-            incrDecr(ks, args[0].str, uname[0] == 'I' ? delta : -delta,
-                    uname[0] == 'I' ? "incrby" : "decrby", o);
+            incrDecr(ks, args[0].str, uname[0] == 'I' ? delta : -delta, o);
             break;
         }
     case cmdIx!"mset":
@@ -1734,8 +1751,6 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             if (deleted > 0)
             {
                 notifyKeyspaceEvent(NClass.hash, "hdel", args[0].str);
-                if (obj.hash.length == 0)
-                    notifyKeyspaceEvent(NClass.generic, "del", args[0].str);
                 ks.delIfEmpty(args[0].str, obj);
             }
             break;
@@ -2814,7 +2829,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             }
             gWriteNoOp = changed == 0; // (an added one counts as changed)
             if (added || changed)
-                notifyKeyspaceEvent(NClass.zset, "zadd", args[0].str);
+                notifyKeyspaceEvent(NClass.zset, incr ? "zincr" : "zadd", args[0].str);
             // XX may have created no members; drop an empty key it produced
             if (!xx)
                 ks.delIfEmpty(args[0].str, obj);
@@ -3641,7 +3656,10 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                 break;
             }
             for (size_t i = 0; i < args.length; i += 2)
+            {
                 ks.setStr(args[i].str, args[i + 1].str);
+                notifyKeyspaceEvent(NClass.str, "set", args[i].str);
+            }
             repInt(o, 1);
             break;
         }
@@ -4053,8 +4071,10 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                         "ERR The ID specified in XADD is equal or smaller than the target stream top item");
                 break;
             }
-            applyTrim(obj.stream, trim); // optional MAXLEN/MINID after the add
+            immutable trimmed = applyTrim(obj.stream, trim); // optional MAXLEN/MINID after the add
             notifyKeyspaceEvent(NClass.stream, "xadd", args[0].str);
+            if (trimmed != 0)
+                notifyKeyspaceEvent(NClass.stream, "xtrim", args[0].str);
             repStreamId(o, id);
             if (autoId || autoSeq)
             {
@@ -4395,28 +4415,12 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
                     return true;
                 }
             }
-            // resolve the destination keyspace (which db am I on?)
-            int curIdx = -1;
-            foreach (k, ref d; gDbs)
-                if (&d is &ks)
-                {
-                    curIdx = cast(int) k;
-                    break;
-                }
             Keyspace* destKs = &ks;
-            if (destDb >= 0 && destDb != curIdx)
+            if (destDb >= 0 && destDb != ks.db)
             {
-                import dreads.shard : sharded;
+                import dreads.shard : siblingDb;
 
-                // SHARE-NOTHING: gDbs[destDb] belongs to no single shard thread —
-                // reaching it here would be a cross-allocator write. Cluster mode
-                // is DB-0-only; COPY across DBs is refused (Redis Cluster too).
-                if (sharded())
-                {
-                    repError(o, "ERR COPY to another database is not allowed in cluster mode");
-                    break;
-                }
-                destKs = &gDbs[cast(size_t) destDb];
+                destKs = siblingDb(cast(uint) destDb); // (this shard's own part of it)
             }
             if (destKs is &ks && args[0].str == args[1].str)
             {
@@ -4432,10 +4436,9 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             auto copy = src.deepDup(); // src pointer dies on the next line's rehash
             if (replace)
                 destKs.del(args[1].str); // free any prior value + its TTL slot
-            destKs.d.set(args[1].str, copy);
+            destKs.put(args[1].str, copy);
             destKs.armExpire(args[1].str, copy.expireAtMs); // the copy keeps the TTL
-            if (destKs is &ks)
-                notifyKeyspaceEvent(NClass.generic, "copy_to", args[1].str);
+            notifyKeyspaceEventDb(destKs.db, NClass.generic, "copy_to", args[1].str);
             repInt(o, 1);
             break;
         }
@@ -4513,7 +4516,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
             ks.disarmExpire(args[0].str, ttl);
             RObj obj;
             ks.d.steal(args[0].str, obj);
-            destKs.d.set(args[0].str, obj);
+            destKs.put(args[0].str, obj);
             destKs.armExpire(args[0].str, ttl);
             // move_from on the source db, move_to on the destination db.
             notifyKeyspaceEventDb(curIdx, NClass.generic, "move_from", args[0].str);
@@ -5920,7 +5923,7 @@ pragma(inline, false) private bool dispatchJson(int cmdIdx, ref Keyspace ks, con
 // ---------------------------------------------------------------------------
 
 private void incrDecr(ref Keyspace ks, scope const(char)[] key, long delta,
-        scope const(char)[] event, ref ByteBuffer o) @nogc nothrow
+        ref ByteBuffer o) @nogc nothrow
 {
     bool wrong;
     auto obj = ks.lookupTyped(key, ObjType.str, wrong);
@@ -5950,7 +5953,7 @@ private void incrDecr(ref Keyspace ks, scope const(char)[] key, long delta,
         obj.str.assignInt(nv); // native int store — no format, no malloc
     else
         ks.setInt(key, nv);
-    notifyKeyspaceEvent(NClass.str, event, key);
+    notifyKeyspaceEvent(NClass.str, "incrby", key); // DECR too, as in Redis
     repInt(o, nv);
 }
 
@@ -6354,7 +6357,7 @@ private void setStore(ref Keyspace ks, const(RVal)[] args, char op,
     {
         RObj obj = RObj.empty(ObjType.set);
         obj.set = tmp; // ownership moves into the keyspace
-        ks.d.set(args[0].str, obj);
+        ks.put(args[0].str, obj);
         notifyKeyspaceEvent(NClass.set,
                 op == 'I' ? "sinterstore" : (op == 'U' ? "sunionstore" : "sdiffstore"), args[0].str);
     }

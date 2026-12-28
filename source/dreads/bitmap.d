@@ -10,6 +10,7 @@ import core.stdc.string : memcpy, memset;
 import dreads.commands : eqICKeyword, normalizeRange, parseLong, gWriteNoOp;
 import dreads.alloc : KeyspaceAllocator;
 import dreads.mem : Arena, ByteBuffer, allocZeroed;
+import dreads.notify : NClass, notifyKeyspaceEvent;
 import dreads.obj : Keyspace, ObjType, RObj;
 import dreads.resp;
 
@@ -42,7 +43,7 @@ private char[] ensureBytes(ref Keyspace ks, scope const(char)[] key, size_t nbyt
         RObj no;
         no.type = ObjType.str;
         no.str.setRaw(allocZeroed!KeyspaceAllocator(nbytes));
-        ks.d.set(key, no);
+        ks.put(key, no);
         return ks.lookup(key).str.rawMut();
     }
     auto cur = obj.str.rawMut(); // materialize an int-encoded value to raw bytes
@@ -105,6 +106,8 @@ public void setbit(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
     repInt(o, old);
     if (old == newBit && neededLen <= oldLen)
         gWriteNoOp = true; // bit unchanged and no length growth
+    else
+        notifyKeyspaceEvent(NClass.str, "setbit", args[0].str);
 }
 
 /// GETBIT key offset
@@ -380,7 +383,10 @@ public void bitop(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
     }
     if (maxLen == 0)
     {
-        gWriteNoOp = !ks.del(args[1].str);
+        if (ks.del(args[1].str))
+            notifyKeyspaceEvent(NClass.generic, "del", args[1].str);
+        else
+            gWriteNoOp = true;
         repInt(o, 0);
         return;
     }
@@ -410,6 +416,7 @@ public void bitop(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
         outBuf[i] = acc;
     }
     ks.setStr(args[1].str, outBuf);
+    notifyKeyspaceEvent(NClass.str, "set", args[1].str);
     repInt(o, cast(long) maxLen);
 }
 
@@ -724,4 +731,6 @@ public void bitfield(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
     }
     if (!anyChange)
         gWriteNoOp = true; // no field changed / all-GET ⇒ not dirty, don't propagate
+    else
+        notifyKeyspaceEvent(NClass.str, "setbit", args[0].str);
 }
