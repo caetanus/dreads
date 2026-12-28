@@ -7,6 +7,7 @@ module checks.raft_skins;
 
 import lib, amqp, kafkav2, sqs;
 import core.sys.posix.signal : SIGCONT, SIGSTOP;
+import std.file : exists, mkdirRecurse, rmdirRecurse;
 import std.json : JSONValue;
 
 private enum NAMES = ["AMQP", "Kafka", "SQS"];
@@ -213,6 +214,13 @@ private bool one(Env e, string sh, ushort port)
 
 int run(Env e)
 {
+    // In memory: the servers are killed, the machine is not, and a disk that others use takes the writers' time.
+    if ("/dev/shm".exists)
+        e.dir = format("/dev/shm/dreads-rskins-%d", e.port);
+    scope (exit)
+        if (e.dir.startsWith("/dev/shm/") && e.dir.exists)
+            e.dir.rmdirRecurse;
+    e.dir.mkdirRecurse;
     bool ok = true;
     foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"])
         ok &= one(e, s, cast(ushort)(e.port + 200 * i));
