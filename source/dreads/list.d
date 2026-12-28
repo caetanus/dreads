@@ -7,14 +7,13 @@ module dreads.list;
 // one value-cache-miss per element because the value sat OUTSIDE the container;
 // packing it inline makes LRANGE stream in cache-line order and drops the per-element
 // allocation. Push/pop stay O(1) amortized at both ends (a head byte-cursor makes
-// popFront allocation-free; a front gap feeds pushFront). LINSERT/LREM/LSET-resize
-// rebuild (O(n), rare — accepted). free()/gatherBlocks touch ONE block, not N.
+// popFront allocation-free; a front gap feeds pushFront). LINSERT/LREM/LSET move the
+// bytes of the shorter side, once. free()/gatherBlocks touch ONE block, not N.
 //
 // PHASE 2a: a single Segment is the whole list (small/medium — the 90% case). PHASE
 // 2b (follow-up) promotes huge lists to a Deque!Segment quicklist so a giant list
 // isn't one giant contiguous block; the Segment is reused as the node there.
 
-import std.algorithm.mutation : swap;
 import dreads.packedlist : Segment;
 
 public struct DList
@@ -121,79 +120,43 @@ public struct DList
         return seg[cast(size_t) i];
     }
 
-    /// LSET: same-length values overwrite in place; a resize rebuilds (O(n), rare).
+    // These three count as in and out too: a ListSeekHint is stale after them.
+
+    /// LSET
     bool setAt(long idx, scope const(char)[] v) @nogc nothrow @trusted
     {
         immutable i = logical(idx);
         if (i < 0)
             return false;
-        immutable ii = cast(size_t) i;
-        Segment ns;
-        foreach (j; 0 .. seg.length)
-            ns.pushBack(j == ii ? v : seg[j]);
-        swap(seg, ns); // ns (old block) freed at scope exit
+        seg.replace(cast(size_t) i, v);
+        enq_++;
+        deq_++;
         return true;
     }
 
-    /// LINSERT: insert v before/after the first element equal to pivot. Packed rep
-    /// has no middle insert -> rebuild (O(n), rare). Returns the new length, or -1.
+    /// LINSERT: insert v before/after the first element equal to pivot. Returns the new length, or -1.
     long insertAround(scope const(char)[] pivot, scope const(char)[] v, bool before) @nogc nothrow @trusted
     {
-        immutable n = seg.length;
-        long idx = -1;
-        foreach (i; 0 .. n)
-            if (seg[i] == pivot)
-            {
-                idx = cast(long) i;
-                break;
-            }
-        if (idx < 0)
+        if (!seg.insertAround(pivot, v, before))
             return -1;
-        immutable size_t insertAt = before ? cast(size_t) idx : cast(size_t)(idx + 1);
-        Segment ns;
-        foreach (i; 0 .. n)
-        {
-            if (i == insertAt)
-                ns.pushBack(v);
-            ns.pushBack(seg[i]);
-        }
-        if (insertAt == n)
-            ns.pushBack(v);
-        swap(seg, ns);
-        return cast(long)(n + 1);
+        enq_++;
+        return cast(long) seg.length;
     }
 
-    /// LREM: rcount > 0 removes from head, < 0 from tail, 0 all. Rebuild keeping the
-    /// survivors; a from-tail pass builds reversed then the swap restores order.
+    /// LREM: rcount > 0 removes from head, < 0 from tail, 0 all.
     long remove(long rcount, scope const(char)[] v) @nogc nothrow @trusted
     {
-        immutable n = seg.length;
-        immutable long limit = rcount == 0 ? long.max : (rcount > 0 ? rcount : -rcount);
-        immutable fromTail = rcount < 0;
-        long removed = 0;
-        Segment ns;
-        if (fromTail)
-        {
-            foreach_reverse (i; 0 .. n)
-            {
-                if (removed < limit && seg[i] == v)
-                    removed++; // drop
-                else
-                    ns.pushFront(seg[i]); // pushFront preserves original order
-            }
-        }
-        else
-        {
-            foreach (i; 0 .. n)
-            {
-                if (removed < limit && seg[i] == v)
-                    removed++;
-                else
-                    ns.pushBack(seg[i]);
-            }
-        }
-        swap(seg, ns);
-        return removed;
+        // (-(rcount + 1) + 1: there is no -long.min)
+        immutable most = rcount == 0 ? size_t.max : rcount > 0 ? cast(size_t) rcount : cast(size_t)(-(rcount + 1)) + 1;
+        immutable gone = seg.remove(v, most, rcount < 0);
+        deq_ += gone;
+        return cast(long) gone;
+    }
+
+    /// From the last to the first.
+    int walkBack(scope int delegate(const(char)[] v) @nogc nothrow dg) const @nogc nothrow @trusted
+    {
+        return seg.walkBack(dg);
     }
 
     /// Iterates elements [start .. start+cnt) (start may be negative, Redis-style).

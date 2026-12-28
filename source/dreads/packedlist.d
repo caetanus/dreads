@@ -205,14 +205,200 @@ struct Segment
         return 0;
     }
 
-    /// Sequential walk of [start .. start+cnt) in ONE forward pass — O(start+cnt),
-    /// NOT quadratic. Backs LRANGE. `start` is a validated logical index.
+    /// The same from the last to the first.
+    int walkBack(scope int delegate(const(char)[] v) @nogc nothrow dg) const @nogc nothrow @trusted
+    {
+        uint off = tail;
+        foreach (_; 0 .. cnt)
+        {
+            immutable len = rd32(buf + off - HDR);
+            if (auto r = dg(cast(const(char)[]) buf[off - HDR - len .. off - HDR]))
+                return r;
+            off -= OVH + len;
+        }
+        return 0;
+    }
+
+    /// Where entry `i` begins (`i` == length: the end), from the end that is nearer.
+    private uint offOf(size_t i) const @nogc nothrow @trusted
+    {
+        uint off;
+        if (i <= cnt / 2)
+        {
+            off = head;
+            foreach (_; 0 .. i)
+                off += OVH + rd32(buf + off);
+        }
+        else
+        {
+            off = tail;
+            foreach (_; i .. cnt)
+                off -= OVH + rd32(buf + off - HDR);
+        }
+        return off;
+    }
+
+    /// Makes the `was` bytes at `at` be `now` bytes; what is in them is then to be written. The shorter side
+    /// moves. Returns where they are.
+    private uint splice(uint at, uint was, uint now) @nogc nothrow @trusted
+    {
+        immutable before = at - head, behind = tail - at - was;
+        if (now <= was)
+        {
+            immutable d = was - now;
+            if (before < behind)
+            {
+                memmove(buf + head + d, buf + head, before);
+                head += d;
+                return at + d;
+            }
+            memmove(buf + at + now, buf + at + was, behind);
+            tail -= d;
+            return at;
+        }
+        immutable d = now - was;
+        immutable left = head >= d, right = cap - tail >= d;
+        if (left && (before < behind || !right))
+        {
+            memmove(buf + head - d, buf + head, before);
+            head -= d;
+            return at - d;
+        }
+        if (right)
+        {
+            memmove(buf + at + now, buf + at + was, behind);
+            tail += d;
+            return at;
+        }
+        immutable live = tail - head + d;
+        uint nc = cap ? cap : 64;
+        while (nc < live)
+            nc *= 2;
+        auto nblk = KeyspaceAllocator.instance.allocate(nc);
+        assert(nblk.ptr !is null, "packed segment grow failed");
+        auto nb = cast(ubyte*) nblk.ptr;
+        memcpy(nb, buf + head, before);
+        memcpy(nb + before + now, buf + at + was, behind);
+        KeyspaceAllocator.instance.deallocate((cast(void*) buf)[0 .. cap]);
+        buf = nb;
+        cap = nc;
+        head = 0;
+        tail = live;
+        return before;
+    }
+
+    private void write(uint at, scope const(char)[] v) @nogc nothrow @trusted
+    {
+        immutable len = cast(uint) v.length;
+        wr32(buf + at, len);
+        if (len)
+            memcpy(buf + at + HDR, v.ptr, len);
+        wr32(buf + at + HDR + len, len);
+    }
+
+    /// Entry `i` is `v` from now on. (`v` is not of this list; nor below.)
+    void replace(size_t i, scope const(char)[] v) @nogc nothrow @trusted
+    {
+        assert(i < cnt);
+        immutable at = offOf(i);
+        write(splice(at, OVH + rd32(buf + at), entryCost(v.length)), v);
+    }
+
+    /// Puts `v` before or behind the first entry that is `pivot`; whether there is one.
+    bool insertAround(scope const(char)[] pivot, scope const(char)[] v, bool before) @nogc nothrow @trusted
+    {
+        uint off = head;
+        foreach (_; 0 .. cnt)
+        {
+            immutable len = rd32(buf + off);
+            if (buf[off + HDR .. off + HDR + len] == cast(const(ubyte)[]) pivot)
+            {
+                write(splice(before ? off : off + OVH + len, 0, entryCost(v.length)), v);
+                cnt++;
+                return true;
+            }
+            off += OVH + len;
+        }
+        return false;
+    }
+
+    /// Takes out the first `most` entries that are `v`, or with `back` the last ones; how many there were.
+    size_t remove(scope const(char)[] v, size_t most, bool back) @nogc nothrow @trusted
+    {
+        immutable n = cnt;
+        size_t gone;
+        // What stays goes together in runs: [run, off) forwards, [off, run) backwards; `to`: where the next goes.
+        uint off = back ? tail : head, run = off, to = off;
+        foreach (_; 0 .. n)
+        {
+            immutable len = rd32(buf + (back ? off - HDR : off)), size = OVH + len;
+            immutable at = back ? off - size : off;
+            if (buf[at + HDR .. at + HDR + len] == cast(const(ubyte)[]) v)
+            {
+                gone++;
+                cnt--;
+                if (most == 1)
+                {
+                    splice(at, size, 0);
+                    break;
+                }
+                immutable keep = back ? run - off : off - run;
+                if (back)
+                    memmove(buf + to - keep, buf + off, keep);
+                else
+                    memmove(buf + to, buf + run, keep);
+                to = back ? to - keep : to + keep;
+                run = back ? at : at + size;
+                if (gone == most)
+                    break;
+            }
+            off = back ? at : at + size;
+        }
+        if (gone && most != 1)
+        {
+            immutable keep = back ? run - head : tail - run;
+            if (back)
+            {
+                memmove(buf + to - keep, buf + head, keep);
+                head = to - keep;
+            }
+            else
+            {
+                memmove(buf + to, buf + run, keep);
+                tail = to + keep;
+            }
+        }
+        if (cnt == 0)
+            head = tail = 0;
+        else if (gone && cap > 1024 && tail - head < cap / 8)
+            fit();
+        return gone;
+    }
+
+    /// Gives back what a much longer list had taken.
+    private void fit() @nogc nothrow @trusted
+    {
+        immutable live = tail - head;
+        uint nc = 64;
+        while (nc < live)
+            nc *= 2;
+        auto nblk = KeyspaceAllocator.instance.allocate(nc);
+        if (nblk.ptr is null)
+            return;
+        memcpy(nblk.ptr, buf + head, live);
+        KeyspaceAllocator.instance.deallocate((cast(void*) buf)[0 .. cap]);
+        buf = cast(ubyte*) nblk.ptr;
+        cap = nc;
+        head = 0;
+        tail = live;
+    }
+
+    /// Sequential walk of [start .. start+cnt) in ONE forward pass, from the nearer
+    /// end to `start`. Backs LRANGE. `start` is a validated logical index.
     int walkRange(size_t start, size_t cnt,
             scope int delegate(const(char)[] v) @nogc nothrow dg) const @nogc nothrow @trusted
     {
-        uint off = head;
-        foreach (_; 0 .. start)
-            off += OVH + rd32(buf + off);
+        uint off = offOf(start);
         immutable end = start + cnt <= this.cnt ? start + cnt : this.cnt;
         foreach (_; start .. end)
         {
@@ -266,13 +452,11 @@ struct Segment
         return 0;
     }
 
-    /// Random access (LINDEX/LSET) — O(i) forward walk. Bounded per segment.
+    /// Random access (LINDEX) — a walk from the nearer end. Not for a loop over all.
     const(char)[] opIndex(size_t i) const @nogc nothrow @trusted
     {
         assert(i < cnt);
-        uint off = head;
-        foreach (_; 0 .. i)
-            off += OVH + rd32(buf + off);
+        immutable off = offOf(i);
         immutable len = rd32(buf + off);
         return cast(const(char)[]) buf[off + HDR .. off + HDR + len];
     }
@@ -296,6 +480,93 @@ struct Segment
 }
 
 // --- tests ----------------------------------------------------------------------
+
+unittest // replace, insertAround, remove and the walks do what an array does
+{
+    import std.algorithm : countUntil;
+    import std.conv : to;
+    import std.random : Random, uniform;
+
+    auto rnd = Random(7);
+    foreach (round; 0 .. 60)
+    {
+        Segment s;
+        string[] a;
+        foreach (step; 0 .. 400)
+        {
+            immutable v = uniform(0, 12, rnd).to!string ~ "abcdefghijklmnopqrstuvwxyz"[0 .. uniform(0, 3, rnd) * (step % 13)];
+            immutable w = a.length ? a[uniform(0, $, rnd)] : "none";
+            final switch (uniform(0, 9, rnd))
+            {
+            case 0, 1:
+                s.pushBack(v), a ~= v;
+                break;
+            case 2, 3:
+                s.pushFront(v), a = v ~ a;
+                break;
+            case 4:
+                if (a.length)
+                {
+                    immutable i = uniform(0, a.length, rnd);
+                    s.replace(i, v), a[i] = v;
+                }
+                break;
+            case 5, 6:
+                immutable before = uniform(0, 2, rnd) == 0;
+                immutable i = a.countUntil(w);
+                assert(s.insertAround(w, v, before) == (i >= 0));
+                if (i >= 0)
+                    a = a[0 .. i + !before] ~ v ~ a[i + !before .. $];
+                break;
+            case 7:
+                immutable most = uniform(1, 5, rnd) % 4, back = uniform(0, 2, rnd) == 0;
+                size_t gone;
+                string[] left;
+                foreach (i; 0 .. a.length)
+                {
+                    immutable x = back ? a[$ - 1 - i] : a[i];
+                    if (x == w && (most == 0 || gone < most))
+                        gone++;
+                    else
+                        left = back ? x ~ left : left ~ x;
+                }
+                a = left;
+                assert(s.remove(w, most == 0 ? size_t.max : most, back) == gone);
+                break;
+            case 8:
+                if (a.length && step % 2)
+                    s.popFront(), a = a[1 .. $];
+                else if (a.length)
+                    s.popBack(), a = a[0 .. $ - 1];
+            }
+            assert(s.length == a.length);
+            size_t n;
+            foreach (x; s)
+                assert(x == a[n++]);
+            n = a.length;
+            s.walkBack((x) { assert(x == a[--n]); return 0; });
+            assert(n == 0);
+            if (a.length)
+            {
+                immutable i = uniform(0, a.length, rnd);
+                assert(s[i] == a[i]);
+                n = i;
+                s.walkRange(i, 5, (x) { assert(x == a[n++]); return 0; });
+                assert(n == (i + 5 < a.length ? i + 5 : a.length));
+            }
+        }
+    }
+}
+
+unittest // a list that was long gives its memory back
+{
+    Segment s;
+    foreach (_; 0 .. 5000)
+        s.pushBack("gone");
+    s.pushBack("stays");
+    assert(s.remove("gone", size_t.max, false) == 5000);
+    assert(s.length == 1 && s.front == "stays" && s.cap <= 64);
+}
 
 unittest // push/pop both ends, ordering
 {
