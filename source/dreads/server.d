@@ -10170,6 +10170,8 @@ private bool threadServe(const ref RVal cmd, int op, uint db, uint requester, vo
         configCmd(cmd.arr[1 .. $], reply); // only RESETSTAT is broadcast
     else if (op == cmdIx!"info")
         cast(void) dispatch(cmd, *partKeyspace(tThread, db), reply, arena, 0, op);
+    else if (op == cmdIx!"client" && clientPart(cmd.arr[1 .. $], reply))
+        return true;
     else if (op == cmdIx!"client")
     {
         auto wp = drainClientUnblock(cmd, reply);
