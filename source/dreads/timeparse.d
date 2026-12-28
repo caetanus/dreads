@@ -43,18 +43,18 @@ private struct Text
 
 @nogc nothrow pure @safe:
 
-    void spaces()
+    void spaces() scope
     {
         while (s.length && isSpace(s[0]))
             s = s[1 .. $];
     }
 
-    bool digit() const
+    bool digit() scope const
     {
         return s.length && s[0] >= '0' && s[0] <= '9';
     }
 
-    bool number(int lo, int hi, int digits, out int v)
+    bool number(int lo, int hi, int digits, out int v) scope
     {
         spaces();
         if (!digit)
@@ -68,7 +68,7 @@ private struct Text
         return v >= lo && v <= hi;
     }
 
-    bool word(scope const(char)[] w)
+    bool word(scope const(char)[] w) scope
     {
         if (s.length < w.length)
             return false;
@@ -80,7 +80,7 @@ private struct Text
     }
 
     /// One of `names`, whole or its first three letters.
-    bool name(scope const string[] names, out int which)
+    bool name(scope const string[] names, out int which) scope
     {
         foreach (i, n; names)
             if (word(n) || word(n[0 .. 3]))
@@ -99,7 +99,7 @@ private struct Seen
     int hundreds;
 }
 
-private bool parse(ref Text t, scope const(char)[] fmt, ref tm r, ref Seen seen) @nogc nothrow pure @safe
+private bool parse(scope ref Text t, scope const(char)[] fmt, ref tm r, ref Seen seen) @nogc nothrow pure @safe
 {
     int v;
     for (size_t i = 0; i < fmt.length; i++)
@@ -254,9 +254,9 @@ private bool parse(ref Text t, scope const(char)[] fmt, ref tm r, ref Seen seen)
     return true;
 }
 
-/// As `strptime`: what is left of `s` after `fmt` in `rest`; false = it does not have that form. Fields that
+/// As `strptime`: what is left of `s` after `fmt` begins at `end`; false = it does not have that form. Fields that
 /// `fmt` does not name stay as they are in `r`.
-bool parseTime(return scope const(char)[] s, scope const(char)[] fmt, ref tm r, out const(char)[] rest) @nogc nothrow pure @safe
+bool parseTime(scope const(char)[] s, scope const(char)[] fmt, ref tm r, out size_t end) @nogc nothrow pure @safe
 {
     auto t = Text(s);
     Seen seen;
@@ -278,7 +278,7 @@ bool parseTime(return scope const(char)[] s, scope const(char)[] fmt, ref tm r, 
         if (!seen.day)
             r.tm_mday = cast(int)(r.tm_yday - (daysTo(y, m, 1) - first)) + 1;
     }
-    rest = t.s;
+    end = s.length - t.s.length;
     return true;
 }
 
@@ -335,8 +335,8 @@ version (CRuntime_Glibc) unittest
         a.tm_mday = b.tm_mday = 1;
         auto z = s.toStringz;
         auto end = strptime(z, f.toStringz, &a);
-        const(char)[] rest;
-        immutable ok = parseTime(s, f, b, rest);
+        size_t left;
+        immutable ok = parseTime(s, f, b, left);
         assert(ok == (end !is null), f ~ " | " ~ s.idup);
         if (!ok)
         {
@@ -344,7 +344,7 @@ version (CRuntime_Glibc) unittest
             continue;
         }
         good++;
-        assert(rest == end.fromStringz, f ~ " | " ~ s.idup);
+        assert(s[left .. $] == end.fromStringz, f ~ " | " ~ s.idup);
         immutable sec = utcSeconds(b);
         assert(sec == timegm(&a), f ~ " | " ~ s.idup);
     }
