@@ -1673,7 +1673,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         }
     }
     {
-        import dreads.obj : lruClock, gActiveExpire, gActiveEviction, gTrackInvalidateHook,
+        import dreads.obj : gActiveExpire, gActiveEviction, gTrackInvalidateHook,
             gExpireReapHook;
         import dreads.rand : seedRand;
         import dreads.stream : nowMs;
@@ -1688,7 +1688,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             gLazyFree = new LazyFree(); // shard 0's off-loop free-thread (UNLINK);
             // shards 1..N create their own in shardThreadEntry
         }
-        lruClock = cast(uint)(nowMs() / 1000);
+        accessClock();
         seedRand(nowMs()); // shuffle the random-pick commands per boot
         {
             // effects replication: script writes reach the AOF one by one
@@ -12243,7 +12243,9 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
                     ver = 3;
                 else
                 {
-                    repError(o, "NOPROTO unsupported protocol version");
+                    long n;
+                    repError(o, parseLong(args[0].str, n) ? "NOPROTO unsupported protocol version"
+                            : "ERR Protocol version is not an integer or out of range");
                     return true;
                 }
             }
@@ -13162,6 +13164,55 @@ private void shardsCmd(ref Conn c, ref ByteBuffer o) nothrow
     }
 }
 
+/// Why CONFIG SET does nothing, with the name to blame.
+private void repConfigRefused(ref ByteBuffer o, string name, string value, bool twice) nothrow
+{
+    import core.stdc.stdio : snprintf;
+
+    o.append("-ERR CONFIG SET failed (possibly related to argument '");
+    o.append(name);
+    o.append("') - ");
+    long v;
+    if (twice)
+        o.append("duplicate parameter");
+    else if (name == "maxmemory" || name == "lua-memory-limit" || name == "proto-max-bulk-len"
+            || name == "client-query-buffer-limit" || name == "stream-node-max-bytes")
+        o.append("argument must be a memory value");
+    else if (name == "notify-keyspace-events")
+        o.append("Invalid event class character. Use 'Ag$lshzxeKEtmdn'.");
+    else
+        foreach (ref m; gCfgMeta)
+        {
+            if (m.name != name)
+                continue;
+            if (m.values.length)
+            {
+                o.append("argument(s) must be one of the following: ");
+                foreach (i, x; m.values)
+                {
+                    if (i)
+                        o.append(", ");
+                    o.append(x);
+                }
+            }
+            else if (m.type == "bool")
+                o.append("argument must be 'yes' or 'no'");
+            else if (m.hasRange && parseLong(value, v))
+            {
+                char[96] b = void;
+                immutable n = snprintf(b.ptr, b.length, "argument must be between %lld and %lld inclusive", m.lo, m.hi);
+                o.append(b[0 .. n]);
+            }
+            else if (m.hasRange)
+                o.append("argument couldn't be parsed into an integer");
+            else
+                o.append("unable to set the value");
+            o.append("\r\n");
+            return;
+        }
+    o.append("\r\n");
+}
+
 /// CONFIG GET pattern | SET name value | REWRITE | RESETSTAT
 private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
 {
@@ -13176,13 +13227,15 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
     {
         // Iterate the SAME canonical registry CONFIG INFO uses, so the two commands
         // return the same directives in the same order (name, value) pairs.
+        import dreads.cmdform : isWord;
+
         char[64] b = void;
         size_t matches = 0;
         foreach (ref m; gCfgMeta)
         {
             foreach (ref pat; args[1 .. $])
             {
-                if (globMatchAny(pat.str, m.name))
+                if (globMatchAny(pat.str, m.name) || isWord(pat.str, m.name))
                 {
                     matches++;
                     break;
@@ -13192,19 +13245,19 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
         repMapHeader(o, matches); // CONFIG GET is a map -> %N in RESP3
         foreach (ref m; gCfgMeta)
         {
-            bool hit = false;
+            const(char)[] as; // (a name in capitals is answered as it was asked for)
             foreach (ref pat; args[1 .. $])
             {
-                if (globMatchAny(pat.str, m.name))
+                if (globMatchAny(pat.str, m.name) || isWord(pat.str, m.name))
                 {
-                    hit = true;
+                    as = isWord(pat.str, m.name) ? pat.str : m.name;
                     break;
                 }
             }
-            if (!hit)
+            if (as is null)
                 continue;
             immutable nm = m.name;
-            repBulk(o, nm);
+            repBulk(o, as);
             switch (nm)
             {
             case "port":
@@ -13241,6 +13294,15 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
                 break;
             case "maxmemory-policy":
                 repBulk(o, gConfig.maxmemoryPolicy);
+                break;
+            case "maxmemory-samples":
+                repLong(o, b, gConfig.maxmemorySamples);
+                break;
+            case "lfu-log-factor":
+                repLong(o, b, gConfig.lfuLogFactor);
+                break;
+            case "lfu-decay-time":
+                repLong(o, b, gConfig.lfuDecayTime);
                 break;
             case "lua-time-limit":
                 auto n = snprintf(b.ptr, b.length, "%lld", gConfig.luaTimeLimitMs);
@@ -13343,15 +13405,16 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
     {
         import std.uni : toLower;
 
-        // apply one directive; 0 = ok, 1 = unknown/startup-only, 2 = bad value
-        int applyOne(string lname, string value) nothrow
+        // apply one directive to `cfg`; 0 = ok, 1 = unknown/startup-only, 2 = bad value
+        int applyOne(string lname, string value, ref typeof(gConfig) cfg, bool trial) nothrow
         {
             if (lname == "acllog-max-len") // maps to the ACL LOG cap, not gConfig
             {
                 long v;
                 if (parseLong(value, v) && v >= 0)
                 {
-                    gAclLogMaxLen = v; // no retroactive trim of existing entries
+                    if (!trial)
+                        gAclLogMaxLen = v; // no retroactive trim of existing entries
                     return 0;
                 }
                 return 2;
@@ -13365,15 +13428,32 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
                     return 0;
                 return 1; // startup-only or unknown parameters
             }
+            foreach (ref m; gCfgMeta)
+            {
+                long v;
+                if (m.name == lname && m.hasRange && parseLong(value, v) && (v < m.lo || v > m.hi))
+                    return 2;
+            }
+            if (lname == "notify-keyspace-events")
+            {
+                import dreads.notify : parseNotifyFlags;
+
+                uint flags;
+                if (!parseNotifyFlags(value, flags) && value != `""`)
+                    return 2;
+            }
             bool ok = false;
             try
-                ok = applyDirective(lname, value, gConfig);
+                ok = applyDirective(lname, value, cfg);
             catch (Exception)
             {
             }
             return ok ? 0 : 2;
         }
 
+        // all of it or nothing: first to a copy
+        auto trial = gConfig;
+        string[] names, values;
         for (size_t i = 1; i + 1 < args.length; i += 2)
         {
             string lname, value;
@@ -13385,7 +13465,7 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             catch (Exception)
             {
             }
-            immutable rc = applyOne(lname, value);
+            immutable rc = applyOne(lname, value, trial, true);
             if (rc == 1)
             {
                 o.append("-ERR Unknown option or number of arguments for CONFIG SET - '");
@@ -13394,12 +13474,20 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
                 o.append("'\r\n");
                 return;
             }
-            else if (rc == 2)
+            bool twice;
+            foreach (n; names)
+                twice |= n == lname;
+            if (rc == 2 || twice)
             {
-                repError(o, "ERR CONFIG SET failed - unable to set the value");
+                repConfigRefused(o, lname, value, twice);
                 return;
             }
+            names ~= lname;
+            values ~= value;
         }
+        foreach (i, n; names)
+            cast(void) applyOne(n, values[i], gConfig, false);
+        accessClock(); // (the policy may count uses now)
         import dreads.notify : parseNotifyFlags, notifyFlagsToString;
         import dreads.obj : gActiveExpire, gActiveEviction;
 
@@ -13479,9 +13567,12 @@ private static immutable CfgMeta[] gCfgMeta = [
     {"maxclients", "numeric", null, true, 1, long.max},
     {"maxmemory", "numeric", null, true, 0, long.max},
     {"maxmemory-policy", "enum", [
-        "noeviction", "allkeys-lru", "volatile-lru", "allkeys-random",
+        "noeviction", "allkeys-lru", "volatile-lru", "allkeys-lfu", "volatile-lfu", "allkeys-random",
         "volatile-random", "volatile-ttl"
     ]},
+    {"maxmemory-samples", "numeric", null, true, 1, 64},
+    {"lfu-log-factor", "numeric", null, true, 0, int.max},
+    {"lfu-decay-time", "numeric", null, true, 0, int.max},
     {"proto-max-bulk-len", "numeric", null, true, 0, long.max},
     {"client-query-buffer-limit", "numeric", null, true, 0, long.max},
     {"lua-time-limit", "numeric", null, true, 0, long.max},
@@ -13675,22 +13766,45 @@ private bool raftServerWrite(scope const(ubyte)[] cmd, ushort db) @nogc nothrow
     return shardTryEnqueue(0, b.data, null, 0, ShardMsg.raftServer);
 }
 
-// volatile-* only touches keys with a TTL; *-random picks a sampled key blindly
-// instead of by LRU/LFU (both share obj.lruSecs, lowest = evict-first).
-private void evictionMode(out bool volatileOnly, out bool randomPick) nothrow
+/// The clock of the keys' last use, of the kind that the policy needs.
+private void accessClock() nothrow
 {
-    auto p = gConfig.maxmemoryPolicy;
-    volatileOnly = p.length >= 9 && p[0 .. 9] == "volatile-";
-    randomPick = p.length >= 7 && p[$ - 7 .. $] == "-random";
+    import dreads.commands : isLfuPolicy;
+    import dreads.obj : gLfuDecayTime, gLfuLogFactor, setAccessClock;
+    import dreads.stream : nowMs;
+
+    gLfuLogFactor = gConfig.lfuLogFactor;
+    gLfuDecayTime = gConfig.lfuDecayTime;
+    setAccessClock(nowMs(), isLfuPolicy(gConfig.maxmemoryPolicy));
 }
 
-// Evict one victim from `ks` per the policy: sample up to 5 live keys from a
+/// Which key goes first: the one unused for longest, the least used, the first to expire, or any.
+private enum EvictBy
+{
+    lru,
+    lfu,
+    ttl,
+    random,
+}
+
+// volatile-* only touches keys with a TTL
+private void evictionMode(out bool volatileOnly, out EvictBy by) nothrow
+{
+    import std.algorithm.searching : endsWith, startsWith;
+
+    auto p = gConfig.maxmemoryPolicy;
+    volatileOnly = p.startsWith("volatile-");
+    by = p.endsWith("-random") ? EvictBy.random : p.endsWith("-ttl") ? EvictBy.ttl
+        : p.endsWith("-lfu") ? EvictBy.lfu : EvictBy.lru;
+}
+
+// Evict one victim from `ks` per the policy: sample some (maxmemory-samples) live keys from a
 // rotating cursor, pick by LRU/LFU (or at random), propagate DEL, notify, count.
 // Returns false when nothing is evictable (empty, or volatile-only with no TTLs).
-private bool evictOneVictim(ref Keyspace ks, bool volatileOnly, bool randomPick) nothrow
+private bool evictOneVictim(ref Keyspace ks, bool volatileOnly, EvictBy by) nothrow
 {
     bool reaped;
-    auto victim = pickVictim(ks, volatileOnly, randomPick, reaped);
+    auto victim = pickVictim(ks, volatileOnly, by, reaped);
     if (reaped)
         return true;
     if (victim is null)
@@ -13776,8 +13890,9 @@ private void raftMakeRoom() nothrow
     size_t left = need - asked;
     if (left < BATCH / 4)
         left = keys / 64 < left ? left : keys / 64 < BATCH / 4 ? keys / 64 : BATCH / 4;
-    bool volatileOnly, randomPick;
-    evictionMode(volatileOnly, randomPick);
+    bool volatileOnly;
+    EvictBy by;
+    evictionMode(volatileOnly, by);
     bool any = asked != 0;
     foreach (ref d; myDbSlice())
         foreach (ref a; tEvictAsks)
@@ -13792,7 +13907,7 @@ private void raftMakeRoom() nothrow
             while (n < BATCH && n < left && dels.length < 3000)
             {
                 bool reaped;
-                auto victim = pickVictim(d, volatileOnly, randomPick, reaped);
+                auto victim = pickVictim(d, volatileOnly, by, reaped);
                 any |= reaped || victim !is null;
                 if (victim is null)
                     break; // (reaped: it asked the log by itself)
@@ -13846,20 +13961,23 @@ private bool evictionArrived(const ref RVal unit) nothrow
 }
 
 /// A key to evict: null if there is none, or (`reaped`) one that had expired went.
-private const(char)[] pickVictim(ref Keyspace ks, bool volatileOnly, bool randomPick, out bool reaped) nothrow
+private const(char)[] pickVictim(ref Keyspace ks, bool volatileOnly, EvictBy by, out bool reaped) nothrow
 {
     gNotifyDb = ks.db; // "evicted" fires on the victim db's channel
     auto cap = ks.d.capacity;
     if (cap == 0 || ks.length == 0)
         return null;
     const(char)[] victim;
-    uint victimLru = uint.max;
+    ulong lowest = ulong.max;
+    import dreads.obj : lfuCount;
+
+    immutable samples = gConfig.maxmemorySamples;
     size_t seen = 0;
     size_t i = gEvictCursor % cap;
     size_t scanned = 0;
     import dreads.det : detNow = now;
 
-    while (seen < 5 && scanned < cap)
+    while (seen < samples && scanned < cap)
     {
         if (ks.d.slotLive(i))
         {
@@ -13877,14 +13995,16 @@ private const(char)[] pickVictim(ref Keyspace ks, bool volatileOnly, bool random
             if (!volatileOnly || obj.expireAtMs != 0)
             {
                 seen++;
-                if (randomPick)
+                if (by == EvictBy.random)
                 {
                     victim = ks.d.keyAt(i);
                     break;
                 }
-                if (obj.lruSecs <= victimLru)
+                immutable ulong rank = by == EvictBy.lru ? obj.lruSecs
+                    : by == EvictBy.lfu ? lfuCount(obj.lruSecs) : obj.expireAtMs;
+                if (rank <= lowest)
                 {
-                    victimLru = obj.lruSecs;
+                    lowest = rank;
                     victim = ks.d.keyAt(i);
                 }
             }
@@ -13911,8 +14031,9 @@ private bool freeMemoryIfNeeded() nothrow
     // The OOM gate runs before dispatch sets the per-command clock, so refresh it
     // here — evictOneVictim reaps expired keys it samples (against detNow()).
     refreshDetClock();
-    bool volatileOnly, randomPick;
-    evictionMode(volatileOnly, randomPick);
+    bool volatileOnly;
+    EvictBy by;
+    evictionMode(volatileOnly, by);
     // A key table that doubles jumps by megabytes at once: thousands of keys have to
     // go, so the budget is time, not a count (which refused writes meanwhile).
     MonoTime until;
@@ -13924,7 +14045,7 @@ private bool freeMemoryIfNeeded() nothrow
         {
             if (usedMemory() <= limit)
                 return true;
-            if (evictOneVictim(d, volatileOnly, randomPick))
+            if (evictOneVictim(d, volatileOnly, by))
                 any = true;
         }
         if (!any)
@@ -14269,10 +14390,8 @@ private void maintEvictionTick() @trusted nothrow
     // is stale here — so a background eviction cycle would compare against a
     // frozen "now".
     import dreads.det : freezeClock, refreshWall;
-    import dreads.obj : lruClock;
-
     freezeClock(refreshWall()); // this cycle's clock (the cached one stands still while no command comes)
-    lruClock = cast(uint)(nowMs() / 1000);
+    accessClock();
     runEvictionCycle(); // opt-in background maxmemory eviction (skips under pause)
     flushPendingNotify(); // deliver any events the eviction cycle queued
     flushTracking(0);
@@ -14314,13 +14433,14 @@ private void runEvictionCycle() nothrow
         return; // eviction is skipped during a client pause
     if (tScriptHold)
         return;
-    bool volatileOnly, randomPick;
-    evictionMode(volatileOnly, randomPick);
+    bool volatileOnly;
+    EvictBy by;
+    evictionMode(volatileOnly, by);
     foreach (ref d; myDbSlice())
     {
         size_t budget = 0;
         while (usedMemory() > memLimit() && budget++ < 1024)
-            if (!evictOneVictim(d, volatileOnly, randomPick))
+            if (!evictOneVictim(d, volatileOnly, by))
                 break; // nothing evictable in this db
         if (usedMemory() <= memLimit())
             break;
