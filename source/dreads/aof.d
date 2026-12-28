@@ -26,6 +26,18 @@ version (Windows)
     private alias closeFd = _close;
 }
 
+version (linux)
+    extern (C) private int fdatasync(int fd) nothrow @nogc;
+
+/// The bytes of a file and what is needed to read them.
+private int syncData(int fd) @nogc nothrow
+{
+    version (linux)
+        return fdatasync(fd);
+    else
+        return fsync(fd);
+}
+
 import dreads.commands : dispatch;
 import dreads.mem : Arena, ByteBuffer;
 import dreads.obj : Keyspace, RObj, gDbs, NUM_DBS;
@@ -96,6 +108,30 @@ private uint aofGetU32(scope const(ubyte)[] d, size_t i) @nogc nothrow
         | (cast(uint) d[i + 2] << 8) | d[i + 3];
 }
 
+/// appendfsync. `always`: what a client is told is done is on the disk (each batch of commands waits for
+/// it, as Redis does); `everysec`: at most the last second is not, if the power goes; `no`: when the system
+/// likes. A killed server loses nothing in any of them.
+public enum AofSync
+{
+    no,
+    everysec,
+    always,
+}
+
+public __gshared AofSync gAofSync = AofSync.everysec;
+
+/// No answer may go out for what cannot be kept (`always` only; as Redis does).
+private void aofGiveUp(string what) @nogc nothrow
+{
+    import core.stdc.errno : errno;
+    import core.stdc.string : strerror;
+    import core.sys.posix.unistd : _exit;
+
+    cast(void) fprintf(stderr, "dreads: cannot %.*s the append only file with appendfsync always: %s; exiting\n",
+            cast(int) what.length, what.ptr, strerror(errno));
+    _exit(1);
+}
+
 public struct Aof
 {
     // Threads policy: one of these per partition only STAGES records (written
@@ -153,6 +189,8 @@ public struct Aof
                     hdr[8 + k] = cast(ubyte)(aofCmdTableHash >> ((7 - k) * 8));
                 if (fwrite(hdr.ptr, 1, 16, f) == 16)
                     irMode = true;
+                cast(void) fflush(f);
+                syncDirOf(zpath.ptr); // (its name is there after a power loss too)
             }
             else
             {
@@ -419,12 +457,24 @@ public struct Aof
             // lose the tail). append() only adds whole commands, so the file
             // still ends on a record boundary or mid-record that the tail
             // completes on retry.
+            if (gAofSync == AofSync.always)
+                aofGiveUp("write");
             pending.consume(wrote);
             dirty = true;
             return;
         }
         fflush(f);
         pending.clear();
+        if (gAofSync == AofSync.always)
+        {
+            import core.stdc.time : time;
+
+            if (syncData(fileno(f)) != 0)
+                aofGiveUp("sync");
+            syncs++;
+            lastFsyncUnix = time(null);
+            return;
+        }
         dirty = true;
     }
 
@@ -442,6 +492,7 @@ public struct Aof
     }
 
     long lastFsyncUnix; // LASTSAVE
+    uint syncs; // how many times `flush` synced (always)
 
     // --- BGREWRITEAOF ---
     // A child process writes the compact copy, of the keyspace as it is at the fork; the
@@ -599,8 +650,12 @@ public struct Aof
                 return false;
             flush();
             bool ok = atomicLoad(rwState) == Rw.ready && f !is null && pending.empty && copyTail();
+            immutable always = gAofSync == AofSync.always; // (what was told to be on the disk stays there)
+            ok = ok && (!always || fsync(rwNew) == 0);
             FILE* n = ok ? fdopen(rwNew, "ab") : null;
             ok = n !is null && rename(ztmp.ptr, zpath.ptr) == 0;
+            if (ok && always)
+                syncDirOf(zpath.ptr);
             if (ok)
             {
                 cast(void) setvbuf(n, null, _IONBF, 0); // as open() has it

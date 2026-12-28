@@ -1,6 +1,6 @@
 /// For LD_PRELOAD: notes in $POWERLOSS what would be on the disk if the power went now. Of a
 /// file, its bytes as of the last sync of it (in a file named by its identity); of a
-/// directory, the names as of its last sync ("names"). checks/raft_powerloss.d reads it.
+/// directory, the names as of its last sync ("names"). power.d reads it.
 /// (dub builds it with the tests, see dub.json)
 module powerloss;
 
@@ -9,7 +9,7 @@ import core.stdc.stdio : FILE, fclose, fopen, fprintf, rename, snprintf;
 import core.stdc.stdlib : abort, getenv;
 import core.sys.posix.dirent;
 import core.sys.posix.fcntl : O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, open;
-import core.sys.posix.unistd : close, pread, write;
+import core.sys.posix.unistd : close, getpid, pread, write;
 
 extern (C) nothrow @nogc:
 
@@ -54,17 +54,23 @@ private void note(int fd)
     if (to is null || !stat(fd, "", s))
         return;
     char[600] tmp = void, dst = void;
-    snprintf(tmp.ptr, tmp.length, "%s/tmp.%d", to, atomicOp!"+="(serial, 1));
+    snprintf(tmp.ptr, tmp.length, "%s/tmp.%d.%d", to, getpid(), atomicOp!"+="(serial, 1)); // (a rewrite forks)
     immutable kind = s.mode & 0xF000;
     if (kind == 0x8000)
     {
         immutable o = open(tmp.ptr, O_WRONLY | O_CREAT | O_TRUNC, 0x1A4);
+        char[64] self = void;
+        snprintf(self.ptr, self.length, "/proc/self/fd/%d", fd);
+        immutable from = open(self.ptr, O_RDONLY); // (the log is open for writing only)
+        if (from < 0 || o < 0)
+            abort();
         ubyte[16_384] b = void;
         long at;
-        for (ptrdiff_t n; (n = pread(fd, b.ptr, b.length, at)) > 0; at += n)
+        for (ptrdiff_t n; (n = pread(from, b.ptr, b.length, at)) > 0; at += n)
             if (write(o, b.ptr, n) != n)
                 abort();
         close(o);
+        close(from);
         snprintf(dst.ptr, dst.length, "%s/%llu.%lld.%u", to, s.ino, s.bsec, s.bnsec);
     }
     else if (kind == 0x4000)

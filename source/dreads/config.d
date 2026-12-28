@@ -87,9 +87,10 @@ public struct Config
     string rdbVersionCheck = "strict"; // strict | relaxed — RESTORE future-RDB-version policy
     long luaTimeLimitMs = 5000; // script execution budget; 0 = unlimited
     ulong luaMemoryLimit = 0; // bytes the Lua state may allocate; 0 = unlimited
-    // SQLite-style durability: full = fsync per mutation (Raft-correct),
+    // SQLite-style durability of the Raft log: full = fsync per mutation (Raft-correct),
     // normal = flush per batch + periodic fsync, off = OS-buffered only
     string synchronous = "full";
+    string appendfsync = "everysec"; // always | everysec | no: when the append only file is synced
     // Group-commit fsync backend for the Raft log: "threadpool" (a dedicated
     // OS thread running blocking fdatasync — the portable Posix default) or
     // "io_uring" (Linux: submit the fdatasync to a ring on that same thread).
@@ -894,7 +895,13 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
         catch (Exception)
             return false;
     case "appendfsync":
-        return value == "always" || value == "everysec" || value == "no";
+        foreach (p; ["always", "everysec", "no"])
+            if (sicmp(p, value) == 0)
+            {
+                cfg.appendfsync = p;
+                return true;
+            }
+        return false;
     case "repl-ping-replica-period", "repl-ping-slave-period":
         try
             return value.to!int >= 0;

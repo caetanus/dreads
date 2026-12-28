@@ -648,6 +648,34 @@ private uint freeSkins(Keyspace[] dbs) nothrow @trusted
     return went;
 }
 
+/// Before the answers to a batch of a connection's commands go out: what they wrote is with the system. With
+/// appendfsync always on the disk, and there the connections whose commands have come too get to run them
+/// first: one sync is for all of them.
+pragma(inline, true)
+private void logBeforeReply() nothrow
+{
+    import dreads.aof : AofSync, gAofSync;
+
+    if (expect(gAofSync == AofSync.always, false) && syncedByOther())
+        return;
+    myAof().flush();
+}
+
+pragma(inline, false)
+private bool syncedByOther() nothrow
+{
+    auto a = &myAof();
+    if (!a.hasPending)
+        return true;
+    immutable before = a.syncs;
+    try
+        yield();
+    catch (Exception)
+    {
+    }
+    return a.syncs != before;
+}
+
 // Boot-time AOF setup (phase 2.6): discover the per-shard files, replay them
 // into the per-shard keyspaces, open the writers, and — when the shard count
 // CHANGED since the files were written (the `<path>.shards` sidecar) — re-route
@@ -909,7 +937,119 @@ private void startAofSyncer() nothrow
 {
     import core.thread : createLowLevelThread;
 
+    static __gshared bool started; // (CONFIG SET turns the log on more than once)
+    if (started)
+        return;
+    started = true;
+
     cast(void) createLowLevelThread(() nothrow { aofSyncLoop(); }, 64 * 1024);
+}
+
+/// CONFIG SET appendonly has just changed gConfig.appendonly: the logs of all shards go on or off. Behind an
+/// answer of OK stands a log that takes every write from now on; all that was there before is in it once the
+/// rewrite it starts is over. What an earlier log had is kept beside as <file>.before: the keys of this
+/// process take its place. On failure all is as before, and `o` has the error instead of what follows `at`.
+private void switchAof(ref Conn c, size_t at, ref ByteBuffer o) nothrow
+{
+    import dreads.aof : aofLayout, aofSetLayout, aofShardFile;
+    import dreads.shard : gShardCount;
+
+    if (gConfig.raftNodeId != 0)
+        return; // (raft has its own log, always on)
+    immutable on = gConfig.appendonly;
+    bool ask(bool on) nothrow
+    {
+        if (!sharded())
+            return aofSwitchHere(on);
+        // to every shard; no client can send this one, CONFIG has no such subcommand
+        ByteBuffer raw, got;
+        repArrayHeader(raw, 2);
+        repBulk(raw, "CONFIG");
+        repBulk(raw, on ? "AOF-ON" : "AOF-OFF");
+        auto text = cast(const(char)[]) raw.data;
+        RVal[2] a;
+        a[0].type = a[1].type = RType.BulkString;
+        a[0].str = text[8 .. 14];
+        a[1].str = text[$ - 2 - (on ? 6 : 7) .. $ - 2];
+        RVal cmd;
+        cmd.type = RType.Array;
+        cmd.arr = a[];
+        broadcastCommand(c, cmdIx!"config", 0, cmd, raw.data, BroadcastKind.gateOk, got);
+        return got.length && got.data[0] == '+';
+    }
+
+    string why;
+    if (on && aofRewriting())
+        why = "a rewrite of the append only file is still in progress"; // (of the log that was just turned off)
+    else if (on)
+    {
+        import core.stdc.errno : ENOENT, errno;
+        import core.stdc.stdio : rename, snprintf;
+
+        if (gAofPath is null)
+            gAofPath = gConfig.appendfilename;
+        immutable uint n = gShardCount > 1 ? gShardCount : 1;
+        uint before;
+        char[16] t = void;
+        char[540] from = void, to = void;
+        if (!aofLayout(gAofPath, before, t))
+            why = "the files of the last append only file are not in order";
+        else
+            foreach (uint i; 0 .. before > n ? before : n)
+            {
+                cast(void) aofShardFile(gAofPath, i, from[]);
+                cast(void) aofShardFile(gAofPath, i, to[], ".before");
+                if (rename(from.ptr, to.ptr) != 0 && errno != ENOENT)
+                    why = "cannot put the last append only file aside";
+            }
+        if (why is null && !aofSetLayout(gAofPath, t[0 .. snprintf(t.ptr, t.length, "%u", n)]))
+            why = "cannot write beside the append only file";
+        if (why is null && !ask(true))
+        {
+            cast(void) ask(false);
+            why = "cannot open or rewrite the append only file";
+        }
+        if (why is null)
+            startAofSyncer();
+    }
+    else if (!ask(false))
+        why = "cannot close the append only file";
+    if (why is null)
+        return;
+    gConfig.appendonly = !on;
+    o.truncate(at);
+    o.append("-ERR CONFIG SET failed (possibly related to argument 'appendonly') - ");
+    o.append(why);
+    o.append("\r\n");
+}
+
+/// The part of this shard. Nothing runs between the opening and the picture that the rewrite takes.
+private bool aofSwitchHere(bool on) nothrow
+{
+    import dreads.shard : tShard;
+
+    if (!on)
+    {
+        myAof().close();
+        return true;
+    }
+    char[520] nb = void;
+    if (myAof().enabled)
+        return true;
+    if (!myAof().open(aofFileFor(gAofPath, tShard, nb[])))
+        return false;
+    if (startRewrite())
+        return true;
+    myAof().close();
+    return false;
+}
+
+private void aofSyncPolicy() nothrow
+{
+    import dreads.aof : AofSync, gAofSync;
+
+    gAofSync = gConfig.appendfsync == "always" ? AofSync.always
+        : gConfig.appendfsync == "no" ? AofSync.no : AofSync.everysec;
 }
 
 // BGREWRITEAOF of the log of this shard: returns once a child process has the picture;
@@ -977,12 +1117,15 @@ public void aofInfo(out bool enabled, out bool rewriting, out bool lastOk) nothr
 
 private void aofSyncLoop() nothrow @trusted
 {
+    import dreads.aof : AofSync, gAofSync;
     import core.thread : Thread;
     import core.time : seconds;
 
     for (;;)
     {
         Thread.sleep(1.seconds);
+        if (gAofSync == AofSync.no)
+            continue;
         foreach (ref a; gAofs)
             a.syncAside();
         gAofLog.syncAside(); // (threads policy)
@@ -1773,6 +1916,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         if (gShardCount > 1)
             printf("dreads: %u shards\n", gShardCount);
         gAofs = new Aof[](gShardCount > 1 ? gShardCount : 1);
+        aofSyncPolicy();
         if (aofPath !is null && !(gThreadsPolicy ? setupAofThreads(aofPath) : setupAof(aofPath)))
             return 1;
         aclRequirePass(); // before the first client, and before the shards copy the users
@@ -4495,6 +4639,13 @@ private void shardDrainLoop() nothrow
                             p = left.data;
                             pos = deferForScript(p, tag, meta, ShardMsg.cmd) ? p.length : 0;
                         }
+                    }
+                    else if (opcode == cmdIx!"config" && (cmd.arr[1].str == "AOF-ON" || cmd.arr[1].str == "AOF-OFF"))
+                    {
+                        if (aofSwitchHere(cmd.arr[1].str == "AOF-ON")) // (switchAof)
+                            repSimple(reply, "OK");
+                        else
+                            repError(reply, "ERR the append only file");
                     }
                     else if (opcode == cmdIx!"config")
                         configCmd(cmd.arr[1 .. $], reply); // only RESETSTAT is broadcast
@@ -11125,6 +11276,15 @@ pragma(inline, false) private bool serveThreadsChunk(C)(C c, ref ByteBuffer inb,
     {
         if (c.shardPendCount > 0)
             flushShardPending(*c, outb);
+        import dreads.aof : AofSync, gAofSync;
+
+        if (expect(gAofSync == AofSync.always, false)
+                && (tAofMask != 0 || tAofSeen > atomicLoad!(MemoryOrder.acq)(gAofDone)))
+            try
+                yield(); // (this thread's other connections write theirs first: one sync for all)
+            catch (Exception)
+            {
+            }
         aofBeforeReply();
     }
     return keep;
@@ -11317,7 +11477,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                     return true; // keep reaping: the slots must go back
                 try
                 {
-                    myAof().flush(); // durable before the reply ships (`r` may be local)
+                    logBeforeReply(); // durable before the reply ships (`r` may be local)
                     flushOut();
                     if (c.tls !is null)
                         tlsSend(c, r);
@@ -11411,7 +11571,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 reapShards();
             if (c.pendingCount > 0)
                 flushPending(*c, outb);
-            myAof().flush();
+            logBeforeReply();
             aofBeforeReply();
             flushOut();
             if (outerReplay)
@@ -11607,7 +11767,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                     reapShards();
                 if (c.pendingCount > 0)
                     flushPending(*c, outb);
-                myAof().flush();
+                logBeforeReply();
                 flushOut();
                 c.inChunk = false;
             }
@@ -14076,7 +14236,11 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         }
     case "CONFIG":
         {
+            immutable was = gConfig.appendonly;
+            immutable at = o.length;
             configCmd(args, o);
+            if (gConfig.appendonly != was)
+                switchAof(c, at, o);
             return true;
         }
     case "RAFT":
@@ -15155,7 +15319,7 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
                 repBulk(o, "no"); // accepted but inert — dreads' AOF is its own format
                 break;
             case "appendfsync":
-                repBulk(o, "everysec"); // accepted but inert — dreads uses `synchronous`
+                repBulk(o, gConfig.appendfsync);
                 break;
             case "rdb-version-check":
                 repBulk(o, gConfig.rdbVersionCheck);
@@ -15370,9 +15534,15 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             repError(o, "ERR CONFIG SET failed (possibly related to argument 'maxmemory') - not supported with threads > 1");
             return;
         }
+        if (gThreadsPolicy && trial.appendonly != gConfig.appendonly)
+        {
+            repError(o, "ERR CONFIG SET failed (possibly related to argument 'appendonly') - with threads > 1 only at the start");
+            return;
+        }
         foreach (i, n; names)
             cast(void) applyOne(n, values[i], gConfig, false);
         accessClock(); // (the policy may count uses now)
+        aofSyncPolicy();
         import dreads.notify : parseNotifyFlags, notifyFlagsToString;
         import dreads.obj : gActiveExpire, gActiveEviction;
 
