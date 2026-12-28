@@ -89,7 +89,7 @@ private void one(Env e, string mode, ushort p0, Report rep)
         foreach (_; 0 .. 24)
             cs ~= new Raw(cast(ushort)(threads ? p0 : base + sh));
         immutable key = ownKey(sh, n), work = enc("BITCOUNT", key).repeat(4).join;
-        cs[0].send(enc("SETBIT", key, 2_000_000, 1));
+        cs[0].send(enc("SETBIT", key, 16_000_000, 1));
         cs[0].expect(":0\r\n");
         while (!over)
         {
