@@ -1,0 +1,15 @@
+#!/usr/bin/env php
+<?php
+
+// src/Client/OneKey.php from the phpredis that is installed. With another version it is made on the way.
+
+declare(strict_types=1);
+
+require __DIR__ . '/../src/Client/Commands.php';
+require __DIR__ . '/../src/Client/Generator.php';
+
+$version = Dreads\Client\Generator::version();
+file_put_contents(
+    __DIR__ . '/../src/Client/OneKey.php',
+    "<?php\n\n// Made by bin/generate from phpredis $version.\n\n" . Dreads\Client\Generator::code(),
+);
