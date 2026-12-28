@@ -155,6 +155,15 @@ string info(R r, const string[] parts)
     return r.a.chunks(2).filter!(x => parts.canFind(x[0].s)).map!(x => x[0].s ~ "=" ~ typed(strip(x[1]))).join(" ");
 }
 
+/// Vectors that the reference has yet to put into the graph, which it does later, whatever "indexing" says.
+private bool buffers(R r)
+{
+    foreach (i, x; r.a)
+        if (x.buffers || i && r.a[i - 1].s == "flat_buffer_size" && x.s != "0")
+            return true;
+    return false;
+}
+
 /// FT.INFO of both, once the scan that a new index starts with is over.
 R[2] settled(Pair p, string index)
 {
@@ -162,7 +171,7 @@ R[2] settled(Pair p, string index)
     foreach (i, c; [p.theirs, p.ours])
         eventually({
             r[i] = c("FT.INFO", index);
-            return r[i].err || (r[i].field("indexing").s == "0" && r[i].field("percent_indexed").s.startsWith("1"));
+            return r[i].err || (r[i].field("indexing").s == "0" && r[i].field("percent_indexed").s.startsWith("1") && !r[i].buffers);
         });
     return r;
 }
