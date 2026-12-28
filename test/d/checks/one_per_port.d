@@ -1,5 +1,6 @@
 /// A second server on a port that one has does not start: it would take half of the connections, and what
 /// is written there is lost. With a place for the lock's file, and without (as in our container images).
+/// Nor does one start when any other port it was told to open is taken: it says which.
 module checks.one_per_port;
 
 import lib;
@@ -35,5 +36,33 @@ int run(Env e)
         rep.want(what ~ ": and then another can", next.running, true);
         next.stop;
     }
+    taken(e, rep);
     return rep.end("one server per port");
+}
+
+private void taken(Env e, Report rep)
+{
+    import std.socket : InternetAddress, TcpSocket;
+
+    immutable port = cast(ushort)(e.port + 10);
+    auto other = new TcpSocket; // (who opens it alone; it is not a server of ours)
+    scope (exit) other.close;
+    other.bind(new InternetAddress("127.0.0.1", port));
+    other.listen(1);
+    immutable p = port.to!string;
+    auto raft = ["--raft-node-id", "1", "--raft-peers", "1@127.0.0.1:" ~ p, "--raft-port", p];
+    foreach (opts; [["--mqtt-port", p], ["--amqp-port", p], ["--kafka-port", p], ["--sqs-port", p], ["--management-port", p],
+            ["--shard-port-base", p], raft])
+        foreach (shards; ["1", "4"])
+        {
+            if (opts[0] == "--shard-port-base" && shards == "1")
+                continue; // (not used)
+            immutable what = format("%s taken, %s shards", opts[0], shards);
+            auto s = new Server(e.bin, e.dir.buildPath("taken"), cast(ushort)(port + 1), opts ~ ["--shards", shards]).start(true);
+            scope (exit) s.stop;
+            rep.want(what ~ ": it ends", s.ends(3.seconds), true);
+            immutable log = s.dir.buildPath("log").readText;
+            if (!log.canFind("cannot listen on") || !log.canFind("port " ~ p))
+                rep.fail(what ~ ": it does not say why");
+        }
 }

@@ -143,17 +143,11 @@ These exist but do not match Redis exactly:
   e/t/m/n/d/A) and the `__keyspace@<db>__` / `__keyevent@<db>__` channels work —
   the channel names carry the **actual database index** the command touched (the
   dispatch shapes them; the active-expire and eviction cycles set the swept db).
-  All common write commands fire events — string (SET/SETNX/SETEX/GETSET/GETDEL/
-  APPEND/SETRANGE/INCR*/DECR*/INCRBYFLOAT/MSET), generic (DEL/EXPIRE/PERSIST/
-  RENAME/COPY, plus `del` when a container empties), list (L/RPUSH, L/RPUSHX,
-  L/RPOP, LSET, LREM, LINSERT, LTRIM, LMOVE/RPOPLPUSH), hash (HSET/HSETNX/HDEL/
-  HINCRBY/HINCRBYFLOAT), set (SADD/SREM/SPOP/SMOVE, S{INTER,UNION,DIFF}STORE),
-  zset (ZADD/ZREM/ZINCRBY/ZPOPMIN/ZPOPMAX, Z{UNION,INTER,DIFF}STORE, ZRANGESTORE,
-  ZREMRANGEBY{RANK,SCORE,LEX}), stream (XADD/XDEL/XTRIM/XSETID), `expired`, and
-  `evicted` (maxmemory). Store/trim/remrange variants fire only when they actually
-  mutate (empty result emits `del` on the destination instead). Still NOT covered:
-  `keymiss`/`m`, `new`/`n` key events, and stream consumer-group events
-  (XGROUP/XCLAIM). Events fire on the standalone path (not the Raft apply path),
+  Every write command of the data types fires what Redis 8 fires (`test/d/checks/key_events.d` lists them,
+  command by command), and `del` when a container empties or a STORE has nothing to store. As in Valkey, a key or
+  field given a deadline that is already past fires `expired`/`hexpired`, where Redis says `del`/`hdel`. Vector sets
+  fire `vadd`, `vrem` and `vsetattr`, Redis nothing. Still NOT covered: `keymiss`/`m`.
+  Events fire on the standalone path (not the Raft apply path),
   and `CONFIG SET notify-keyspace-events` is wired for standalone runtime changes.
 - **maxmemory/LRU**: accounting via jemalloc `stats.allocated` (Linux only —
   inert elsewhere); approximate: `maxmemory-samples` (5) keys are looked at per
@@ -190,6 +184,13 @@ the same absolute TTL on every replica via the injectable determinism clock),
 and leader-failover with committed data surviving. The log entry is
 `[u64 clock][raw RESP command]`; the leader logs without executing (Raft only
 mutates state on commit) and every replica applies with the injected clock.
+
+What says which server this is among others is read strictly: with a `raft-*` option, a
+port, `shards` or `cluster-nodes` that is wrong, or a port that another program has, dreads
+says so and does not start. (Redis stops at any directive it does not know; others are
+ignored here, with a message.) The same `raft-peers` can be given to every node: each
+leaves itself out. In `cluster-nodes` a node is the entry with its port; if every machine
+uses the same one, that with an address of the machine, or `cluster-announce-ip`.
 
 Optional **wire authentication** (`raft-secret <passphrase>`, default off) signs
 every raft frame with a keyed BLAKE2b-128 MAC (libsodium) and drops any frame

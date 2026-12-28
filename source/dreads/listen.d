@@ -4,7 +4,7 @@ module dreads.listen;
 
 import vibe.core.net : TCPConnection, TCPListener, TCPListenOptions, vibeListen = listenTCP;
 
-/// On all addresses, or on those of the option `bind`.
+/// On all addresses, or on those of the option `bind`. A port that cannot be had ends the server.
 void listenTCP(ushort port, void delegate(TCPConnection) @trusted nothrow serve,
         TCPListenOptions options = TCPListenOptions.defaults) @trusted
 {
@@ -13,8 +13,11 @@ void listenTCP(ushort port, void delegate(TCPConnection) @trusted nothrow serve,
 
     if (gConfig.bind.length == 0)
     {
-        foreach (ref x; vibeListen(port, serve, options))
-            batch(x);
+        try
+            foreach (ref x; vibeListen(port, serve, options))
+                batch(x);
+        catch (Exception e)
+            cannotListen("any address,", port, e);
         return;
     }
     foreach (address; gConfig.bind.splitter!(c => c == ' ' || c == ',').filter!(a => a.length != 0))
@@ -35,7 +38,19 @@ void listenTCP(ushort port, void delegate(TCPConnection) @trusted nothrow serve,
     }
 }
 
-/// Ends the server: with the port of its clients closed there is nothing for it to do. (At once: an
+/// On `address`; likewise.
+void listenTCP(ushort port, void delegate(TCPConnection) @trusted nothrow serve, string address) @trusted nothrow
+{
+    try
+    {
+        auto l = vibeListen(port, serve, address);
+        batch(l);
+    }
+    catch (Exception e)
+        cannotListen(address, port, e);
+}
+
+/// Ends the server: nobody would know that a door it was told to open is closed. (At once: an
 /// exception out of `main` would wait for all the threads there already are, and those never end.)
 void cannotListen(scope const(char)[] address, ushort port, Exception e) @trusted nothrow
 {
@@ -49,9 +64,8 @@ void cannotListen(scope const(char)[] address, ushort port, Exception e) @truste
     _Exit(1);
 }
 
-/// Where the caller says the address.
-auto listenTCP(Args...)(Args args) @trusted
-        if (!is(typeof(args[0]) : ushort) || is(typeof(args[2]) : string))
+/// Where the caller says the address, and what to do if it cannot be had.
+auto tryListenTCP(Args...)(Args args) @trusted
 {
     auto l = vibeListen(args);
     static if (is(typeof(l) == TCPListener))

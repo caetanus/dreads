@@ -10,7 +10,7 @@ enum string[] PLAIN = ["1", "4"], ALL = PLAIN ~ ["raft", "raft4"];
 
 private string[] options(string mode, ushort port)
 {
-    auto raft = ["--raft-node-id", "1", "--raft-peers", format("1=127.0.0.1:%d", port + 100), "--raft-port", (port + 100).to!string];
+    auto raft = ["--raft-node-id", "1", "--raft-peers", format("1@127.0.0.1:%d", port + 100), "--raft-port", (port + 100).to!string];
     switch (mode)
     {
     case "1": return [];
