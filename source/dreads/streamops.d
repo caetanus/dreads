@@ -676,8 +676,9 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
                 repInt(o, cast(long) g.pending.length);
                 // the group PEL: [id, delivery-time, delivery-count] per entry
                 repBulk(o, "pending");
-                repArrayHeader(o, g.pending.length);
-                foreach (ref pe; g.pending)
+                immutable most = lim && lim < g.pending.length ? lim : g.pending.length;
+                repArrayHeader(o, most);
+                foreach (ref pe; g.pending[0 .. most])
                 {
                     repArrayHeader(o, 3);
                     repStreamId(o, pe.id);
@@ -706,11 +707,15 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
                     repBulk(o, "pel-count");
                     repInt(o, cast(long) cpel);
                     repBulk(o, "pending");
-                    repArrayHeader(o, cpel);
+                    auto left = lim && lim < cpel ? lim : cpel;
+                    repArrayHeader(o, left);
                     foreach (ref pe; g.pending)
                     {
+                        if (left == 0)
+                            break;
                         if (pe.consumer != cn)
                             continue;
+                        left--;
                         repArrayHeader(o, 3);
                         repStreamId(o, pe.id);
                         repInt(o, cast(long) pe.deliveryTimeMs);
@@ -1065,18 +1070,7 @@ public void xgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         }
         // DELCONSUMER: drop its pending entries, reply how many
         immutable existed = g.consumers.exists(cname);
-        long removed = 0;
-        size_t i = 0;
-        while (i < g.pending.length)
-        {
-            if (g.pending[i].consumer == cname)
-            {
-                g.pelRemove(g.pending[i].id);
-                removed++;
-            }
-            else
-                i++;
-        }
+        immutable removed = cast(long) g.pelRemoveOf(cname);
         g.consumers.del(cname);
         repInt(o, removed);
         if (existed) // no event when the consumer never existed (Redis parity)
