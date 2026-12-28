@@ -2225,6 +2225,7 @@ private void initReplication()
     // raft-election-timeout for faster failover now that the thread is isolated.
     cfg.electionTimeoutTicks = gConfig.raftElectionTimeoutTicks; // config: raft-election-timeout (default 50)
     cfg.heartbeatTicks = 2; // ~40ms
+    cfg.preVote = true; // who was cut off and comes back does not depose the leader
     cfg.joinMode = gConfig.raftJoin; // passive learner until a config adds us
     // Cap an accepted InstallSnapshot's declared size. A follower stages the
     // whole snapshot in RAM before installing, so an unbounded declared totalLen
