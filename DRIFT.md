@@ -136,9 +136,12 @@ These exist but do not match Redis exactly:
   (`+client|id`) — top-level, at MULTI queue time, and inside scripts (each
   `redis.call` re-checked for the caller). ACL mutations replicate + persist via
   the AOF/Raft log (canonical, already-hashed, idempotent). Gaps (roadmap):
-  `requirepass`/`aclfile` config directives, subcommand-arg validation
+  the `aclfile` directive, subcommand-arg validation
   (`+get|foo`), `ACL CAT <category>` command listing, subscriber-kill on channel
   revoke, blocked-command ACL re-check, ACL v2 selectors.
+- **`CONFIG SET requirepass`** changes the user `default` on every shard and in the log, so it outlives a
+  restart (Redis forgets it without CONFIG REWRITE). The option given at the start comes before the log;
+  with raft, change it on every node too.
 - **Keyspace notifications**: `notify-keyspace-events` flags (K/E/g/$/l/s/h/z/x/
   e/t/m/n/d/A) and the `__keyspace@<db>__` / `__keyevent@<db>__` channels work —
   the channel names carry the **actual database index** the command touched (the

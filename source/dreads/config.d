@@ -960,7 +960,7 @@ public bool isRuntimeSettable(string lname) nothrow
         "zset-max-listpack-value", "zset-max-ziplist-value",
         "tracking-table-max-keys", "stream-node-max-entries", "stream-node-max-bytes",
         "proto-max-bulk-len", "client-query-buffer-limit", "auto-aof-rewrite-percentage", "auto-aof-rewrite-min-size",
-        "maxclients", "timeout", "tcp-keepalive",
+        "maxclients", "timeout", "tcp-keepalive", "requirepass",
         "rdb-version-check", "hll-sparse-max-bytes", "aof-use-rdb-preamble":
         return true;
     default:
