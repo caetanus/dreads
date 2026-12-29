@@ -37,7 +37,7 @@ version (unittest)
             ks.d.free();
         // io/package/debug are not loaded; reading them trips _G protection
         foreach (lib; ["io", "debug", "package", "require", "dofile",
-                "loadfile", "load", "print"])
+                "loadfile", "print"])
         {
             auto reply = ks.run2(lib);
             reply[0].expect.to.equal('-');

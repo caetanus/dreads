@@ -40,12 +40,7 @@ These exist but do not match Redis exactly:
   entry says which members go, the same on all nodes.
 - **SCAN family**: as in Redis, what is there from the start of a scan to its end
   comes, whatever else is written or deleted meanwhile, and may come twice.
-- **WATCH**: global write epoch — *any* write since WATCH aborts EXEC
-  (stricter than Redis's per-key tracking). MULTI queues without validating
-  commands, so unknown commands fail inside EXEC instead of at queue time;
-  EXEC is not wrapped in a MULTI marker in the AOF (each write logs
-  individually). Blocking commands inside MULTI degrade to one immediate
-  attempt (Redis behaves the same).
+- **MULTI**: `EXEC` is one record in the log. Blocking commands inside it make one attempt, as in Redis.
 - **Streams**: what a group has pending, and when its consumers were last seen,
   is in the AOF rewrite, the raft snapshot and `DUMP`; after a restart from the
   AOF, what was read since the last rewrite counts its idle time from the restart.
@@ -71,21 +66,21 @@ These exist but do not match Redis exactly:
   runtime via CONFIG SET. Scripts also get a **throwaway `_ENV` per run**
   (globals they create die with the execution — fresh-interpreter isolation
   at shared-state cost) and the state is recycled past 32MB of heap.
-  Helper libraries: `cjson` and `cmsgpack` (in-project D implementations),
-  Redis marks `_G` and the library tables read-only at the Lua VM level (a
-  patch we don't have on stock 5.4), so protection is emulated: library tables
-  are read-only proxies, and `setmetatable`/`getmetatable` are guarded so a
-  script can't wipe `_G`'s protective metatable (`setmetatable(_G, {})`) or
-  reach through it. `cmsgpack` packs a self-referential table to a fixed depth
-  (16) exactly like Redis, but the byte order of the packed map depends on Lua's
+  `cjson`, `cmsgpack`, `bit` and `struct` are ours, with the answers of Redis' (`test/d/checks/script_answers.d`
+  has 300 of them, of Redis 8).
+  Redis marks `_G` and the library tables read-only at the Lua VM level; our build of Lua 5.4 has a patch
+  that does the same (`vendor/lua`), and two more: 10/2 is written `5`, not `5.0`, and a fraction given where
+  a whole number is due is cut, as in 5.1. Integers are of 64 bits, so `tostring(1700000000123456)` has all its
+  digits (Redis: `1.7000000001235e+15`), and `5 % 0` is an error. `cmsgpack` packs a self-referential table to a
+  fixed depth (16) as Redis does, but the byte order of the packed map depends on Lua's
   hash iteration and 5.4 differs from 5.1 (semantics/unpack identical; only the
   hex dump differs). Deep-table reply conversion reserves Lua stack via
   `lua_checkstack` and caps at "reached lua stack limit" rather than overflowing.
   `redis.sha1hex`, `bit`, `redis.log` (accepted, dropped), `redis.setresp`,
-  `redis.set_repl` and a **Lua 5.1 compat layer** (`unpack`, `table.getn`,
-  `math.pow`, `math.log10`, `math.ldexp` — Redis embeds 5.1, we run 5.4).
+  `redis.set_repl`, `redis.breakpoint` (false: no debugger), and what 5.2 to 5.4 dropped (`unpack`,
+  `table.getn`, `table.foreach`, `math.pow`, `loadstring` of text…).
   Redis **Functions** (FUNCTION LOAD/DELETE/FLUSH/LIST/STATS/DUMP/RESTORE/KILL, FCALL/FCALL_RO)
-  are implemented. Still missing: `struct`. **Threading model diverges on
+  are implemented. **Threading model diverges on
   purpose**: scripts run on a dedicated Lua thread (one, off the event loop),
   every `redis.call` round-trips to the main thread (the single keyspace
   writer). Scripts are **atomic** as in Redis: from its first `redis.call` on a
@@ -126,17 +121,12 @@ These exist but do not match Redis exactly:
   INFO/LOLWUT (verbatim), all nils (`_`). RESP2 clients are byte-unchanged.
   Still to migrate: WITHSCORES array-of-pairs restructuring (ZRANGE family),
   XPENDING/XINFO maps.
-- **AUTH + ACL**: implemented and enforced. `AUTH`/`HELLO AUTH`, `ACL
-  SETUSER|DELUSER|GETUSER|LIST|USERS|CAT|WHOAMI|GENPASS`. Passwords are Argon2id
-  (libsodium) hashed off the event loop; SHA-256 hex accepted for interop.
-  Enforcement: command (bitset), key (`~`/`%R`/`%W`, generated key-specs incl.
-  numkeys + keyword commands), channel (`&`, glob/literal), per-subcommand
-  (`+client|id`) — top-level, at MULTI queue time, and inside scripts (each
-  `redis.call` re-checked for the caller). ACL mutations replicate + persist via
-  the AOF/Raft log (canonical, already-hashed, idempotent). Gaps (roadmap):
-  the `aclfile` directive, subcommand-arg validation
-  (`+get|foo`), `ACL CAT <category>` command listing, subscriber-kill on channel
-  revoke, blocked-command ACL re-check, ACL v2 selectors.
+- **AUTH + ACL**: implemented and enforced, selectors included: at top level, when queued by `MULTI` and again at
+  `EXEC`, inside scripts, and at every pass of a command that waits. Passwords are Argon2id (libsodium) hashed off
+  the event loop; SHA-256 hex accepted for interop. Changes are in the AOF and the raft log. Not there: `aclfile`
+  (`ACL SAVE`/`LOAD`).
+- **`CLIENT NO-EVICT`** and **`NO-TOUCH`** are shown in `CLIENT LIST` and have no effect: clients are not evicted, and
+  what such a client reads counts as used.
 - **`SLOWLOG`** times a command where it runs. Of one that another shard served for the client's own, the
   address and the name of the client are empty. `SET`, and commands that never take long (`GET`, `INCR`…),
   are timed only when `slowlog-log-slower-than` is below 1000. `COMMANDLOG` has the type `slow`; its other two are empty.
@@ -173,8 +163,6 @@ These exist but do not match Redis exactly:
   proceed. The script-side check is read-only (it does not run the eviction
   cycle, which is main-thread-only), so a script write is not retried after
   eviction the way a direct client write is.
-- **PUBSUB NUMPAT** counts total pattern subscriptions, not unique patterns.
-  Shard pub/sub is a separate namespace on the same single node.
 - **MEMORY USAGE** is a rough structural estimate, not allocator-exact.
 - **INFO** exposes the sections needed by the current blackbox tail (clients,
   memory, stats, persistence, multi-DB keyspace), but is not a full Redis INFO

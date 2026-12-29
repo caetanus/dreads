@@ -2564,6 +2564,7 @@ bool replyOff, replySkipNext, replyCmdExempt;
     AclUser* user;
     bool authed;
     bool deletesItself; // its ACL DELUSER names its own user: reply, then close
+    bool noEvict, noTouch; // CLIENT NO-EVICT, NO-TOUCH: shown, without effect (clients are not evicted here)
     bool importSource; // CLIENT IMPORT-SOURCE ON: a migration/sync feeder (flags=I)
     bool raftStaged; // the last shardPends are writes on their way through the raft log
     // CLIENT PAUSE: raw bytes of commands barriered during a pause window, replayed
@@ -2670,8 +2671,10 @@ bool replyOff, replySkipNext, replyCmdExempt;
     uint chunkHops;
     bool lastChunkLocal;
     // CLIENT UNBLOCK: `blocked` is true while parked in a blocking command;
-    // `unblockReq` is set by another client (1 = TIMEOUT reply, 2 = -UNBLOCKED).
+    // `unblockReq` is set by another client (1 = TIMEOUT reply, 2 = -UNBLOCKED), or by
+    // streamWatch (3 = it is gone).
     bool blocked;
+    bool streamWait; // parked on gKeyActivity, not on blockEvt
     ubyte unblockReq;
     // REMOTE BLOCKING (phase 2.5b): this Conn is a synthetic, fiber-local
     // stand-in for a client parked from ANOTHER shard's router (see
@@ -2680,6 +2683,7 @@ bool replyOff, replySkipNext, replyCmdExempt;
     // the normal block-loop exits.
     bool remoteBlock;
     ShardPending* remotePend;
+    const(RVal)* blockCmd; /// what serveBlockingSwitch serves now
     // CLIENT TRACKING (client-side caching invalidation). `tracking` gates it all
     // Default mode: keys the client READS are recorded in the gInvalTable of the
     // key's shard; a later
@@ -3729,9 +3733,48 @@ private struct StreamWait
     const(RVal)[] keys;
     int db;
     bool group; // told when the key goes too
+    ulong id; // of the connection, 0: not one of this thread
 }
 
 private StreamWait* tStreamWaits;
+private bool tStreamWatch; // it runs
+
+/// Who waits for a stream does not read its socket, and looking each on its own tick would change their
+/// order: one for all of the thread sees who is gone, as long as somebody waits.
+private void streamWatch() nothrow
+{
+    import core.time : msecs;
+    import vibe.core.core : sleepUninterruptible;
+
+    enum AT_ONCE = 500;
+    Vector!ulong ids;
+    size_t from;
+    while (tStreamWaits !is null)
+    {
+        sleepUninterruptible(msecs(BLOCK_POLL_MS));
+        ids.clear();
+        for (auto w = tStreamWaits; w !is null; w = w.next)
+            if (w.id != 0)
+                ids.put(w.id);
+        bool any;
+        foreach (i; 0 .. ids.length < AT_ONCE ? ids.length : AT_ONCE)
+        {
+            auto s = connById(ids[(from + i) % ids.length]);
+            if (s.isNull)
+                continue;
+            auto c = &s.get();
+            if (c.streamWait && c.unblockReq == 0 && peerGone(c))
+            {
+                c.unblockReq = 3;
+                any = true;
+            }
+        }
+        from += AT_ONCE;
+        if (any)
+            cast(void) gKeyActivity.emit();
+    }
+    tStreamWatch = false;
+}
 
 /// How many keys the blocked clients of this thread wait for, and how many of them
 /// would wake somebody by going away.
@@ -5394,6 +5437,8 @@ private ShardPending* drainClientUnblock(const ref RVal cmd, ref ByteBuffer repl
             p.unblockReq = mode;
             if (p.blockEvtInit)
                 p.blockEvt.emit(); // wake it; the block loop honours unblockReq
+            if (p.streamWait)
+                cast(void) gKeyActivity.emit();
             if (!p.remoteBlock && p.remotePend !is null)
             {
                 // Parked as the REQUESTER of a remote block (shardFireBlocking,
@@ -9232,6 +9277,7 @@ private void shardFireBlocking(ref Conn c, int owner, int opcode, uint db,
         flushShardPending(c, o);
     flushBeforeBlock(c, o);
     auto p = acquireShardPending();
+    p.user = c.user is null ? 0 : c.user.id;
     c.shardBc.clear();
     appendHopCmd(c.shardBc, cmd, rawCmd,
             cast(int)(cast(uint) opcode | HOP_BLOCKING | (c.resp3 ? HOP_RESP3 : 0)
@@ -12368,6 +12414,7 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             c.replyOff = c.replySkipNext = false;
             c.clientName.clear();
             unregisterMonitor(&c);
+            c.noEvict = c.noTouch = false;
             c.inMulti = false;
             c.multiHasWrite = false;
             c.multiDirty = false;
@@ -15616,10 +15663,15 @@ private bool waitForActivity(Conn* c, ref int ec, ref long remainingMs, ulong ti
     immutable count = c is null || !c.remoteBlock;
     if (count)
         atomicOp!"+="(gBlockedClients, 1);
+    immutable own = c !is null && !c.remoteBlock;
+    if (own)
+        c.blocked = c.streamWait = true; // (for CLIENT UNBLOCK and streamWatch)
     scope (exit)
     {
         if (count)
             atomicOp!"-="(gBlockedClients, 1);
+        if (own)
+            c.blocked = c.streamWait = false;
         if (tScriptHold)
             scriptHoldWait(); // woken mid-script: look at the keys after it
         if (c !is null) // restore this conn's reply protocol (see blockWait)
@@ -15632,10 +15684,18 @@ private bool waitForActivity(Conn* c, ref int ec, ref long remainingMs, ulong ti
     // through ShardMsg.blockKick (the owner's drain emits gKeyActivity).
     auto slice = timeoutMs == 0 ? 3_600_000 : remainingMs;
     tKeyWaiters++; // gates the write-tail emit (see wakeKeyActivity)
-    auto me = StreamWait(null, tStreamWaits, keys, c is null ? 0 : c.dbp.db, group);
+    auto me = StreamWait(null, tStreamWaits, keys, c is null ? 0 : c.dbp.db, group, own ? c.id : 0);
     if (tStreamWaits !is null)
         tStreamWaits.prev = &me;
     tStreamWaits = &me;
+    if (own && !tStreamWatch)
+        try
+        {
+            tStreamWatch = true;
+            cast(void) runTask(() nothrow { streamWatch(); });
+        }
+        catch (Exception)
+            tStreamWatch = false;
     scope (exit)
     {
         (me.prev is null ? tStreamWaits : me.prev.next) = me.next;
@@ -15647,7 +15707,15 @@ private bool waitForActivity(Conn* c, ref int ec, ref long remainingMs, ulong ti
     ec = gKeyActivity.waitUninterruptible(msecs(slice), ec);
     if (timeoutMs != 0)
         remainingMs -= (MonoTime.currTime - before).total!"msecs";
-    return true;
+    // (what a group gives to who is gone nobody else gets)
+    return !own || (c.unblockReq == 0 && !(group && peerGone(c)));
+}
+
+/// The reply of who waited in vain.
+private void unparked(ref Conn c, ref ByteBuffer o, scope const(char)[] nilReply) nothrow
+{
+    if (!handleUnblock(c, o, nilReply))
+        o.append(nilReply);
 }
 
 // Refresh the deterministic clock to wall time. Blocking commands serve INLINE
@@ -15755,7 +15823,7 @@ private BlockWake blockWait(Conn* c, int ec, ref long remainingMs, ulong timeout
         if (timeoutMs != 0)
             remainingMs -= (MonoTime.currTime - before).total!"msecs";
         if (n != ec) // genuine signal (emit count advanced) or CLIENT UNBLOCK
-            return BlockWake.ready;
+            return c.unblockReq == 0 && peerGone(c) ? BlockWake.disconnected : BlockWake.ready;
         if (c.unblockReq != 0)
             return BlockWake.ready;
         if (c.remoteBlock) // remote CLIENT UNBLOCK arrives via the pending's cancel
@@ -15786,6 +15854,9 @@ private BlockWake blockWait(Conn* c, int ec, ref long remainingMs, ulong timeout
 private bool serveBlockingSwitch(ref Conn c, scope const(char)[] uname,
         const ref RVal cmd, ref ByteBuffer o, ref Arena arena) nothrow
 {
+    () @trusted { c.blockCmd = &cmd; }(); // (it outlives the wait)
+    scope (exit)
+        c.blockCmd = null;
     if (gReplicator !is null && uname != "XREAD")
         return serveBlockingRaft(c, uname, cmd, o, arena);
     auto args = cmd.arr[1 .. $];
@@ -16081,7 +16152,7 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
         servePass(c);
         if (isStream && c.remoteBlock && remoteBlockCancelled(c, o, gone))
             return true;
-        if (gAclActive && c.user !is null && aclDenies(c, cmd, uname, o))
+        if (barred(c, o))
             return true;
         if (!isStream && !oneShot)
         {
@@ -16198,7 +16269,7 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
         {
             if (!waitForActivity(&c, ec, remaining, timeoutMs, keys, true))
             {
-                o.append(gone);
+                unparked(c, o, gone);
                 return true;
             }
             continue;
@@ -16225,6 +16296,28 @@ private void servePass(ref Conn c) nothrow
 {
     refreshDetClock();
     gNotifyDb = c.dbp.db;
+}
+
+/// Each pass again: who waits may have lost the right to what it asked for, and is told so instead of
+/// being served. One of another shard is looked up here, by its id: every shard has all the users.
+private bool barred(ref Conn c, ref ByteBuffer o) nothrow
+{
+    if (!gAclActive || c.blockCmd is null)
+        return false;
+    if (c.remoteBlock)
+    {
+        import dreads.acl : aclUserById;
+
+        if (c.remotePend is null || c.remotePend.user == 0)
+            return false;
+        c.user = aclUserById(c.remotePend.user);
+        if (c.user is null) // (deleted: its connection is being closed)
+        {
+            repError(o, "NOPERM No permissions to access a key");
+            return true;
+        }
+    }
+    return c.user !is null && aclDenies(c, *c.blockCmd, c.blockCmd.arr[0].str, o);
 }
 
 /// BLPOP / BRPOP: keys..., timeout. Reply *2 [key, value] or nil array.
@@ -16260,18 +16353,8 @@ private void blockingPop(ref Conn c, const(RVal)[] args, bool fromLeft,
     for (;;)
     {
         servePass(c); // real time passed while parked ⇒ observe expiries
-        // re-check key ACL on every pass: a blocked client whose key permission
-        // was revoked while it waited must be rejected when the command is
-        // reprocessed on wake (Valkey behaviour). BLPOP/BRPOP need read+write.
-        if (gAclActive && c.user !is null && !c.user.root.allKeys)
-            foreach (ref k; keys)
-                if (!aclCanAccessKey(c.user, k.str, true, true))
-                {
-                    statRejected(aclCmdIndex(fromLeft ? "blpop" : "brpop"));
-                    aclLogViolation(c, "key", k.str, fromLeft ? "blpop" : "brpop");
-                    repError(o, "NOPERM No permissions to access a key");
-                    return;
-                }
+        if (barred(c, o))
+            return;
         foreach (ref k; keys)
         {
             bool wrong;
@@ -16362,17 +16445,8 @@ private void blockingZPop(ref Conn c, const(RVal)[] args, bool popMax,
     for (;;)
     {
         servePass(c);
-        // re-check key ACL on every pass (see blockingPop) — perms may have been
-        // revoked while blocked. BZPOPMIN/MAX need read+write.
-        if (gAclActive && c.user !is null && !c.user.root.allKeys)
-            foreach (ref k; keys)
-                if (!aclCanAccessKey(c.user, k.str, true, true))
-                {
-                    statRejected(aclCmdIndex(popMax ? "bzpopmax" : "bzpopmin"));
-                    aclLogViolation(c, "key", k.str, popMax ? "bzpopmax" : "bzpopmin");
-                    repError(o, "NOPERM No permissions to access a key");
-                    return;
-                }
+        if (barred(c, o))
+            return;
         foreach (ref k; keys)
         {
             bool wrong;
@@ -16521,9 +16595,7 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
             repError(o, "ERR internal blocking rewrite failed");
             return;
         }
-        // re-check ACL on every pass — perms may have been revoked while blocked
-        // (the woken command is reprocessed, so it must be re-validated).
-        if (gAclActive && c.user !is null && aclDenies(c, cmd2, verb, o))
+        if (barred(c, o))
             return;
         // Dispatch on the FIRST attempt (to validate args / surface a wrong-typed
         // source) and whenever the source has data. An empty source blocks.
@@ -16670,8 +16742,7 @@ private void xreadBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
             repError(o, "ERR internal blocking rewrite failed");
             return;
         }
-        // re-check ACL on every pass — perms may have been revoked while blocked.
-        if (gAclActive && c.user !is null && aclDenies(c, cmd2, "xread", o))
+        if (barred(c, o))
             return;
         dispatch(cmd2, *c.dbp, attempt, arena);
         auto rep = cast(const(char)[]) attempt.data;
@@ -16689,7 +16760,7 @@ private void xreadBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
         if (c.inMulti || c.inExec || !waitForActivity(&c, ec, remaining, timeoutMs,
                 args[streamsAt + 1 .. $][0 .. half], false))
         {
-            o.append(nil);
+            unparked(c, o, nil);
             return;
         }
     }
@@ -16777,8 +16848,7 @@ private void xreadgroupBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
             repError(o, "ERR internal blocking rewrite failed");
             return;
         }
-        // re-check ACL every pass — perms may have been revoked while blocked
-        if (gAclActive && c.user !is null && aclDenies(c, cmd2, "xreadgroup", o))
+        if (barred(c, o))
             return;
         gWriteNoOp = false;
         dispatch(cmd2, *c.dbp, attempt, arena);
@@ -16808,7 +16878,7 @@ private void xreadgroupBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
         }
         if (!waitForActivity(&c, ec, remaining, timeoutMs, keys, true))
         {
-            o.append(nil);
+            unparked(c, o, nil);
             return;
         }
     }
@@ -16968,11 +17038,11 @@ private void appendConnInfo(Conn* c, ref ByteBuffer o) nothrow
     long idle = c.lastActiveMs ? (now - c.lastActiveMs) / 1000 : 0;
     if (idle < 0)
         idle = 0;
-    // redir: the tracking redirection target id, or -1 when there is none.
-    long redir = (c.tracking && c.trackRedir) ? cast(long) c.trackRedir : -1;
-    char[8] fbuf = void;
+    // redir: the tracking redirection target id, 0: none, -1: no tracking.
+    long redir = c.tracking ? cast(long) c.trackRedir : -1;
+    char[16] fbuf = void;
     auto pf = connFlags(*c, fbuf[]);
-    char[9] flagsz = void; // null-terminated for %s
+    char[17] flagsz = void; // null-terminated for %s
     foreach (k, ch; pf)
         flagsz[k] = ch;
     flagsz[pf.length] = '\0';
@@ -17093,6 +17163,8 @@ private bool clientCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
                 p.unblockReq = mode;
                 if (p.blockEvtInit)
                     p.blockEvt.emit(); // wake it; the block loop honours unblockReq
+                if (p.streamWait)
+                    cast(void) gKeyActivity.emit();
                 unblocked = 1;
             }
         }
@@ -17187,7 +17259,14 @@ private bool clientCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
     {
         // both take ON|OFF; no-op semantically but the argument is validated.
         if (args.length == 2 && (eqICDebug(args[1].str, "ON") || eqICDebug(args[1].str, "OFF")))
+        {
+            immutable on = eqICDebug(args[1].str, "ON");
+            if (eqICDebug(sub, "NO-EVICT"))
+                c.noEvict = on;
+            else
+                c.noTouch = on;
             repSimple(o, "OK");
+        }
         else
             repError(o, "ERR syntax error");
     }
@@ -17645,10 +17724,25 @@ private bool flagsSubset(scope const(char)[] need, scope const(char)[] have) @no
 }
 
 // Compose a client's `flags=` string into `buf`. Plain clients are "N"; special
-// states add a letter (I import-source, r read-only). Empty => "N".
+// states add a letter, in the order of Redis. Empty => "N".
 private const(char)[] connFlags(ref Conn p, return scope char[] buf) @nogc nothrow
 {
     size_t n = 0;
+    void on(bool state, char letter)
+    {
+        if (state)
+            buf[n++] = letter;
+    }
+
+    on(gMonitors.length && gMonitors.get(connIdKey(p.id)) !is null, 'O');
+    on(p.sub.channels.length + p.sub.patterns.length + p.shardSub.channels.length > 0, 'P');
+    on(p.inMulti, 'x');
+    on(p.blocked, 'b');
+    on(p.tracking, 't');
+    on(p.tracking && p.trackRedirBroken, 'R');
+    on(p.tracking && p.trackBcast, 'B');
+    on(p.noEvict, 'e');
+    on(p.noTouch, 'T');
     if (p.importSource)
         buf[n++] = 'I';
     if (p.readonlyFlag)
@@ -17946,7 +18040,7 @@ private bool matchesFilter(ref ClientFilter fl, Conn* p, ulong self, long now) @
         return false;
     if (fl.notDb >= 0 && p.dbp.db == fl.notDb)
         return false;
-    char[8] fbuf = void;
+    char[16] fbuf = void;
     auto pf = connFlags(*p, fbuf[]);
     if (fl.hasFlags && !flagsSubset(fl.flags, pf))
         return false;

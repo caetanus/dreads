@@ -142,8 +142,19 @@ private void packValue(lua_State* L, int idx, ref ByteBuffer o, int depth) nothr
 
                 F f;
                 f.d = lua_tonumberx(L, idx, &isnum);
-                o.appendByte(0xCB);
-                putBE(o, f.u, 8);
+                immutable float s = f.d;
+                if (f.d >= -0x1p63 && f.d < 0x1p63 && cast(double) cast(long) f.d == f.d)
+                    packInt(o, cast(long) f.d);
+                else if (s == f.d)
+                {
+                    o.appendByte(0xCA);
+                    putBE(o, *cast(const(uint)*)&s, 4);
+                }
+                else
+                {
+                    o.appendByte(0xCB);
+                    putBE(o, f.u, 8);
+                }
             }
             break;
         }

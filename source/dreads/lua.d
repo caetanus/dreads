@@ -88,6 +88,7 @@ int luaopen_base(lua_State* L);
 int luaopen_string(lua_State* L);
 int luaopen_table(lua_State* L);
 int luaopen_math(lua_State* L);
+int luaopen_coroutine(lua_State* L);
 
 // raw global access (bypasses the _G protection metatable)
 void lua_rawset(lua_State* L, int idx);
