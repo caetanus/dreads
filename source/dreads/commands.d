@@ -5385,32 +5385,27 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repError(o, "ERR unknown type name");
                 break;
             }
-            auto cap = ks.d.capacity;
-            auto i = cast(size_t) cursor > cap ? cap : cast(size_t) cursor;
-            auto found = arena.allocArray!(const(char)[])(cast(size_t) count);
-            size_t got, examined;
+            auto found = ScanFound(&arena);
             auto now = detNow();
-            while (i < cap && examined < cast(size_t) count)
+            size_t visited;
+            void visit(size_t i) @nogc nothrow
             {
-                if (ks.d.slotLive(i))
-                {
-                    examined++;
-                    auto obj = ks.d.valAt(i);
-                    // a TYPE filter gates the passive expiry: only type-matching
-                    // expired keys are reaped, a non-matching one is skipped and
-                    // survives (Redis semantics)
-                    bool typeOk = !filterType || obj.type == wantType;
-                    if (typeOk)
-                    {
-                        if (obj.expireAtMs != 0 && now >= obj.expireAtMs && !gImportSourceActive)
-                            ks.lookup(ks.d.keyAt(i)); // drop it via the lazy-expire path
-                        else if (pat.length == 0 || (gfull ? globMatchFull(pat, ks.d.keyAt(i)) : globMatch(pat, ks.d.keyAt(i))))
-                            found[got++] = ks.d.keyAt(i); // import-source sees expired-but-kept keys
-                    }
-                }
-                i++;
+                visited++;
+                auto obj = ks.d.valAt(i);
+                // a TYPE filter gates the passive expiry: only type-matching
+                // expired keys are reaped, a non-matching one is skipped and
+                // survives (Redis semantics)
+                if (filterType && obj.type != wantType)
+                    return;
+                auto k = ks.d.keyAt(i);
+                if (obj.expireAtMs != 0 && now >= obj.expireAtMs && !gImportSourceActive)
+                    ks.lookup(k); // drop it via the lazy-expire path
+                else if (pat.length == 0 || (gfull ? globMatchFull(pat, k) : globMatch(pat, k)))
+                    found.put(k); // import-source sees expired-but-kept keys
             }
-            scanReply(o, i >= cap ? 0 : i, found[0 .. got]);
+
+            immutable next = scanSome(cursor, count, visited, (at) => ks.d.scan(at, &visit));
+            scanReply(o, next, found.items);
             break;
         }
     case cmdIx!"hscan":
@@ -5441,38 +5436,26 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool withValues = isHash && !noValues;
-            auto found = arena.allocArray!(const(char)[])(cast(size_t) count * (withValues ? 2 : 1));
-            size_t got, examined;
-            size_t i = cast(size_t) cursor;
-            size_t cap = 0;
-            if (obj !is null)
+            auto found = ScanFound(&arena);
+            size_t visited;
+            void visit(size_t i) @nogc nothrow
             {
-                cap = isHash ? obj.hash.capacity : obj.set.capacity;
-                if (i > cap)
-                    i = cap;
-                while (i < cap && examined < cast(size_t) count)
-                {
-                    bool live = isHash ? obj.hash.slotLive(i) : obj.set.slotLive(i);
-                    if (live)
-                    {
-                        examined++;
-                        auto k = isHash ? obj.hash.keyAt(i) : obj.set.keyAt(i);
-                        if (pat.length == 0 || (gfull ? globMatchFull(pat, k) : globMatch(pat, k)))
-                        {
-                            found[got++] = k;
-                            if (withValues) // own scratch per value (they coexist in found[])
-                                found[got++] = obj.hash.valAt(i).bytes(arena.allocArray!char(24));
-                        }
-                    }
-                    i++;
-                }
+                visited++;
+                auto k = isHash ? obj.hash.keyAt(i) : obj.set.keyAt(i);
+                if (pat.length && !(gfull ? globMatchFull(pat, k) : globMatch(pat, k)))
+                    return;
+                found.put(k);
+                if (withValues) // own scratch per value (they coexist in found)
+                    found.put(obj.hash.valAt(i).bytes(arena.allocArray!char(24)));
             }
-            scanReply(o, i >= cap ? 0 : i, found[0 .. got]);
+
+            immutable next = obj is null ? 0 : scanSome(cursor, count, visited,
+                    (at) => isHash ? obj.hash.scan(at, &visit) : obj.set.scan(at, &visit));
+            scanReply(o, next, found.items);
             break;
         }
     case cmdIx!"zscan":
         {
-            // rank-based cursor: ordered, no slot-layout dependence
             if (args.length < 2)
             {
                 arityErr(o, "zscan");
@@ -5496,35 +5479,23 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repWrongType(o);
                 break;
             }
-            auto len = obj is null ? 0 : obj.zset.length;
-            auto start = cast(size_t) cursor > len ? len : cast(size_t) cursor;
-            auto n = cast(size_t) count < len - start ? cast(size_t) count : len - start;
-            size_t matched = 0;
-            if (n)
-                obj.zset.walkRange(start, n, false, (m, s) {
-                    if (pat.length == 0 || (gfull ? globMatchFull(pat, m) : globMatch(pat, m)))
-                        matched++;
-                    return 0;
-                });
-            char[24] cb = void;
-            auto next = start + n >= len ? 0 : start + n;
-            auto cn = snprintf(cb.ptr, cb.length, "%llu", cast(ulong) next);
-            repArrayHeader(o, 2);
-            repBulk(o, cb[0 .. cn]);
-            repArrayHeader(o, matched * (noScores ? 1 : 2));
-            if (n)
-                obj.zset.walkRange(start, n, false, (m, s) {
-                    if (pat.length == 0 || (gfull ? globMatchFull(pat, m) : globMatch(pat, m)))
-                    {
-                        repBulk(o, m);
-                        if (!noScores) // text, even where ZSCORE is a number
-                        {
-                            char[40] sb = void;
-                            repBulk(o, fmtDouble(sb, s));
-                        }
-                    }
-                    return 0;
-                });
+            auto found = ScanFound(&arena);
+            size_t visited;
+            void visit(const(char)[] m, double score) @nogc nothrow
+            {
+                visited++;
+                if (pat.length && !(gfull ? globMatchFull(pat, m) : globMatch(pat, m)))
+                    return;
+                found.put(m);
+                if (!noScores) // text, even where ZSCORE is a number
+                {
+                    char[40] sb = void;
+                    found.put(arena.dupString(fmtDouble(sb, score)));
+                }
+            }
+
+            immutable next = obj is null ? 0 : scanSome(cursor, count, visited, (at) => obj.zset.scan(at, &visit));
+            scanReply(o, next, found.items);
             break;
         }
 
@@ -6866,8 +6837,47 @@ private bool typeNameKnown(scope const(char)[] name, out ObjType t) @nogc nothro
     return false;
 }
 
+/// What a scan found. As many as there are: COUNT is anything a client likes to send.
+private struct ScanFound
+{
+    private Arena* arena;
+    private const(char)[][] room;
+    private size_t n;
+
+    void put(const(char)[] s) @nogc nothrow
+    {
+        if (n == room.length)
+        {
+            auto more = arena.allocArray!(const(char)[])(n ? 2 * n : 32);
+            more[0 .. n] = room[];
+            room = more;
+        }
+        room[n++] = s;
+    }
+
+    const(char)[][] items() @nogc nothrow
+    {
+        return room[0 .. n];
+    }
+}
+
+/// Calls of `scan` from `cursor` on until about `count` were `visited`. In a table
+/// that is nearly empty no more than ten places for each: it would keep the others waiting.
+private ulong scanSome(ulong cursor, long count, ref const size_t visited,
+        scope ulong delegate(ulong) @nogc nothrow scan) @nogc nothrow
+{
+    size_t places;
+    do
+    {
+        cursor = scan(cursor);
+        places++;
+    }
+    while (cursor != 0 && visited < count && places / 10 < count);
+    return cursor;
+}
+
 /// *2 [next-cursor][items...]
-private void scanReply(ref ByteBuffer o, size_t nextCursor, const(const(char)[])[] items) @nogc nothrow
+private void scanReply(ref ByteBuffer o, ulong nextCursor, const(const(char)[])[] items) @nogc nothrow
 {
     char[24] b = void;
     auto n = snprintf(b.ptr, b.length, "%llu", cast(ulong) nextCursor);

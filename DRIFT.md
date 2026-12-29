@@ -38,9 +38,8 @@ These exist but do not match Redis exactly:
 - **SPOP** takes any member, each with the same chance, and is in the AOF as the
   `SREM` of what it took. With raft the log has the `SPOP` itself: the time of its
   entry says which members go, the same on all nodes.
-- **SCAN family**: cursor is a slot index; a concurrent rehash can miss or
-  duplicate elements (Redis's reverse-binary cursor guarantees stability).
-  ZSCAN is rank-based (ordered).
+- **SCAN family**: as in Redis, what is there from the start of a scan to its end
+  comes, whatever else is written or deleted meanwhile, and may come twice.
 - **WATCH**: global write epoch — *any* write since WATCH aborts EXEC
   (stricter than Redis's per-key tracking). MULTI queues without validating
   commands, so unknown commands fail inside EXEC instead of at queue time;
