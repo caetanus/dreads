@@ -41,7 +41,7 @@ import core.stdc.stdlib : malloc, calloc, realloc, free;
 import core.stdc.string : memcpy, memmove, memcmp, memset;
 import emplace.hashmap : HashMap;
 import dreads.commands : appendSanitized;
-import dreads.mem : written, Arena, ByteBuffer;
+import dreads.mem : copyTo, written, Arena, ByteBuffer;
 import dreads.obj : Keyspace, ObjType, RObj;
 import dreads.resp;
 import dreads.commands : eqICKeyword, parseDouble, parseLong;
@@ -1463,15 +1463,15 @@ private PBlk pbEncode(scope const(TEnt)[] a) @nogc nothrow @trusted
     uint maxd = 0, mmax = 0;
     bool meq = true, fint = true;
     float fmax = 0;
-    foreach (i, ref e; a)
+    immutable mask0 = a[0].mask;
+    uint before = a[0].doc;
+    foreach (ref e; a)
     {
-        if (i)
-        {
-            immutable d = e.doc - a[i - 1].doc;
-            if (d > maxd)
-                maxd = d;
-        }
-        if (e.mask != a[0].mask)
+        immutable d = e.doc - before;
+        before = e.doc;
+        if (d > maxd)
+            maxd = d;
+        if (e.mask != mask0)
             meq = false;
         if (e.mask > mmax)
             mmax = e.mask;
@@ -1497,19 +1497,24 @@ private PBlk pbEncode(scope const(TEnt)[] a) @nogc nothrow @trusted
     auto q = d + 3;
     if (b) // entry i's delta at bit i*b (entry 0's slot stays 0); b <= 32, so
         // one 64-bit word always holds it
-        foreach (i; 1 .. n)
+    {
+        size_t pos = 0;
+        before = a[0].doc;
+        foreach (ref e; a[1 .. $])
         {
-            immutable ulong v = a[i].doc - a[i - 1].doc;
-            immutable pos = i * b;
+            immutable ulong v = e.doc - before;
+            before = e.doc;
+            pos += b;
             ulong cur = void;
             memcpy(&cur, q + (pos >> 3), 8);
             cur |= v << (pos & 7);
             memcpy(q + (pos >> 3), &cur, 8);
         }
+    }
     q += dbytes;
     if (mm == 0)
     {
-        memcpy(q, &a[0].mask, 4);
+        memcpy(q, &mask0, 4);
         q += 4;
     }
     else
@@ -2006,7 +2011,7 @@ struct TextIx
             {
                 TEnt[PB_SEAL] buf = void;
                 immutable k = pbDecode(*lb, buf.ptr);
-                buf[k .. k + p.tail.n] = p.tail[];
+                copyTo(buf[k .. $], p.tail[]);
                 .free(lb.data);
                 *lb = pbEncode(buf[0 .. k + p.tail.n]);
                 p.tail.free();
@@ -9848,7 +9853,7 @@ private double termScore(ref ScoreCtx c, scope const(char)[] term, uint mask, ui
     if (c.global && term.length < kb.length - 1)
     {
         kb[0] = 't';
-        kb[1 .. term.length + 1] = term[];
+        copyTo(kb[1 .. $], term[]);
         n = dfOf(c, kb[0 .. term.length + 1], n);
     }
     return leafScore(c, weight, n, e.freq, doc);
@@ -9914,7 +9919,7 @@ private double scoreNode(ref ScoreCtx c, QNode* nd, uint doc) @nogc nothrow @tru
                     if (c.global && nd.s.length < kb.length - 1)
                     {
                         kb[0] = 't';
-                        kb[1 .. nd.s.length + 1] = nd.s[];
+                        copyTo(kb[1 .. $], nd.s[]);
                         n = dfOf(c, kb[0 .. nd.s.length + 1], n);
                     }
                     return leafScore(c, c.noWeights ? 1.0 : nd.weight, n, e.freq, doc);
@@ -10018,7 +10023,7 @@ private double scoreNode(ref ScoreCtx c, QNode* nd, uint doc) @nogc nothrow @tru
                 if (c.global && t.length < kb.length - 1)
                 {
                     kb[0] = 't';
-                    kb[1 .. t.length + 1] = t[];
+                    copyTo(kb[1 .. $], t[]);
                     n = dfOf(c, kb[0 .. t.length + 1], n);
                 }
                 immutable v = leafScore(c, 1, n, nd.pFreq[lo], doc);
@@ -10120,7 +10125,7 @@ private double tagScore(ref ScoreCtx c, QNode* nd, uint doc) @nogc nothrow @trus
             immutable h = snprintf(kb.ptr, 16, "g%d:", nd.field);
             if (h + key.length <= kb.length)
             {
-                kb[h .. h + key.length] = key[];
+                copyTo(kb[h .. $], key[]);
                 n = dfOf(c, kb[0 .. h + key.length], n);
             }
         }
@@ -10400,7 +10405,7 @@ private double exEst(ref ScoreCtx c, QNode* nd) @nogc nothrow @trusted
             if (!c.global || nd.s.length >= kb.length - 1)
                 return local;
             kb[0] = 't';
-            kb[1 .. nd.s.length + 1] = nd.s[];
+            copyTo(kb[1 .. $], nd.s[]);
             return dfOf(c, kb[0 .. nd.s.length + 1], 0);
         }
     case QK.tunion, QK.or:
@@ -10442,7 +10447,7 @@ private double exEst(ref ScoreCtx c, QNode* nd) @nogc nothrow @trusted
                 immutable h = snprintf(kb.ptr, 16, "g%d:", nd.field);
                 if (h + tg.s.length > kb.length)
                     return cast(double) nd.est;
-                kb[h .. h + tg.s.length] = tg.s[];
+                copyTo(kb[h .. $], tg.s[]);
                 t += dfOf(c, kb[0 .. h + tg.s.length], 0);
             }
             return t;
@@ -10540,7 +10545,7 @@ private ExNode* explainNode(ref ScoreCtx c, QNode* nd, uint doc, ref Arena ar) @
             if (c.global && nd.s.length < kb.length - 1)
             {
                 kb[0] = 't';
-                kb[1 .. nd.s.length + 1] = nd.s[];
+                copyTo(kb[1 .. $], nd.s[]);
                 n = dfOf(c, kb[0 .. nd.s.length + 1], n);
             }
             return exLeaf(c, ar, nd.s, c.noWeights ? 1.0 : nd.weight, n, e.freq, doc);
@@ -10632,7 +10637,7 @@ private ExNode* explainNode(ref ScoreCtx c, QNode* nd, uint doc, ref Arena ar) @
                 if (c.global && t.length < kb.length - 1)
                 {
                     kb[0] = 't';
-                    kb[1 .. t.length + 1] = t[];
+                    copyTo(kb[1 .. $], t[]);
                     n = dfOf(c, kb[0 .. t.length + 1], n);
                 }
                 auto leaf = exLeaf(c, ar, t, w, n, e.freq, doc);
@@ -10668,7 +10673,7 @@ private ExNode* explainNode(ref ScoreCtx c, QNode* nd, uint doc, ref Arena ar) @
                     immutable h = snprintf(kb.ptr, 16, "g%d:", nd.field);
                     if (h + key.length <= kb.length)
                     {
-                        kb[h .. h + key.length] = key[];
+                        copyTo(kb[h .. $], key[]);
                         n = dfOf(c, kb[0 .. h + key.length], n);
                     }
                 }
@@ -13737,7 +13742,7 @@ void ftStats(const(RVal)[] args, ref ByteBuffer o, ref Arena ar) @nogc nothrow @
         if (t.length + 1 > kb.length)
             return;
         kb[0] = 't';
-        kb[1 .. t.length + 1] = t[];
+        copyTo(kb[1 .. $], t[]);
         long df = 0;
         if (tx !is null)
             if (auto id = tx.dict.get(t))
@@ -13753,7 +13758,7 @@ void ftStats(const(RVal)[] args, ref ByteBuffer o, ref Arena ar) @nogc nothrow @
         immutable h = snprintf(kb.ptr, 16, "g%d:", fi);
         if (h + v.length > kb.length)
             return;
-        kb[h .. h + v.length] = v[];
+        copyTo(kb[h .. $], v[]);
         keys.set(kb[0 .. h + v.length], df);
     }
 

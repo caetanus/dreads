@@ -38,7 +38,7 @@ import dreads.cmdform : gFormChecked, isWord, refusedForm;
 import dreads.authpw : initAuthPw;
 import dreads.aof : Aof, aofLoad, aofRewrite, aofShardFile;
 import dreads.monitor : monitored;
-import dreads.commands : dispatch, dispatchPlain, globMatch, globMatchAny, isWriteCommand, isPausedByWrite,
+import dreads.commands : ofOp, upperName, dispatch, dispatchPlain, globMatch, globMatchAny, isWriteCommand, isPausedByWrite,
     cmdWriteByIdx, cmdDenyOomByIdx, raftLogsByIdx, gScriptWritesHook, propagationOverride, parseLong, gWriteNoOp, dispatchWrite, markNothing, plainIncr;
 import dreads.shard : sharded, myKeyspace, ShardPending;
 import vibe.core.taskpool : TaskPool;
@@ -56,7 +56,7 @@ private bool heldByWritePause(scope const(char)[] uname, const ref RVal cmd) @no
 }
 import dreads.config : applyDirective, gConfig, isRuntimeSettable, isCompatModeParam, parseMemory;
 import dreads.tls : SSL_CTX, TlsClientAuth, TlsConn, tlsServerCtx, gTlsCtx;
-import dreads.mem : Arena, ByteBuffer;
+import dreads.mem : Arena, ByteBuffer, copyTo;
 import dreads.slowlog : gSlowEvery, gSlowTicks, slowlogNote, slowlogSettle, slowlogStart, ticks;
 import dreads.alloc : ConnAllocator;
 import emplace.vector : Vector;
@@ -3976,11 +3976,16 @@ private void signalReadyKeys(int db, ref Keyspace ks) nothrow @trusted
 }
 
 /// The same after `cmd` alone: only who waits for a key it wrote.
-@hotText
+pragma(inline, true)
 private void signalWritten(int db, ref Keyspace ks, const ref RVal cmd) nothrow @trusted
 {
-    if (!somebodyWaits)
-        return;
+    if (somebodyWaits)
+        wakeAfter(db, ks, cmd);
+}
+
+pragma(inline, false)
+private void wakeAfter(int db, ref Keyspace ks, const ref RVal cmd) nothrow @trusted
+{
     if (gWaiters[db].length)
         wakeWritten(db, ks, cmd);
     signalElsewhere(db, cmd);
@@ -4567,7 +4572,7 @@ private void shardDrainLoop() nothrow
         auto space = raw[0 .. sect];
         *cast(uint*) space.ptr = cast(uint)(8 + r.length);
         *cast(ulong*)(space.ptr + 4) = cast(ulong) pend;
-        space[12 .. $] = r[];
+        copyTo(space[12 .. $], r);
         rb.grow(sect);
     }
 
@@ -4636,7 +4641,9 @@ private void shardDrainLoop() nothrow
 
                     gRespProto = resp3 ? 3 : 2; // encode in the REQUESTER's protocol
                     gWriteNoOp = false;
-                    if (opcode == cmdIx!"client")
+                    switch (opcode)
+                    {
+                    case cmdIx!"client":
                     {
                         // server-layer hop: UNBLOCK, LIST and KILL are broadcast (see
                         // executeCommand); serve it on THIS shard's registry.
@@ -4675,30 +4682,30 @@ private void shardDrainLoop() nothrow
                             pos = deferForScript(p, tag, meta, ShardMsg.cmd) ? p.length : 0;
                         }
                     }
-                    else if (opcode == cmdIx!"config" && (cmd.arr[1].str == "AOF-ON" || cmd.arr[1].str == "AOF-OFF"))
-                    {
-                        if (aofSwitchHere(cmd.arr[1].str == "AOF-ON")) // (switchAof)
+                        break;
+                    case cmdIx!"config":
+                        if (cmd.arr[1].str != "AOF-ON" && cmd.arr[1].str != "AOF-OFF")
+                            configCmd(cmd.arr[1 .. $], reply); // only RESETSTAT is broadcast
+                        else if (aofSwitchHere(cmd.arr[1].str == "AOF-ON")) // (switchAof)
                             repSimple(reply, "OK");
                         else
                             repError(reply, "ERR the append only file");
-                    }
-                    else if (opcode == cmdIx!"config")
-                        configCmd(cmd.arr[1 .. $], reply); // only RESETSTAT is broadcast
-                    else if (opcode == cmdIx!"bgrewriteaof")
-                    {
+                        break;
+                    case cmdIx!"bgrewriteaof":
                         // rewrite THIS shard's file from THIS shard's keyspaces
                         if (!myAof().enabled || startRewrite())
                             repSimple(reply, "OK");
                         else
                             repError(reply, "ERR AOF rewrite failed");
-                    }
-                    else if (opcode == cmdIx!"publish")
+                        break;
+                    case cmdIx!"publish":
                         repInt(reply, gPubSub.publish(cmd.arr[1].str, cmd.arr[2].str));
-                    else if (opcode == cmdIx!"spublish")
+                        break;
+                    case cmdIx!"spublish":
                         repInt(reply, gShardPubSub.publish(cmd.arr[1].str,
                                 cmd.arr[2].str, "smessage"));
-                    else if (opcode == cmdIx!"pubsub")
-                    {
+                        break;
+                    case cmdIx!"pubsub":
                         // NUMPAT answers this shard's distinct pattern NAMES —
                         // internal wire for the unionCount merge (a :count per
                         // shard cannot be deduped); the rest introspect locally.
@@ -4711,12 +4718,10 @@ private void shardDrainLoop() nothrow
                         }
                         else
                             pubsubIntrospect(cmd.arr[1 .. $], reply);
-                    }
-                    else if (gConfig.maxmemory && refusedByMaxmemory(opcode, reply))
-                    {
-                    }
-                    else
-                    {
+                        break;
+                    default:
+                        if (gConfig.maxmemory && refusedByMaxmemory(opcode, reply))
+                            break;
                         immutable errPrev = gTotalErrorReplies;
                         if (!(opcode == cmdIx!"get" ? dispatchPlain!true(cmd, *myKeyspace(db), reply)
                                 : opcode == cmdIx!"set" && dispatchPlain!false(cmd, *myKeyspace(db), reply)))
@@ -7764,13 +7769,13 @@ private void appendHopCmd(ref ByteBuffer bc, const ref RVal cmd, scope const(uby
     // owner runs the command on ITS OWN gShardKs[owner][db] (per-shard 16 DBs)
     h[1] = (cast(uint) opcode & 0xFFFF) | (db << 16);
     auto base = cast(const(char)*) rawCmd.ptr;
-    size_t j = 2;
+    auto each = h.ptr + 2; // (two for each argument: hdrBytes)
     foreach (ref a; cmd.arr)
     {
-        h[j++] = cast(uint)(a.str.ptr - base); // offset into rawCmd
-        h[j++] = cast(uint) a.str.length;
+        *each++ = cast(uint)(a.str.ptr - base); // offset into rawCmd
+        *each++ = cast(uint) a.str.length;
     }
-    space[hdrBytes .. $] = cast(const(ubyte)[]) rawCmd[];
+    copyTo(space[hdrBytes .. $], rawCmd);
     bc.grow(sect);
 }
 
@@ -7822,7 +7827,7 @@ private bool decodeHopSection(scope const(ubyte)[] payload, ref size_t pos, ref 
         if (cast(size_t) off + len > raw.length)
             return false;
         arr[i].type = RType.BulkString;
-        arr[i].str = cast(const(char)[]) raw[off .. off + len];
+        arr[i].str = (cast(const(char)*) raw.ptr + off)[0 .. len];
     }
     cmd.type = RType.Array;
     cmd.arr = arr;
@@ -9046,7 +9051,7 @@ private void flushShardPending(ref Conn c, ref ByteBuffer o,
 
     foreach (i; 0 .. c.shardPendCount)
     {
-        auto p = cast(ShardPending*) c.shardPends[i];
+        auto p = cast(ShardPending*) (() @trusted => c.shardPends.ptr[i])(); // (never more than PIPELINE_CAP: shardFire)
         while (!p.ready) // same-thread wake: my drain fiber emits done on delivery
         {
             auto ec = p.done.emitCount;
@@ -9180,7 +9185,7 @@ private void shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena, int 
             auto qlname = cast(const(char)[]) nbuf[0 .. name.length];
             uint flags = c.resp3 ? HOP_RESP3 : 0;
             immutable int opc = aclCmdIndex(qlname);
-            if (qlname != "debug" && opc >= 0 && gCmdBlockingHop[opc]
+            if (qlname != "debug" && opc >= 0 && gCmdBlockingHop.ofOp(opc)
                     && isBlockingHopForm(opc, qcmd.arr[1 .. $]))
                 flags |= HOP_BLOCKING | HOP_NOBLOCK; // one-shot form on the owner
             appendHopCmd(c.shardBc, qcmd, c.multiQueue.data[qs .. qpos],
@@ -10402,7 +10407,8 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                             if (v.type == ObjType.str)
                                 v.str.prefetchBytes();
                     cmdNo++;
-                    keep = handleCommand(*c, cmd, inb.data[cmdStart .. pos], outb, arena);
+                    // (cmdStart <= pos <= inb.length: the parser went from the one to the other)
+                    keep = handleCommand(*c, cmd, (() @trusted => inb.data.ptr[cmdStart .. pos])(), outb, arena);
                     gCmdConn = null;
                     gImportSourceActive = false;
                     postCommand(*c, outb, replyPre);
@@ -11220,7 +11226,7 @@ private void postCommand(ref Conn c, ref ByteBuffer o, size_t replyPre) @nogc no
     c.totCmds++;
     // CLIENT REPLY OFF/SKIP roll the reply back; the CLIENT REPLY command itself
     // latched replyCmdExempt so it is never suppressed. SKIP is one-shot.
-    if (!c.replyCmdExempt)
+    if (expect(c.replySkipNext || c.replyOff, false) && !c.replyCmdExempt)
     {
         if (c.replySkipNext)
         {
@@ -11228,7 +11234,7 @@ private void postCommand(ref Conn c, ref ByteBuffer o, size_t replyPre) @nogc no
             muteLastPending(c);
             c.replySkipNext = false;
         }
-        else if (c.replyOff)
+        else
         {
             o.truncate(replyPre);
             muteLastPending(c);
@@ -11271,7 +11277,7 @@ private bool multiQueueable(int opcode, scope const(char)[] uname, scope const(c
         unknownCmd(o, name, cmd.arr[1 .. $]);
         return false;
     }
-    if (gFormChecked[opcode] && refusedForm(opcode, lname, cmd.arr, gConfig.clusterEnabled, true, o))
+    if (gFormChecked.ofOp(opcode) && refusedForm(opcode, lname, cmd.arr, gConfig.clusterEnabled, true, o))
         return false;
     immutable a = gCmdArity[opcode];
     if (a == UNIMPL)
@@ -11352,13 +11358,16 @@ private __gshared byte gExpressLaneState; // 0 unknown, 1 on, 2 off (DREADS_EXPR
 @hotText
 private @property bool gExpressLane() @trusted nothrow @nogc
 {
-    if (gExpressLaneState == 0)
-    {
-        import core.stdc.stdlib : getenv;
+    return gExpressLaneState == 1 || (gExpressLaneState == 0 && laneAsked());
+}
 
-        auto v = getenv("DREADS_EXPRESS_LANE");
-        gExpressLaneState = (v !is null && v[0] == '0') ? 2 : 1;
-    }
+pragma(inline, false)
+private bool laneAsked() @trusted nothrow @nogc
+{
+    import core.stdc.stdlib : getenv;
+
+    auto v = getenv("DREADS_EXPRESS_LANE");
+    gExpressLaneState = (v !is null && v[0] == '0') ? 2 : 1;
     return gExpressLaneState == 1;
 }
 
@@ -11395,22 +11404,23 @@ private bool expressEligible(ref Conn c, const ref RVal cmd) nothrow @nogc
 {
     // (shardPendCount is NOT a gate: staged hops only matter to a keyless
     // command, and the sharded lane hands those back to the full path)
-    if (c.lastRawLen == 0 || c.trackRedirBroken || c.inMulti || c.pendingCount != 0
-            || c.totalSubs != 0)
+    // (nearly always none of them: one jump for several)
+    if (c.lastRawLen == 0 || (c.trackRedirBroken | c.inMulti) || (c.pendingCount | c.totalSubs) != 0)
         return false;
-    if (tSlowGate != 0 || (gAclActive && c.user !is null)
-            || gConfig.clusterEnabled || monitored() || gReplicator !is null)
+    if ((tSlowGate != 0) | gConfig.clusterEnabled | monitored() | (gReplicator !is null))
+        return false;
+    if (gAclActive && c.user !is null)
         return false;
     if (cmd.type != RType.Array || cmd.arr.length == 0)
         return false;
     foreach (ref a; cmd.arr)
-        if (a.type != RType.BulkString && a.type != RType.SimpleString)
+        if (a.type != RType.BulkString) // (what the parser makes of an argument; the full path takes the others)
             return false;
     auto name = cmd.arr[0].str;
     // lastRawLen is 1-8 and its word non-zero whenever it is set
     if (name.length != c.lastRawLen || rawNameWord(name) != c.lastRawW)
         return false;
-    return c.lastOpcode >= 0 && gPureDispatch[c.lastOpcode] && gExpressLane;
+    return c.lastOpcode >= 0 && gPureDispatch.ofOp(c.lastOpcode) && gExpressLane;
 }
 
 // The express lane's table assumptions: a pure command is never a container
@@ -11491,9 +11501,9 @@ private bool handleTimed(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
         : executeCommand(c, cmd, rawCmd, o, arena, op, execs);
     immutable took = ticks() - from;
     // (not what only queued, waited, went to another shard, or was timed there; nor EXEC: what it ran is noted)
-    if (took > gSlowTicks && !gCmdBlockingHop[op] && op != cmdIx!"exec" && !(multi && !gAnsweredHere[op])
+    if (took > gSlowTicks && !gCmdBlockingHop.ofOp(op) && op != cmdIx!"exec" && !(multi && !gAnsweredHere.ofOp(op))
             && c.shardPendCount <= pend && tNoted !is cmd.arr.ptr
-            && op != cmdIx!"slowlog" && op != cmdIx!"commandlog" && (own || !sharded() || gAnsweredHere[op] || !gUnitCmd[op]))
+            && op != cmdIx!"slowlog" && op != cmdIx!"commandlog" && (own || !sharded() || gAnsweredHere.ofOp(op) || !gUnitCmd[op]))
         slowlogNote(cmd.arr, took, c.addr[], c.clientName[]);
     return keep;
 }
@@ -11639,7 +11649,7 @@ pragma(inline, false)
 private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd, int opcode,
         ref ByteBuffer o) nothrow
 {
-    if (gFormChecked[opcode] && refusedForm(opcode, gCmdCats[opcode].name, cmd.arr, gConfig.clusterEnabled, false, o))
+    if (gFormChecked.ofOp(opcode) && refusedForm(opcode, gCmdCats[opcode].name, cmd.arr, gConfig.clusterEnabled, false, o))
         return true;
     char[12] ub = void;
     auto cname = gCmdCats[opcode].name;
@@ -12139,9 +12149,7 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
     {
         if (unameCache is null)
         {
-            foreach (i, ch; name)
-                nbuf[i] = ch >= 'a' && ch <= 'z' ? cast(char)(ch - 32) : ch;
-            unameCache = cast(string) nbuf[0 .. name.length];
+            unameCache = cast(string) upperName(nbuf, name);
         }
         return unameCache;
     }
@@ -12170,13 +12178,13 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
     }
     auto lname = cast(const(char)[]) c.lastCmdBuf[0 .. c.lastCmdLen];
     immutable int opcode = opcodeV;
-    if (expect(opcode >= 0 && gTimedNow[opcode], false) && !c.timing)
+    if (expect(opcode >= 0 && gTimedNow.ofOp(opcode), false) && !c.timing)
         return handleTimed(c, cmd, rawCmd, o, arena, opcode);
     // stash the raw arg[1] token so a container command can render as
     // `container|subcommand` in CLIENT LIST. Only a container's is ever shown
     // (appendConnInfo tests aclIsContainer), so a data command skips the copy;
     // an unknown name keeps it, leaving that verdict to appendConnInfo.
-    if (cmd.arr.length >= 2 && (opcode < 0 || gCmdIsContainer[opcode]))
+    if (cmd.arr.length >= 2 && (opcode < 0 || gCmdIsContainer.ofOp(opcode)))
     {
         auto sub = cmd.arr[1].str;
         immutable sn = sub.length <= c.lastArgBuf.length ? sub.length : c.lastArgBuf.length;
@@ -12249,13 +12257,13 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
     // A command answered right here, while replies of earlier ones are on their
     // way from other shards: those go first. (The keyed ones are put in order
     // further on, without waiting.)
-    if (expect(c.shardPendCount > 0, false) && (opcode < 0 || gAnsweredHere[opcode]))
+    if (expect(c.shardPendCount > 0, false) && (opcode < 0 || gAnsweredHere.ofOp(opcode)))
     {
         flushShardPending(c, o);
         afterWait(c);
     }
     // IR-1 fast path: a pure data command has no case below.
-    if (opcode < 0 || !gPureDispatch[opcode])
+    if (opcode < 0 || !gPureDispatch.ofOp(opcode))
     switch (uname)
     {
     case "SELECT", "UNWATCH", "ACL", "AUTH", "READONLY", "READWRITE":
@@ -12494,7 +12502,7 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
         repSimple(o, "QUEUED");
         return true;
     }
-    if (opcode >= 0 && gFormChecked[opcode])
+    if (opcode >= 0 && gFormChecked.ofOp(opcode))
     {
         immutable at = o.length;
         if (refusedForm(opcode, lname, cmd.arr, gConfig.clusterEnabled, false, o))
@@ -12538,10 +12546,10 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             lnbuf[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
         lname = cast(const(char)[]) lnbuf[0 .. name.length];
         opcode = aclCmdIndex(lname);
-        if (opcode >= 0 && gFormChecked[opcode]
+        if (opcode >= 0 && gFormChecked.ofOp(opcode)
                 && refusedForm(opcode, lname, cmd.arr, gConfig.clusterEnabled, false, o))
             return true; // (EXEC's)
-        if (opcode >= 0 && gTimedNow[opcode] && !c.timing)
+        if (opcode >= 0 && gTimedNow.ofOp(opcode) && !c.timing)
             return handleTimed(c, cmd, rawCmd, o, arena, opcode, lname);
     }
     // The uppercase name, built on first use: a pure data command (the hot
@@ -12551,9 +12559,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     {
         if (unameCache is null)
         {
-            foreach (i, ch; lname)
-                nbuf[i] = ch >= 'a' && ch <= 'z' ? cast(char)(ch - 32) : ch;
-            unameCache = cast(string) nbuf[0 .. name.length];
+            unameCache = cast(string) upperName(nbuf, lname);
         }
         return unameCache;
     }
@@ -12788,7 +12794,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     // past its block). Inside MULTI/EXEC the hop carries HOP_NOBLOCK: Redis
     // serves the one-shot equivalent (nil when empty) — but it must still be
     // served on the OWNER's keyspace, not this router's.
-    if (shardOwner >= 0 && shardOpcode >= 0 && gCmdBlockingHop[shardOpcode]
+    if (shardOwner >= 0 && shardOpcode >= 0 && gCmdBlockingHop.ofOp(shardOpcode)
             && isBlockingHopForm(shardOpcode, args))
     {
         import dreads.shard : tShard;
@@ -12803,7 +12809,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
 
     // IR-1 fast path: a pure data command has no case below — skip the string
     // switch entirely and fall to the shared routing/dispatch tail.
-    if (opcode < 0 || !gPureDispatch[opcode])
+    if (opcode < 0 || !gPureDispatch.ofOp(opcode))
     switch (uname)
     {
     case "SSUBSCRIBE":
@@ -13530,7 +13536,8 @@ private bool runDataCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         keep = dispatch(cmd, *c.dbp, o, arena, 0, cidx); // integer dispatch: no re-resolution
         markNothing(cidx, o, outBefore);
     }
-    immutable errored = o.length > outBefore && o.data[outBefore] == '-';
+    immutable answered = o.length > outBefore; // (behind it alone is its first byte looked at)
+    immutable errored = answered && (() @trusted => o.data.ptr[outBefore])() == '-';
     // errorstats/total: only a REAL leaf error (a nested command — e.g. a script's
     // redis.call — that failed already bumped the counter during dispatch, so the
     // outer command must not re-count its propagated error).
@@ -13542,20 +13549,16 @@ private bool runDataCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     // A write that flagged itself a no-op (no data changed) neither dirties, wakes,
     // nor propagates — matches Redis's dirty-delta model (SETBIT/BITFIELD SET only
     // count when the bit/field actually changed).
-    if (o.length > outBefore && o.data[outBefore] != '-' && !gWriteNoOp)
+    if (answered && !errored && !gWriteNoOp
+            && (cmdWriteByIdx(cidx) || !propagationOverride.empty)) // one array load
     {
-        immutable pureWrite = cmdWriteByIdx(cidx); // one array load
-        immutable isW = pureWrite || !propagationOverride.empty;
-        if (isW)
-        {
-            noteWrite(cmd); // WATCH visibility
-            signalWritten(c.dbp.db, *c.dbp, cmd); // wake pop-family fronts
-        }
+        noteWrite(cmd); // WATCH visibility
+        signalWritten(c.dbp.db, *c.dbp, cmd); // wake pop-family fronts
         if (myAof().enabled)
         {
             if (!propagationOverride.empty)
                 myAof().append(propagationOverride.data);
-            else if (pureWrite)
+            else
                 myAof().appendIR(cmd, cidx, rawCmd);
         }
     }

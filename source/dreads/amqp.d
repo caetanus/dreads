@@ -35,7 +35,7 @@ import vibe.core.sync : createManualEvent, createSharedManualEvent, LocalManualE
 import core.time : msecs;
 
 import dreads.dict : fmtLong;
-import dreads.mem : ByteBuffer;
+import dreads.mem : copyTo, ByteBuffer;
 import dreads.stream : nowMs;
 import dreads.alloc : MAX_SHARDS;
 
@@ -222,7 +222,7 @@ package struct DoneBatch
             return;
         ulong[2][64] now = void;
         immutable m = n;
-        now[0 .. m] = ids[0 .. m];
+        copyTo(now[], ids[0 .. m]);
         n = 0;
         ByteBuffer k;
         k.append(key.data);
@@ -2439,11 +2439,11 @@ private void frameStart(ref ByteBuffer o, ubyte type, ushort chan, out size_t si
 private void frameFinish(ref ByteBuffer o, size_t sizeAt) @nogc nothrow @trusted
 {
     immutable size = o.length - sizeAt - 4;
-    auto d = cast(ubyte[]) o.data;
-    d[sizeAt] = cast(ubyte)(size >> 24);
-    d[sizeAt + 1] = cast(ubyte)(size >> 16);
-    d[sizeAt + 2] = cast(ubyte)(size >> 8);
-    d[sizeAt + 3] = cast(ubyte)(size & 0xFF);
+    auto d = (cast(ubyte[]) o.data)[sizeAt .. $][0 .. 4].ptr;
+    d[0] = cast(ubyte)(size >> 24);
+    d[1] = cast(ubyte)(size >> 16);
+    d[2] = cast(ubyte)(size >> 8);
+    d[3] = cast(ubyte)(size & 0xFF);
     o.appendByte(cast(char) FRAME_END);
 }
 
@@ -2489,7 +2489,7 @@ private void putShortStr(ref ByteBuffer o, scope const(char)[] s) @nogc nothrow
     if (d.length < n + 1)
         return;
     d[0] = cast(ubyte) n;
-    d[1 .. n + 1] = cast(const(ubyte)[]) s[0 .. n];
+    copyTo(d[1 .. $], cast(const(ubyte)[]) s[0 .. n]);
     o.grow(n + 1);
 }
 
@@ -2499,43 +2499,44 @@ private void putLongStr(ref ByteBuffer o, scope const(char)[] s) @nogc nothrow
     o.append(s);
 }
 
+/// (Each reader looks once whether what it reads is there; the pointers are behind that look.)
 private struct Rd
 {
     const(ubyte)[] p;
     size_t i;
     bool ok = true;
 
-    ubyte u8() @nogc nothrow
+    pragma(inline, true) ubyte u8() @nogc nothrow @trusted
     {
         if (i + 1 > p.length)
         {
             ok = false;
             return 0;
         }
-        return p[i++];
+        return p.ptr[i++];
     }
 
-    ushort u16() @nogc nothrow
+    pragma(inline, true) ushort u16() @nogc nothrow @trusted
     {
         if (i + 2 > p.length)
         {
             ok = false;
             return 0;
         }
-        auto v = cast(ushort)((p[i] << 8) | p[i + 1]);
+        auto v = cast(ushort)((p.ptr[i] << 8) | p.ptr[i + 1]);
         i += 2;
         return v;
     }
 
-    uint u32() @nogc nothrow
+    pragma(inline, true) uint u32() @nogc nothrow @trusted
     {
         if (i + 4 > p.length)
         {
             ok = false;
             return 0;
         }
-        uint v = (cast(uint) p[i] << 24) | (cast(uint) p[i + 1] << 16)
-            | (cast(uint) p[i + 2] << 8) | p[i + 3];
+        uint v = (cast(uint) p.ptr[i] << 24) | (cast(uint) p.ptr[i + 1] << 16)
+            | (cast(uint) p.ptr[i + 2] << 8) | p.ptr[i + 3];
         i += 4;
         return v;
     }
@@ -2546,7 +2547,7 @@ private struct Rd
         return (hi << 32) | u32();
     }
 
-    const(char)[] shortStr() @nogc nothrow
+    pragma(inline, true) const(char)[] shortStr() @nogc nothrow @trusted
     {
         immutable n = u8();
         if (!ok || i + n > p.length)
@@ -2554,12 +2555,12 @@ private struct Rd
             ok = false;
             return null;
         }
-        auto s = cast(const(char)[]) p[i .. i + n];
+        auto s = (cast(const(char)*) p.ptr + i)[0 .. n];
         i += n;
         return s;
     }
 
-    const(char)[] longStr() @nogc nothrow
+    pragma(inline, true) const(char)[] longStr() @nogc nothrow @trusted
     {
         immutable n = u32();
         if (!ok || i + n > p.length)
@@ -2567,7 +2568,7 @@ private struct Rd
             ok = false;
             return null;
         }
-        auto s = cast(const(char)[]) p[i .. i + n];
+        auto s = (cast(const(char)*) p.ptr + i)[0 .. n];
         i += n;
         return s;
     }
@@ -4335,10 +4336,11 @@ public void serveAmqpClient(TCPConnection tcp, bool tls = false) nothrow
             auto d = inb.data;
             if (d.length - pos < 7)
                 break;
-            immutable ftype = d[pos];
-            immutable chan = cast(ushort)((d[pos + 1] << 8) | d[pos + 2]);
-            immutable fsize = (cast(uint) d[pos + 3] << 24) | (cast(uint) d[pos + 4] << 16)
-                | (cast(uint) d[pos + 5] << 8) | d[pos + 6];
+            auto h = (() @trusted => d.ptr + pos)(); // (7 bytes from there: just looked)
+            immutable ftype = h[0];
+            immutable chan = (() @trusted => cast(ushort)((h[1] << 8) | h[2]))();
+            immutable fsize = (() @trusted => (cast(uint) h[3] << 24) | (cast(uint) h[4] << 16)
+                | (cast(uint) h[5] << 8) | h[6])();
             if (cast(ulong) fsize + 8 > c.frameMax)
             {
                 // exceeds the NEGOTIATED frame-max (frame-max counts header +
@@ -5499,7 +5501,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 // delete below): a concurrent queueKey would clobber TLS `pk`
                 char[8 + 256 + 4] purgeKeyStore = void;
                 immutable pklen = pk.length <= purgeKeyStore.length ? pk.length : purgeKeyStore.length;
-                purgeKeyStore[0 .. pklen] = cast(const(char)[]) pk.data[0 .. pklen];
+                copyTo(purgeKeyStore[], cast(const(char)[]) pk.data[0 .. pklen]);
                 auto purgeKey = cast(const(char)[]) purgeKeyStore[0 .. pklen];
                 if (!queueExists(q))
                     return noQueue(c, o, chan, q, 50, 30);
@@ -5548,7 +5550,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 // gAmqpDelKey below -> DELETING THE WRONG QUEUE's list.
                 char[8 + 256 + 4] delKeyStore = void;
                 immutable dklen = dk.length <= delKeyStore.length ? dk.length : delKeyStore.length;
-                delKeyStore[0 .. dklen] = cast(const(char)[]) dk.data[0 .. dklen];
+                copyTo(delKeyStore[], cast(const(char)[]) dk.data[0 .. dklen]);
                 auto delKey = cast(const(char)[]) delKeyStore[0 .. dklen];
                 immutable n = queueDepth(q); // every priority level
                 immutable used = (qdel & 1) && consumersOf(q) != 0;
@@ -5693,7 +5695,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 // active-TTL reaper had).
                 char[8 + 256 + 4] getKeyStore = void;
                 immutable gklen = kb2.length <= getKeyStore.length ? kb2.length : getKeyStore.length;
-                getKeyStore[0 .. gklen] = cast(const(char)[]) kb2.data[0 .. gklen];
+                copyTo(getKeyStore[], cast(const(char)[]) kb2.data[0 .. gklen]);
                 auto getKey = cast(const(char)[]) getKeyStore[0 .. gklen];
                 static ByteBuffer pay; // TLS
                 pay.clear();
@@ -5823,7 +5825,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     if (dtag.length)
                     {
                         auto dn = dtag.length <= drtb.length ? dtag.length : drtb.length;
-                        drtb[0 .. dn] = dtag[0 .. dn];
+                        copyTo(drtb[], dtag[0 .. dn]);
                         drt = drtb[0 .. dn];
                     }
                     else
@@ -5895,7 +5897,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 else
                 {
                     auto tn = tag.length <= tagbuf.length ? tag.length : tagbuf.length;
-                    tagbuf[0 .. tn] = tag[0 .. tn];
+                    copyTo(tagbuf[], tag[0 .. tn]);
                     tg = cast(const(char)[]) tagbuf[0 .. tn];
                 }
                 if (c.consumerCount >= AMQP_MAX_CONSUMERS)
@@ -6132,7 +6134,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                         {
                             char[255] drtb2 = void;
                             auto dn2 = tag.length <= drtb2.length ? tag.length : drtb2.length;
-                            drtb2[0 .. dn2] = tag[0 .. dn2];
+                            copyTo(drtb2[], tag[0 .. dn2]);
                             auto drt2 = cast(const(char)[]) drtb2[0 .. dn2];
                             method(o, chan, 60, 31, (ref ByteBuffer b) @nogc nothrow {
                                 putShortStr(b, drt2);
@@ -6144,7 +6146,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 // conn read buffer another fiber could refill during the park
                 char[255] tb = void;
                 auto tn = tag.length <= tb.length ? tag.length : tb.length;
-                tb[0 .. tn] = tag[0 .. tn];
+                copyTo(tb[], tag[0 .. tn]);
                 auto tg2 = cast(const(char)[]) tb[0 .. tn];
                 // (a tag nobody has is no error, and there is nothing to wait for)
                 immutable tk2 = tagOn(chan, tg2);
@@ -6383,10 +6385,11 @@ package void splitRecord(scope const(ubyte)[] blob, out long publishMs,
     if (blob.length >= 18 && blob[0] == 0x05 && blob[1] == 'A' && blob[2] == 'M'
             && blob[3] == 'Q')
     {
-        long pm = 0;
-        foreach (k; 0 .. 8)
-            pm = (pm << 8) | blob[4 + k];
-        publishMs = pm;
+        import core.bitop : bswap;
+
+        ulong pm = void;
+        (() @trusted => copyTo((cast(ubyte*)&pm)[0 .. 8], blob[4 .. 12]))();
+        publishMs = bswap(pm);
         deaths = blob[12] & 0x7F; // bit 7 is the redelivered flag, not a death
         // blob[13] is the delivery count (recordDeliveryCount), then v4's layout
         immutable el = (cast(size_t) blob[14] << 8) | blob[15];
@@ -6646,7 +6649,7 @@ private void enforceMaxLen(scope const(char)[] q) nothrow @trusted
     queueKey(q, mkq);
     char[8 + 256 + 4] ks = void;
     immutable kl = mkq.length <= ks.length ? mkq.length : ks.length;
-    ks[0 .. kl] = cast(const(char)[]) mkq.data[0 .. kl];
+    copyTo(ks[], cast(const(char)[]) mkq.data[0 .. kl]);
     auto key = cast(const(char)[]) ks[0 .. kl];
     immutable mp = queueMaxPrio(q);
     int guard = 0;
@@ -6675,7 +6678,7 @@ private void enforceMaxLen(scope const(char)[] q) nothrow @trusted
                 break;
             char[8 + 256 + 8] eks = void;
             immutable ekl = evk.length <= eks.length ? evk.length : eks.length;
-            eks[0 .. ekl] = cast(const(char)[]) evk.data[0 .. ekl];
+            copyTo(eks[], cast(const(char)[]) evk.data[0 .. ekl]);
             if (!takeOne(cast(const(char)[]) eks[0 .. ekl], keep, pay, id))
                 break;
         }
@@ -7013,7 +7016,7 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
                 return; // already delivered for this publish (noDuplicates)
         if (ns < seenOff.length && seenUsed + q.length <= seenArena.length)
         {
-            seenArena[seenUsed .. seenUsed + q.length] = q[];
+            copyTo(seenArena[seenUsed .. $], q);
             seenOff[ns] = cast(uint) seenUsed;
             seenLen[ns] = cast(uint) q.length;
             seenUsed += q.length;
@@ -7059,7 +7062,7 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
                     }
                 if (q.length <= tPubMemoQBuf.length)
                 {
-                    tPubMemoQBuf[0 .. q.length] = q[];
+                    copyTo(tPubMemoQBuf[], q);
                     tPubMemoQLen = q.length;
                     tPubMemoExists = exists;
                     tPubMemoMaxLen = mlP1;
@@ -8274,7 +8277,7 @@ package int a10Publish(scope const(char)[] exchange, scope const(char)[] rkey,
                 return;
         if (ns < seenOff.length && seenUsed + q.length <= seenArena.length)
         {
-            seenArena[seenUsed .. seenUsed + q.length] = q[];
+            copyTo(seenArena[seenUsed .. $], q);
             seenOff[ns] = cast(uint) seenUsed;
             seenLen[ns] = cast(uint) q.length;
             seenUsed += q.length;
@@ -8322,7 +8325,7 @@ package bool a10PeekAt(scope const(char)[] q, long index, ref ByteBuffer outPayl
     queueKey(q, kbx);
     char[8 + 256 + 4] ks = void;
     immutable kl = kbx.length <= ks.length ? kbx.length : ks.length;
-    ks[0 .. kl] = cast(const(char)[]) kbx.data[0 .. kl];
+    copyTo(ks[], cast(const(char)[]) kbx.data[0 .. kl]);
     outPayload.clear();
     return gAmqpPeekAt(cast(const(char)[]) ks[0 .. kl], index, outPayload);
 }
@@ -8623,7 +8626,7 @@ package bool a10Pop(scope const(char)[] q, ref ByteBuffer outPayload, out ulong 
     cast(void) queueKeyRead(q, kbp); // highest non-empty priority level
     char[8 + 256 + 4] ks = void;
     immutable kl = kbp.length <= ks.length ? kbp.length : ks.length;
-    ks[0 .. kl] = cast(const(char)[]) kbp.data[0 .. kl];
+    copyTo(ks[], cast(const(char)[]) kbp.data[0 .. kl]);
     auto key = cast(const(char)[]) ks[0 .. kl];
     int guard = 0;
     while (guard++ < 64)
@@ -8809,7 +8812,7 @@ public void amqpTtlSweep() nothrow @trusted
             cast(void) queueKeyRead(q, kb); // highest non-empty priority level
             char[8 + 256 + 4] keyStore = void; // "amq.q." + queue name
             immutable klen = kb.length <= keyStore.length ? kb.length : keyStore.length;
-            keyStore[0 .. klen] = cast(const(char)[]) kb.data[0 .. klen];
+            copyTo(keyStore[], cast(const(char)[]) kb.data[0 .. klen]);
             auto key = cast(const(char)[]) keyStore[0 .. klen];
             if (!gAmqpOwns(key))
                 continue; // only the list's owner reaps it

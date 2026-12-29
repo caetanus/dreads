@@ -681,7 +681,9 @@ public struct Keyspace
             return "";
         auto b = KeyspaceAllocator.instance.allocate(k.length);
         assert(b.ptr !is null, "out of memory");
-        (cast(char*) b.ptr)[0 .. k.length] = k[];
+        import dreads.mem : copyTo;
+
+        copyTo((cast(char*) b.ptr)[0 .. k.length], k);
         return cast(const(char)[]) b;
     }
 

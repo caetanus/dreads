@@ -13,11 +13,12 @@ module dreads.smallset;
 // to emplace. RObj holds this by value in its union, so it uses free()/RAII-by-
 // convention, NOT a destructor (a union field may not have one).
 
+import core.stdc.string : memcpy;
 import dreads.dict : canonicalInt, Dict, Unit;
 import dreads.mem : Arena;
 import dreads.alloc : KeyspaceAllocator;
 import emplace.hashmap : HashMap;
-import std.experimental.allocator : reallocate;
+import dreads.alloc : regrow;
 
 struct SmallSet
 {
@@ -53,7 +54,7 @@ struct SmallSet
 
     private const(char)[] at(size_t i) const @nogc nothrow @trusted
     {
-        return cast(const(char)[]) blob[ents[i].pos .. ents[i].pos + ents[i].len];
+        return (cast(const(char)*) blob + ents[i].pos)[0 .. ents[i].len];
     }
 
     // ----- queries -----
@@ -291,10 +292,10 @@ struct SmallSet
         if (count)
         {
             c.blob = cast(ubyte*) KeyspaceAllocator.instance.allocate(blen).ptr;
-            c.blob[0 .. blen] = blob[0 .. blen]; // slice copy
+            memcpy(c.blob, blob, blen * (*blob).sizeof);
             c.bcap = c.blen = blen;
             c.ents = cast(Ent*) KeyspaceAllocator.instance.allocate(count * Ent.sizeof).ptr;
-            c.ents[0 .. count] = ents[0 .. count];
+            memcpy(c.ents, ents, count * (*ents).sizeof);
             c.ecap = c.count = count;
         }
         c.hasNonInt = hasNonInt;
@@ -345,7 +346,7 @@ struct SmallSet
             while (nc < blen + m.length)
                 nc *= 2;
             void[] blk = blob is null ? null : (cast(void*) blob)[0 .. bcap];
-            immutable ok = reallocate(KeyspaceAllocator.instance, blk, nc);
+            immutable ok = regrow(KeyspaceAllocator.instance, blk, nc);
             assert(ok, "out of memory");
             blob = cast(ubyte*) blk.ptr;
             bcap = nc;
@@ -354,12 +355,12 @@ struct SmallSet
         {
             immutable nc = ecap ? ecap * 2 : 4;
             void[] blk = ents is null ? null : (cast(void*) ents)[0 .. ecap * Ent.sizeof];
-            immutable ok = reallocate(KeyspaceAllocator.instance, blk, nc * Ent.sizeof);
+            immutable ok = regrow(KeyspaceAllocator.instance, blk, nc * Ent.sizeof);
             assert(ok, "out of memory");
             ents = cast(Ent*) blk.ptr;
             ecap = nc;
         }
-        blob[blen .. blen + m.length] = cast(const(ubyte)[]) m[]; // slice copy
+        memcpy(blob + blen, m.ptr, m.length);
         ents[count++] = Ent(cast(uint) blen, cast(uint) m.length);
         blen += m.length;
     }

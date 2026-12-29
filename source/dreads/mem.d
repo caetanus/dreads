@@ -6,7 +6,7 @@ module dreads.mem;
 
 import core.stdc.string : memcpy, memmove, memset;
 import std.experimental.allocator.mallocator : Mallocator;
-import std.experimental.allocator : reallocate;
+import dreads.alloc : regrow;
 import dreads.alloc : ConnAllocator;
 
 /// Set by ByteBuffer.reserve on a GENUINE allocation failure (OOM), per shard
@@ -51,6 +51,16 @@ unittest
     assert(o.length == 606 && o.data[$ - 5 .. $] == "n b=7");
     char[4] b = "abc\0";
     assert(written(b[], 3) == "abc" && written(b[], 40) == "abc" && written(b[], -1) is null);
+}
+
+/// `from` at the beginning of `to`, which has to have the room. (What `to[0 .. n] = from[]` does,
+/// but that also looks for overlaps, in a function of the runtime: dear for a few bytes.)
+pragma(inline, true)
+void copyTo(T)(scope T[] to, scope const(T)[] from) @trusted @nogc nothrow
+{
+    import core.stdc.string : memcpy;
+
+    memcpy(to[0 .. from.length].ptr, from.ptr, from.length * T.sizeof);
 }
 
 public struct ByteBuffer
@@ -116,7 +126,7 @@ public struct ByteBuffer
         while (ncap < len + need)
             ncap *= 2;
         void[] blk = ptr is null ? null : (cast(void*) ptr)[0 .. cap];
-        immutable ok = reallocate(ConnAllocator.instance, blk, ncap);
+        immutable ok = regrow(ConnAllocator.instance, blk, ncap);
         if (!ok)
         {
             // Genuine OOM: `reallocate` left the block unchanged. Do NOT set cap
