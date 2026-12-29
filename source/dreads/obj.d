@@ -9,6 +9,7 @@ import dreads.dict : Dict, StrVal, Unit;
 import dreads.list : DList;
 import dreads.stream : Stream, StreamID, nowMs;
 import dreads.det : detNow = now;
+import core.time : MonoTime;
 import dreads.notify : notifyKeyspaceEvent, NClass;
 import dreads.zset : ZSet;
 import dreads.smallset : SmallSet;
@@ -122,6 +123,11 @@ unittest
 /// Config.activeExpire). Off = lazy-only expiry — the fast default. Gates every
 /// index-maintenance path, so SET-with-TTL pays nothing when active expiry is off.
 public __gshared bool gActiveExpire;
+
+/// Whether a thread walks its tables, a little at a time, for keys whose time has run out
+/// (`active-expire sweep`, and `yes`). Costs a write with a TTL one byte; a table that never
+/// had one is not walked.
+public __gshared bool gSweepExpired;
 
 /// INFO stats: lifetime count of keys dropped by lazy or active expiration.
 /// TLS (share-nothing): each shard reaps its own keyspace; INFO reports the
@@ -726,6 +732,8 @@ public struct Keyspace
     /// is O(1) (disarm is then just the O(log n) tree lookup, not O(bucket)).
     void armExpire(scope const(char)[] k, ulong at) @nogc nothrow
     {
+        if (at != 0)
+            timed = 2;
         if (!gActiveExpire || at == 0)
             return;
         auto o = d.get(k);
@@ -784,10 +792,63 @@ public struct Keyspace
     /// on re-EXPIRE / PERSIST so the map never keeps a stale deadline for a key.
     void retimeExpire(scope const(char)[] k, ulong oldAt, ulong newAt) @nogc nothrow
     {
+        if (newAt != 0)
+            timed = 2;
         if (!gActiveExpire || oldAt == newAt)
             return;
         disarmExpire(k, oldAt);
         armExpire(k, newAt);
+    }
+
+    /// 2: something here got a deadline since the walk began, or the walk met one;
+    /// 1: a whole walk to go, to be sure that there is none; 0: none.
+    private ubyte timed;
+    private size_t sweepAt; // the slot the walk is at
+
+    /// Goes on with the walk through the table until `until`, its end, or `most` keys
+    /// gone, and takes out what has run out as a read of it would. Whether there is likely
+    /// much more: one in ten of those with a deadline was past it.
+    bool sweepExpired(MonoTime until, size_t most) @nogc nothrow @trusted
+    {
+        enum STEP = 256; // slots between two looks at the clock
+
+        if (timed == 0 || gImportMode)
+            return false;
+        immutable now = detNow();
+        size_t gone, met;
+        for (;;)
+        {
+            foreach (_; 0 .. STEP)
+            {
+                if (sweepAt >= d.capacity)
+                {
+                    sweepAt = 0;
+                    timed--;
+                    return gone * 10 > met;
+                }
+                immutable i = sweepAt++;
+                if (!d.slotLive(i))
+                    continue;
+                auto o = d.valAt(i);
+                immutable inside = o.type == ObjType.hash && o.hash.hasFieldTTL;
+                if (o.expireAtMs == 0 && !inside)
+                    continue;
+                timed = 2;
+                met++;
+                if (o.expireAtMs != 0 ? o.expireAtMs > now && !inside : false)
+                    continue;
+                // (a read, which takes the key or the fields out, must not be given bytes of the slot)
+                import dreads.mem : ByteBuffer;
+
+                static ByteBuffer k; // TLS
+                k.clear();
+                k.append(d.keyAt(i));
+                if (lookup(cast(const(char)[]) k.data, false) is null)
+                    gone++;
+            }
+            if (gone >= most || MonoTime.currTime >= until)
+                return gone * 10 > met;
+        }
     }
 
     /// Active expiration: drop every key whose deadline has passed. Returns how
@@ -853,6 +914,8 @@ public struct Keyspace
     /// removal (mirrors `armExpire`). No-op when active expiry is off.
     void armSubExpire(scope const(char)[] k, ObjType t, ulong at) @nogc nothrow
     {
+        if (at != 0)
+            timed = 2;
         if (!gActiveExpire || at == 0)
             return;
         auto o = d.get(k);

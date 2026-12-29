@@ -1770,7 +1770,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     gPauseEvt = createManualEvent();
     tAclFree = createManualEvent();
     {
-        import dreads.notify : gNotifyPublish, gPublishHook, notifyFlagsToString, parseNotifyFlags;
+        import dreads.notify : gNotifyPublish, gNotifyRoom, gPublishHook, notifyFlagsToString, parseNotifyFlags;
 
         if (parseNotifyFlags(gConfig.notifyKeyspaceEvents, gNotifyFlags))
         {
@@ -1800,6 +1800,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
                     shardPubFanout(chan, msg);
             }
         };
+        gNotifyRoom = () nothrow { laterRoom(); };
         // lets a script's redis.call('publish'/'spublish') reach the pub/sub layer.
         // Under sharding a script's PUBLISH is broadcast before it gets here (see
         // installScriptShardHooks); other callers get the local receiver count,
@@ -1899,12 +1900,13 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         }
     }
     {
-        import dreads.obj : gActiveExpire, gActiveEviction, gTrackInvalidateHook,
+        import dreads.obj : gActiveExpire, gActiveEviction, gSweepExpired, gTrackInvalidateHook,
             gExpireReapHook;
         import dreads.rand : seedRand;
         import dreads.stream : nowMs;
 
         gActiveExpire = gConfig.activeExpire; // drop-soon timer only runs when enabled
+        gSweepExpired = gConfig.sweepExpired;
         gActiveEviction = gConfig.activeEviction; // background maxmemory eviction
         if (gConfig.lazyfreeLazyServerDel)
         {
@@ -2001,12 +2003,8 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             // Wake the raft proposal consumer for any expiry/eviction DELs that a
             // @nogc lazy expiry tryPut without waking it. Runs regardless of active
             // expiry (lazy expiry fires on plain reads). One emit, only when pending.
-            if (gExpireDelPending && gReplicator !is null)
-            {
-                gReplicator.nudgeProposals();
-                gExpireDelPending = false;
-            }
-            maintExpireTick(); // sweep the databases THIS thread owns
+            wakeReaps();
+            expireTick(); // sweep the databases THIS thread owns
         }, true);
         cast(void) setTimer(1.seconds, delegate() @trusted nothrow {
             maintEvictionTick(); // clock pin + LRU clock + eviction + AOF fsync
@@ -3043,6 +3041,17 @@ private void sendLater() nothrow @trusted
         }
     }
     tLaterRuns = false;
+}
+
+/// Who fills tLater faster than the others read waits here, unless others wait for it.
+private void laterRoom() nothrow
+{
+    import core.time : msecs;
+    import vibe.core.core : sleepUninterruptible;
+
+    enum ENOUGH = 1 << 20;
+    while (tLater.length > ENOUGH && !tInDrain && !tScriptHold && !tPropHold)
+        sleepUninterruptible(1.msecs);
 }
 
 private void trackSend(uint dst, scope const(ubyte)[] m) nothrow @trusted
@@ -5504,9 +5513,10 @@ private void watchUnblockDone(ShardPending* wp, uint gen, uint reqShard, void* p
 // thread's own SPSC lanes).
 private void shardPubFanout(scope const(char)[] chan, scope const(char)[] msg) nothrow
 {
-    import dreads.shard : gShardCount, tShard, shardEnqueue, shardWake, ShardMsg;
+    import dreads.shard : gShardCount, tShard, ShardMsg;
 
-    static ByteBuffer pb; // TLS: one staging per shard thread, no yield inside
+    // (none of it waits: the drain may be the caller, and others use the same buffers)
+    static ByteBuffer pb; // TLS: one staging per shard thread
     pb.clear();
     immutable size_t len = 4 + chan.length + msg.length;
     auto raw = pb.freeSpace(len);
@@ -5520,8 +5530,7 @@ private void shardPubFanout(scope const(char)[] chan, scope const(char)[] msg) n
     foreach (uint s2; 0 .. gShardCount)
         if (s2 != tShard)
         {
-            shardEnqueue(s2, pb.data, null, tShard, ShardMsg.pub);
-            shardWake(s2);
+            sendNoWait(s2, pb.data, ShardMsg.pub);
         }
 }
 
@@ -9482,14 +9491,8 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
             // reclaim THIS shard's off-loop UNLINK blocks into ITS allocator
             if (gLazyFree !is null)
                 gLazyFree.drainReclaimed(100_000);
-            if (gExpireDelPending) // see raftServerWrite
-            {
-                import dreads.shard : shardWake;
-
-                gExpireDelPending = false;
-                shardWake(0);
-            }
-            maintExpireTick();
+            wakeReaps();
+            expireTick();
         }, true);
         cast(void) setTimer(1.seconds, () @trusted nothrow { maintEvictionTick(); autoRewriteTick(); idleTick(); }, true);
         if (gConfig.amqpPort != 0)
@@ -13717,9 +13720,10 @@ private void debugCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
     }
     else if (eqICDebug(sub, "SET-ACTIVE-EXPIRE") && args.length >= 2)
     {
-        import dreads.obj : gActiveExpire;
+        import dreads.obj : gActiveExpire, gSweepExpired;
 
-        gActiveExpire = args[1].str != "0";
+        gActiveExpire = args[1].str != "0" && gConfig.activeExpire;
+        gSweepExpired = args[1].str != "0";
         repSimple(o, "OK");
     }
     else if (eqICDebug(sub, "STRINGMATCH-LEN") && args.length >= 3)
@@ -14000,7 +14004,7 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
                 repBulk(o, gConfig.appendonly ? "yes" : "no");
                 break;
             case "active-expire":
-                repBulk(o, gConfig.activeExpire ? "yes" : "no");
+                repBulk(o, gConfig.activeExpire ? "yes" : gConfig.sweepExpired ? "sweep" : "no");
                 break;
             case "active-eviction":
                 repBulk(o, gConfig.activeEviction ? "yes" : "no");
@@ -14296,9 +14300,10 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
         laneSettle();
         outLimitsSettle();
         import dreads.notify : parseNotifyFlags, notifyFlagsToString;
-        import dreads.obj : gActiveExpire, gActiveEviction;
+        import dreads.obj : gActiveExpire, gActiveEviction, gSweepExpired;
 
         gActiveExpire = gConfig.activeExpire; // mirror the runtime toggles
+        gSweepExpired = gConfig.sweepExpired;
         gActiveEviction = gConfig.activeEviction;
         if (parseNotifyFlags(gConfig.notifyKeyspaceEvents, gNotifyFlags))
         {
@@ -14588,7 +14593,9 @@ private bool expireReap(scope const(char)[] key, ubyte db) @nogc nothrow
         repArrayHeader(look, 2);
         repBulk(look, "EXISTS");
         repBulk(look, key);
-        if (!raftServerWrite(look.data, db))
+        if (raftServerWrite(look.data, db))
+            tReapsOut++;
+        else
             tReapAsked[tReapLast] = 0; // no room: the next access asks again
     }
     return false; // reads as nil meanwhile; a follower waits for the leader
@@ -14599,6 +14606,7 @@ private bool expireReap(scope const(char)[] key, ubyte db) @nogc nothrow
 // watches it must be told.
 private ulong[256] tReapAsked; // TLS: [hash and db : 44][second : 20]
 private uint tReapLast;
+private uint tReapsOut; // asked and not yet answered (or never, if another leads now)
 
 private bool reapAsked(scope const(char)[] key, ubyte db) @nogc nothrow
 {
@@ -14613,6 +14621,8 @@ private bool reapAsked(scope const(char)[] key, ubyte db) @nogc nothrow
 
 private void reapAnswered(scope const(char)[] key, ubyte db) @nogc nothrow
 {
+    if (tReapsOut)
+        tReapsOut--;
     immutable h = reapHash(key, db);
     immutable at = cast(uint)(h >> 20) & 255;
     if (((tReapAsked[at] ^ h) & ~0xF_FFFFUL) == 0)
@@ -14938,34 +14948,83 @@ private bool freeMemoryIfNeeded() nothrow
 // shard runs its own maintenance — the main thread's timers only see shard 0's
 // slice, so a TTL'd key on shard 2 would otherwise never actively expire and
 // its `expired` notification would never fire).
-private void maintExpireTick() @trusted nothrow
+private bool maintExpireTick() @trusted nothrow
 {
     import dreads.det : freezeClock, refreshWall;
-    import dreads.obj : gActiveExpire;
+    import core.time : MonoTime, seconds, usecs;
+    import dreads.obj : gActiveExpire, gSweepExpired;
 
     // Cheap early-out: with active expiry off (the default) this fast timer
     // must do NOTHING — no clock read, no db sweep, no flush.
-    if (!gActiveExpire)
-        return;
+    if (!gActiveExpire && !gSweepExpired)
+        return false;
     // Master-authoritative: ONLY the leader actively reaps and propagates
     // the expiry DELs; a follower applies those from the log and never
     // self-expires (that would fork the truth about a key's life).
     if (gReplicator !is null && !gReplicator.isLeader)
-        return;
+        return false;
     freezeClock(refreshWall()); // this cycle's clock (the cached one stands still while no command comes)
     // A CLIENT PAUSE freezes replicated mutation: active expiry (an expiry
     // is a propagated DEL) is held until the window lifts, like eviction.
     immutable paused = gPauseUntilMs != 0 && nowMs() < gPauseUntilMs;
     if (paused || tScriptHold) // a script must not see keys vanish either
-        return;
+        return false;
+    // In raft each key is an entry of the log. No more are asked for than it takes in, or
+    // they would keep the leader from its work: the next when most of the last are back.
+    enum AT_ONCE = 500;
+    static bool more; // TLS
+    static MonoTime last;
+    immutable begin = MonoTime.currTime, until = begin + 500.usecs;
+    immutable sweeps = gSweepExpired && (gReplicator is null || tReapsOut < AT_ONCE / 2 || begin - last > 3.seconds);
+    if (sweeps)
+    {
+        more = false;
+        last = begin;
+        tReapsOut = 0;
+    }
     foreach (ref d; myDbSlice()) // drop-soon sweep across every database WE own
     {
         gNotifyDb = d.db; // "expired" fires on THIS db's channel
         d.activeExpireCycle();
         d.activeSubExpireCycle(); // reap due hash-field TTLs (the "path pro resto")
+        if (sweeps)
+            more |= d.sweepExpired(until, gReplicator is null ? size_t.max : AT_ONCE);
     }
+    wakeReaps();
     flushPendingNotify(); // deliver the "expired"/"hexpired" events queued
     flushTracking(0);
+    return gSweepExpired && more;
+}
+
+/// The raft loop is told of what raftServerWrite left for it.
+private void wakeReaps() nothrow
+{
+    import dreads.shard : shardWake, tShard;
+
+    if (!gExpireDelPending || gReplicator is null)
+        return;
+    gExpireDelPending = false;
+    if (tShard == 0)
+        gReplicator.nudgeProposals();
+    else
+        shardWake(0);
+}
+
+/// The tick of who has a timer: where much has run out it goes on, a quarter of the time.
+private void expireTick() nothrow
+{
+    import core.time : MonoTime, usecs;
+    import vibe.core.core : sleepUninterruptible;
+
+    static bool runs; // TLS
+    if (runs)
+        return;
+    runs = true;
+    scope (exit)
+        runs = false;
+    immutable end = MonoTime.currTime + 150.msecs;
+    while (maintExpireTick() && MonoTime.currTime < end)
+        sleepUninterruptible(1500.usecs);
 }
 
 // Active AMQP x-message-ttl expiry on its own FAST timer (50ms): RabbitMQ
