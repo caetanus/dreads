@@ -8277,6 +8277,8 @@ private void ftProfileSharded(ref Conn c, const ref RVal cmd, ref ByteBuffer o, 
     import dreads.ftindex : ftProfileInner, ftProfileWrap;
     import core.time : MonoTime;
 
+    if (c.shardPendCount > 0)
+        flushShardPending(c, o); // (or what was asked before is answered inside the profile)
     RVal[] inner;
     if (!ftProfileInner(cmd.arr[1 .. $], arena, o, inner))
         return;

@@ -4779,6 +4779,11 @@ bool ftProfileInner(const(RVal)[] args, ref Arena ar, ref ByteBuffer o, out RVal
         return false;
     }
     auto rest = args[i + 1 .. $];
+    if (rest.length == 0)
+    {
+        o.append("-SEARCH_PARSE_ARGS No query string provided\r\n");
+        return false;
+    }
     inner = ar.allocArray!RVal(2 + rest.length);
     inner[0] = RVal.init;
     inner[0].type = RType.BulkString;

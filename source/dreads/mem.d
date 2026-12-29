@@ -315,6 +315,16 @@ public char[] mallocDup(Alloc = Mallocator)(scope const(char)[] s) @nogc nothrow
     return p[0 .. s.length];
 }
 
+/// An owned buffer of n bytes, for whoever writes all of it. Free with freeSlice!Alloc.
+public char[] allocUnset(Alloc = Mallocator)(size_t n) @nogc nothrow @trusted
+{
+    if (n == 0)
+        return null;
+    auto p = cast(char*) Alloc.instance.allocate(n).ptr;
+    assert(p !is null, "out of memory");
+    return p[0 .. n];
+}
+
 /// A zero-filled owned buffer of n bytes. Free with freeSlice!Alloc.
 public char[] allocZeroed(Alloc = Mallocator)(size_t n) @nogc nothrow @trusted
 {
