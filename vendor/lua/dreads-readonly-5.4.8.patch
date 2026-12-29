@@ -111,3 +111,33 @@
  
  /*
  ** 'load' and 'call' functions (load and run Lua code)
+--- a/lauxlib.c	2026-12-29 03:57:55.251686423 -0300
++++ b/lauxlib.c	2026-12-29 03:57:55.317059531 -0300
+@@ -446,7 +446,9 @@
+   int isnum;
+   lua_Integer d = lua_tointegerx(L, arg, &isnum);
+   if (l_unlikely(!isnum)) {
+-    interror(L, arg);
++    lua_Number n = lua_tonumberx(L, arg, &isnum);
++    if (!isnum || !lua_numbertointeger(n, &d))  /* dreads: cut as in 5.1 */
++      interror(L, arg);
+   }
+   return d;
+ }
+--- a/lobject.c	2026-12-29 03:57:55.251638562 -0300
++++ b/lobject.c	2026-12-29 03:57:55.316790951 -0300
+@@ -357,13 +357,8 @@
+   lua_assert(ttisnumber(obj));
+   if (ttisinteger(obj))
+     len = lua_integer2str(buff, MAXNUMBER2STR, ivalue(obj));
+-  else {
++  else  /* dreads: no '.0' after what looks like an int; to a 5.1 script 10/2 is 5 */
+     len = lua_number2str(buff, MAXNUMBER2STR, fltvalue(obj));
+-    if (buff[strspn(buff, "-0123456789")] == '\0') {  /* looks like an int? */
+-      buff[len++] = lua_getlocaledecpoint();
+-      buff[len++] = '0';  /* adds '.0' to result */
+-    }
+-  }
+   return len;
+ }
+ 

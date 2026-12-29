@@ -5,6 +5,8 @@ module checks.acl_shards;
 
 import lib;
 import modes;
+import std.exception : enforce;
+import std.string : toLower;
 
 /// The first word of a reply, or what it is.
 private string word(R r) { return r.toString.splitter(' ').front; }
@@ -55,6 +57,41 @@ private void check(Report rep, string mode, ushort port, Server srv)
         if (!cs[0]("EVAL", "return redis.call('ACL','SETUSER','s','on')", 0).err)
             rep.fail("ACL in a script");
     }
+    // what each is doing, for who looks at the list from any shard
+    foreach (i, t; [["N"], ["x", "MULTI"], ["P", "HELLO 3", "SUBSCRIBE c"], ["P", "SSUBSCRIBE c"], ["t", "HELLO 3", "CLIENT TRACKING ON"],
+            ["eT", "CLIENT NO-EVICT ON", "CLIENT NO-TOUCH ON"], ["N", "CLIENT NO-EVICT ON", "MULTI", "RESET"],
+            ["PxtBeT", "HELLO 3", "CLIENT TRACKING ON BCAST", "CLIENT NO-EVICT ON", "CLIENT NO-TOUCH ON", "SUBSCRIBE x", "MULTI"]])
+    {
+        auto x = new Client(port);
+        immutable id = x("CLIENT", "ID").num;
+        foreach (w; t[1 .. $])
+            x(w.split(" "));
+        rep.want(format("flags after %s", t[1 .. $]), cs[i]("CLIENT", "LIST", "ID", id).s.findSplit("flags=")[2].until(' ').to!string, t[0]);
+        x.close;
+    }
+    // who waits and loses the right is told so, not served, whatever shard has the key
+    foreach (i, cmd; [q("BLPOP", "KEY", 9), q("BRPOP", "KEY", 9), q("BZPOPMIN", "KEY", 9), q("BLMOVE", "KEY", "KEY", "LEFT", "LEFT", 9),
+            q("BRPOPLPUSH", "KEY", "KEY", 9), q("BLMPOP", 9, 1, "KEY", "LEFT"), q("BZMPOP", 9, 1, "KEY", "MIN"),
+            q("XREAD", "BLOCK", 9000, "STREAMS", "KEY", "0"), q("XREADGROUP", "GROUP", "g", "c", "BLOCK", 9000, "STREAMS", "KEY", ">")])
+        foreach (k; 0 .. 6)
+        {
+            immutable key = format("wait%d:%d", i, k), name = cmd[0].toLower;
+            if (name == "xreadgroup")
+                cs[0]("XGROUP", "CREATE", key, "g", "$", "MKSTREAM");
+            // (and with the right to the waiting form alone it does wait)
+            cs[0]("ACL", "SETUSER", "w", "reset", "on", "nopass", "+" ~ name, "+client", "~wait*");
+            auto x = login(port, "w", r);
+            immutable id = x("CLIENT", "ID").num;
+            x.post(cmd.map!(w => w == "KEY" ? key : w).array);
+            enforce(eventually(() => cs[0]("CLIENT", "LIST", "ID", id).s.canFind("flags=b")), cmd[0] ~ " does not wait");
+            if (k % 2)
+                cs[1]("ACL", "SETUSER", "w", "resetkeys");
+            else
+                cs[1]("ACL", "SETUSER", "w", "-" ~ name);
+            name.startsWith("bz") ? cs[2]("ZADD", key, 1, "secret") : name[0] == 'x' ? cs[2]("XADD", key, "*", "f", "secret") : cs[2]("RPUSH", key, "secret");
+            rep.want(cmd[0] ~ " without the right any more", x.read.word, "-NOPERM");
+            x.close;
+        }
     // refused commands, whoever refused them, are in the one log as soon as they are answered:
     // a RESET leaves none of them, a LOG misses none
     size_t late;

@@ -22,6 +22,9 @@ import dreads.mem : ByteBuffer;
 private __gshared long gEncodeMaxDepth = 64;
 private __gshared long gDecodeMaxDepth = 64;
 private __gshared bool gEncodeInvalidNumbers = false;
+// an array with holes: beyond `safe` places and `ratio` times what it has, it is an object, or refused
+private __gshared bool gSparseConvert = false;
+private __gshared long gSparseRatio = 2, gSparseSafe = 10;
 
 public void registerCjson(lua_State* L) nothrow @nogc
 {
@@ -41,12 +44,36 @@ public void registerCjson(lua_State* L) nothrow @nogc
     lua_pushcclosure(L, &jsonEncodeInvalidNumbers, 0);
     lua_setfield(L, -2, "encode_invalid_numbers");
     foreach (nm; ["encode_keep_buffer\0", "decode_invalid_numbers\0",
-            "encode_sparse_array\0", "encode_number_precision\0"])
+            "encode_number_precision\0"])
     {
         lua_pushcclosure(L, &jsonConfigStub, 0);
         lua_setfield(L, -2, nm.ptr);
     }
+    lua_pushcclosure(L, &jsonEncodeSparseArray, 0);
+    lua_setfield(L, -2, "encode_sparse_array");
     lua_setglobal(L, "cjson");
+}
+
+/// encode_sparse_array([convert [, ratio [, safe]]])
+extern (C) private int jsonEncodeSparseArray(lua_State* L) nothrow @nogc
+{
+    int isnum;
+    if (lua_gettop(L) >= 1 && lua_type(L, 1) != LUA_TNIL)
+        gSparseConvert = lua_toboolean(L, 1) != 0;
+    foreach (i, p; [&gSparseRatio, &gSparseSafe])
+    {
+        immutable at = cast(int) i + 2;
+        if (lua_gettop(L) < at || lua_type(L, at) == LUA_TNIL)
+            continue;
+        immutable v = lua_tointegerx(L, at, &isnum);
+        if (!isnum || v < 0 || v > int.max)
+            return luaL_error(L, "expected integer between 0 and 2147483647");
+        *p = v;
+    }
+    lua_pushboolean(L, gSparseConvert ? 1 : 0);
+    lua_pushinteger(L, gSparseRatio);
+    lua_pushinteger(L, gSparseSafe);
+    return 3;
 }
 
 /// Config calls with no effect on this implementation; echo the args.
@@ -111,6 +138,9 @@ private void escapeInto(ref ByteBuffer o, scope const(char)[] s) nothrow @nogc
         case '\\':
             o.append(`\\`);
             break;
+        case '/':
+            o.append(`\/`);
+            break;
         case '\n':
             o.append(`\n`);
             break;
@@ -127,7 +157,7 @@ private void escapeInto(ref ByteBuffer o, scope const(char)[] s) nothrow @nogc
             o.append(`\f`);
             break;
         default:
-            if (cast(ubyte) c < 0x20)
+            if (cast(ubyte) c < 0x20 || c == 0x7F)
             {
                 char[8] b = void;
                 auto n = snprintf(b.ptr, b.length, `\u%04x`, cast(uint) c);
@@ -205,8 +235,8 @@ private void encodeValue(lua_State* L, int idx, ref ByteBuffer o, int depth) not
 
 private void encodeTable(lua_State* L, int idx, ref ByteBuffer o, int depth) nothrow @nogc
 {
-    // array iff every key is an integer in 1..rawlen and the count matches
-    auto n = cast(long) lua_rawlen(L, idx);
+    // array iff every key is a whole number from 1 on; what is missing in between is null
+    long n = 0;
     long count = 0;
     bool allInt = true;
     lua_pushnil(L);
@@ -217,8 +247,10 @@ private void encodeTable(lua_State* L, int idx, ref ByteBuffer o, int depth) not
         {
             int isnum;
             auto k = lua_tointegerx(L, -2, &isnum);
-            if (k < 1 || k > n)
+            if (k < 1)
                 allInt = false;
+            else if (k > n)
+                n = k;
         }
         else
             allInt = false;
@@ -230,7 +262,13 @@ private void encodeTable(lua_State* L, int idx, ref ByteBuffer o, int depth) not
         o.append("{}");
         return;
     }
-    if (allInt && count == n)
+    if (allInt && gSparseRatio > 0 && n > gSparseSafe && n / gSparseRatio >= count && n > count * gSparseRatio)
+    {
+        if (!gSparseConvert)
+            luaL_error(L, "Cannot serialise table: excessively sparse array");
+        allInt = false;
+    }
+    if (allInt)
     {
         o.appendByte('[');
         foreach (i; 1 .. n + 1)
