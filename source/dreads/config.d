@@ -10,7 +10,7 @@ import std.string : strip;
 /// dreads build version. The RESP INFO line, HELLO and MODULE LIST advertise
 /// Redis compatibility (redisCompatVersion); dreadsVersion is dreads' own
 /// version, printed by `--version`. 8.4 is the floor clients gate FT.HYBRID on.
-public enum dreadsVersion = "0.13.7";
+public enum dreadsVersion = "0.13.8";
 public enum redisCompatVersion = "8.4.0";
 /// redisCompatVersion as the integer modules report (major*10000+minor*100+patch).
 public enum redisCompatVersionNum = 80400;
