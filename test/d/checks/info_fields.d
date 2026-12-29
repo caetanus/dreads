@@ -65,7 +65,8 @@ private void one(Env e, string mode, ushort port, Report rep)
     counts(1, 0, q("LRANGE", "l", 0, -1));
     counts(0, 1, q("HGET", "none", "f"));
     counts(1, 0, q("HGETALL", "h"));
-    counts(1, 0, q("EVAL", "return redis.call('GET', KEYS[1])", 1, "k"));
+    if (mode != "t4") // (no scripts there)
+        counts(1, 0, q("EVAL", "return redis.call('GET', KEYS[1])", 1, "k"));
     counts(1, 0, q("GETSET", "k", 2)); // what a write gives back was read
     counts(0, 1, q("GETDEL", "none"));
     counts(1, 0, q("SET", "k", 3, "GET"));
@@ -118,9 +119,7 @@ private void one(Env e, string mode, ushort port, Report rep)
             c.many([["EXISTS"] ~ iota(40).map!(n => format("{t}%d", n)).array]); // (KEYS hides those that have run out, INFO counts them)
             auto ks = c("KEYS", "*").a.map!(k => k.s).array; // (a look at each: those that have run out are gone)
             immutable timed = c.many(ks.map!(k => q("PTTL", k)).array).count!(r => r.num >= 0),
-                fields = c.many(ks.map!(k => q("EVAL", "if redis.call('TYPE', KEYS[1]).ok ~= 'hash' then return 0 end "
-                    ~ "for _, f in ipairs(redis.call('HKEYS', KEYS[1])) do if redis.call('HTTL', KEYS[1], 'FIELDS', 1, f)[1] >= 0 then return 1 end end return 0", 1, k)).array)
-                    .count!(r => r.num == 1);
+fields = c.many(ks.map!(k => q("HTTL", k, "FIELDS", 2, "f", "g")).array).count!(r => r.a.any!(t => t.num >= 0));
             immutable l = c.info("keyspace", format("db%d", db));
             immutable want = format("keys=%s,expires=%d,avg_ttl=0,keys_with_volatile_items=%d", c("DBSIZE"), timed, fields).replace("keys=:", "keys=");
             if (ks.length && l != want)
@@ -139,10 +138,10 @@ private void one(Env e, string mode, ushort port, Report rep)
             rep.want("nothing after FLUSHALL", c.info("keyspace", "db0"), "");
         }
     }
-    foreach (i; 0 .. 200)
+    if (mode != "t4") foreach (i; 0 .. 200)
         c("EVAL", format("return redis.error_reply('E%d x')", i), 1, "k");
     immutable codes = c.info("errorstats", "errorstat_ERRORSTATS_DISABLED");
-    rep.want("200 kinds of error", codes.length > 0, true);
+    rep.want("200 kinds of error", codes.length > 0, mode != "t4");
     c("CONFIG", "RESETSTAT");
     if (c.info("stats", "total_commands_processed").to!long > 40)
         rep.fail("CONFIG RESETSTAT leaves the count of commands");

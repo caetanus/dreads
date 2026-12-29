@@ -16,6 +16,43 @@ import dreads.alloc : ConnAllocator;
 public bool tByteBufferOom;
 
 /// Growable malloc-backed byte buffer (network in/out buffers, reply building).
+/// printf at the end of `o`, whole however long it gets: snprintf answers how long the text WOULD be,
+/// and a slice of that length runs past a buffer it did not fit in.
+public void appendf(Args...)(ref ByteBuffer o, const(char)* fmt, Args args) @nogc nothrow @trusted
+{
+    import core.stdc.stdio : snprintf;
+    import core.stdc.stdlib : free, malloc;
+
+    char[512] b = void;
+    immutable n = snprintf(b.ptr, b.length, fmt, args);
+    if (n < 0)
+        return;
+    if (n < b.length)
+        return o.append(b[0 .. n]);
+    if (auto p = cast(char*) malloc(n + 1))
+    {
+        snprintf(p, n + 1, fmt, args);
+        o.append(p[0 .. n]);
+        free(p);
+    }
+}
+
+/// What snprintf(b, ...) == n left in `b`: cut short if it did not fit.
+public const(char)[] written(return scope const(char)[] b, int n) @nogc nothrow @safe pure
+{
+    return n < 0 ? null : b[0 .. n < b.length ? n : b.length - 1];
+}
+
+unittest
+{
+    char[600] name = 'n';
+    ByteBuffer o;
+    appendf(o, "a=%.*s b=%d", cast(int) name.length, name.ptr, 7);
+    assert(o.length == 606 && o.data[$ - 5 .. $] == "n b=7");
+    char[4] b = "abc\0";
+    assert(written(b[], 3) == "abc" && written(b[], 40) == "abc" && written(b[], -1) is null);
+}
+
 public struct ByteBuffer
 {
     private ubyte* ptr;

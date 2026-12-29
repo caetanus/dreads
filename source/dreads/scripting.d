@@ -2907,7 +2907,7 @@ private void luaToResp(lua_State* L, int idx, ref ByteBuffer o, int depth = 0) n
             {
                 size_t len;
                 auto p = lua_tolstring(L, -1, &len);
-                repSimple(o, p[0 .. len]);
+                repSimpleData(o, p[0 .. len]);
                 lua_settop(L, lua_gettop(L) - 1);
                 break;
             }
@@ -3105,7 +3105,7 @@ public void evalCommand(const(RVal)[] args, ref Keyspace ks, ref ByteBuffer o,
     {
         if (args[0].str.length != 40)
         {
-            repError(o, "NOSCRIPT No matching script.");
+            repError(o, "NOSCRIPT No matching script. Please use EVAL.");
             return;
         }
         foreach (i, c; args[0].str)
@@ -3113,7 +3113,7 @@ public void evalCommand(const(RVal)[] args, ref Keyspace ks, ref ByteBuffer o,
         auto cached = gScripts.get(sha[]);
         if (cached is null)
         {
-            repError(o, "NOSCRIPT No matching script.");
+            repError(o, "NOSCRIPT No matching script. Please use EVAL.");
             return;
         }
         body_ = cached.rawView();

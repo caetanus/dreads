@@ -7,6 +7,7 @@ module dreads.ftconfig;
 // tune). Process-wide, like redis:8's (the shards share one table).
 
 import core.atomic : cas, atomicStore;
+import dreads.commands : appendSanitized;
 import dreads.mem : ByteBuffer;
 import dreads.resp;
 import dreads.commands : eqICKeyword, parseLong;
@@ -327,6 +328,6 @@ void ftConfig(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
         return;
     }
     o.append("-ERR unknown subcommand '");
-    o.append(sub);
+    appendSanitized(o, sub);
     o.append("'. Try FT.CONFIG HELP.\r\n");
 }
