@@ -143,6 +143,9 @@ These exist but do not match Redis exactly:
   address and the name of the client are empty. `SET`, and commands that never take long (`GET`, `INCR`…),
   are timed only when `slowlog-log-slower-than` is below 1000. `COMMANDLOG` has the type `slow`; its other two are empty.
   A blocking command (`BLPOP`…) is not recorded; one with the wrong number of arguments is.
+- **`MONITOR`**: with several shards the lines of one client are in order, those of two on different shards may be
+  a little apart (the times in them are right). Lines are written before the command runs.
+  Who monitors may still give other commands (Redis refuses those that touch keys).
 - **`client-output-buffer-limit`** looks at what others send to a client: messages, invalidations, `MONITOR`. Replies to
   a subscriber's own commands do not count: it is not served further while 1 MB of them waits. To a client that is
   not subscribed replies are written as they are made; one longer than the hard limit of `normal` ends the connection.
