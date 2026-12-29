@@ -478,7 +478,25 @@ private static immutable lua51CompatChunk = "unpack = table.unpack\n"
     ~ "table.getn = function(t) return #t end\n"
     ~ "math.pow = function(x, y) return x ^ y end\n"
     ~ "math.log10 = function(x) return math.log(x, 10) end\n"
-    ~ "math.ldexp = function(m, e) return m * 2.0 ^ e end\n";
+    ~ "math.ldexp = function(m, e) return m * 2.0 ^ e end\n"
+    ~ "math.mod = math.fmod\n"
+    ~ "string.gfind = string.gmatch\n"
+    ~ "table.setn = function() error(\"'setn' is obsolete\", 2) end\n"
+    ~ "table.maxn = function(t) local m = 0 for k in next, t do if type(k) == 'number' and k > m then m = k end end return m end\n"
+    ~ "table.foreach = function(t, f) for k, v in next, t do local r = f(k, v) if r ~= nil then return r end end end\n"
+    ~ "table.foreachi = function(t, f) for i = 1, #t do local r = f(i, t[i]) if r ~= nil then return r end end end\n"
+    ~ "local count = collectgarbage\n"
+    ~ "gcinfo = function() return math.floor(count('count')) end\n"
+    ~ "local running = coroutine.running\n"
+    ~ "coroutine.running = function() local c, main = running() if not main then return c end end\n"
+    ~ "load = function(f, name)\n"
+    ~ " if type(f) ~= 'function' then error(\"bad argument #1 to 'load' (function expected, got \" .. type(f) .. ')', 2) end\n"
+    ~ " local t = {}\n"
+    ~ " for p in f do if p == '' then break end t[#t + 1] = p end\n"
+    ~ " return loadstring(table.concat(t), name or '=(load)')\n"
+    ~ "end\n"
+    ~ "redis.breakpoint = function() return false end\n"
+    ~ "redis.debug = function() end\n";
 
 // Scripts run in a curated environment: only base/string/table/math, no
 // io/os/package/debug, escape hatches pruned, and _G protected against
@@ -517,7 +535,7 @@ private void sealTable(lua_State* L) nothrow @nogc
 private void sealReadonlyTables(lua_State* L) nothrow @nogc
 {
     static immutable names = ["_G\0", "string\0", "table\0", "math\0", "redis\0",
-        "server\0", "cjson\0", "cmsgpack\0", "bit\0", "os\0"];
+        "server\0", "cjson\0", "cmsgpack\0", "bit\0", "os\0", "struct\0", "coroutine\0"];
     foreach (n; names)
     {
         lua_getglobal(L, n.ptr);
@@ -547,6 +565,7 @@ private bool ensureState() nothrow
     luaL_requiref(gL, "string", &luaopen_string, 1);
     luaL_requiref(gL, "table", &luaopen_table, 1);
     luaL_requiref(gL, "math", &luaopen_math, 1);
+    luaL_requiref(gL, "coroutine", &luaopen_coroutine, 1); // (each has the hook of who made it)
     lua_settop(gL, 0);
     // sandbox layer 2: prune the escape hatches the base library ships
     foreach (name; ["dofile\0", "loadfile\0", "load\0", "print\0"])
@@ -591,6 +610,12 @@ private bool ensureState() nothrow
     lua_setfield(gL, -2, "register_function");
     lua_pushcclosure(gL, &luaAclCheckCmd, 0);
     lua_setfield(gL, -2, "acl_check_cmd");
+    import dreads.config : redisCompatNumber, redisCompatVersion;
+
+    lua_pushlstring(gL, redisCompatVersion.ptr, redisCompatVersion.length);
+    lua_setfield(gL, -2, "REDIS_VERSION");
+    lua_pushinteger(gL, redisCompatNumber);
+    lua_setfield(gL, -2, "REDIS_VERSION_NUM");
     // redis.log severity constants (scripts pass them as the first argument)
     foreach (i, lvl; ["LOG_DEBUG\0", "LOG_VERBOSE\0", "LOG_NOTICE\0", "LOG_WARNING\0"])
     {
@@ -604,9 +629,11 @@ private bool ensureState() nothrow
     {
         import dreads.cjson : registerCjson;
         import dreads.cmsgpack : registerCmsgpack;
+        import dreads.luastruct : registerStruct;
 
         registerCjson(gL);
         registerCmsgpack(gL);
+        registerStruct(gL);
     }
     registerBitLib(gL);
     // restricted os: the real table has only clock, but a metatable __index
@@ -621,9 +648,9 @@ private bool ensureState() nothrow
     lua_setfield(gL, -2, "__index");
     lua_setmetatable(gL, -2);
     lua_setglobal(gL, "os");
-    // loadstring exists but rejects everything (nil): loading dumped bytecode
-    // then calling the nil result is Valkey's "attempt to call a nil value"
-    lua_pushcclosure(gL, &luaLoadstringStub, 0);
+    // text only: loading dumped bytecode then calling the nil result is Valkey's
+    // "attempt to call a nil value"
+    lua_pushcclosure(gL, &luaLoadstring, 0);
     lua_setglobal(gL, "loadstring");
     // pre-create KEYS/ARGV so reading them never trips the protection
     lua_createtable(gL, 0, 0);
@@ -809,11 +836,105 @@ private bool aclAllows(ulong id, scope const(RVal)[] arr) nothrow @nogc
     return aclRefusal(u, lname, arr, -1).kind is null;
 }
 
-/// loadstring stub: always nil (see the setglobal note).
-extern (C) private int luaLoadstringStub(lua_State* L) nothrow @nogc
+/// loadstring(text [, name]): the function, or nil and what is wrong. Its globals are the sealed ones.
+extern (C) private int luaLoadstring(lua_State* L) nothrow @nogc
 {
+    size_t len, nlen;
+    auto p = lua_tolstring(L, 1, &len);
+    if (p is null)
+        return luaL_error(L, "bad argument #1 to 'loadstring' (string expected)");
+    auto name = lua_type(L, 2) == LUA_TSTRING ? lua_tolstring(L, 2, &nlen) : p;
+    if (luaL_loadbufferx(L, p, len, name, "t") == LUA_OK)
+        return 1;
     lua_pushnil(L);
-    return 1;
+    lua_pushvalue(L, -2);
+    return 2;
+}
+
+/// A number as an argument of a command: all of it (tostring() has 14 digits). A whole one has neither point
+/// nor exponent as long as it fits in 64 bits; of the others, the fewest digits that give the same number.
+private size_t numText(double d, ref char[40] o) nothrow @nogc @trusted
+{
+    import core.stdc.stdlib : strtod;
+
+    if (d > -0x1p63 && d < 0x1p63 && cast(double) cast(long) d == d)
+        return snprintf(o.ptr, o.length, "%lld", cast(long) d);
+    if (d != d || d == double.infinity || d == -double.infinity)
+        return snprintf(o.ptr, o.length, "%g", d);
+    char[40] b = void; // -D.DDDDe-DDD
+    foreach (prec; 14 .. 17)
+    {
+        snprintf(b.ptr, b.length, "%.*e", prec, d);
+        if (strtod(b.ptr, null) == d)
+            break;
+    }
+    char[20] digits = void;
+    size_t n, i;
+    for (; b[i] != 'e'; i++)
+        if (b[i] >= '0' && b[i] <= '9')
+            digits[n++] = b[i];
+    int exp;
+    immutable down = b[i + 1] == '-';
+    for (i += 2; b[i] >= '0' && b[i] <= '9'; i++)
+        exp = exp * 10 + (b[i] - '0');
+    if (down)
+        exp = -exp;
+    while (n > 1 && digits[n - 1] == '0')
+        n--;
+    size_t at;
+    void put(char c) nothrow @nogc
+    {
+        o[at++] = c;
+    }
+
+    if (d < 0)
+        put('-');
+    immutable last = exp - cast(int) n + 1; // of the last digit
+    if (exp >= 0 && (last < 0 || exp < n + 7))
+    {
+        foreach (k; 0 .. exp + 1)
+            put(k < n ? digits[k] : '0');
+        if (last < 0)
+            put('.');
+        foreach (k; exp + 1 .. cast(int) n)
+            put(digits[k]);
+        return at;
+    }
+    if (exp < 0 && (last > -7 || exp > -4))
+    {
+        put('0');
+        put('.');
+        foreach (_; 0 .. -exp - 1)
+            put('0');
+        foreach (c; digits[0 .. n])
+            put(c);
+        return at;
+    }
+    put(digits[0]);
+    if (n > 1)
+        put('.');
+    foreach (c; digits[1 .. n])
+        put(c);
+    return at + snprintf(o.ptr + at, o.length - at, "e%+d", exp);
+}
+
+unittest
+{
+    import std.conv : to;
+
+    static string t(double d)
+    {
+        char[40] b = void;
+        return b[0 .. numText(d, b)].idup;
+    }
+
+    assert(t(5) == "5" && t(-0.0) == "0" && t(1e15) == "1000000000000000" && t(1700000000123456.0) == "1700000000123456");
+    assert(t(0.30000000000000004) == "0.30000000000000004" && t(1.0 / 3) == "0.3333333333333333" && t(-1.5) == "-1.5");
+    assert(t(1e18) == "1000000000000000000" && t(1e25) == "1e+25" && t(1.5e-7) == "1.5e-7" && t(3e-5) == "0.00003");
+    assert(t(123456789.123456789) == "123456789.12345679" && t(-1e-7) == "-1e-7");
+    assert(t(double.infinity) == "inf" && t(double.max) == "1.7976931348623157e+308" && t(1e20) == "1e+20");
+    foreach (d; [1e19, 0x1p63, -0x1p63, 1.234e-4, 12345.6789, 1e-300, 9.999999999999999e22, 0x1p70])
+        assert(t(d).to!double == d, t(d));
 }
 
 /// os.<missing>: returns a closure that raises "attempt to call field '<f>'"
@@ -894,7 +1015,9 @@ private int bitArg(lua_State* L, int idx) nothrow @nogc
     auto d = lua_tonumberx(L, idx, &isnum);
     if (isnum == 0)
         luaL_error(L, "bad argument to bit operation (number expected)");
-    return cast(int)(cast(long) d & 0xFFFF_FFFF);
+    import core.math : rint;
+
+    return cast(int)(cast(long) rint(d) & 0xFFFF_FFFF);
 }
 
 extern (C) private int bitBand(lua_State* L) nothrow @nogc
@@ -964,12 +1087,21 @@ extern (C) private int bitTohex(lua_State* L) nothrow @nogc
         int isnum;
         auto w = lua_tonumberx(L, 2, &isnum);
         if (isnum)
-            width = cast(long) w;
+        {
+            import core.math : rint;
+
+            width = cast(long) rint(w);
+        }
     }
     bool upper = width < 0;
     long digits = width < 0 ? -width : width;
     if (digits > 8)
         digits = 8;
+    if (digits == 0)
+    {
+        lua_pushlstring(L, "".ptr, 0);
+        return 1;
+    }
     char[16] b = void;
     auto fmt = upper ? "%0*X".ptr : "%0*x".ptr;
     auto n = snprintf(b.ptr, b.length, fmt, cast(int) digits, cast(uint) bitArg(L, 1));
@@ -977,9 +1109,39 @@ extern (C) private int bitTohex(lua_State* L) nothrow @nogc
     return 1;
 }
 
+extern (C) private int bitRol(lua_State* L) nothrow @nogc
+{
+    import core.bitop : rol;
+
+    lua_pushinteger(L, cast(int) rol(cast(uint) bitArg(L, 1), bitArg(L, 2) & 31));
+    return 1;
+}
+
+extern (C) private int bitRor(lua_State* L) nothrow @nogc
+{
+    import core.bitop : ror;
+
+    lua_pushinteger(L, cast(int) ror(cast(uint) bitArg(L, 1), bitArg(L, 2) & 31));
+    return 1;
+}
+
+extern (C) private int bitBswap(lua_State* L) nothrow @nogc
+{
+    import core.bitop : bswap;
+
+    lua_pushinteger(L, cast(int) bswap(cast(uint) bitArg(L, 1)));
+    return 1;
+}
+
 private void registerBitLib(lua_State* L) nothrow @nogc
 {
-    lua_createtable(L, 0, 9);
+    lua_createtable(L, 0, 12);
+    lua_pushcclosure(L, &bitRol, 0);
+    lua_setfield(L, -2, "rol");
+    lua_pushcclosure(L, &bitRor, 0);
+    lua_setfield(L, -2, "ror");
+    lua_pushcclosure(L, &bitBswap, 0);
+    lua_setfield(L, -2, "bswap");
     lua_pushcclosure(L, &bitBand, 0);
     lua_setfield(L, -2, "band");
     lua_pushcclosure(L, &bitBor, 0);
@@ -1062,6 +1224,14 @@ private int redisCallImpl(lua_State* L, bool raise) nothrow @nogc
             enum m = "ERR Command arguments must be strings or integers";
             lua_pushlstring(L, m.ptr, m.length);
             return lua_error(L);
+        }
+        if (t == LUA_TNUMBER && !lua_isinteger(L, i + 1))
+        {
+            int isnum;
+            auto b = gCtx.arena.allocArray!(char[40])(1);
+            arr[i].type = RType.BulkString;
+            arr[i].str = b[0][0 .. numText(lua_tonumberx(L, i + 1, &isnum), b[0])];
+            continue;
         }
         size_t len;
         auto p = lua_tolstring(L, i + 1, &len);
@@ -4272,7 +4442,7 @@ unittest // sandbox: _G protection, pruned globals, recursion guard
             "local t = setmetatable({}, {__index=function() return 5 end}); return t.foo")
             == ":5\r\n");
     // and the wipe attempt above must not have poisoned undefined-global reads
-    foreach (g; ["loadfile", "dofile", "print", "load"])
+    foreach (g; ["loadfile", "dofile", "print"])
     {
         auto r = evalRun(ks, g ~ "('x')");
         assert(r.canFind("nonexistent global variable '" ~ g ~ "'"), g ~ " => " ~ r);

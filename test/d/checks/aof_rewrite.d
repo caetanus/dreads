@@ -240,6 +240,13 @@ int run(Env e)
 {
     import std.file : rmdirRecurse;
 
+    // In memory: what is measured is how long the server stands still. On a disk that is busy with
+    // others every write of the log waits, with or without a rewrite.
+    if ("/dev/shm".exists)
+        e.dir = format("/dev/shm/dreads-aofrw-%d", e.port);
+    scope (exit)
+        if (e.dir.startsWith("/dev/shm/") && e.dir.exists)
+            e.dir.rmdirRecurse;
     auto modes = ["1", "4"];
     if ((cast(const(char)[]) read(e.bin)).canFind("dreads threads policy:"))
         modes ~= "T4";
