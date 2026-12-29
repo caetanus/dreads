@@ -47,6 +47,12 @@ public struct StreamID
 /// deterministic.
 public ulong nowMs() @nogc nothrow
 {
+    return nowUs() / 1000;
+}
+
+/// ditto, microseconds
+public ulong nowUs() @nogc nothrow
+{
     version (Posix)
     {
         // gettimeofday (µs) is declared by druntime for every POSIX incl. Darwin,
@@ -55,13 +61,15 @@ public ulong nowMs() @nogc nothrow
 
         timeval tv;
         gettimeofday(&tv, null);
-        return cast(ulong) tv.tv_sec * 1000 + cast(ulong) tv.tv_usec / 1000;
+        return cast(ulong) tv.tv_sec * 1_000_000 + cast(ulong) tv.tv_usec;
     }
     else
     {
-        import core.stdc.time : time;
+        import core.sys.windows.winbase : FILETIME, GetSystemTimeAsFileTime;
 
-        return cast(ulong) time(null) * 1000;
+        FILETIME t; // 0.1 us since 1601
+        GetSystemTimeAsFileTime(&t);
+        return ((cast(ulong) t.dwHighDateTime << 32 | t.dwLowDateTime) - 116_444_736_000_000_000) / 10;
     }
 }
 

@@ -29,6 +29,7 @@ import core.stdc.stdlib : malloc, realloc, free, strtod;
 import core.stdc.string : memcpy, memcmp;
 import core.stdc.math : fabs, floor, ceil, log, log2, exp, sqrt, pow, fmod;
 import emplace.hashmap : HashMap;
+import dreads.commands : appendSanitized;
 import dreads.mem : Arena, ByteBuffer;
 import dreads.resp;
 import dreads.commands : eqICKeyword, parseDouble, parseLong;
@@ -1694,7 +1695,7 @@ bool parsePlan(FtIndex* ix, const(RVal)[] a, ref Plan pl, ref Arena ar, ref Byte
                     perr(o, "SEARCH_PARSE_ARGS", "Bad arguments for GROUPBY: Unknown property `", t,
                             "`. Did you mean `@");
                     o.truncate(o.length - 2);
-                    o.append(t);
+                    appendSanitized(o, t);
                     o.append("`?\r\n");
                     return false;
                 }
@@ -4301,9 +4302,7 @@ private void cursorPage(ref ByteBuffer o, Cursor* c, long count, size_t at) @nog
 
     if (rem == 0 && c.errLen)
     {
-        o.appendByte('-');
-        o.append(c.err[0 .. c.errLen]);
-        o.append("\r\n");
+        repError(o, c.err[0 .. c.errLen]);
         drop();
         return;
     }
@@ -4424,7 +4423,7 @@ void ftCursor(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
     if (!isRead && !isDel && !isGc)
     {
         o.append("-ERR unknown subcommand '");
-        o.append(sub);
+        appendSanitized(o, sub);
         o.append("'. Try FT.CURSOR HELP.\r\n");
         return;
     }
@@ -4491,7 +4490,7 @@ void ftCursor(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
         return;
     }
     o.append("-Cursor not found, id: ");
-    o.append(args[2].str);
+    appendSanitized(o, args[2].str);
     o.append("\r\n");
 }
 

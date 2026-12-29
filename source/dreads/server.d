@@ -11635,6 +11635,8 @@ pragma(inline, false)
 private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd, int opcode,
         ref ByteBuffer o) nothrow
 {
+    if (gFormChecked[opcode] && refusedForm(opcode, gCmdCats[opcode].name, cmd.arr, gConfig.clusterEnabled, false, o))
+        return true;
     char[12] ub = void;
     auto cname = gCmdCats[opcode].name;
     foreach (i, ch; cname)
@@ -13152,6 +13154,17 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         {
             import core.stdc.stdlib : exit;
 
+            bool save, nosave;
+            foreach (ref a; args)
+            {
+                save |= eqICDebug(a.str, "SAVE");
+                nosave |= eqICDebug(a.str, "NOSAVE");
+            }
+            if (save && nosave)
+            {
+                repError(o, "ERR syntax error");
+                return true;
+            }
             foreach (ref a; args)
                 if (eqICDebug(a.str, "ABORT") && args.length == 1)
                 {
@@ -17106,7 +17119,7 @@ private void clientSetInfo(ref Conn c, const(RVal)[] args, ref ByteBuffer o) not
     }
     else
     {
-        repError(o, "ERR Unrecognized option");
+        repQuotedErr(o, "ERR Unrecognized option ", attr);
         return;
     }
     repSimple(o, "OK");
@@ -17114,7 +17127,7 @@ private void clientSetInfo(ref Conn c, const(RVal)[] args, ref ByteBuffer o) not
 
 private void appendConnInfo(Conn* c, ref ByteBuffer o) nothrow
 {
-    import core.stdc.stdio : snprintf;
+    import dreads.mem : appendf;
 
     // Build cmd= lazily (this runs only on CLIENT LIST/INFO, never the hot path):
     // a container command renders as `container|subcommand`.
@@ -17160,8 +17173,7 @@ private void appendConnInfo(Conn* c, ref ByteBuffer o) nothrow
     // reads 0 as unpopulated instead of trusting a made-up size. fd is likewise not
     // the real socket fd (vibe abstracts it) — report the connection id as a stable,
     // unique per-client handle.
-    char[512] b = void;
-    auto n = snprintf(b.ptr, b.length,
+    appendf(o,
             "id=%llu addr=%.*s laddr=%.*s fd=%llu name=%.*s age=%lld idle=%lld flags=%s"
             ~ " capa=%s db=%d sub=%d psub=%d ssub=%d multi=%d watch=%d qbuf=0 qbuf-free=0"
             ~ " argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=%llu omem=%llu tot-mem=0"
@@ -17181,8 +17193,6 @@ private void appendConnInfo(Conn* c, ref ByteBuffer o) nothrow
             redir, c.resp3 ? 3 : 2,
             cast(int) ln.length, ln.ptr, cast(int) lv.length, lv.ptr,
             c.totNetIn, c.totNetOut, c.totCmds);
-    if (n > 0)
-        o.append(b[0 .. n]);
 }
 
 private bool clientCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
@@ -17252,7 +17262,7 @@ private bool clientCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
                 mode = 2;
             else if (!eqICDebug(args[2].str, "TIMEOUT"))
             {
-                repError(o, "ERR syntax error");
+                repError(o, "ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR");
                 return true;
             }
         }
@@ -17759,28 +17769,22 @@ private const(char)[] ipOf(scope const(char)[] addr) @nogc nothrow
     return ip;
 }
 
+/// An error that repeats what the client sent, a piece of it if it is long.
 private void repMsgErr(ref ByteBuffer o, scope const(char)[] prefix,
-        scope const(char)[] name) nothrow
+        scope const(char)[] name, scope const(char)[] quote = "") nothrow
 {
-    import core.stdc.stdio : snprintf;
-
-    char[256] b = void;
-    auto n = snprintf(b.ptr, b.length, "%.*s%.*s",
-            cast(int) prefix.length, prefix.ptr, cast(int) name.length, name.ptr);
-    if (n > 0)
-        repError(o, cast(const(char)[]) b[0 .. n]);
+    ByteBuffer e;
+    e.append(prefix);
+    e.append(quote);
+    e.append(name.length > 128 ? name[0 .. 128] : name);
+    e.append(quote);
+    repError(o, cast(const(char)[]) e.data);
 }
 
 private void repQuotedErr(ref ByteBuffer o, scope const(char)[] prefix,
         scope const(char)[] name) nothrow
 {
-    import core.stdc.stdio : snprintf;
-
-    char[192] b = void;
-    auto n = snprintf(b.ptr, b.length, "%.*s'%.*s'",
-            cast(int) prefix.length, prefix.ptr, cast(int) name.length, name.ptr);
-    if (n > 0)
-        repError(o, cast(const(char)[]) b[0 .. n]);
+    repMsgErr(o, prefix, name, "'");
 }
 
 // Regression coverage for the pure CLIENT LIST/KILL filter helpers (see the
@@ -18067,8 +18071,12 @@ private bool parseClientFilter(ref ClientFilter fl, const(RVal)[] args, ref Byte
         }
         else if (eqICDebug(f, "MAXAGE"))
         {
-            if (!parseNonNeg(v, fl.maxage, o))
+            if (!parseLong(v, fl.maxage) || fl.maxage <= 0)
+            {
+                repError(o, fl.maxage <= 0 && parseLong(v, fl.maxage) ? "ERR maxage should be greater than 0"
+                        : "ERR maxage is not an integer or out of range");
                 return false;
+            }
         }
         else if (eqICDebug(f, "IDLE"))
         {
