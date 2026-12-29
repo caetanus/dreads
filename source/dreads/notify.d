@@ -78,6 +78,8 @@ pragma(inline, false) private void notifyFtKey(int db, uint klass, scope const(c
 // JUSTIFIED __gshared exception: installed once at boot, before shard threads
 // exist; read-only afterwards (same for gPublishHook below).
 __gshared void delegate(scope const(char)[] chan, scope const(char)[] msg) nothrow gNotifyPublish;
+/// After the events: waits, where it may, until they are not too many. (gNotifyPublish never waits.)
+__gshared void delegate() nothrow gNotifyRoom;
 // PUBLISH/SPUBLISH from the data plane (a redis.call inside a script reaches the
 // pub/sub layer through this, since dispatch can't touch the server module). The
 // server installs it pointing at gPubSub/gShardPubSub.publish; returns the number
@@ -289,6 +291,8 @@ void flushPendingNotify() nothrow
     pending.clear();
     if (gFtActive && gFtFlushHook !is null)
         gFtFlushHook(); // reindex the keys this command touched
+    if (gNotifyRoom !is null)
+        gNotifyRoom();
 }
 
 /// Hand the queued Search keys to the index NOW (a search inside MULTI or a
