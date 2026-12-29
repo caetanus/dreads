@@ -131,7 +131,7 @@ public void getbit(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         return;
     }
     bool wrong;
-    auto obj = ks.lookupTyped(args[0].str, ObjType.str, wrong);
+    auto obj = ks.lookTyped(args[0].str, ObjType.str, wrong);
     if (wrong)
     {
         repWrongTypeB(o);
@@ -215,7 +215,7 @@ public void bitcount(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nog
         return;
     }
     bool wrong;
-    auto obj = ks.lookupTyped(args[0].str, ObjType.str, wrong);
+    auto obj = ks.lookTyped(args[0].str, ObjType.str, wrong);
     if (wrong)
     {
         repWrongTypeB(o);
@@ -309,7 +309,7 @@ public void bitpos(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         return;
     }
     bool wrong;
-    auto obj = ks.lookupTyped(args[0].str, ObjType.str, wrong);
+    auto obj = ks.lookTyped(args[0].str, ObjType.str, wrong);
     if (wrong)
     {
         repWrongTypeB(o);
@@ -386,7 +386,7 @@ public void bitop(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
     foreach (i, ref k; srcs)
     {
         bool wrong;
-        auto obj = ks.lookupTyped(k.str, ObjType.str, wrong);
+        auto obj = ks.lookTyped(k.str, ObjType.str, wrong);
         if (wrong)
         {
             repWrongTypeB(o);

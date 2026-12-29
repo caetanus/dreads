@@ -134,6 +134,9 @@ public __gshared bool gSweepExpired;
 /// serving shard's tally (v1 gap: no cross-shard sum — SHARDING.md).
 public ulong gExpiredKeys;
 
+/// INFO stats: keys that commands which only read looked for, and found or not (see `look`).
+public ulong gKeysFound, gKeysMissed;
+
 /// Background (timer) eviction: opt-in like gActiveExpire (default off — the
 /// write path already frees on demand; the cycle only matters for the Redis
 /// contract that a key can be evicted without a subsequent write). INFO stats
@@ -733,7 +736,15 @@ public struct Keyspace
     void armExpire(scope const(char)[] k, ulong at) @nogc nothrow
     {
         if (at != 0)
+        {
             timed = 2;
+            withTime++;
+        }
+        indexExpire(k, at);
+    }
+
+    private void indexExpire(scope const(char)[] k, ulong at) @nogc nothrow
+    {
         if (!gActiveExpire || at == 0)
             return;
         auto o = d.get(k);
@@ -751,6 +762,12 @@ public struct Keyspace
     /// scan. Drops the bucket node when it empties. No-op if the entry isn't there
     /// (e.g. armed while active expiry was off, then toggled on) — byte-compare guards it.
     void disarmExpire(scope const(char)[] k, ulong at) @nogc nothrow
+    {
+        withTime -= at != 0;
+        unindexExpire(k, at);
+    }
+
+    private void unindexExpire(scope const(char)[] k, ulong at) @nogc nothrow
     {
         if (!gActiveExpire || at == 0)
             return;
@@ -794,15 +811,38 @@ public struct Keyspace
     {
         if (newAt != 0)
             timed = 2;
+        withTime += (newAt != 0) - (oldAt != 0);
         if (!gActiveExpire || oldAt == newAt)
             return;
-        disarmExpire(k, oldAt);
-        armExpire(k, newAt);
+        unindexExpire(k, oldAt);
+        indexExpire(k, newAt);
     }
 
     /// 2: something here got a deadline since the walk began, or the walk met one;
     /// 1: a whole walk to go, to be sure that there is none; 0: none.
     private ubyte timed;
+    private bool fieldTimes; // a hash here had fields with a deadline
+    /// Keys here that have a deadline (INFO). Who takes out, replaces or gives one says so.
+    size_t withTime;
+
+    /// Hashes here with fields that have a deadline.
+    size_t withFieldTime() @nogc nothrow
+    {
+        size_t n;
+        if (fieldTimes)
+            foreach (_, ref v; this)
+                n += v.type == ObjType.hash && v.hash.hasFieldTTL;
+        fieldTimes = n != 0;
+        return n;
+    }
+
+    /// What is under `k` is about to be replaced as a whole.
+    private void leaves(scope const(char)[] k) @nogc nothrow
+    {
+        if (withTime)
+            if (auto old = d.get(k))
+                disarmExpire(k, old.expireAtMs);
+    }
     private size_t sweepAt; // the slot the walk is at
 
     /// Goes on with the walk through the table until `until`, its end, or `most` keys
@@ -897,6 +937,7 @@ public struct Keyspace
                         if (gTrackInvalidateHook !is null)
                             gTrackInvalidateHook(key); // invalidate client-side caches
                         d.del(key);
+                        withTime--;
                         gExpiredKeys++;
                     }
                     dropped++;
@@ -915,7 +956,10 @@ public struct Keyspace
     void armSubExpire(scope const(char)[] k, ObjType t, ulong at) @nogc nothrow
     {
         if (at != 0)
+        {
             timed = 2;
+            fieldTimes = true;
+        }
         if (!gActiveExpire || at == 0)
             return;
         auto o = d.get(k);
@@ -962,6 +1006,11 @@ public struct Keyspace
     /// Used after a HEXPIRE/HPERSIST changes a hash's minimum field deadline.
     void retimeSubExpire(scope const(char)[] k, ObjType t, ulong newAt) @nogc nothrow
     {
+        if (newAt != 0)
+        {
+            timed = 2;
+            fieldTimes = true;
+        }
         if (!gActiveExpire)
             return;
         if (d.get(k) is null)
@@ -1126,6 +1175,38 @@ public struct Keyspace
         return o;
     }
 
+    /// lookup and lookupTyped for a command that only reads: counted for INFO.
+    pragma(inline, true) RObj* look(scope const(char)[] k, bool touch = true) @nogc nothrow
+    {
+        auto o = lookup(k, touch);
+        if (o is null)
+            gKeysMissed++;
+        else
+            gKeysFound++;
+        return o;
+    }
+
+    /// `exists`, counted: 1 or 0.
+    uint seen(scope const(char)[] k) @nogc nothrow
+    {
+        immutable there = exists(k);
+        gKeysFound += there;
+        gKeysMissed += !there;
+        return there;
+    }
+
+    /// ditto
+    pragma(inline, true) RObj* lookTyped(scope const(char)[] k, ObjType t, out bool wrong) @nogc nothrow
+    {
+        auto o = look(k);
+        if (o !is null && o.type != t)
+        {
+            wrong = true;
+            return null;
+        }
+        return o;
+    }
+
     /// Typed lookup: null when missing; wrong=true when another type holds k.
     RObj* lookupTyped(scope const(char)[] k, ObjType t, out bool wrong) @nogc nothrow
     {
@@ -1176,6 +1257,12 @@ public struct Keyspace
     /// `v` under `k`, whatever was there; `v` is the keyspace's from here on.
     void put(scope const(char)[] k, ref RObj v) @nogc nothrow
     {
+        leaves(k);
+        if (v.type == ObjType.hash && v.hash.hasFieldTTL)
+        {
+            timed = 2;
+            fieldTimes = true;
+        }
         if (d.set(k, v))
             dbAdd(k);
     }
@@ -1187,6 +1274,7 @@ public struct Keyspace
         if (lruClock == 0) // (LFU: how often the key is used is not of the value)
             if (auto old = d.get(k))
                 o.lruSecs = old.lruSecs;
+        leaves(k);
         if (d.set(k, o))
             dbAdd(k);
     }
@@ -1299,6 +1387,8 @@ public struct Keyspace
         auto src = lookup(from); // also drops it if expired
         if (src is null)
             return false;
+        if (from == to)
+            return true;
         immutable ttl = src.expireAtMs;
         // a hash's field-TTL registration must move with it (its bucket entry
         // points at `from`'s key bytes, which d.steal frees)
@@ -1340,6 +1430,8 @@ public struct Keyspace
         // use-after-free with active expiry on, fixed by the owned-copy design)
         freeExpiresIndex();
         d.clear();
+        withTime = 0;
+        fieldTimes = false;
         // Search indexes (db 0 only) drop this shard's documents with the data
         import dreads.notify : gFtActive, gFtClearHook;
 

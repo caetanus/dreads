@@ -164,9 +164,10 @@ These exist but do not match Redis exactly:
   cycle, which is main-thread-only), so a script write is not retried after
   eviction the way a direct client write is.
 - **MEMORY USAGE** is a rough structural estimate, not allocator-exact.
-- **INFO** exposes the sections needed by the current blackbox tail (clients,
-  memory, stats, persistence, multi-DB keyspace), but is not a full Redis INFO
-  mirror yet (notably Errorstats/Commandstats are still roadmap). `SAVE`/
+- **INFO** takes the sections asked for and has the fields a monitor reads. Not
+  there: the time commands took (`usec` is 0), `Latencystats`, `Keysizes`,
+  `Modules`; `avg_ttl` is 0. With several shards a command that asks all of them
+  is counted once for each. `SAVE`/
   `BGSAVE`/`LASTSAVE` are fsync-backed (no RDB files); `CONFIG SET appendonly yes`
   puts the files of an earlier log aside as `<file>.before`; `BGREWRITEAOF` is
   written by a child process, one per shard, and at once if the log is in the old format.
@@ -219,8 +220,10 @@ frames (heartbeats, votes, replies, single-command batches) are sent plaintext.
 - **No ReadIndex.** Leader reads are served locally; a just-partitioned leader
   could serve slightly stale data until it steps down. Followers serve their
   local applied state (Redis async-replica read semantics).
-- **`ROLE`/`WAIT`/`REPLICAOF` still expose Redis-standalone semantics rather
-  than a full Raft-aware operational surface.**
+- **`ROLE`, `HELLO` and `INFO replication`** tell of the raft group: who leads
+  is `master`, the others `slave`/`replica`, `connected_slaves` those that answer
+  now. The replicas are not named one by one. `WAIT` and `REPLICAOF` are as in a
+  server that stands alone.
 - Dynamic membership is supported (joint consensus §6): `RAFT ADDNODE
   id@host:port` / `REMOVENODE id` / `STATUS`, join-mode learner
   (`raft-join yes`). InstallSnapshot (§7) IS supported: `RAFT COMPACT` (and
