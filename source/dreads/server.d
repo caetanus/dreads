@@ -8043,7 +8043,23 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
     }
     // fire one single-section batch to each shard, carrying its own pending,
     // and collect (block per pending; the drain fiber delivers while we wait)
-    void scatter(int op, const ref RVal hc, scope const(ubyte)[] hraw) nothrow
+    // (or one shard after the other: `inTurn`)
+    void await(ShardPending* p) nothrow
+    {
+        while (!p.ready)
+        {
+            auto ec = p.done.emitCount;
+            if (p.ready)
+                break;
+            try
+                p.done.wait(ec);
+            catch (Exception)
+            {
+            }
+        }
+    }
+
+    void scatter(int op, const ref RVal hc, scope const(ubyte)[] hraw, bool inTurn = false) nothrow
     {
         immutable track = c.tracking ? trackTag(c) : 0;
         foreach (uint sIdx; 0 .. n)
@@ -8057,24 +8073,17 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
             if (track)
                 hopTrack(c.shardBc, track, hc, hraw.length);
             shardEnqueue(sIdx, c.shardBc.data, null, tShard, ShardMsg.cmd);
-        }
-        foreach (uint sIdx; 0 .. n)
-            shardWake(sIdx);
-        foreach (uint sIdx; 0 .. n)
-        {
-            auto p = pend[sIdx];
-            while (!p.ready)
+            if (inTurn)
             {
-                auto ec = p.done.emitCount;
-                if (p.ready)
-                    break;
-                try
-                    p.done.wait(ec);
-                catch (Exception)
-                {
-                }
+                shardWake(sIdx);
+                await(p);
             }
         }
+        if (!inTurn)
+            foreach (uint sIdx; 0 .. n)
+                shardWake(sIdx);
+        foreach (uint sIdx; 0 .. n)
+            await(pend[sIdx]);
         gRespProto = c.resp3 ? 3 : 2; // other connections ran meanwhile; the merge frames in it
     }
 
@@ -8158,7 +8167,9 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
             goto merge;
         }
     }
-    scatter(opcode, cmd, rawCmd);
+    // A copy of the log stops the whole process while the system copies its page tables: the shards one
+    // after the other, or who comes meanwhile waits for all of them.
+    scatter(opcode, cmd, rawCmd, opcode == cmdIx!"bgrewriteaof");
 merge:
     // merge
     if (kind == BroadcastKind.ftSpell)
