@@ -184,9 +184,9 @@ private bool parseRangeArgs(const(RVal)[] bounds, const(RVal)[] opts, bool bound
             withScores = true;
             i++;
         }
-        else if (eqICKeyword(w, "LIMIT") && i + 2 < opts.length + 1 && i + 2 <= opts.length)
+        else if (eqICKeyword(w, "LIMIT") && i + 2 < opts.length)
         {
-            if (i + 2 > opts.length || !parseLong(opts[i + 1].str, sp.limitOff)
+            if (!parseLong(opts[i + 1].str, sp.limitOff)
                     || !parseLong(opts[i + 2].str, sp.limitCnt))
                 return false;
             limitUsed = true;
