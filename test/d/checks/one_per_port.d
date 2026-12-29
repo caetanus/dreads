@@ -19,6 +19,7 @@ int run(Env e)
             auto s = new Server(e.bin, e.dir.buildPath(format("%s-%d", name, i)), port);
             if (place !is null)
                 s.env = ["XDG_RUNTIME_DIR": place];
+            s.second = name == "second";
             return s.start(true);
         }
 
