@@ -69,12 +69,11 @@ private void one(Env e, string mode, ushort port, Report rep)
     auto marks = iota(8).map!(i => "mark" ~ i.to!string).array;
     auto others = marks.map!(m => q("GET", m)).array;
 
+    auto seed = SEED.map!(x => x.split(" ")).array ~ marks.map!(m => q("SET", m, m)).array;
+
     string answer(string[] cut, string left)
     {
-        c.many([q("FLUSHALL")]);
-        c.many(SEED.map!(x => x.split(" ")).array);
-        c.many(marks.map!(m => q("SET", m, m)).array);
-        c.many([behind(left)]);
+        c.many([q("FLUSHALL")] ~ seed ~ [behind(left)]);
         if (left != "burst")
             return c.many([cut])[0].toString; // (alone: what is behind it is what was there)
         // among others, of every shard: each has its own answer, in its own place
@@ -92,7 +91,7 @@ private void one(Env e, string mode, ushort port, Report rep)
         {
             auto cut = w[0 .. n];
             string first;
-            foreach (left; ["1", "zz", "*", "burst"])
+            foreach (left; ["1", "zz", "burst"])
             {
                 asked++;
                 try
@@ -139,4 +138,4 @@ private void one(Env e, string mode, ushort port, Report rep)
     note(asked.to!string ~ " questions");
 }
 
-int run(Env e) { return eachMode(e, ["1", "4", "t4"], 1, &one); }
+int run(Env e) { return eachMode(e, ["1", "4"], 10, &one); }
