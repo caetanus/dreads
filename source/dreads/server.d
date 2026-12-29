@@ -12117,8 +12117,10 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                         arena.reset();
                         if (st == ParseStatus.incomplete)
                             break;
-                        repError(outb, st == ParseStatus.unbalanced
-                                ? "ERR Protocol error: unbalanced quotes in request" : "ERR Protocol error");
+                        if (st == ParseStatus.unbalanced)
+                            repError(outb, "ERR Protocol error: unbalanced quotes in request");
+                        else
+                            repProtocolError(outb, inb.data[cmdStart .. $]);
                         keep = false;
                         break;
                     }

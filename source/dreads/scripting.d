@@ -1376,6 +1376,9 @@ private int redisCallImpl(lua_State* L, bool raise) nothrow @nogc
 /// verbatim -> the string, null -> false.
 private void respBytesToLua(lua_State* L, scope const(char)[] b, ref size_t pos) nothrow @nogc
 {
+    import dreads.cjson : roomFor;
+
+    roomFor(L, 6); // (JSON.RESP goes as deep as its document)
     if (pos >= b.length)
     {
         lua_pushboolean(L, 0);
@@ -2791,41 +2794,6 @@ private void serveCmdSlot() nothrow
             && gScriptShardRead !is null)
         gScriptShardRead(slot.callerTrack, cmd);
     slot.needDone = slot.logs || tCallWrote && gScriptShardWrote !is null && gScriptShardWrote(cmd);
-}
-
-/// Redis reply -> Lua value conversion rules.
-private void pushRespToLua(lua_State* L, const ref RVal v) nothrow @nogc
-{
-    final switch (v.type)
-    {
-    case RType.Null:
-        lua_pushboolean(L, 0);
-        break;
-    case RType.SimpleString:
-        lua_createtable(L, 0, 1);
-        lua_pushlstring(L, v.str.ptr, v.str.length);
-        lua_setfield(L, -2, "ok");
-        break;
-    case RType.Error:
-        lua_createtable(L, 0, 1);
-        lua_pushlstring(L, v.str.ptr, v.str.length);
-        lua_setfield(L, -2, "err");
-        break;
-    case RType.Integer:
-        lua_pushinteger(L, v.integer);
-        break;
-    case RType.BulkString:
-        lua_pushlstring(L, v.str.ptr, v.str.length);
-        break;
-    case RType.Array:
-        lua_createtable(L, cast(int) v.arr.length, 0);
-        foreach (i, ref e; v.arr)
-        {
-            pushRespToLua(L, e);
-            lua_rawseti(L, -2, cast(long) i + 1);
-        }
-        break;
-    }
 }
 
 /// Lua return value -> RESP reply conversion rules.
