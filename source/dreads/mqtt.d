@@ -1351,7 +1351,8 @@ private bool rdStr(scope const(ubyte)[] p, ref size_t i, out const(char)[] s) @n
 {
     if (i + 2 > p.length)
         return false;
-    immutable n = (cast(size_t) p[i] << 8) | p[i + 1];
+    const b = p[i .. i + 2];
+    immutable n = (cast(size_t) b[0] << 8) | b[1];
     i += 2;
     if (i + n > p.length)
         return false;

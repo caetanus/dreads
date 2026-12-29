@@ -343,7 +343,8 @@ private struct Rd
             ok = false;
             return 0;
         }
-        auto v = cast(short)((p[i] << 8) | p[i + 1]);
+        const b = p[i .. i + 2];
+        auto v = cast(short)((b[0] << 8) | b[1]);
         i += 2;
         return v;
     }
@@ -355,8 +356,8 @@ private struct Rd
             ok = false;
             return 0;
         }
-        int v = (cast(int) p[i] << 24) | (cast(int) p[i + 1] << 16)
-            | (cast(int) p[i + 2] << 8) | p[i + 3];
+        const b = p[i .. i + 4];
+        int v = (cast(int) b[0] << 24) | (cast(int) b[1] << 16) | (cast(int) b[2] << 8) | b[3];
         i += 4;
         return v;
     }
@@ -582,8 +583,8 @@ private long pushRecords(scope const(char)[] key, scope const(char)[][] blobs) n
         argv.length = blobs.length + 2;
     argv[0] = "rpush";
     argv[1] = key;
-    foreach (i, b; blobs)
-        argv[2 + i] = b;
+    foreach (i, ref a; argv[2 .. 2 + blobs.length])
+        a = blobs[i];
     gKafkaExec(argv[0 .. blobs.length + 2], rb);
     if (argv.length > 65536)
         argv = null; // don't pin a huge scratch array after one big request

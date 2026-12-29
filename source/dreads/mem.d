@@ -103,10 +103,15 @@ public struct ByteBuffer
         return ptr[0 .. len];
     }
 
-    void reserve(size_t need) @nogc nothrow @trusted
+    pragma(inline, true) void reserve(size_t need) @nogc nothrow @trusted
     {
-        if (len + need <= cap)
-            return;
+        if (len + need > cap)
+            enlarge(need);
+    }
+
+    // Out of line: every write of a reply has the look at the room, few have to make some.
+    pragma(inline, false) private void enlarge(size_t need) @nogc nothrow @trusted
+    {
         size_t ncap = cap ? cap : 256;
         while (ncap < len + need)
             ncap *= 2;

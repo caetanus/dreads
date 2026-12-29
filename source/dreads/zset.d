@@ -34,6 +34,13 @@ private struct ZNode
         return p[0 .. level];
     }
 
+    /// Level `i` of a node that a walk has come to at that level: it was put in at so many
+    /// levels at least, and the header has them all. (One look at the length less per step.)
+    pragma(inline, true) inout(Level)* at(size_t i) inout @nogc nothrow return @trusted
+    {
+        return cast(inout(Level)*)(cast(inout(ubyte)*)&this + ZNode.sizeof) + i;
+    }
+
     inout(char)[] member() inout @nogc nothrow return
     {
         auto p = cast(inout(char)*)(cast(inout(ubyte)*)&this + ZNode.sizeof + Level.sizeof * level);
@@ -199,11 +206,14 @@ public struct ZSet
         auto x = cast(ZNode*) header;
         for (int i = levelCount - 1; i >= 0; i--)
         {
-            while (x.levels[i].forward !is null
-                    && !nodeLess(s, member, x.levels[i].forward.score, x.levels[i].forward.member))
+            for (;;)
             {
-                traversed += x.levels[i].span;
-                x = x.levels[i].forward;
+                auto l = x.at(i);
+                auto f = l.forward;
+                if (f is null || nodeLess(s, member, f.score, f.member))
+                    break;
+                traversed += l.span;
+                x = f;
                 if (x.memberLen == member.length && cmpMember(x.member, member) == 0)
                 {
                     ok = true;
@@ -224,10 +234,13 @@ public struct ZSet
         auto x = cast(ZNode*) header;
         for (int i = levelCount - 1; i >= 0; i--)
         {
-            while (x.levels[i].forward !is null && traversed + x.levels[i].span <= target)
+            for (;;)
             {
-                traversed += x.levels[i].span;
-                x = x.levels[i].forward;
+                auto l = x.at(i);
+                if (l.forward is null || traversed + l.span > target)
+                    break;
+                traversed += l.span;
+                x = l.forward;
             }
             if (traversed == target)
                 return cast(inout(ZNode)*) x;
@@ -352,7 +365,7 @@ public struct ZSet
             rankAt[i] = i == levelCount - 1 ? 0 : rankAt[i + 1];
             for (;;)
             {
-                auto l = &x.levels[i];
+                auto l = x.at(i);
                 auto f = l.forward;
                 if (f is null || !nodeLess(f.score, f.member, s, member))
                     break;
@@ -398,7 +411,7 @@ public struct ZSet
         {
             for (;;)
             {
-                auto f = x.levels[i].forward;
+                auto f = x.at(i).forward;
                 if (f is null || !nodeLess(f.score, f.member, s, member))
                     break;
                 x = f;
