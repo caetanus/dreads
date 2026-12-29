@@ -16,6 +16,7 @@ import core.stdc.stdlib : malloc, calloc, realloc, free;
 import core.stdc.string : memcpy;
 import core.stdc.math : sqrtf, expf;
 import emplace.hashmap : HashMap;
+import dreads.commands : appendSanitized;
 import dreads.mem : Arena, ByteBuffer;
 import dreads.obj : Keyspace, ObjType, RObj;
 import dreads.resp;
@@ -74,7 +75,7 @@ void ftSugAdd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc nothr
         else
         {
             o.append("-Unknown argument `");
-            o.append(args[i].str);
+            appendSanitized(o, args[i].str);
             o.append("`\r\n");
             return;
         }
@@ -231,7 +232,7 @@ void ftSugGet(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Arena a
         else
         {
             o.append("-SEARCH_PARSE_ARGS Unrecognized argument: ");
-            o.append(kw);
+            appendSanitized(o, kw);
             o.append("\r\n");
             return;
         }

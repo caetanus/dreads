@@ -40,7 +40,8 @@ public enum LIMIT_MOST = 1_000_000;
 import core.stdc.stdlib : malloc, calloc, realloc, free;
 import core.stdc.string : memcpy, memmove, memcmp, memset;
 import emplace.hashmap : HashMap;
-import dreads.mem : Arena, ByteBuffer;
+import dreads.commands : appendSanitized;
+import dreads.mem : written, Arena, ByteBuffer;
 import dreads.obj : Keyspace, ObjType, RObj;
 import dreads.resp;
 import dreads.commands : eqICKeyword, parseDouble, parseLong;
@@ -4434,7 +4435,7 @@ void ftSpellCheck(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool parti
             if (d is null)
             {
                 o.append("-Dict does not exist: ");
-                o.append(args[i + 2].str);
+                appendSanitized(o, args[i + 2].str);
                 o.append("\r\n");
                 return;
             }
@@ -4468,7 +4469,8 @@ void ftSpellCheck(const(RVal)[] args, ref ByteBuffer o, ref Arena ar, bool parti
             o.append(qp.errCode);
             o.append(" ");
         }
-        o.append(qp.emsg[0 .. qp.elen]);
+        foreach (ch; qp.emsg[0 .. qp.elen])
+            o.appendByte(ch == '\r' || ch == '\n' ? ' ' : ch);
         o.append("\r\n");
         return;
     }
@@ -10825,7 +10827,7 @@ private void repScoreEx(ref ByteBuffer o, ref const SearchOpts so, double score,
         immutable n = snprintf(t.ptr, t.length, "Final BM25STD.NORM: %.2f = Original Score: %.2f / Max Score: %.2f",
                 score, raw, maxRaw);
         repArrayHeader(o, 2);
-        repSimple(o, t[0 .. n]);
+        repSimple(o, written(t[], n));
         repArrayHeader(o, 1);
     }
     o.append(ex);
@@ -11238,15 +11240,14 @@ private void explainNode(FtIndex* ix, QNode* n, int depth, ref ByteBuffer o) @no
         {
             import core.stdc.stdio : snprintf;
 
-            char[64] b1 = void, b2 = void;
-            const(char)[] fmt(ref char[64] b, double v)
+            char[330] b1 = void, b2 = void; // (%f of 1e308)
+            const(char)[] fmt(ref char[330] b, double v)
             {
                 if (v == double.infinity)
                     return "inf";
                 if (v == -double.infinity)
                     return "-inf";
-                immutable k = snprintf(b.ptr, b.length, "%f", v);
-                return b[0 .. k];
+                return written(b[], snprintf(b.ptr, b.length, "%f", v));
             }
 
             o.append("NUMERIC {");
@@ -11708,7 +11709,7 @@ bool parseSearchOpts(const(RVal)[] a, ref SearchOpts so, ref ByteBuffer o) @nogc
 
         immutable n = snprintf(nb.ptr, nb.length, "%d", cast(int)(at + 1));
         o.append("-SEARCH_ARG_UNRECOGNIZED Unknown argument `");
-        o.append(a[at].str);
+        appendSanitized(o, a[at].str);
         o.append("` at position ");
         o.append(nb[0 .. n]);
         o.append(" for <main>\r\n");
@@ -14170,15 +14171,15 @@ package void ftHybTextExplain(ref ByteBuffer o, Scorer sc, scope const(char)[] e
 
     char[200] t = void;
     repArrayHeader(o, 2);
-    repSimple(o, t[0 .. snprintf(t.ptr, t.length, "Text scorer: %s", scorerNames[sc].ptr)]);
+    repSimple(o, written(t[], snprintf(t.ptr, t.length, "Text scorer: %s", scorerNames[sc].ptr)));
     repArrayHeader(o, linear ? 2 : 1);
     if (linear)
-        repSimple(o, t[0 .. snprintf(t.ptr, t.length, "normalized text score = %.4f", ts)]);
+        repSimple(o, written(t[], snprintf(t.ptr, t.length, "normalized text score = %.4f", ts)));
     if (sc == Scorer.bm25stdNorm)
     {
         repArrayHeader(o, 2);
-        repSimple(o, t[0 .. snprintf(t.ptr, t.length,
-                "Final BM25STD.NORM: %.2f = Original Score: %.2f / Max Score: %.2f", ts, raw, maxRaw)]);
+        repSimple(o, written(t[], snprintf(t.ptr, t.length,
+                "Final BM25STD.NORM: %.2f = Original Score: %.2f / Max Score: %.2f", ts, raw, maxRaw)));
         repArrayHeader(o, 1);
     }
     o.append(ex);

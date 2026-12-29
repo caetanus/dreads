@@ -521,8 +521,26 @@ public void repSimple(ref ByteBuffer o, scope const(char)[] s) @nogc nothrow
 public void repError(ref ByteBuffer o, scope const(char)[] s) @nogc nothrow
 {
     o.appendByte('-');
+    appendLine(o, s);
+}
+
+/// `s` on one line of the answer: what a client sent may come back in it, and a line break
+/// would end the reply there and begin another.
+private void appendLine(ref ByteBuffer o, scope const(char)[] s) @nogc nothrow
+{
+    immutable at = o.length;
     o.append(s);
+    foreach (ref ch; o.data[at .. $])
+        if (ch == '\r' || ch == '\n')
+            ch = ' ';
     o.append("\r\n");
+}
+
+/// repSimple of something that is not ours (a name, a text).
+public void repSimpleData(ref ByteBuffer o, scope const(char)[] s) @nogc nothrow
+{
+    o.appendByte('+');
+    appendLine(o, s);
 }
 
 public void repInt(ref ByteBuffer o, long v) @nogc nothrow
@@ -742,7 +760,8 @@ public void repUnknownSubcommand(ref ByteBuffer o, scope const(char)[] parent,
         scope const(char)[] sub) @nogc nothrow
 {
     o.append("-ERR unknown subcommand or wrong number of arguments for '");
-    o.append(sub.length > 128 ? sub[0 .. 128] : sub);
+    foreach (ch; sub.length > 128 ? sub[0 .. 128] : sub)
+        o.appendByte(ch == '\r' || ch == '\n' ? ' ' : ch);
     o.append("'. Try ");
     o.append(parent);
     o.append(" HELP.\r\n");
