@@ -189,7 +189,7 @@ public void geopos(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         return;
     }
     bool wrong;
-    auto obj = ks.lookupTyped(args[0].str, ObjType.zset, wrong);
+    auto obj = ks.lookTyped(args[0].str, ObjType.zset, wrong);
     if (wrong)
     {
         repWrongTypeGeo(o);
@@ -227,7 +227,7 @@ public void geodist(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc
         return;
     }
     bool wrong;
-    auto obj = ks.lookupTyped(args[0].str, ObjType.zset, wrong);
+    auto obj = ks.lookTyped(args[0].str, ObjType.zset, wrong);
     if (wrong)
     {
         repWrongTypeGeo(o);
@@ -256,7 +256,7 @@ public void geohashCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @n
         return;
     }
     bool wrong;
-    auto obj = ks.lookupTyped(args[0].str, ObjType.zset, wrong);
+    auto obj = ks.lookTyped(args[0].str, ObjType.zset, wrong);
     if (wrong)
     {
         repWrongTypeGeo(o);
@@ -540,7 +540,7 @@ private long runSearch(ref Keyspace ks, ref SearchSpec sp, ref Arena arena,
         out GeoHit[] outHits, out bool wrongType) @nogc nothrow
 {
     bool wrong;
-    auto obj = ks.lookupTyped(sp.key, ObjType.zset, wrong);
+    auto obj = ks.lookTyped(sp.key, ObjType.zset, wrong);
     if (wrong)
     {
         wrongType = true;

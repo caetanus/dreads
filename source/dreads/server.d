@@ -61,6 +61,7 @@ import dreads.slowlog : gSlowEvery, gSlowTicks, slowlogNote, slowlogSettle, slow
 import dreads.alloc : ConnAllocator, gThreadsPolicy;
 import emplace.vector : Vector;
 import emplace.smartptr : Shared, Weak;
+import dreads.info : Role;
 import dreads.notify : flushPendingNotify, gNotifyFlags, gNotifyGate, gNotifyDb, NClass, notifyKeyspaceEvent, tEvicting;
 import dreads.stream : nowMs;
 import dreads.obj : Keyspace, gDbs, NUM_DBS, RESP_DBS,
@@ -2144,6 +2145,12 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     }
     initReplication();
     {
+        import dreads.info : gRoleHook, infoStart;
+
+        infoStart(nowMs());
+        gRoleHook = &raftRole;
+    }
+    {
         import dreads.amqp : gAmqpAofFlush, gManyLogs;
 
         // (raft has one log for all the shards)
@@ -2910,6 +2917,9 @@ private void unregisterConn(ulong id) @nogc nothrow
 /// one that waits for something: an answer, messages, the commands of others.
 private void idleTick() nothrow @trusted
 {
+    import dreads.info : infoTick;
+
+    infoTick();
     immutable limit = gConfig.timeout * 1000L, soft = tSoftOver;
     if (limit == 0 && !soft)
         return;
@@ -8948,7 +8958,8 @@ private void mergeBroadcast(BroadcastKind kind, ShardPending*[] pend, ref ByteBu
 // Everything else (versions, config mirrors, paused state) keeps the base value.
 private immutable string[] INFO_SUM_FIELDS = [
     "aof_current_size", "aof_base_size",
-    "connected_clients", "used_memory", "mem_clients_normal", "expired_keys",
+    "connected_clients", "mem_clients_normal", "expired_keys",
+    "total_commands_processed", "instantaneous_ops_per_sec", "keyspace_hits", "keyspace_misses",
     "expired_fields", "evicted_keys", "total_error_replies",
     "migrate_cached_sockets", "acl_access_denied_auth", "acl_access_denied_cmd",
     "acl_access_denied_key", "acl_access_denied_channel",
@@ -9220,7 +9231,22 @@ private void mergeInfoTexts(ShardPending*[] pend, ref ByteBuffer o) nothrow
         while (c < line.length && line[c] != ':')
             c++;
         auto key = line[0 .. c];
-        if (c < line.length && infoIsSumField(key))
+        if (key == "used_memory") // the first of what putMemory writes
+        {
+            import dreads.info : putMemory;
+
+            ulong used, most;
+            foreach (t; texts)
+            {
+                used += infoNum(infoFindLine(t, key));
+                most += infoNum(infoFindLine(t, "used_memory_peak"));
+            }
+            putMemory(mb, used, most);
+            enum AFTER = "mem_clients_normal:";
+            while (next + AFTER.length < base.length && base[next .. next + AFTER.length] != AFTER)
+                next++;
+        }
+        else if (c < line.length && infoIsSumField(key))
         {
             ulong sum = 0;
             foreach (t; texts)
@@ -14845,9 +14871,13 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             repBulk(o, "id");
             repInt(o, cast(long) c.id);
             repBulk(o, "mode");
-            repBulk(o, "standalone");
+            repBulk(o, gConfig.clusterEnabled ? "cluster" : "standalone");
             repBulk(o, "role");
-            repBulk(o, "master");
+            {
+                import dreads.info : myRole;
+
+                repBulk(o, myRole().replica ? "replica" : "master");
+            }
             repBulk(o, "modules");
             {
                 import dreads.resp : repModuleList;
@@ -16242,12 +16272,14 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
     {
         if (eqICDebug(args[0].str, "RESETSTAT"))
         {
+            import dreads.info : resetInfoStats;
             import dreads.obj : gExpiredKeys, gExpiredFields;
 
             resetCmdStats(); // clear INFO commandstats counters
             resetErrorStats(); // clear errorstats + total_error_replies
             gExpiredKeys = 0;
             gExpiredFields = 0;
+            resetInfoStats();
         }
         repSimple(o, "OK");
         return;
@@ -16606,6 +16638,8 @@ private bool evictOneVictim(ref Keyspace ks, bool volatileOnly, EvictBy by) noth
         myAof().append(delCmd.data);
     }
     noteEvicted(victim);
+    if (auto v = ks.d.get(victim))
+        ks.disarmExpire(victim, v.expireAtMs);
     ks.d.del(victim);
     noteWriteKey(victim);
     return true;
@@ -16897,6 +16931,20 @@ private bool maintExpireTick() @trusted nothrow
     flushPendingNotify(); // deliver the "expired"/"hexpired" events queued
     flushTracking(0);
     return gSweepExpired && more;
+}
+
+/// What this server is in its raft group.
+private Role raftRole() @nogc nothrow
+{
+    Role r;
+    if (gReplicator is null)
+        return r;
+    r.replica = !gReplicator.isLeader;
+    if (r.replica)
+        gReplicator.leaderHost(r.host, r.linked);
+    else
+        r.replicas = gReplicator.answering;
+    return r;
 }
 
 /// The raft loop is told of what raftServerWrite left for it.

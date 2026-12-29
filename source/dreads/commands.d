@@ -18,7 +18,7 @@ import dreads.smallset : SmallSet;
 import dreads.mem : Arena, ByteBuffer, mallocAppend;
 import dreads.amqpdry : listGrew;
 import dreads.notify : notifyKeyspaceEvent, notifyKeyspaceEventDb, NClass, gNotifyDb;
-import dreads.obj : dbNumber, Keyspace, ObjType, RObj, gDbs, NUM_DBS, RESP_DBS, gExpiredFields, gImportMode,
+import dreads.obj : gKeysFound, gKeysMissed, dbNumber, Keyspace, ObjType, RObj, gDbs, NUM_DBS, RESP_DBS, gExpiredFields, gImportMode,
     gImportSourceActive;
 import dreads.resp;
 import dreads.cmdform : flushArgsOk;
@@ -209,7 +209,7 @@ public bool dispatchPlain(bool isGet)(const ref RVal cmd, ref Keyspace ks, ref B
     static if (isGet)
     {
         bool wrong;
-        auto obj = ks.lookupTyped(key, ObjType.str, wrong);
+        auto obj = ks.lookTyped(key, ObjType.str, wrong);
         if (wrong)
             repWrongType(o);
         else if (obj is null)
@@ -439,7 +439,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             }
             long n = 0;
             foreach (ref a; args)
-                n += ks.exists(a.str) ? 1 : 0;
+                n += ks.seen(a.str);
             repInt(o, n);
             break;
         }
@@ -450,7 +450,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 arityErr(o, "type");
                 break;
             }
-            auto obj = ks.lookup(args[0].str);
+            auto obj = ks.look(args[0].str);
             repSimple(o, obj is null ? "none" : obj.typeName);
             break;
         }
@@ -632,7 +632,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 arityErr(o, inSec ? "ttl" : "pttl");
                 break;
             }
-            auto obj = ks.lookup(args[0].str);
+            auto obj = ks.look(args[0].str);
             if (obj is null)
             {
                 repInt(o, -2);
@@ -677,7 +677,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 arityErr(o, "dump");
                 break;
             }
-            auto obj = ks.lookup(args[0].str);
+            auto obj = ks.look(args[0].str);
             if (obj is null)
             {
                 repNullBulk(o);
@@ -905,6 +905,8 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 char[24] sb = void;
                 ifeqFail = existing is null || existing.str.bytes(sb) != ifeqVal;
             }
+            if (wantGet)
+                *(existing is null ? &gKeysMissed : &gKeysFound) += 1;
             if ((nx && existing !is null) || (xx && existing is null) || ifeqFail)
             {
                 gWriteNoOp = true;
@@ -1021,7 +1023,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.str, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.str, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -1071,7 +1073,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.str, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.str, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -1143,7 +1145,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.str, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.str, wrong);
             if (wrong)
                 repWrongType(o);
             else if (obj is null)
@@ -1160,7 +1162,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.str, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.str, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -1214,7 +1216,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.str, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.str, wrong);
             if (wrong)
                 repWrongType(o);
             else
@@ -1393,8 +1395,8 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                     newTtl = absExpire == 0 ? 1 : cast(ulong) absExpire;
                 else if (keepttl)
                     newTtl = kept;
-                if (oldTtl != 0 || newTtl != 0)
-                    ks.retimeExpire(args[j].str, oldTtl, newTtl);
+                if (newTtl != 0)
+                    ks.retimeExpire(args[j].str, 0, newTtl); // (setStr has seen to the old one)
                 obj.expireAtMs = newTtl;
                 notifyKeyspaceEvent(NClass.str, "set", args[j].str);
                 if (expireGiven)
@@ -1433,7 +1435,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             repArrayHeader(o, args.length);
             foreach (ref a; args)
             {
-                auto obj = ks.lookup(a.str);
+                auto obj = ks.look(a.str);
                 if (obj !is null && obj.type == ObjType.str)
                     repStrVal(o, obj.str);
                 else
@@ -1484,7 +1486,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.list, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.list, wrong);
             if (wrong)
                 repWrongType(o);
             else
@@ -1550,7 +1552,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.list, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.list, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -1584,7 +1586,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.list, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.list, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -1689,7 +1691,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.hash, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.hash, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -1710,7 +1712,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.hash, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.hash, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -2017,7 +2019,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.hash, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.hash, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -2506,7 +2508,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.hash, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.hash, wrong);
             if (wrong)
                 repWrongType(o);
             else
@@ -2521,7 +2523,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.hash, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.hash, wrong);
             if (wrong)
                 repWrongType(o);
             else
@@ -2538,7 +2540,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.hash, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.hash, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -2683,7 +2685,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.set, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.set, wrong);
             if (wrong)
                 repWrongType(o);
             else
@@ -2698,7 +2700,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.set, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.set, wrong);
             if (wrong)
                 repWrongType(o);
             else
@@ -2713,7 +2715,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.set, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.set, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -2933,7 +2935,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.zset, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.zset, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -2993,7 +2995,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.zset, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.zset, wrong);
             if (wrong)
                 repWrongType(o);
             else
@@ -3021,7 +3023,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 }
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.zset, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.zset, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -3403,6 +3405,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             import core.atomic : atomicLoad, MemoryOrder;
             import dreads.obj : gBlockedClients, gConnectedClients, gDbs, gExpiredKeys, gExpiredFields,
                 gEvictedKeys, gPauseUntilMs, gPauseAll;
+            import dreads.info;
             import dreads.limits : gOutputKills, gRejectedConnections;
             import dreads.stream : nowMs;
 
@@ -3414,6 +3417,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
 
                 ib.append("# Server\r\nredis_version:" ~ redisCompatVersion
                         ~ "\r\nserver_name:dreads\r\n");
+                putServer(ib, nowMs());
             }
             // CLIENT PAUSE visibility: reason/actions/remaining-ms (Valkey INFO
             // clients). paused_actions reflects the current (stacked) restriction.
@@ -3434,10 +3438,10 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             n = snprintf(b.ptr, b.length,
                     "total_blocking_keys:%lld\r\ntotal_blocking_keys_on_nokey:%lld\r\n", bkeys, bnokey);
             ib.append(b[0 .. n]);
+            ib.append("# Memory\r\n");
+            putMemory(ib, usedMemory(), memoryPeak()); // (its place and extent: see mergeInfoTexts)
             n = snprintf(b.ptr, b.length,
-                    "# Memory\r\nused_memory:%llu\r\nmem_clients_normal:%llu\r\n"
-                    ~ "maxmemory:%llu\r\nmaxmemory_policy:%.*s\r\n",
-                    usedMemory(), connBytesUsed(), gConfig.maxmemory,
+                    "mem_clients_normal:%llu\r\nmaxmemory_policy:%.*s\r\n", connBytesUsed(),
                     cast(int) gConfig.maxmemoryPolicy.length, gConfig.maxmemoryPolicy.ptr);
             ib.append(b[0 .. n]);
             n = snprintf(b.ptr, b.length, "number_of_cached_scripts:%zu\r\n",
@@ -3455,6 +3459,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                         migrateCachedCount(), atomicLoad!(MemoryOrder.raw)(gRejectedConnections),
                         atomicLoad!(MemoryOrder.raw)(gOutputKills));
                 ib.append(b[0 .. n]);
+                putStats(ib);
                 long trackers;
                 size_t keys, readers, prefixes;
                 trackInfo(trackers, keys, readers, prefixes);
@@ -3504,6 +3509,8 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                     }
                 }
             }
+            putReplication(ib);
+            putCpu(ib);
             // Per-command stats. Counters are real (calls/rejected/failed); usec
             // is not tracked (no per-command clock — see BLACKBOX-TODO.md), so it
             // is reported as 0. Only commands with activity are listed.
@@ -3528,6 +3535,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
 
                 appendErrorstats(ib); // # Errorstats\r\nerrorstat_<code>:count=N
             }
+            ib.append(gConfig.clusterEnabled ? "# Cluster\r\ncluster_enabled:1\r\n" : "# Cluster\r\ncluster_enabled:0\r\n");
             ib.append("# Keyspace\r\n");
             // raw dict count, like Redis/DBSIZE: a logically-expired key that
             // hasn't been reaped yet still counts (the test with active-expire
@@ -3535,15 +3543,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             static void dbLine(ref ByteBuffer ib, ref char[1024] b, size_t idx,
                     ref Keyspace db) @nogc nothrow
             {
-                size_t live = 0, volatileKeys = 0, volatileItems = 0;
-                foreach (k, ref v; db)
-                {
-                    live++;
-                    if (v.expireAtMs != 0)
-                        volatileKeys++;
-                    if (v.type == ObjType.hash && v.hash.hasFieldTTL)
-                        volatileItems++; // a hash carrying >=1 field TTL (HEXPIRE)
-                }
+                immutable live = db.length, volatileKeys = db.withTime, volatileItems = db.withFieldTime;
                 if (live == 0)
                     return;
                 auto n = snprintf(b.ptr, b.length,
@@ -3575,6 +3575,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             }
             if (!ksIsGlobal) // standalone keyspace (unit tests): report as db0
                 dbLine(ib, b, 0, ks);
+            onlyWanted(ib, 0, args.length, (size_t i) => args[i].str);
             repVerbatim(o, "txt", cast(const(char)[]) ib.data); // RESP3 verbatim, RESP2 bulk
             break;
         }
@@ -3594,7 +3595,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.str, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.str, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -3874,7 +3875,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.hash, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.hash, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -3942,7 +3943,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.set, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.set, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -3984,7 +3985,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.zset, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.zset, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -4009,7 +4010,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.zset, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.zset, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -4172,7 +4173,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.stream, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.stream, wrong);
             if (wrong)
                 repWrongType(o);
             else
@@ -4207,7 +4208,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, ObjType.stream, wrong);
+            auto obj = ks.lookTyped(args[0].str, ObjType.stream, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -4395,7 +4396,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             }
             long n = 0;
             foreach (ref a; args)
-                n += ks.exists(a.str) ? 1 : 0;
+                n += ks.seen(a.str);
             repInt(o, n);
             break;
         }
@@ -4494,7 +4495,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repError(o, "ERR source and destination objects are the same");
                 break;
             }
-            auto src = ks.lookup(args[0].str);
+            auto src = ks.look(args[0].str);
             if (src is null || (!replace && destKs.exists(args[1].str)))
             {
                 repInt(o, 0);
@@ -4517,7 +4518,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 arityErr(o, name.length == 10 ? "expiretime" : "pexpiretime");
                 break;
             }
-            auto obj = ks.lookup(args[0].str);
+            auto obj = ks.look(args[0].str);
             if (obj is null)
                 repInt(o, -2);
             else if (obj.expireAtMs == 0)
@@ -4660,6 +4661,19 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
         }
     case cmdIx!"role":
         {
+            import dreads.info : myRole;
+
+            auto me = myRole();
+            if (me.replica)
+            {
+                repArrayHeader(o, 5);
+                repBulk(o, "slave");
+                repBulk(o, me.host);
+                repInt(o, 0); // (what port it has for clients is not known here)
+                repBulk(o, me.linked ? "connected" : "connect");
+                repInt(o, 0);
+                break;
+            }
             repArrayHeader(o, 3);
             repBulk(o, "master");
             repInt(o, 0);
@@ -5429,7 +5443,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             }
             immutable gfull = globNeedsFull(pat); // the matcher, chosen once
             bool wrong;
-            auto obj = ks.lookupTyped(args[0].str, isHash ? ObjType.hash : ObjType.set, wrong);
+            auto obj = ks.lookTyped(args[0].str, isHash ? ObjType.hash : ObjType.set, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -6347,7 +6361,7 @@ private void setStore(ref Keyspace ks, const(RVal)[] args, char op,
         foreach (ref a; srcs)
         {
             bool wrong;
-            auto obj = ks.lookupTyped(a.str, ObjType.set, wrong);
+            auto obj = ks.lookTyped(a.str, ObjType.set, wrong);
             if (wrong)
             {
                 tmp.free();
@@ -6367,7 +6381,7 @@ private void setStore(ref Keyspace ks, const(RVal)[] args, char op,
         foreach (i, ref a; srcs)
         {
             bool wrong;
-            auto obj = ks.lookupTyped(a.str, ObjType.set, wrong);
+            auto obj = ks.lookTyped(a.str, ObjType.set, wrong);
             if (wrong)
             {
                 repWrongType(o);
@@ -6545,7 +6559,7 @@ private void setCombine(ref Keyspace ks, const(RVal)[] args, bool inter,
     foreach (i, ref a; args)
     {
         bool wrong;
-        auto obj = ks.lookupTyped(a.str, ObjType.set, wrong);
+        auto obj = ks.lookTyped(a.str, ObjType.set, wrong);
         if (wrong)
         {
             repWrongType(o);
@@ -6600,7 +6614,7 @@ private void setUnion(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @no
     foreach (ref a; args)
     {
         bool wrong;
-        auto obj = ks.lookupTyped(a.str, ObjType.set, wrong);
+        auto obj = ks.lookTyped(a.str, ObjType.set, wrong);
         if (wrong)
         {
             repWrongType(o);
@@ -6992,7 +7006,7 @@ private void xread(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
             return;
         }
         bool wrong;
-        ks.lookupTyped(rest[k].str, ObjType.stream, wrong);
+        ks.lookTyped(rest[k].str, ObjType.stream, wrong);
         if (wrong)
         {
             repWrongType(o);
@@ -7343,7 +7357,7 @@ private void objectCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @n
         repError(o, "ERR wrong number of arguments for 'object' command");
         return;
     }
-    auto obj = ks.lookup(args[1].str, false); // introspection: don't count as access
+    auto obj = ks.look(args[1].str, false); // introspection: no access for LRU
     if (obj is null)
     {
         repNullBulk(o);

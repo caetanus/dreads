@@ -285,6 +285,7 @@ final class Replicator
     // path (isLeader is checked on every write).
     package shared bool leaderFlag;
     package shared uint leaderIdVal;
+    package shared uint answeringPub;
     package shared ulong snapIndexVal;
     // Compaction handshake: raft raises this when the log is safe+worthwhile to
     // compact; the main loop (which owns the keyspace) supplies the snapshot.
@@ -378,6 +379,22 @@ final class Replicator
     @property bool isLeader() @nogc nothrow
     {
         return atomicLoad(leaderFlag);
+    }
+
+    /// Of a leader: how many of the others answer it.
+    @property uint answering() @nogc nothrow
+    {
+        return atomicLoad(answeringPub);
+    }
+
+    /// Whether there is a leader, and where, if it was named at the start.
+    void leaderHost(out const(char)[] host, out bool known) @nogc nothrow
+    {
+        immutable id = atomicLoad(leaderIdVal);
+        known = id != 0;
+        foreach (ref p; bootPeers)
+            if (known && p.id == id)
+                host = p.host;
     }
 
     @property ulong currentTerm() @nogc nothrow
@@ -1698,6 +1715,7 @@ private final class RaftWorker
                     && MonoTime.currTime - persistSince > DISK_PATIENCE)
                 return;
             node.tick();
+            atomicStore(rep.answeringPub, node.answering);
             auto rd = node.takeReady();
             processReadyLocked(rd);
         }

@@ -68,6 +68,13 @@ private void one(Env e, string mode, ushort port, Report rep)
         rep.fail("the one in database 3 is left");
     c("SELECT", 0);
     rep.want("the field that had no time", c("HGETALL", "h2").toString, "[stays, 2]");
+
+    // a database where only fields have a time
+    c("SELECT", 5);
+    c.many([q("HSET", "only", "f", 1), q("HPEXPIRE", "only", 200, "FIELDS", 1, "f")]);
+    if (!eventually(() => c("DBSIZE").num == 0, 5.seconds))
+        rep.fail("a hash whose only field ran out is left, no key had a time");
+    c("SELECT", 0);
     rep.want("those that stay", c("EXISTS", "s1").num == 1 && c("GET", "s2") == "2" && c("PTTL", "s3").num > 900_000 && c("PTTL", "s4").num > 800_000, true);
     long heard;
     bool[string] seen;

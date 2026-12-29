@@ -466,7 +466,7 @@ public void xrevrange(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref
         return;
     }
     bool wrong;
-    auto obj = ks.lookupTyped(args[0].str, ObjType.stream, wrong);
+    auto obj = ks.lookTyped(args[0].str, ObjType.stream, wrong);
     if (wrong)
     {
         repWrongTypeS(o);
@@ -604,7 +604,7 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
         return;
     }
     bool wrong;
-    auto obj = ks.lookupTyped(args[1].str, ObjType.stream, wrong);
+    auto obj = ks.lookTyped(args[1].str, ObjType.stream, wrong);
     if (wrong)
     {
         repWrongTypeS(o);
@@ -1466,7 +1466,7 @@ public void xpending(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nog
         return;
     }
     bool wrong;
-    auto obj = ks.lookupTyped(args[0].str, ObjType.stream, wrong);
+    auto obj = ks.lookTyped(args[0].str, ObjType.stream, wrong);
     if (wrong)
     {
         repWrongTypeS(o);

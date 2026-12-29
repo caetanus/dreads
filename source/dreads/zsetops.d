@@ -292,7 +292,7 @@ public void zrangeGeneric(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
         return;
     }
     bool wrong;
-    auto obj = ks.lookupTyped(args[0].str, ObjType.zset, wrong);
+    auto obj = ks.lookTyped(args[0].str, ObjType.zset, wrong);
     if (wrong)
     {
         repWrongTypeZ(o);
@@ -336,7 +336,7 @@ public void zrangestore(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, r
         return;
     }
     bool wrong;
-    auto src = ks.lookupTyped(args[1].str, ObjType.zset, wrong);
+    auto src = ks.lookTyped(args[1].str, ObjType.zset, wrong);
     if (wrong)
     {
         repWrongTypeZ(o);
@@ -392,7 +392,7 @@ public void zlexRange(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
         return;
     }
     bool wrong;
-    auto obj = ks.lookupTyped(args[0].str, ObjType.zset, wrong);
+    auto obj = ks.lookTyped(args[0].str, ObjType.zset, wrong);
     if (wrong)
     {
         repWrongTypeZ(o);
@@ -451,7 +451,7 @@ public void zrandmember(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, r
         return;
     }
     bool wrong;
-    auto obj = ks.lookupTyped(args[0].str, ObjType.zset, wrong);
+    auto obj = ks.lookTyped(args[0].str, ObjType.zset, wrong);
     if (wrong)
     {
         repWrongTypeZ(o);
@@ -774,7 +774,7 @@ public void zsetCombine(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
     auto srcs = arena.allocArray!(RObj*)(keys.length);
     foreach (k; 0 .. keys.length)
     {
-        auto obj = ks.lookup(keys[k].str);
+        auto obj = ks.look(keys[k].str);
         if (obj !is null && obj.type != ObjType.zset && obj.type != ObjType.set)
         {
             repWrongTypeZ(o);
