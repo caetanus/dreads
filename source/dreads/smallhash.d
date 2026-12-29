@@ -8,11 +8,12 @@ module dreads.smallhash;
 // API mirrors `Dict!StrVal`. See [[small-collections-llvm]]; free()/RAII, no
 // ~this (union field).
 
+import core.stdc.string : memcpy;
 import dreads.dict : Dict, StrVal;
 import dreads.alloc : KeyspaceAllocator;
 import emplace.vector : Vector;
 import emplace.hashmap : HashMap;
-import std.experimental.allocator : reallocate;
+import dreads.alloc : regrow;
 
 // Field-TTL side-map, keyed by field name -> absolute deadline (ms). Keyspace
 // data, so it routes through KeyspaceAllocator like the rest of the hash.
@@ -104,7 +105,7 @@ struct SmallHash
     private const(char)[] fieldAt(size_t i) const @nogc nothrow @trusted
     {
         auto r = &recs[i];
-        return cast(const(char)[]) blk[r.pos .. r.pos + r.len];
+        return (cast(const(char)*) blk + r.pos)[0 .. r.len];
     }
 
     // ----- queries -----
@@ -437,7 +438,7 @@ struct SmallHash
             grow(needB);
         auto r = &recs[count];
         immutable at = cast(uint)(cast(size_t) cap * Rec.sizeof + blen);
-        blk[at .. at + k.length] = cast(const(ubyte)[]) k[]; // slice copy
+        memcpy(blk + at, k.ptr, k.length);
         r.pos = at;
         r.len = cast(uint) k.length;
         r.v = v;
@@ -460,7 +461,7 @@ struct SmallHash
                 nbc *= 2;
         }
         void[] b = blk is null ? null : (cast(void*) blk)[0 .. blkSize];
-        immutable ok = reallocate(KeyspaceAllocator.instance, b, cast(size_t) ncap * Rec.sizeof + nbc);
+        immutable ok = regrow(KeyspaceAllocator.instance, b, cast(size_t) ncap * Rec.sizeof + nbc);
         assert(ok, "out of memory");
         blk = cast(ubyte*) b.ptr;
         if (ncap != cap)

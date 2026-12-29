@@ -8,10 +8,11 @@ module dreads.smallzset;
 // it spills one-way to the skiplist-backed ZSet. API mirrors ZSet's used
 // surface. free()/RAII, no ~this (union field). See [[small-collections-llvm]].
 
+import core.stdc.string : memcpy;
 import dreads.zset : ZSet;
 import dreads.alloc : KeyspaceAllocator;
 import dreads.mem : allocZeroed;
-import std.experimental.allocator : reallocate;
+import dreads.alloc : regrow;
 
 struct SmallZSet
 {
@@ -38,7 +39,7 @@ struct SmallZSet
 
     private const(char)[] memberAt(size_t i) const @nogc nothrow @trusted
     {
-        return cast(const(char)[]) blob[ents[i].pos .. ents[i].pos + ents[i].len];
+        return (cast(const(char)*) blob + ents[i].pos)[0 .. ents[i].len];
     }
 
     // compare entry i against (s, m) in (score, member-lex) order
@@ -213,12 +214,12 @@ struct SmallZSet
         if (count)
         {
             c.blob = cast(ubyte*) KeyspaceAllocator.instance.allocate(blen).ptr;
-            c.blob[0 .. blen] = blob[0 .. blen];
+            memcpy(c.blob, blob, blen * (*blob).sizeof);
             c.bcap = c.blen = blen;
             c.ents = cast(Ent*) KeyspaceAllocator.instance.allocate(count * Ent.sizeof).ptr;
-            c.ents[0 .. count] = ents[0 .. count];
+            memcpy(c.ents, ents, count * (*ents).sizeof);
             c.scores = cast(double*) KeyspaceAllocator.instance.allocate(count * double.sizeof).ptr;
-            c.scores[0 .. count] = scores[0 .. count];
+            memcpy(c.scores, scores, count * (*scores).sizeof);
             c.cap = c.count = count;
         }
         return c;
@@ -289,7 +290,7 @@ struct SmallZSet
             while (nc < blen + m.length)
                 nc *= 2;
             void[] blk = blob is null ? null : (cast(void*) blob)[0 .. bcap];
-            immutable ok = reallocate(KeyspaceAllocator.instance, blk, nc);
+            immutable ok = regrow(KeyspaceAllocator.instance, blk, nc);
             assert(ok, "out of memory");
             blob = cast(ubyte*) blk.ptr;
             bcap = nc;
@@ -298,18 +299,18 @@ struct SmallZSet
         {
             immutable nc = cap ? cap * 2 : 4;
             void[] eblk = ents is null ? null : (cast(void*) ents)[0 .. cap * Ent.sizeof];
-            immutable okE = reallocate(KeyspaceAllocator.instance, eblk, nc * Ent.sizeof);
+            immutable okE = regrow(KeyspaceAllocator.instance, eblk, nc * Ent.sizeof);
             assert(okE, "out of memory");
             ents = cast(Ent*) eblk.ptr;
             void[] sblk = scores is null ? null : (cast(void*) scores)[0 .. cap * double.sizeof];
-            immutable okS = reallocate(KeyspaceAllocator.instance, sblk, nc * double.sizeof);
+            immutable okS = regrow(KeyspaceAllocator.instance, sblk, nc * double.sizeof);
             assert(okS, "out of memory");
             scores = cast(double*) sblk.ptr;
             cap = nc;
         }
         // append member bytes at the end of the blob
         immutable pos = cast(uint) blen;
-        blob[blen .. blen + m.length] = cast(const(ubyte)[]) m[];
+        memcpy(blob + blen, m.ptr, m.length);
         blen += m.length;
         // find the sorted insert slot, shift the index up, place the entry
         size_t at = count;

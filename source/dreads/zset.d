@@ -100,9 +100,10 @@ private bool nodeLess(double s1, scope const(char)[] m1, double s2, scope const(
 
 private ubyte randomLevel() @nogc nothrow
 {
+    // one level more in 1 of 4: two bits of the draw for each (it has 31)
     ubyte lvl = 1;
-    while (lvl < MAX_LEVEL && (rand() & 0xFFFF) < 0.25 * 0xFFFF)
-        lvl++;
+    for (uint r = rand(); lvl < MAX_LEVEL && (r & 3) == 0; lvl++)
+        r = lvl % 15 == 0 ? rand() : r >> 2;
     return lvl;
 }
 
@@ -360,19 +361,28 @@ public struct ZSet
         ZNode*[MAX_LEVEL] update = void;
         size_t[MAX_LEVEL] rankAt = void;
         auto x = header;
-        for (int i = levelCount - 1; i >= 0; i--)
+        size_t rank = 0;
+        // Found not to come before: the level below often leads to it too. (Once there is one,
+        // no list ends before it: a node is in all the levels below its own.)
+        const(ZNode)* past;
+        for (int i = levelCount - 1; i >= 0; i--) // (levelCount <= MAX_LEVEL)
         {
-            rankAt[i] = i == levelCount - 1 ? 0 : rankAt[i + 1];
             for (;;)
             {
                 auto l = x.at(i);
                 auto f = l.forward;
-                if (f is null || !nodeLess(f.score, f.member, s, member))
+                if (f is past)
                     break;
-                rankAt[i] += l.span;
+                if (!nodeLess(f.score, f.member, s, member))
+                {
+                    past = f;
+                    break;
+                }
+                rank += l.span;
                 x = f;
             }
-            update[i] = x;
+            rankAt.ptr[i] = rank;
+            update.ptr[i] = x;
         }
         auto lvl = randomLevel();
         if (lvl > levelCount)
@@ -406,17 +416,23 @@ public struct ZSet
     private void sklDelete(double s, scope const(char)[] member) @nogc nothrow
     {
         ZNode*[MAX_LEVEL] update = void;
+        const(ZNode)* past; // (as in sklInsert)
         auto x = header;
         for (int i = levelCount - 1; i >= 0; i--)
         {
             for (;;)
             {
                 auto f = x.at(i).forward;
-                if (f is null || !nodeLess(f.score, f.member, s, member))
+                if (f is past)
                     break;
+                if (!nodeLess(f.score, f.member, s, member))
+                {
+                    past = f;
+                    break;
+                }
                 x = f;
             }
-            update[i] = x;
+            update.ptr[i] = x;
         }
         auto n = x.levels[0].forward;
         if (n is null || n.score != s || cmpMember(n.member, member) != 0)

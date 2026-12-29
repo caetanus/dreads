@@ -1503,6 +1503,18 @@ private bool[gCmdCats.length] buildMultiKey()
     return t;
 }
 
+// Where the only key of command `i` is, for those that have one and always there; 0: ask further.
+private immutable ubyte[gCmdCats.length] gOneKeyAt = () {
+    ubyte[gCmdCats.length] t;
+    foreach (i, ref c; gCmdCats)
+    {
+        immutable at = gRouteFirstKey[i];
+        if (at >= 1 && at < 256 && !gCmdMultiKey[i] && c.name != "object" && c.name != "memory" && c.name != "xgroup" && c.name != "xinfo")
+            t[i] = cast(ubyte) at;
+    }
+    return t;
+}();
+
 /// The routing SLOT of a command, enforcing Redis Cluster's same-slot rule:
 ///   >=0  the slot every key hashes to (caller maps slot→shard)
 ///   -1   keyless / single-key-missing → caller runs locally
@@ -1519,6 +1531,9 @@ int commandRouteSlot(int i, scope const(char)[] lname, scope const(RVal)[] arr) 
 
     if (i < 0)
         return -1;
+    assert(i < gCmdCats.length); // (a number of aclCmdIndex)
+    if (immutable at = gOneKeyAt.ptr[i])
+        return at < arr.length ? cast(int) keyToSlot((() @trusted => arr.ptr[at].str)()) : -1;
     // CONTAINER commands whose key sits after the subcommand (arg[2]): OBJECT
     // ENCODING/FREQ/IDLETIME/REFCOUNT and MEMORY USAGE — both supported
     // (DRIFT.md), but the keyspec tables index them by the SUBCOMMAND name so the

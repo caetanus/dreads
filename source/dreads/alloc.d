@@ -267,7 +267,8 @@ struct KeyspaceAllocator
 {
     static @property ref DataAllocator instance() @nogc nothrow @trusted
     {
-        return gDataAllocs[gDataSlot];
+        assert(gDataSlot < MAX_SHARDS); // (a shard's or a partition's number, or one of the slots above, only)
+        return gDataAllocs.ptr[gDataSlot];
     }
 }
 
@@ -277,7 +278,8 @@ struct ConnAllocator
 {
     static @property ref ConnAllocatorT instance() @nogc nothrow @trusted
     {
-        return gConnAllocs[gAllocShard];
+        assert(gAllocShard < MAX_SHARDS);
+        return gConnAllocs.ptr[gAllocShard];
     }
 }
 
@@ -321,6 +323,44 @@ ulong connBytesUsed() @nogc nothrow @trusted
     assert(keyspaceBytesUsed() >= before + 500);
     KeyspaceAllocator.instance.deallocate(b);
     assert(keyspaceBytesUsed() == before);
+}
+
+/// A block grown to `n` bytes, what was in it kept. False: no memory, and the block is as it was.
+/// The library's `reallocate` for the big ones, which may grow where they are; a small one it
+/// moves, with a copy that looks for overlaps first, in the runtime: dear for a few bytes.
+bool regrow(A)(ref A alloc, ref void[] blk, size_t n) @nogc nothrow @trusted
+{
+    import core.stdc.string : memcpy;
+    import std.experimental.allocator : reallocate;
+
+    if (blk.length > 512 || n < blk.length)
+        return reallocate(alloc, blk, n);
+    auto more = alloc.allocate(n);
+    if (more.length != n)
+        return false;
+    if (blk.length)
+    {
+        memcpy(more.ptr, blk.ptr, blk.length);
+        alloc.deallocate(blk);
+    }
+    blk = more;
+    return true;
+}
+
+@nogc nothrow unittest
+{
+    immutable before = KeyspaceAllocator.instance.bytesUsed;
+    void[] b;
+    foreach (i, n; [16, 64, 100, 500, 512, 513, 3000, 9000])
+    {
+        immutable had = b.length;
+        assert(regrow(KeyspaceAllocator.instance, b, n) && b.length == n);
+        foreach (x; cast(ubyte[]) b[0 .. had])
+            assert(x == i); // (what the round before wrote)
+        (cast(ubyte[]) b)[] = cast(ubyte)(i + 1);
+    }
+    KeyspaceAllocator.instance.deallocate(b);
+    assert(KeyspaceAllocator.instance.bytesUsed == before);
 }
 
 // Contract guard: `reallocate` across a Segregator threshold (b.length <= t < s)

@@ -261,9 +261,11 @@ public struct StrVal
     /// the current allocation when it fits; embstr/raw by length.
     void assign(scope const(char)[] nv) @nogc nothrow @trusted
     {
+        import core.stdc.string : memmove;
+
         if (isStrKind && str_.ptr !is null && nv.length <= str_.length)
         {
-            (cast(char*) str_.ptr)[0 .. nv.length] = nv[]; // slice copy, not memcpy
+            memmove(cast(char*) str_.ptr, nv.ptr, nv.length); // (nv may be of this value)
             str_ = str_.ptr[0 .. nv.length];
         }
         else
@@ -333,6 +335,7 @@ static assert(StrVal.sizeof == 16);
 /// Redis's canonical-integer test: `v` must be exactly the decimal form of the
 /// returned long (so "007", "+5", "-0", " 5" and overflow all fail). Round-trip:
 /// parse, then require the reformat to equal the input.
+pragma(inline, true)
 public bool canonicalInt(scope const(char)[] v, out long iv) @nogc nothrow @trusted
 {
     if (v.length == 0 || v.length > 20)

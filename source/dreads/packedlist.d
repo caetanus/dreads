@@ -61,10 +61,14 @@ struct Segment
     /// Bytes a value of length `n` will occupy (payload + the two length fields).
     static uint entryCost(size_t n) @nogc nothrow { return cast(uint)(OVH + n); }
 
-    private void ensureTail(uint need) @nogc nothrow @trusted
+    pragma(inline, true) private void ensureTail(uint need) @nogc nothrow @trusted
     {
-        if (tail + need <= cap)
-            return;
+        if (tail + need > cap)
+            makeTail(need);
+    }
+
+    pragma(inline, false) private void makeTail(uint need) @nogc nothrow @trusted
+    {
         // Reclaiming the dead front gap may be enough — cheaper than growing.
         immutable live = tail - head;
         if (head > 0 && live + need <= cap)
@@ -159,7 +163,7 @@ struct Segment
     {
         assert(cnt > 0);
         immutable len = rd32(buf + head);
-        return cast(const(char)[]) buf[head + HDR .. head + HDR + len];
+        return (cast(const(char)*) buf + head + HDR)[0 .. len];
     }
 
     const(char)[] back() const @nogc nothrow @trusted
@@ -197,7 +201,7 @@ struct Segment
         foreach (_; 0 .. cnt)
         {
             immutable len = rd32(buf + off);
-            auto r = dg(cast(const(char)[]) buf[off + HDR .. off + HDR + len]);
+            auto r = dg((cast(const(char)*) buf + off + HDR)[0 .. len]);
             if (r)
                 return r;
             off += OVH + len;
@@ -311,7 +315,7 @@ struct Segment
         foreach (_; 0 .. cnt)
         {
             immutable len = rd32(buf + off);
-            if (buf[off + HDR .. off + HDR + len] == cast(const(ubyte)[]) pivot)
+            if ((cast(const(char)*) buf + off + HDR)[0 .. len] == pivot)
             {
                 write(splice(before ? off : off + OVH + len, 0, entryCost(v.length)), v);
                 cnt++;
@@ -333,7 +337,7 @@ struct Segment
         {
             immutable len = rd32(buf + (back ? off - HDR : off)), size = OVH + len;
             immutable at = back ? off - size : off;
-            if (buf[at + HDR .. at + HDR + len] == cast(const(ubyte)[]) v)
+            if ((cast(const(char)*) buf + at + HDR)[0 .. len] == v)
             {
                 gone++;
                 cnt--;
@@ -403,7 +407,7 @@ struct Segment
         foreach (_; start .. end)
         {
             immutable len = rd32(buf + off);
-            auto r = dg(cast(const(char)[]) buf[off + HDR .. off + HDR + len]);
+            auto r = dg((cast(const(char)*) buf + off + HDR)[0 .. len]);
             if (r)
                 return r;
             off += OVH + len;
@@ -443,7 +447,7 @@ struct Segment
         while (idx < end)
         {
             immutable len = rd32(buf + off);
-            auto r = dg(cast(const(char)[]) buf[off + HDR .. off + HDR + len]);
+            auto r = dg((cast(const(char)*) buf + off + HDR)[0 .. len]);
             if (r)
                 return r;
             off += OVH + len;
@@ -458,7 +462,7 @@ struct Segment
         assert(i < cnt);
         immutable off = offOf(i);
         immutable len = rd32(buf + off);
-        return cast(const(char)[]) buf[off + HDR .. off + HDR + len];
+        return (cast(const(char)*) buf + off + HDR)[0 .. len];
     }
 
     void free() @nogc nothrow @trusted

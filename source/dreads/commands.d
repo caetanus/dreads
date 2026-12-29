@@ -15,7 +15,7 @@ import dreads.dict : canonicalInt, Dict, StrVal, Unit, ValKind;
 import dreads.aclcat : gCmdCats, cmdIx;
 import dreads.acl : aclCmdIndex;
 import dreads.smallset : SmallSet;
-import dreads.mem : Arena, ByteBuffer, mallocAppend, written;
+import dreads.mem : Arena, ByteBuffer, copyTo, mallocAppend, written;
 import dreads.amqpdry : listGrew;
 import dreads.notify : notifyKeyspaceEvent, notifyKeyspaceEventDb, NClass, gNotifyDb;
 import dreads.obj : gKeysFound, gKeysMissed, dbNumber, Keyspace, ObjType, RObj, gDbs, NUM_DBS, RESP_DBS, gExpiredFields, gImportMode,
@@ -83,6 +83,7 @@ private void markSlow(int idx, ref const ByteBuffer o, size_t at) @nogc nothrow
         gWriteNoOp = true;
 }
 
+pragma(inline, true)
 private bool saysNothing(ubyte means, scope const(ubyte)[] r) @nogc nothrow
 {
     switch (r[0])
@@ -261,6 +262,27 @@ public void timeAll(bool all) @trusted @nogc nothrow
     gPlainArgs[1] = all ? size_t.max : 2;
 }
 
+/// `name` in capitals, in `room`; nothing of a name longer than it.
+public char[] upperName(size_t N)(return ref char[N] room, scope const(char)[] name) @trusted @nogc nothrow pure
+{
+    if (name.length > N)
+        return null;
+    auto to = room.ptr;
+    foreach (i, ch; name)
+        to[i] = cast(char)(ch - ((cast(ubyte)(ch - 'a') < 26) << 5));
+    return to[0 .. name.length];
+}
+
+/// What a table with a place for each command says of command `op`, a number that
+/// aclCmdIndex gave (and not -1): it numbers the same list that such a table is as long as.
+pragma(inline, true)
+public auto ofOp(A)(ref const A table, int op) @trusted @nogc nothrow
+        if (A.length == gCmdCats.length)
+{
+    assert(op >= 0 && op < gCmdCats.length);
+    return table.ptr[op];
+}
+
 /// Executes one client command, appending the reply to o.
 /// Returns false when the connection should be closed (QUIT).
 /// (Inlined, so that a command that is not timed does not pay for one more call.)
@@ -270,7 +292,7 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
 {
     import dreads.slowlog : gSlowTicks, ticks;
 
-    immutable timed = knownIdx < 0 || cmd.arr.length >= gTimedFrom[knownIdx];
+    immutable timed = knownIdx < 0 || cmd.arr.length >= gTimedFrom.ofOp(knownIdx);
     immutable from = timed ? ticks() : 0;
     immutable keep = dispatchIn(cmd, ks, o, arena, applyTime, knownIdx);
     if (timed)
@@ -329,13 +351,17 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
     // the client's original casing — scripts routinely send lowercase). Built on
     // first use: only a few cases read it, so GET/SET never pay the copy.
     const(char)[] unameCache = null;
+    /// One letter of it: for the commands that share a case.
+    char letter(size_t i)
+    {
+        return cast(char)(name[i] & 0xDF);
+    }
+
     const(char)[] uname()
     {
         if (unameCache is null)
         {
-            foreach (i, c; name)
-                unameBuf[i] = c >= 'a' && c <= 'z' ? cast(char)(c - 32) : c;
-            unameCache = cast(const(char)[]) unameBuf[0 .. name.length];
+            unameCache = upperName(unameBuf, name);
         }
         return unameCache;
     }
@@ -1245,7 +1271,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
         {
             if (args.length != 2)
             {
-                arityErr(o, uname[0] == 'I' ? "incrby" : "decrby");
+                arityErr(o, letter(0) == 'I' ? "incrby" : "decrby");
                 break;
             }
             long delta;
@@ -1254,12 +1280,12 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repError(o, "ERR value is not an integer or out of range");
                 break;
             }
-            if (uname[0] != 'I' && delta == long.min) // DECRBY LLONG_MIN: -delta overflows
+            if (letter(0) != 'I' && delta == long.min) // DECRBY LLONG_MIN: -delta overflows
             {
                 repError(o, "ERR decrement would overflow");
                 break;
             }
-            incrDecr(ks, args[0].str, uname[0] == 'I' ? delta : -delta, o);
+            incrDecr(ks, args[0].str, letter(0) == 'I' ? delta : -delta, o);
             break;
         }
     case cmdIx!"mset":
@@ -1451,7 +1477,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
         {
             if (args.length < 2)
             {
-                arityErr(o, uname[0] == 'L' ? "lpush" : "rpush");
+                arityErr(o, letter(0) == 'L' ? "lpush" : "rpush");
                 break;
             }
             bool wrong;
@@ -1463,12 +1489,12 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             }
             foreach (ref a; args[1 .. $])
             {
-                if (uname[0] == 'L')
+                if (letter(0) == 'L')
                     obj.list.pushFront(a.str);
                 else
                     obj.list.pushBack(a.str);
             }
-            notifyKeyspaceEvent(NClass.list, uname[0] == 'L' ? "lpush" : "rpush", args[0].str);
+            notifyKeyspaceEvent(NClass.list, letter(0) == 'L' ? "lpush" : "rpush", args[0].str);
             listGrew(args[0].str);
             repInt(o, cast(long) obj.list.length);
             break;
@@ -1476,7 +1502,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
     case cmdIx!"lpop":
     case cmdIx!"rpop":
         {
-            listPop(ks, args, uname[0] == 'L', o);
+            listPop(ks, args, letter(0) == 'L', o);
             break;
         }
     case cmdIx!"llen":
@@ -2537,7 +2563,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
         {
             if (args.length != 1)
             {
-                arityErr(o, uname[1] == 'K' ? "hkeys" : (uname[1] == 'V' ? "hvals" : "hgetall"));
+                arityErr(o, letter(1) == 'K' ? "hkeys" : (letter(1) == 'V' ? "hvals" : "hgetall"));
                 break;
             }
             bool wrong;
@@ -2548,8 +2574,8 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             auto len = obj is null ? 0 : obj.hash.length;
-            bool wantKeys = uname[1] == 'K' || uname[1] == 'G';
-            bool wantVals = uname[1] == 'V' || uname[1] == 'G';
+            bool wantKeys = letter(1) == 'K' || letter(1) == 'G';
+            bool wantVals = letter(1) == 'V' || letter(1) == 'G';
             if (wantKeys && wantVals)
             {
                 // HGETALL is a map in RESP3 (%N), a flat array in RESP2 — the
@@ -2733,7 +2759,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
     case cmdIx!"sinter":
     case cmdIx!"sdiff":
         {
-            setCombine(ks, args, uname[1] == 'I', o, arena);
+            setCombine(ks, args, letter(1) == 'I', o, arena);
             break;
         }
     case cmdIx!"sunion":
@@ -3314,7 +3340,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
         {
             import dreads.zsetops : zsetCombine;
 
-            zsetCombine(ks, args, o, arena, uname[1] == 'U' ? 'U' : (uname[1] == 'I' ? 'I' : 'D'), 0);
+            zsetCombine(ks, args, o, arena, letter(1) == 'U' ? 'U' : (letter(1) == 'I' ? 'I' : 'D'), 0);
             break;
         }
     case cmdIx!"zunionstore":
@@ -3323,7 +3349,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
         {
             import dreads.zsetops : zsetCombine;
 
-            zsetCombine(ks, args, o, arena, uname[1] == 'U' ? 'U' : (uname[1] == 'I' ? 'I' : 'D'), 1);
+            zsetCombine(ks, args, o, arena, letter(1) == 'U' ? 'U' : (letter(1) == 'I' ? 'I' : 'D'), 1);
             break;
         }
     case cmdIx!"zintercard":
@@ -3650,11 +3676,17 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repError(o, "ERR string exceeds maximum allowed size (proto-max-bulk-len)");
                 break;
             }
+            if (newLen == oldLen) // all inside of it: in place
+            {
+                copyTo(obj.str.rawMut()[cast(size_t) off .. $], v);
+                notifyKeyspaceEvent(NClass.str, "setrange", args[0].str);
+                repInt(o, cast(long) newLen);
+                break;
+            }
             auto buf = arena.allocArray!char(newLen);
-            buf[] = '\0';
-            if (oldLen)
-                buf[0 .. oldLen] = old[]; // copy before setRaw frees the old buffer
-            buf[cast(size_t) off .. cast(size_t) off + v.length] = v;
+            buf[oldLen .. $] = '\0';
+            copyTo(buf, old); // before setRaw frees the old buffer
+            copyTo(buf[cast(size_t) off .. $], v);
             if (obj is null)
                 ks.setStr(args[0].str, buf);
             else
@@ -3965,8 +3997,8 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
     case cmdIx!"sunionstore":
     case cmdIx!"sdiffstore":
         {
-            // uname[1]: I(nter) / U(nion) / D(iff)
-            setStore(ks, args, uname[1], o, arena);
+            // letter(1): I(nter) / U(nion) / D(iff)
+            setStore(ks, args, letter(1), o, arena);
             break;
         }
 
@@ -4001,7 +4033,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
     case cmdIx!"zpopmin":
     case cmdIx!"zpopmax":
         {
-            zpop(ks, args, uname[5] == 'A', o, arena); // ZPOPM[A]X vs ZPOPM[I]N
+            zpop(ks, args, letter(5) == 'A', o, arena); // ZPOPM[A]X vs ZPOPM[I]N
             break;
         }
     case cmdIx!"zmscore":
@@ -4946,7 +4978,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
         {
             if (args.length < 2)
             {
-                arityErr(o, uname[0] == 'L' ? "lpushx" : "rpushx");
+                arityErr(o, letter(0) == 'L' ? "lpushx" : "rpushx");
                 break;
             }
             bool wrong;
@@ -4963,12 +4995,12 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             }
             foreach (ref a; args[1 .. $])
             {
-                if (uname[0] == 'L')
+                if (letter(0) == 'L')
                     obj.list.pushFront(a.str);
                 else
                     obj.list.pushBack(a.str);
             }
-            notifyKeyspaceEvent(NClass.list, uname[0] == 'L' ? "lpush" : "rpush", args[0].str);
+            notifyKeyspaceEvent(NClass.list, letter(0) == 'L' ? "lpush" : "rpush", args[0].str);
             listGrew(args[0].str);
             repInt(o, cast(long) obj.list.length);
             break;
@@ -5058,7 +5090,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
     case cmdIx!"blpop":
     case cmdIx!"brpop":
         {
-            bool fromLeft = uname[1] == 'L';
+            bool fromLeft = letter(1) == 'L';
             if (args.length < 2)
             {
                 arityErr(o, fromLeft ? "blpop" : "brpop");
@@ -5105,7 +5137,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
     case cmdIx!"bzpopmin":
     case cmdIx!"bzpopmax":
         {
-            bool popMax = uname[6] == 'A'; // BZPOPM[A]X vs BZPOPM[I]N
+            bool popMax = letter(6) == 'A'; // BZPOPM[A]X vs BZPOPM[I]N
             if (args.length < 2)
             {
                 arityErr(o, popMax ? "bzpopmax" : "bzpopmin");
@@ -5246,10 +5278,10 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
 
             if (args.length != 2)
             {
-                arityErr(o, uname[0] == 'S' ? "spublish" : "publish");
+                arityErr(o, letter(0) == 'S' ? "spublish" : "publish");
                 break;
             }
-            immutable shard = uname[0] == 'S';
+            immutable shard = letter(0) == 'S';
             if (gPublishHook is null)
                 repInt(o, 0);
             else
@@ -5427,7 +5459,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
     case cmdIx!"hscan":
     case cmdIx!"sscan":
         {
-            bool isHash = uname[0] == 'H';
+            bool isHash = letter(0) == 'H';
             if (args.length < 2)
             {
                 arityErr(o, isHash ? "hscan" : "sscan");
@@ -6624,6 +6656,12 @@ private void setUnion(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @no
         }
         if (obj is null)
             continue;
+        if (acc.length == 0)
+        {
+            acc.free();
+            acc = obj.set.dup; // (owned by `acc` alone, freed above)
+            continue;
+        }
         foreach (m, ref u; obj.set)
             acc.set(m, Unit());
     }
@@ -6863,12 +6901,17 @@ private struct ScanFound
     void put(const(char)[] s) @nogc nothrow
     {
         if (n == room.length)
-        {
-            auto more = arena.allocArray!(const(char)[])(n ? 2 * n : 32);
-            more[0 .. n] = room[];
-            room = more;
-        }
-        room[n++] = s;
+            widen();
+        (() @trusted => room.ptr[n] = s)(); // (n < room.length: just looked)
+        n++;
+    }
+
+    pragma(inline, false)
+    private void widen() @nogc nothrow
+    {
+        auto more = arena.allocArray!(const(char)[])(n ? 2 * n : 32);
+        more[0 .. n] = room[];
+        room = more;
     }
 
     const(char)[][] items() @nogc nothrow
@@ -7859,7 +7902,7 @@ private immutable bool[gCmdCats.length] gCmdDenyOomByIdx = buildCmdFlags!isDenyO
 /// isWriteCommand keyed by a pre-resolved aclCmdIndex (idx < 0 ⇒ unknown ⇒ false).
 public bool cmdWriteByIdx(int idx) @nogc nothrow
 {
-    return idx >= 0 && gCmdWriteByIdx[idx];
+    return idx >= 0 && gCmdWriteByIdx.ofOp(idx);
 }
 
 /// Under raft: must this command go through the log? The writes, and those the write
@@ -7888,7 +7931,7 @@ private immutable bool[gCmdCats.length] gRaftLogsByIdx = () {
 /// isDenyOomCommand keyed by a pre-resolved aclCmdIndex.
 public bool cmdDenyOomByIdx(int idx) @nogc nothrow
 {
-    return idx >= 0 && gCmdDenyOomByIdx[idx];
+    return idx >= 0 && gCmdDenyOomByIdx.ofOp(idx);
 }
 
 /// Set by the scripting module: true if this EVAL/EVALSHA/FCALL invocation may
