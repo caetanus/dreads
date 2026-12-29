@@ -83,7 +83,7 @@ struct A10Dec
     int depth; // recursion guard for nested described types (stack-overflow DoS)
     enum int MAX_DEPTH = 32;
 
-    private ubyte u8() @nogc nothrow
+    pragma(inline, true) private ubyte u8() @nogc nothrow
     {
         if (i >= p.length)
         {
@@ -93,7 +93,7 @@ struct A10Dec
         return p[i++];
     }
 
-    private ulong be(size_t n) @nogc nothrow
+    pragma(inline, true) private ulong be(size_t n) @nogc nothrow
     {
         if (i + n > p.length)
         {
@@ -101,13 +101,13 @@ struct A10Dec
             return 0;
         }
         ulong v = 0;
-        foreach (k; 0 .. n)
-            v = (v << 8) | p[i + k];
+        foreach (b; p[i .. i + n])
+            v = (v << 8) | b;
         i += n;
         return v;
     }
 
-    private const(ubyte)[] take(size_t n) @nogc nothrow
+    pragma(inline, true) private const(ubyte)[] take(size_t n) @nogc nothrow
     {
         if (i + n > p.length)
         {
