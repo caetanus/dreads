@@ -10722,14 +10722,10 @@ private void threadInfoKeyspace(ref ByteBuffer ib) @trusted @nogc nothrow
         for (uint p = tThread; p < T_PARTS; p += gConfig.threads)
         {
             partLock(p);
-            foreach (k, ref v; *partKeyspace(p, db))
-            {
-                live++;
-                if (v.expireAtMs != 0)
-                    vol++;
-                if (v.type == ObjType.hash && v.hash.hasFieldTTL)
-                    volItems++;
-            }
+            auto ks = partKeyspace(p, db);
+            live += ks.length;
+            vol += ks.withTime;
+            volItems += ks.withFieldTime;
             partUnlock(p);
         }
         if (live == 0)

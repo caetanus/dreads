@@ -3558,23 +3558,21 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             import dreads.shard : sharded, gShardKs, tShard;
 
             if (gInfoKeyspaceHook !is null)
+                gInfoKeyspaceHook(ib); // threads policy: this thread reports several partitions
+            else
             {
-                // threads policy: this thread reports several partitions
-                gInfoKeyspaceHook(ib);
-                repVerbatim(o, "txt", cast(const(char)[]) ib.data);
-                break;
+                auto dbSlice = sharded()
+                    ? gShardKs[tShard * NUM_DBS .. (tShard + 1) * NUM_DBS] : gDbs[];
+                bool ksIsGlobal = false;
+                foreach (i, ref db; dbSlice)
+                {
+                    if (&db is &ks)
+                        ksIsGlobal = true;
+                    dbLine(ib, b, i, db);
+                }
+                if (!ksIsGlobal) // standalone keyspace (unit tests): report as db0
+                    dbLine(ib, b, 0, ks);
             }
-            auto dbSlice = sharded()
-                ? gShardKs[tShard * NUM_DBS .. (tShard + 1) * NUM_DBS] : gDbs[];
-            bool ksIsGlobal = false;
-            foreach (i, ref db; dbSlice)
-            {
-                if (&db is &ks)
-                    ksIsGlobal = true;
-                dbLine(ib, b, i, db);
-            }
-            if (!ksIsGlobal) // standalone keyspace (unit tests): report as db0
-                dbLine(ib, b, 0, ks);
             onlyWanted(ib, 0, args.length, (size_t i) => args[i].str);
             repVerbatim(o, "txt", cast(const(char)[]) ib.data); // RESP3 verbatim, RESP2 bulk
             break;
