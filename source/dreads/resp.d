@@ -281,8 +281,38 @@ public ParseStatus parseValue(scope const(ubyte)[] buf, ref size_t pos,
             return ParseStatus.ok;
         }
     default:
-        return parseInline(buf, pos, arena, val);
+        // (a line stands for a whole command, never for an argument of one)
+        return depth ? ParseStatus.protocolError : parseInline(buf, pos, arena, val);
     }
+}
+
+/// What is wrong with a request that parseValue refused, in Redis' words. `buf` begins with it.
+public void repProtocolError(ref ByteBuffer o, scope const(ubyte)[] buf) @nogc nothrow
+{
+    enum E = "ERR Protocol error: ";
+    if (buf.length == 0 || buf[0] != '*')
+        return repError(o, buf.length && (buf[0] == '$' || buf[0] == ':') ? "ERR Protocol error" : E ~ "too big inline request");
+    size_t p = 1;
+    long n;
+    if (parseLineInt(buf, p, n) != ParseStatus.ok || n < 0 || n > MAX_ARRAY)
+        return repError(o, E ~ "invalid multibulk length");
+    foreach (_; 0 .. n)
+    {
+        if (p >= buf.length)
+            break;
+        if (buf[p] != '$')
+        {
+            char[E.length + 21] t = E ~ "expected '$', got '?'";
+            t[$ - 2] = buf[p];
+            return repError(o, t[]); // (a line end in it becomes a space)
+        }
+        long len;
+        p++;
+        if (parseLineInt(buf, p, len) != ParseStatus.ok || len < 0 || len > MAX_BULK)
+            return repError(o, E ~ "invalid bulk length");
+        p += len + 2;
+    }
+    repError(o, "ERR Protocol error");
 }
 
 // Redis inline commands: a request line that does not start with a RESP marker
@@ -832,6 +862,27 @@ version (unittest)
             assert(pos == 0);
         return v;
     }
+}
+
+unittest // a line among the arguments of a command, with quotes or without
+{
+    Arena a;
+    foreach (bad; ["*1\r\n\"a\"\r\n", "*2\r\n$1\r\na\r\n'b c'\r\n", "*1\r\nfoo\r\n", "*1\r\n\r\n", "*1\r\n*1\r\nfoo\r\n"])
+        parseOne(bad, a, ParseStatus.protocolError);
+    static string told(string bad)
+    {
+        ByteBuffer o;
+        scope (exit)
+            o.release();
+        repProtocolError(o, cast(const(ubyte)[]) bad);
+        return (cast(const(char)[]) o.data).idup;
+    }
+
+    assert(told("*1\r\n\"a\"\r\n") == "-ERR Protocol error: expected '$', got '\"'\r\n");
+    assert(told("*2\r\n$4\r\nPING\r\n\r\n") == "-ERR Protocol error: expected '$', got ' '\r\n");
+    assert(told("*x\r\n") == "-ERR Protocol error: invalid multibulk length\r\n");
+    assert(told("*1\r\n$x\r\n") == "-ERR Protocol error: invalid bulk length\r\n");
+    assert(told("*1\r\n$-7\r\n") == "-ERR Protocol error: invalid bulk length\r\n");
 }
 
 unittest // scalars

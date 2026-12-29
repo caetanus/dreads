@@ -175,6 +175,9 @@ private void packValue(lua_State* L, int idx, ref ByteBuffer o, int depth) nothr
             break;
         }
         {
+            import dreads.cjson : roomFor;
+
+            roomFor(L, 6);
             // array iff every key is an integer in 1..rawlen (like cjson)
             auto n = cast(long) lua_rawlen(L, idx);
             long count = 0;
