@@ -14,7 +14,7 @@ import std.string : lastIndexOf, splitLines;
 
 private enum KEYS = 500_000; // (small ones: a disk that is not up to it would be what is measured)
 private double share; // seconds a mode has for its rewrites
-private enum MARGIN = 0.06; // seconds more than without a rewrite
+private enum MARGIN = 0.06; // seconds more than without a rewrite, for the others
 
 private string[] files(Server s) { return dirEntries(s.dir, SpanMode.shallow).map!(f => f.name).array; }
 
@@ -76,7 +76,8 @@ private final class Writers
 }
 
 /// How long clients wait during a rewrite, and for its reply.
-private string waiting(Client c, Writers w, Waits waits, Report rep)
+/// `copies`: one per shard, one after the other, before the reply.
+private string waiting(Client c, Writers w, Waits waits, int copies, Report rep)
 {
     sleep(500.msecs); // (what is usual)
     immutable usual = w.worst;
@@ -126,7 +127,7 @@ private string waiting(Client c, Writers w, Waits waits, Report rep)
     auto note = format("longest wait %.0f ms (%.0f without), reply in %.0f ms", longest * 1e3, usual * 1e3, reply * 1e3);
     if (turns > counted)
         note ~= format("; %d rewrites not counted, the disk waited up to %.0f ms", turns - counted, disk * 1e3);
-    if (counted > 1 && (replies[1] > .05 || longs[1] > usual + MARGIN))
+    if (counted > 1 && (replies[1] > .05 * copies || longs[1] > usual + MARGIN))
         rep.fail("clients waited, more than once: " ~ note);
     return note;
 }
@@ -202,7 +203,7 @@ private string one(Env e, string mode, ushort port, Report rep)
     foreach (k; iota(0, KEYS, 10_000))
         c.many(iota(k, k + 10_000).map!(i => q("SET", format("k%d", i), "vvvvvvvv")).array);
     auto w = new Writers(port, waits, rep);
-    immutable note = waiting(c, w, waits, rep);
+    immutable note = waiting(c, w, waits, mode[0] == 'T' ? 1 : mode.to!int, rep);
     cutShort(s, c, rep);
     immutable t = w.n;
     eventually(() => iota(4).all!(i => w.n[i] > t[i] + 5)); // (and it goes on)
