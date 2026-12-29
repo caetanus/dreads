@@ -11626,8 +11626,10 @@ pragma(inline, false) private bool serveThreadsChunk(C)(C c, ref ByteBuffer inb,
             break;
         if (gst == ParseStatus.protocolError || gst == ParseStatus.unbalanced)
         {
-            repError(outb, gst == ParseStatus.unbalanced
-                    ? "ERR Protocol error: unbalanced quotes in request" : "ERR Protocol error");
+            if (gst == ParseStatus.unbalanced)
+                repError(outb, "ERR Protocol error: unbalanced quotes in request");
+            else
+                repProtocolError(outb, inb.data[pos .. $]);
             keep = false;
             break;
         }
