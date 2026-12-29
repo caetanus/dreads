@@ -153,9 +153,11 @@ int run(Env e)
         auto l = listenTCP(port, (c) nothrow {}, "0.0.0.0", TCPListenOptions.defaults & ~TCPListenOptions.reusePort);
         scope (exit) l.stopListening;
         s.opts = [];
+        s.second = true;
         s.start;
         rep.want("a port that is taken", s.ends(20.seconds) && s.code == 1, true);
         s.stop;
+        s.second = false;
     }
     foreach (o; [["--aclfile", "x"], ["--rename-command", "FLUSHALL x"]])
     {

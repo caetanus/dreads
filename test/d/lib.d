@@ -263,6 +263,7 @@ final class Client
     private R reply()
     {
         auto l = line();
+        enforce(l.length && "+-:$*_#,(=~>%!".canFind(l[0]), "not a server that speaks RESP: " ~ l); // (another's port)
         immutable t = l[0];
         if (t == '$' || t == '=')
         {
@@ -333,6 +334,16 @@ final class Client
 
     /// MULTI, the commands, EXEC: what EXEC answers.
     R atomic(string[][] cmds...) { return many([q("MULTI")] ~ cmds ~ [q("EXEC")])[$ - 1]; }
+}
+
+/// Does anybody?
+bool listening(ushort port)
+{
+    try
+        connectTCP("127.0.0.1", port).close();
+    catch (Exception)
+        return false;
+    return true;
 }
 
 /// Ask on a connection of its own.
@@ -473,6 +484,7 @@ final class Server
     }
 
     private bool theirs;
+    bool second; /// it is to find its port taken
 
     /// Start it, on an empty directory if `wipe`. Does not wait for it.
     Server start(bool wipe = false)
@@ -484,6 +496,8 @@ final class Server
         dir.mkdirRecurse;
         doing = "starting " ~ bin;
         scope (exit) doing = null;
+        // Another program's server there would get what is for ours, and we its answers.
+        enforce(second || eventually(() => !listening(port), 2.seconds), format("somebody else listens on port %d", port));
         auto log = File(dir.buildPath("log"), "a");
         pid = adoptProcessID(spawnProcess(under ~ [bin, "--port", port.to!string, "--dir", dir] ~ opts, File("/dev/null"), log, log, env, withUs));
         started = true;

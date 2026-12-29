@@ -12,6 +12,7 @@ import core.sync.mutex : Mutex;
 
 import std.digest.sha : SHA1;
 
+import dreads.monitor : monitored, monitorFeed;
 import dreads.commands : dispatch, parseLong;
 import dreads.dict : Dict, StrVal;
 import dreads.lua;
@@ -1145,6 +1146,8 @@ private int redisCallImpl(lua_State* L, bool raise) nothrow @nogc
                 bool, ulong, ulong, int, ref Arena, ref ByteBuffer, ref ByteBuffer) @nogc nothrow;
         if (gScriptCallerCmds !is null)
             (*gScriptCallerCmds)++;
+        if (monitored())
+            (cast(void function(uint, scope const(char)[], scope const(RVal)[]) @nogc nothrow)&monitorFeed)(gCtx.ks.db, "lua", arr);
         st = (cast(ExFn)&executeScriptCommand)(*gCtx.ks, cmd, arr, isWrite,
                 gCtx.clock, gCtx.userId, gScriptResp, *gCtx.arena, gCtx.replyBuf, gCtx.effectBuf);
     }
@@ -2607,6 +2610,8 @@ private void serveCmdSlot() nothrow
         gRunAhead = slot.unit;
         scope (exit)
             gRunAhead = false;
+        if (monitored())
+            monitorFeed(dbi, "lua", cmd.arr);
         slot.status = executeScriptCommand(*siblingDb(dbi), cmd, cmd.arr,
                 slot.isWrite, slot.clock, slot.userId, slot.resp, arena, reply, eff);
     }

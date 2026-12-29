@@ -37,6 +37,7 @@ import dreads.cluster : isForeign;
 import dreads.cmdform : gFormChecked, isWord, refusedForm;
 import dreads.authpw : initAuthPw;
 import dreads.aof : Aof, aofLoad, aofRewrite, aofShardFile;
+import dreads.monitor : monitored;
 import dreads.commands : dispatch, dispatchPlain, globMatch, globMatchAny, isWriteCommand, isPausedByWrite,
     cmdWriteByIdx, cmdDenyOomByIdx, raftLogsByIdx, gScriptWritesHook, propagationOverride, parseLong, gWriteNoOp, dispatchWrite, markNothing, plainIncr;
 import dreads.shard : sharded, myKeyspace, ShardPending;
@@ -1650,9 +1651,7 @@ private Conn* gCmdConn;
 // MONITOR feed: the SET of monitor conn ids (not raw Conn*), resolved to a strong
 // lock via connById at feed time — so a monitor freed cross-fiber can never dangle.
 // Mirrors the CLIENT TRACKING id-set registries (gBcastConns), the Phase-C model.
-// THREAD-LOCAL: a monitor watches ITS OWN shard's command stream (same v1 shard
-// scope as tConnById, which the feed resolves through anyway); a shared Dict here
-// is a rehash double-free across listener threads.
+// THREAD-LOCAL, as tConnById: what they see comes from all threads (dreads.monitor).
 private Dict!Unit gMonitors;
 
 // blocked clients (BLPOP & co.) wake on any write and re-check their keys.
@@ -1869,9 +1868,13 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     gPauseEvt = createManualEvent();
     tAclFree = createManualEvent();
     {
-        import dreads.notify : gNotifyPublish, gPublishHook, parseNotifyFlags;
+        import dreads.notify : gNotifyPublish, gPublishHook, notifyFlagsToString, parseNotifyFlags;
 
-        cast(void) parseNotifyFlags(gConfig.notifyKeyspaceEvents, gNotifyFlags);
+        if (parseNotifyFlags(gConfig.notifyKeyspaceEvents, gNotifyFlags))
+        {
+            char[24] fb = void; // (as CONFIG SET leaves it)
+            gConfig.notifyKeyspaceEvents = notifyFlagsToString(gNotifyFlags, fb[]).idup;
+        }
         {
             import dreads.notify : syncNotifyGate, gFtDirtyHook, gFtFlushHook, gFtClearHook;
             import dreads.ftindex : ftMarkDirty, ftFlush, ftOnClear;
@@ -13137,7 +13140,7 @@ private bool expressEligible(ref Conn c, const ref RVal cmd) nothrow @nogc
             || c.totalSubs != 0)
         return false;
     if (tSlowGate != 0 || (gAclActive && c.user !is null)
-            || gConfig.clusterEnabled || gMonitors.length > 0 || gReplicator !is null)
+            || gConfig.clusterEnabled || monitored() || gReplicator !is null)
         return false;
     if (cmd.type != RType.Array || cmd.arr.length == 0)
         return false;
@@ -13980,6 +13983,10 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
         }
     }
 
+    if (expect(monitored(), false) && (!c.inMulti || opcode == cmdIx!"discard" || opcode == cmdIx!"reset"
+            || opcode == cmdIx!"watch"))
+        feedMonitors(c, cmd.arr);
+
     // A command answered right here, while replies of earlier ones are on their
     // way from other shards: those go first. (The keyed ones are put in order
     // further on, without waiting.)
@@ -14087,6 +14094,8 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             immutable argsWrong = cmd.arr.length != 1;
             if (c.multiDirty || argsWrong)
             {
+                if (expect(monitored(), false))
+                    feedMonitors(c, cmd.arr);
                 c.inMulti = false;
                 c.multiHasWrite = false;
                 c.multiDirty = false;
@@ -14119,10 +14128,14 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
                     : c.watchedCount && !watchHolds(c, unitOwner))
             {
                 gRespProto = c.resp3 ? 3 : 2; // it may have waited
+                if (expect(monitored(), false))
+                    feedMonitors(c, cmd.arr);
                 repNullArray(o); // aborted EXEC: RESP3 null
                 return true;
             }
             gRespProto = c.resp3 ? 3 : 2;
+            if (expect(monitored(), false))
+                feedMonitorsExec(c, cmd, arena);
             // Same-slot transaction whose keys live on a REMOTE owner: ship it
             // as ONE atomic unit (phase 2.5d). Falls through to the per-command
             // replay when it cannot (mixed owners, server-layer commands,
@@ -14198,6 +14211,15 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
         }
     case "RESET":
         {
+            if (txArgsWrong(c, opcode, lname, cmd.arr.length, o))
+                return true;
+            // as a connection just made: whoever lends connections counts on it
+            c.dbp = sharded() ? myKeyspace(0) : &gDbs[0];
+            c.resp3 = false;
+            gRespProto = 2;
+            c.replyOff = c.replySkipNext = false;
+            c.clientName.clear();
+            unregisterMonitor(&c);
             c.inMulti = false;
             c.multiHasWrite = false;
             c.multiDirty = false;
@@ -14512,9 +14534,6 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         else if (redirectIfForeign(opcode, lname, cmd.arr, o))
             return true;
     }
-
-    if (gMonitors.length > 0)
-        feedMonitors(c, cmd);
 
     // A RESP3 client may run ANY command while subscribed (push frames keep
     // messages out-of-band); a RESP2 client is restricted to the pub/sub verbs
@@ -14888,14 +14907,21 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
                 repError(o, "ERR MONITOR isn't allowed for DENY BLOCKING client");
                 return true;
             }
-            if (gMonitors.length < 64)
+            import dreads.monitor : monitorAdd;
+
+            if (gMonitors.get(connIdKey(c.id)) !is null)
+                return true; // (once is enough: Redis says nothing the second time)
+            bool first;
+            if (gMonitors.length >= 64 || !monitorAdd(first))
             {
-                enterSubMode(c); // monitors receive an async stream, like subscribers
-                gMonitors.set(connIdKey(c.id), Unit());
-                repSimple(o, "OK");
-            }
-            else
                 repError(o, "ERR too many monitors");
+                return true;
+            }
+            enterSubMode(c); // monitors receive an async stream, like subscribers
+            gMonitors.set(connIdKey(c.id), Unit());
+            if (first)
+                runTask(() nothrow { monitorLoop(); });
+            repSimple(o, "OK");
             return true;
         }
     case "SAVE":
@@ -15618,7 +15644,7 @@ private void shardsCmd(ref Conn c, ref ByteBuffer o) nothrow
 }
 
 /// Why CONFIG SET does nothing, with the name to blame.
-private void repConfigRefused(ref ByteBuffer o, string name, string value, bool twice) nothrow
+private void repConfigRefused(ref ByteBuffer o, string name, string value, bool twice, bool fixed) nothrow
 {
     import core.stdc.stdio : snprintf;
 
@@ -15628,6 +15654,8 @@ private void repConfigRefused(ref ByteBuffer o, string name, string value, bool 
     long v;
     if (twice)
         o.append("duplicate parameter");
+    else if (fixed)
+        o.append("can't set immutable config");
     else if (name == "maxmemory" || name == "lua-memory-limit" || name == "proto-max-bulk-len"
             || name == "auto-aof-rewrite-min-size" || name == "client-query-buffer-limit" || name == "stream-node-max-bytes")
         o.append("argument must be a memory value");
@@ -15676,6 +15704,81 @@ private void repConfigRefused(ref ByteBuffer o, string name, string value, bool 
             return;
         }
     o.append("\r\n");
+}
+
+/// What CONFIG SET changed since the start, for CONFIG REWRITE. (Any shard's client may do either.)
+private struct ConfigSet
+{
+    import core.internal.spinlock : SpinLock;
+
+    private static shared SpinLock lock;
+    private __gshared string[] names, values;
+
+    static void put(string name, string value) nothrow @trusted
+    {
+        lock.lock();
+        scope (exit)
+            lock.unlock();
+        foreach (i, n; names)
+            if (n == name)
+            {
+                values[i] = value;
+                return;
+            }
+        names ~= name;
+        values ~= value;
+    }
+
+    static string write() nothrow @trusted
+    {
+        import dreads.config : rewriteConfigFile;
+
+        lock.lock();
+        scope (exit)
+            lock.unlock();
+        return rewriteConfigFile(names, values);
+    }
+}
+
+private alias gConfigSet = ConfigSet;
+
+/// The value of a directive that is a field of Config, by its name: `raftNodeId` is `raft-node-id`.
+private void repConfigField(ref ByteBuffer o, string name) nothrow
+{
+    import core.stdc.stdio : snprintf;
+    import dreads.config : Config;
+
+    static string dashed(string s) pure
+    {
+        string r;
+        foreach (ch; s)
+            r ~= ch >= 'A' && ch <= 'Z' ? "-" ~ cast(char)(ch + 32) : [ch];
+        return r;
+    }
+
+    alias Of(string f) = typeof(__traits(getMember, Config, f));
+    switch (name)
+    {
+        static foreach (f; __traits(allMembers, Config))
+            static if (is(Of!f == string) || is(Of!f : long))
+            {
+    case dashed(f):
+                {
+                    const v = __traits(getMember, gConfig, f);
+                    static if (is(Of!f == bool))
+                        return repBulk(o, v ? "yes" : "no");
+                    else static if (is(Of!f == string))
+                        return repBulk(o, v);
+                    else
+                    {
+                        char[24] b = void;
+                        return repBulk(o, b[0 .. snprintf(b.ptr, b.length, "%lld", cast(long) v)]);
+                    }
+                }
+            }
+    default:
+        repBulk(o, "");
+    }
 }
 
 /// CONFIG GET pattern | SET name value | REWRITE | RESETSTAT
@@ -15889,6 +15992,18 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             case "requirepass":
                 repBulk(o, gConfig.requirePass);
                 break;
+            case "unixsocket":
+                repBulk(o, gConfig.unixSocket);
+                break;
+            case "unixsocketperm":
+                repBulk(o, b[0 .. snprintf(b.ptr, b.length, "%o", gConfig.unixSocketPerm)]);
+                break;
+            case "management-port":
+                repLong(o, b, gConfig.mgmtPort);
+                break;
+            case "daemonize", "protected-mode":
+                repBulk(o, "no");
+                break;
             case "bind":
                 repBulk(o, gConfig.bind.length ? gConfig.bind : "* -::*");
                 break;
@@ -15896,7 +16011,7 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
                 repBulk(o, ""); // no scheduled RDB save / no auth / no legacy replicaof
                 break;
             default:
-                repBulk(o, ""); // known name with no value formatter
+                repConfigField(o, nm);
             }
         }
         return;
@@ -15906,7 +16021,7 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
     {
         import std.uni : toLower;
 
-        // apply one directive to `cfg`; 0 = ok, 1 = unknown/startup-only, 2 = bad value
+        // apply one directive to `cfg`; 0 = ok, 1 = unknown, 2 = bad value, 3 = only at the start
         int applyOne(string lname, string value, ref typeof(gConfig) cfg, bool trial) nothrow
         {
             if (lname == "acllog-max-len") // maps to the ACL LOG cap, not gConfig
@@ -15927,7 +16042,10 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
                 // unknown name is still rejected.
                 if (isCompatModeParam(lname))
                     return 0;
-                return 1; // startup-only or unknown parameters
+                foreach (ref m; gCfgMeta)
+                    if (m.name == lname)
+                        return 3;
+                return 1;
             }
             foreach (ref m; gCfgMeta)
             {
@@ -15986,9 +16104,9 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             bool twice;
             foreach (n; names)
                 twice |= n == lname;
-            if (rc == 2 || twice)
+            if (rc >= 2 || twice)
             {
-                repConfigRefused(o, lname, value, twice);
+                repConfigRefused(o, lname, value, twice, rc == 3);
                 return;
             }
             names ~= lname;
@@ -16015,7 +16133,11 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
                     return o.append(reply.data);
             }
         foreach (i, n; names)
+        {
             cast(void) applyOne(n, values[i], gConfig, false);
+            if (!isCompatModeParam(n))
+                gConfigSet.put(n, values[i]);
+        }
         accessClock(); // (the policy may count uses now)
         aofSyncPolicy();
         slowlogSettle();
@@ -16041,7 +16163,22 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
         repSimple(o, "OK");
         return;
     }
-    if (eqICDebug(args[0].str, "REWRITE") || eqICDebug(args[0].str, "RESETSTAT"))
+    if (eqICDebug(args[0].str, "REWRITE"))
+    {
+        import dreads.config : gConfigFile;
+
+        if (!gConfigFile.length)
+            return repError(o, "ERR The server is running without a config file");
+        const why = gConfigSet.write();
+        if (why is null)
+            return repSimple(o, "OK");
+        ByteBuffer e;
+        e.append("ERR Rewriting config file: ");
+        foreach (ch; why)
+            e.appendByte(ch == '\r' || ch == '\n' ? ' ' : ch);
+        return repError(o, cast(const(char)[]) e.data);
+    }
+    if (eqICDebug(args[0].str, "RESETSTAT"))
     {
         if (eqICDebug(args[0].str, "RESETSTAT"))
         {
@@ -16143,6 +16280,48 @@ private static immutable CfgMeta[] gCfgMeta = [
     {"save", "special"},
     {"notify-keyspace-events", "special"},
     {"databases", "numeric", null, true, 1, 65_535, ["immutable"]},
+    {"bind", "string", null, false, 0, 0, ["immutable"]},
+    {"unixsocket", "string", null, false, 0, 0, ["immutable"]},
+    {"unixsocketperm", "string", null, false, 0, 0, ["immutable"]},
+    {"daemonize", "bool", null, false, 0, 0, ["immutable"]},
+    {"protected-mode", "bool", null, false, 0, 0, ["immutable"]},
+    {"logfile", "string", null, false, 0, 0, ["immutable"]},
+    {"aclfile", "string", null, false, 0, 0, ["immutable"]},
+    {"tls-port", "numeric", null, true, 0, 65_535, ["immutable"]},
+    {"tls-cert-file", "string", null, false, 0, 0, ["immutable"]},
+    {"tls-key-file", "string", null, false, 0, 0, ["immutable"]},
+    {"tls-ca-cert-file", "string", null, false, 0, 0, ["immutable"]},
+    {"tls-auth-clients", "enum", ["no", "optional", "yes"], false, 0, 0, ["immutable"]},
+    {"cluster-enabled", "bool", null, false, 0, 0, ["immutable"]},
+    {"cluster-nodes", "string", null, false, 0, 0, ["immutable"]},
+    {"cluster-proxy", "bool", null, false, 0, 0, ["immutable"]},
+    {"shards", "numeric", null, false, 0, 0, ["immutable"]},
+    {"shard-pin", "bool", null, false, 0, 0, ["immutable"]},
+    {"shard-port-base", "numeric", null, false, 0, 0, ["immutable"]},
+    {"shard-announce-ip", "string", null, false, 0, 0, ["immutable"]},
+    {"synchronous", "enum", ["off", "normal", "full"], false, 0, 0, ["immutable"]},
+    {"fsync-backend", "enum", ["threadpool", "io_uring"], false, 0, 0, ["immutable"]},
+    {"persist-scripts", "bool", null, false, 0, 0, ["immutable"]},
+    {"raft-node-id", "numeric", null, false, 0, 0, ["immutable"]},
+    {"raft-peers", "string", null, false, 0, 0, ["immutable"]},
+    {"raft-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"raft-compress", "bool", null, false, 0, 0, ["immutable"]},
+    {"mqtt-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"mqtt-tls-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"mqtt-ws-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"mqtt-durable-queue", "bool", null, false, 0, 0, ["immutable"]},
+    {"amqp-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"amqp-tls-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"amqp-durable-unacked", "bool", null, false, 0, 0, ["immutable"]},
+    {"kafka-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"kafka-tls-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"kafka-shard-ports", "bool", null, false, 0, 0, ["immutable"]},
+    {"kafka-require-sasl", "bool", null, false, 0, 0, ["immutable"]},
+    {"sqs-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"sqs-bind", "string", null, false, 0, 0, ["immutable"]},
+    {"management-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"dashboard", "bool", null, false, 0, 0, ["immutable"]},
+    {"dashboard-port", "numeric", null, false, 0, 0, ["immutable"]},
     {"requirepass", "string", null, false, 0, 0, ["sensitive"]},
     {"replicaof", "string", null, false, 0, 0, null, "slaveof"},
     {"slaveof", "string", null, false, 0, 0, ["alias"], "replicaof"},
@@ -18569,90 +18748,67 @@ private void logEffect(string verb, scope const(char)[] key) nothrow
 
 private void unregisterMonitor(Conn* c) nothrow
 {
-    gMonitors.remove(connIdKey(c.id));
+    import dreads.monitor : monitorRemove;
+
+    if (gMonitors.remove(connIdKey(c.id)))
+        monitorRemove();
 }
 
-/// MONITOR feed line: +<unix>.<usec> [0 ?] "CMD" "arg" ...
-private void feedMonitors(ref Conn from, const ref RVal cmd) nothrow
+/// `cmd` of `c` is about to run: to whom does MONITOR.
+private void feedMonitors(ref Conn c, scope const(RVal)[] cmd) nothrow
 {
-    import core.stdc.stdio : snprintf;
+    import dreads.monitor : monitorFeed;
 
-    import dreads.stream : nowMs;
+    uint db = c.dbp.db;
+    long n;
+    if (cmd.length == 2 && c.lastOpcode == cmdIx!"select" && parseLong(cmd[1].str, n) && n >= 0 && n < RESP_DBS)
+        db = cast(uint) n; // (the new one, as in Redis)
+    monitorFeed(db, c.addr.length ? cast(const(char)[]) c.addr[] : "?", cmd);
+}
 
-    static ByteBuffer line; // TLS; single-threaded event loop
-    line.clear();
-    auto ms = nowMs();
-    char[64] hdr = void;
-    auto n = snprintf(hdr.ptr, hdr.length, "+%llu.%03llu000 [0 client:%llu]",
-            ms / 1000, ms % 1000, from.id);
-    line.append(hdr[0 .. n]);
-    foreach (ref a; cmd.arr)
+/// EXEC of `c` goes ahead: what it queued, then itself.
+private void feedMonitorsExec(ref Conn c, const ref RVal exec, ref Arena arena) nothrow
+{
+    size_t pos;
+    foreach (_; 0 .. c.multiCount)
     {
-        line.append(` "`);
-        // sdscatrepr: named escapes for the common controls, \xHH for the rest,
-        // everything else printable verbatim (matches Redis MONITOR quoting).
-        foreach (ch; a.str)
+        RVal q;
+        if (parseValue(c.multiQueue.data, pos, arena, q) != ParseStatus.ok)
+            break;
+        feedMonitors(c, q.arr);
+    }
+    feedMonitors(c, exec.arr);
+}
+
+/// Hands this thread's monitors what they are to see, as long as the thread lives.
+private void monitorLoop() nothrow
+{
+    import dreads.monitor : tMonitorBox;
+
+    ByteBuffer lines;
+    int seen = tMonitorBox.event.emitCount;
+    for (;;)
+    {
+        tMonitorBox.take(lines);
+        if (lines.length == 0)
         {
-            switch (ch)
-            {
-            case '\\':
-                line.append(`\\`);
-                break;
-            case '"':
-                line.append(`\"`);
-                break;
-            case '\n':
-                line.append(`\n`);
-                break;
-            case '\r':
-                line.append(`\r`);
-                break;
-            case '\t':
-                line.append(`\t`);
-                break;
-            case '\a':
-                line.append(`\a`);
-                break;
-            case '\b':
-                line.append(`\b`);
-                break;
-            default:
-                if (ch >= 0x20 && ch < 0x7f)
-                    line.appendByte(ch);
-                else
-                {
-                    char[8] hx = void;
-                    auto hn = snprintf(hx.ptr, hx.length, "\\x%02x",
-                            cast(uint)(cast(ubyte) ch));
-                    line.append(hx[0 .. hn]);
-                }
-                break;
-            }
+            seen = tMonitorBox.event.waitUninterruptible(seen);
+            continue;
         }
-        line.appendByte('"');
+        auto m = rcFromBytes(lines.data); // shared by them all
+        // (nothing here yields: the table stays as it is)
+        foreach (i; 0 .. gMonitors.capacity)
+        {
+            if (!gMonitors.slotLive(i))
+                continue;
+            auto key = gMonitors.keyAt(i);
+            auto s = connById(*cast(const(ulong)*) key.ptr);
+            if (!s.isNull)
+                connSink(cast(void*)&s.get(), m);
+        }
+        rcRelease(m);
+        lines.trim(1 << 16);
     }
-    line.append("\r\n");
-    auto m = rcFromBytes(line.data); // encode once, share across monitors
-    // Resolve each monitor id to a STRONG lock so it can't be freed under the
-    // delivery; a monitor that died is simply skipped. Index iteration (not the
-    // @nogc opApply — connSink isn't @nogc); feedMonitors never yields, so walking
-    // the table directly is safe (no concurrent mutation).
-    foreach (i; 0 .. gMonitors.capacity)
-    {
-        if (!gMonitors.slotLive(i))
-            continue;
-        auto key = gMonitors.keyAt(i);
-        if (key.length != ulong.sizeof)
-            continue;
-        immutable id = *cast(const(ulong)*) key.ptr;
-        if (id == from.id)
-            continue; // a monitor never sees its own command
-        auto s = connById(id);
-        if (s.isNull)
-            continue;
-        connSink(cast(void*)&s.get(), m);
-    }
-    rcRelease(m);
 }
 
 /// CLIENT GETNAME/SETNAME/ID/INFO/NO-EVICT/NO-TOUCH/LIST (minimal).
