@@ -174,32 +174,16 @@ struct SmallZSet
         return 0;
     }
 
-    int walkLexRange(scope const(char)[] min, bool minExcl, bool minNegInf,
-            scope const(char)[] max, bool maxExcl, bool maxPosInf,
-            scope int delegate(const(char)[] m, double s) @nogc nothrow dg) const @nogc nothrow
+    /// How many come before the first for which `isBelow` does not hold; from there on it must
+    /// not hold for any.
+    size_t below(scope bool delegate(const(char)[] member, double score) @nogc nothrow isBelow) const @nogc nothrow
     {
         if (big)
-            return large.walkLexRange(min, minExcl, minNegInf, max, maxExcl, maxPosInf, dg);
-        // ZRANGEBYLEX assumes a single score; the index is member-sorted within it
+            return large.below(isBelow);
         foreach (i; 0 .. count)
-        {
-            auto m = memberAt(i);
-            if (!minNegInf)
-            {
-                immutable c = cmpLex(m, min);
-                if (c < 0 || (minExcl && c == 0))
-                    continue;
-            }
-            if (!maxPosInf)
-            {
-                immutable c = cmpLex(m, max);
-                if (c > 0 || (maxExcl && c == 0))
-                    break;
-            }
-            if (auto r = dg(m, scores[i]))
-                return r;
-        }
-        return 0;
+            if (!isBelow(memberAt(i), scores[i]))
+                return i;
+        return count;
     }
 
     // ----- lifecycle -----

@@ -294,9 +294,10 @@ public struct Group
 
 public struct Stream
 {
-    private SEntry* entries;
+    private SEntry* entries; // the first there is
     private size_t len;
-    private size_t cap;
+    private size_t cap; // of the block: the free places before the first, the entries, those after
+    private size_t skip; // free places before the first: the oldest go without the others moving
     StreamID lastId; // survives even when all entries are gone
     ulong entriesAdded; // total ever XADDed (monotonic; XINFO entries-added)
     StreamID maxDeletedId; // greatest id ever XDELeted (XINFO max-deleted-entry-id)
@@ -318,9 +319,9 @@ public struct Stream
         foreach (i; 0 .. len)
             freeEntry(i);
         if (entries !is null)
-            KeyspaceAllocator.instance.deallocate((cast(void*) entries)[0 .. cap * SEntry.sizeof]);
+            KeyspaceAllocator.instance.deallocate((cast(void*)(entries - skip))[0 .. cap * SEntry.sizeof]);
         entries = null;
-        len = cap = 0;
+        len = cap = skip = 0;
         lastId = StreamID(0, 0);
         entriesAdded = 0;
         maxDeletedId = StreamID(0, 0);
@@ -472,20 +473,36 @@ public struct Stream
         return false; // ms < lastId.ms
     }
 
+    private void grow() @nogc nothrow // (`skip` is 0)
+    {
+        immutable ncap = cap ? cap * 2 : 8;
+        void[] blk = entries is null ? null : (cast(void*) entries)[0 .. cap * SEntry.sizeof];
+        immutable ok = reallocate(KeyspaceAllocator.instance, blk, ncap * SEntry.sizeof);
+        assert(ok, "out of memory");
+        entries = cast(SEntry*) blk.ptr;
+        cap = ncap;
+    }
+
     /// Appends one entry, copying the pairs. Fails unless id > lastId.
     bool add(StreamID id, scope const(FieldPair)[] src) @nogc nothrow
     {
         if (id <= lastId)
             return false;
-        if (len == cap)
+        if (skip + len == cap && skip)
         {
-            immutable ncap = cap ? cap * 2 : 8;
-            void[] blk = entries is null ? null : (cast(void*) entries)[0 .. cap * SEntry.sizeof];
-            immutable ok = reallocate(KeyspaceAllocator.instance, blk, ncap * SEntry.sizeof);
-            assert(ok, "out of memory");
-            entries = cast(SEntry*) blk.ptr;
-            cap = ncap;
+            import core.stdc.string : memmove;
+
+            // back to the start of the block. With few places won it grows below, or each
+            // of the next ones would move them all again.
+            immutable few = skip < cap / 4;
+            memmove(entries - skip, entries, len * SEntry.sizeof);
+            entries -= skip;
+            skip = 0;
+            if (few)
+                grow();
         }
+        else if (len == cap)
+            grow();
         auto e = &entries[len];
         e.id = id;
         e.npairs = src.length;
@@ -502,7 +519,7 @@ public struct Stream
         return true;
     }
 
-    /// XDEL: removes one exact id, compacting the array. lastId is untouched.
+    /// XDEL: removes one exact id. lastId is untouched.
     bool removeId(StreamID id) @nogc nothrow
     {
         import core.stdc.string : memmove;
@@ -511,9 +528,15 @@ public struct Stream
         if (i >= len || entries[i].id != id)
             return false;
         freeEntry(i);
-        if (i + 1 < len)
-            memmove(&entries[i], &entries[i + 1], (len - i - 1) * SEntry.sizeof);
         len--;
+        if (i < len / 2)
+        {
+            memmove(entries + 1, entries, i * SEntry.sizeof);
+            entries++;
+            skip++;
+        }
+        else
+            memmove(&entries[i], &entries[i + 1], (len - i) * SEntry.sizeof);
         if (id > maxDeletedId) // XINFO max-deleted-entry-id (XDEL only, not trim)
             maxDeletedId = id;
         return true;
@@ -542,18 +565,19 @@ public struct Stream
         return dropOldest(drop);
     }
 
-    /// Drop the `drop` oldest entries, compacting the array. Shared by the trims.
+    /// Drop the `drop` oldest entries. Shared by the trims.
     private size_t dropOldest(size_t drop) @nogc nothrow
     {
-        import core.stdc.string : memmove;
-
-        if (drop == 0)
-            return 0;
         foreach (i; 0 .. drop)
             freeEntry(i);
-        if (drop < len)
-            memmove(entries, entries + drop, (len - drop) * SEntry.sizeof);
+        entries += drop;
+        skip += drop;
         len -= drop;
+        if (len == 0)
+        {
+            entries -= skip;
+            skip = 0;
+        }
         return drop;
     }
 
@@ -734,5 +758,57 @@ unittest // the pending entries do what an array does, from whichever side they 
             assert(g.pending == a);
             assert(g.pskip + g.plen <= g.pcap);
         }
+    }
+}
+
+unittest // entries that go at the start, in the middle and at the end, while others come
+{
+    import std.random : Random, uniform;
+
+    static bool same(ref Stream st, const ulong[] model)
+    {
+        size_t n;
+        bool ok = st.length == model.length;
+        st.walkRange(StreamID.minId, StreamID.maxId, 0, (id, pairs) {
+            ok = ok && n < model.length && id.ms == model[n] && pairs.length == 1 && pairs[0].value.length == 1 + id.ms % 7;
+            n++;
+            return 0;
+        });
+        return ok && n == model.length && st.skip + st.len <= st.cap;
+    }
+
+    auto rnd = Random(5);
+    foreach (most; [1, 3, 20, 300])
+    {
+        Stream st;
+        ulong[] model;
+        foreach (ulong i; 1 .. 3000)
+        {
+            FieldPair[1] p = [FieldPair("f", "1234567"[0 .. 1 + i % 7])];
+            assert(st.add(StreamID(i, 0), p[]));
+            model ~= i;
+            switch (uniform(0, 12, rnd))
+            {
+            case 0:
+                immutable at = uniform(0, model.length, rnd);
+                assert(st.removeId(StreamID(model[at], 0)) && !st.removeId(StreamID(model[at], 0)));
+                model = model[0 .. at] ~ model[at + 1 .. $];
+                break;
+            case 1:
+                assert(st.removeId(StreamID(model[0], 0)));
+                model = model[1 .. $];
+                break;
+            case 2: .. case 9:
+                immutable drop = model.length > most ? model.length - most : 0;
+                assert(st.trimMaxLen(most) == drop);
+                model = model[drop .. $];
+                break;
+            default:
+            }
+            if (i % 16 == 0 || i < 100)
+                assert(same(st, model));
+        }
+        assert(st.trimMaxLen(0) == model.length && st.length == 0 && st.skip == 0);
+        st.free();
     }
 }

@@ -18,7 +18,7 @@ module dreads.rdb;
 // millisecond time 8B LE, binary double 8B LE.
 
 import dreads.mem : ByteBuffer, Arena;
-import dreads.dict : fmtLong;
+import dreads.dict : fmtLong, HashMap;
 import dreads.resp : RVal, RType, ParseStatus, parseValue, repArrayHeader, repBulk;
 import dreads.commands : parseLong, parseDouble, fmtDouble;
 import dreads.det : detNow = now;
@@ -633,6 +633,7 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
     Vector!(const(char)[]) members; // list or set elements (in order)
     Vector!(const(char)[]) hf, hv; // hash fields / values (parallel)
     Vector!ulong httl; // parallel field TTLs (0 = none)
+    size_t hAt; // where the next field with a TTL is looked for: they come in the fields' order
     Vector!(const(char)[]) zm; // zset members
     Vector!double zs; // parallel zset scores
     // stream: entries in id order (parallel arrays), then groups
@@ -654,11 +655,20 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
     Vector!size_t stPGroup;
 
     // the consumer of that name in the last group; a new one if there is none
+    HashMap!size_t known; // the last group's
+    scope (exit)
+        known.free();
+    size_t knownOf = size_t.max;
     size_t consumerAt(const(char)[] name) @nogc nothrow
     {
-        for (size_t c = stCName.length; c > 0 && stCGroup[c - 1] == stGName.length - 1; c--)
-            if (stCName[c - 1] == name)
-                return c - 1;
+        if (knownOf != stGName.length)
+        {
+            known.free();
+            knownOf = stGName.length;
+        }
+        if (auto c = known.get(name))
+            return *c;
+        known.set(name, stCName.length);
         stCName.put(name);
         stCGroup.put(stGName.length - 1);
         stCSeen.put(detNow());
@@ -712,12 +722,16 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
             if (!parseLong(cmd.arr[2].str, ms))
                 return false;
             auto field = cmd.arr[5].str;
-            foreach (j; 0 .. hf.length)
+            foreach (_; 0 .. hf.length)
+            {
+                immutable j = hAt;
+                hAt = j + 1 == hf.length ? 0 : j + 1;
                 if (hf[j] == field)
                 {
                     httl[j] = cast(ulong) ms;
                     break;
                 }
+            }
         }
         else if (verb == "ZADD")
         {
@@ -1045,19 +1059,27 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
                     w.saveLen(stPCount[p]);
                 }
                 w.saveLen(c1 - c0);
+                // the pending ones consumer after consumer; ends[c]: where those of c end
+                auto ends = arena.allocArray!size_t(c1 - c0 + 1);
+                ends[] = 0;
+                foreach (p; p0 .. p1)
+                    ends[stPCons[p] - c0 + 1]++;
+                foreach (c; 1 .. ends.length)
+                    ends[c] += ends[c - 1];
+                auto order = arena.allocArray!size_t(p1 - p0);
+                foreach (p; p0 .. p1)
+                    order[ends[stPCons[p] - c0]++] = p;
+                size_t from = 0;
                 foreach (c; c0 .. c1)
                 {
-                    size_t n = 0;
-                    foreach (p; p0 .. p1)
-                        if (stPCons[p] == c)
-                            n++;
+                    immutable to = ends[c - c0];
                     w.saveRawString(stCName[c]);
                     u64(stCSeen[c]);
                     u64(stCActive[c] ? stCActive[c] : ulong.max);
-                    w.saveLen(n);
-                    foreach (p; p0 .. p1)
-                        if (stPCons[p] == c)
-                            rawId(stPId[p]);
+                    w.saveLen(to - from);
+                    foreach (p; order[from .. to])
+                        rawId(stPId[p]);
+                    from = to;
                 }
                 p0 = p1;
                 c0 = c1;
