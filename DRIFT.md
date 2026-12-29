@@ -48,12 +48,12 @@ These exist but do not match Redis exactly:
   drops up to that many entries instead of whole nodes. `XACKDEL`/`XDELEX` answer
   as Valkey 9.2 where Redis 8 differs: `XDELEX ... ACKED` of an id that never was
   is -1, and an option after the ids is a syntax error.
-- **Expiration**: lazy expiry is always enforced on access; active expiry is
-  available as an opt-in `active-expire yes` drop-soon index swept by the 1s
-  timer. Expired keys do not propagate explicit `DEL`s to the AOF (absolute
-  timestamps make replay converge, but the window Redis closes with propagated
-  deletes exists here). With active expiry off, memory reclamation and `expired`
-  event timing remain access-driven.
+- **Expiration**: a key past its time is never seen, and goes when it is next
+  asked for. Those nobody asks for go by themselves only with
+  `active-expire sweep` (a walk through the tables, a little at a time) or
+  `active-expire yes` (that, and an index by deadline: within 0.2 s, for more work
+  per write); off by default, where Redis always looks for them. Every removal is
+  a `DEL` in the AOF, and in raft an entry of the log.
 - **Lua**: system Lua 5.4, not Redis's patched 5.1. **Sandboxed**: only
   base/string/table/math are loaded (no io/os/package/debug),
   `dofile`/`loadfile`/`load`/`print` pruned, `_G` protected against global

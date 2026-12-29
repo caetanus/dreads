@@ -151,6 +151,7 @@ public struct Config
     // hot path free of index maintenance. On = bounded memory for TTL-heavy
     // workloads that never re-touch their keys, at a per-SET-EX cost.
     bool activeExpire = false;
+    bool sweepExpired = false; // (yes: both)
     // opt-in background eviction cycle (default off): evict keys over maxmemory on
     // the timer, not only on writes. Off = write-triggered eviction only.
     bool activeEviction = false;
@@ -606,12 +607,10 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
             return false;
         return true;
     case "active-expire":
-        if (value == "yes")
-            cfg.activeExpire = true;
-        else if (value == "no")
-            cfg.activeExpire = false;
-        else
+        if (value != "yes" && value != "no" && value != "sweep")
             return false;
+        cfg.activeExpire = value == "yes";
+        cfg.sweepExpired = value != "no";
         return true;
     case "active-eviction":
         if (value == "yes")
