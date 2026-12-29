@@ -350,11 +350,14 @@ public struct ZSet
         for (int i = levelCount - 1; i >= 0; i--)
         {
             rankAt[i] = i == levelCount - 1 ? 0 : rankAt[i + 1];
-            while (x.levels[i].forward !is null
-                    && nodeLess(x.levels[i].forward.score, x.levels[i].forward.member, s, member))
+            for (;;)
             {
-                rankAt[i] += x.levels[i].span;
-                x = x.levels[i].forward;
+                auto l = &x.levels[i];
+                auto f = l.forward;
+                if (f is null || !nodeLess(f.score, f.member, s, member))
+                    break;
+                rankAt[i] += l.span;
+                x = f;
             }
             update[i] = x;
         }
@@ -393,9 +396,13 @@ public struct ZSet
         auto x = header;
         for (int i = levelCount - 1; i >= 0; i--)
         {
-            while (x.levels[i].forward !is null
-                    && nodeLess(x.levels[i].forward.score, x.levels[i].forward.member, s, member))
-                x = x.levels[i].forward;
+            for (;;)
+            {
+                auto f = x.levels[i].forward;
+                if (f is null || !nodeLess(f.score, f.member, s, member))
+                    break;
+                x = f;
+            }
             update[i] = x;
         }
         auto n = x.levels[0].forward;

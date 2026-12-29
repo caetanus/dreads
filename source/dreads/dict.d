@@ -30,15 +30,17 @@ alias Dict(V) = HashMap!V;
 package const(char)[] fmtLong(long v, return scope char[] buf) @nogc nothrow @trusted
 {
     ulong u = v < 0 ? -cast(ulong) v : cast(ulong) v;
+    if (buf.length < 20)
+        return null;
     size_t p = buf.length;
     do
     {
-        buf[--p] = cast(char)('0' + u % 10);
+        buf.ptr[--p] = cast(char)('0' + u % 10);
         u /= 10;
     }
     while (u);
     if (v < 0)
-        buf[--p] = '-';
+        buf.ptr[--p] = '-';
     return buf[p .. $];
 }
 

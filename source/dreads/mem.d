@@ -151,7 +151,7 @@ public struct ByteBuffer
         reserve(atLeast);
         if (cap - len < atLeast)
             return null; // OOM: caller must check the returned length before writing
-        return ptr[len .. cap];
+        return (ptr + len)[0 .. cap - len];
     }
 
     /// Marks n bytes of freeSpace() as filled.

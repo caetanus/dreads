@@ -80,15 +80,21 @@ private void hashToReg(ulong h, out uint idx, out ubyte rank) @nogc nothrow
 private double estimate(scope const(char)[] s) @nogc nothrow
 {
     enum double m = REGISTERS;
-    double sum = 0;
-    uint zeros = 0;
-    foreach (i; 0 .. REGISTERS)
+    // how many registers hold each value: four of them lie in three bytes
+    uint[64] many = 0;
+    for (auto regs = cast(const(ubyte)[]) s[HDR .. DENSE_BYTES]; regs.length >= 3; regs = regs[3 .. $])
     {
-        auto r = getReg(s, cast(uint) i);
-        if (r == 0)
-            zeros++;
-        sum += 1.0 / cast(double)(1UL << r);
+        immutable w = regs[0] | regs[1] << 8 | regs[2] << 16;
+        many[w & 63]++;
+        many[w >> 6 & 63]++;
+        many[w >> 12 & 63]++;
+        many[w >> 18]++;
     }
+    static assert(REGISTERS % 4 == 0);
+    immutable zeros = many[0];
+    double sum = 0;
+    foreach_reverse (r, n; many)
+        sum += n / cast(double)(1UL << r);
     enum alpha = 0.7213 / (1.0 + 1.079 / m);
     auto e = alpha * m * m / sum;
     if (e <= 2.5 * m && zeros > 0)
