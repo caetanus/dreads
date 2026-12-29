@@ -413,12 +413,10 @@ version (unittest)
 
         ks.run("ZADD", "z", "1", "a", "2", "b", "3", "c");
         auto z1 = ks.run("ZSCAN", "z", "0", "COUNT", "2");
-        z1.expect.to.contain("a");
-        z1.expect.to.not.contain("c");
-        z1.expect.to.contain("$1\r\n2\r\n"); // cursor advanced to rank 2
-        auto z2 = ks.run("ZSCAN", "z", "2", "COUNT", "2");
-        z2.expect.to.contain("c");
-        z2[0 .. 10].expect.to.equal("*2\r\n$1\r\n0\r"); // wrapped
+        // a small one comes at once, whatever the count and the cursor (as in Redis)
+        enum ALL = "*2\r\n$1\r\n0\r\n*6\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n$1\r\nc\r\n$1\r\n3\r\n";
+        z1.expect.to.equal(ALL);
+        ks.run("ZSCAN", "z", "2", "COUNT", "2").expect.to.equal(ALL);
         ks.run("SCAN", "0", "BOGUS").expect.to.equal("-ERR syntax error\r\n");
     }
 

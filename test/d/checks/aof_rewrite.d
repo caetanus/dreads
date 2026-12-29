@@ -13,6 +13,7 @@ import std.path : baseName;
 import std.string : lastIndexOf, splitLines;
 
 private enum KEYS = 500_000; // (small ones: a disk that is not up to it would be what is measured)
+private double share; // seconds a mode has for its rewrites
 private enum MARGIN = 0.06; // seconds more than without a rewrite
 
 private string[] files(Server s) { return dirEntries(s.dir, SpanMode.shallow).map!(f => f.name).array; }
@@ -85,9 +86,8 @@ private string waiting(Client c, Writers w, Waits waits, Report rep)
     // When the disk makes everybody wait nothing is learned about the server: that turn does not
     // count, and another is made. Three have to count; a wait in two of them is the server's (one
     // may be that of a computer with much else to do).
-    static double until = 0; // (for all modes together: one that finds the disk calm leaves its time to the next)
-    if (until == 0)
-        until = clock + 105;
+    static double left = 0; // (one that finds the disk calm leaves its time to the next)
+    immutable until = clock + share + left;
     for (; counted < 3 && clock < until; turns++)
     {
         w.worst = 0;
@@ -117,6 +117,7 @@ private string waiting(Client c, Writers w, Waits waits, Report rep)
         replies ~= took;
         longs ~= w.worst;
     }
+    left = max(0, until - clock);
     if (counted < 3)
         rep.fail(format("the disk made us wait in %d of %d rewrites: nothing measured", turns - counted, turns));
     replies.sort!"a > b";
@@ -242,7 +243,10 @@ int run(Env e)
     if ((cast(const(char)[]) read(e.bin)).canFind("dreads threads policy:"))
         modes ~= "T4";
     bool ok = true;
-    foreach (i, mode; e.args.length ? e.args[0].split(",") : modes)
+    if (e.args.length)
+        modes = e.args[0].split(",");
+    share = 105.0 / modes.length;
+    foreach (i, mode; modes)
     {
         auto rep = new Report;
         string note;

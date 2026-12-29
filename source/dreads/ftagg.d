@@ -1567,6 +1567,16 @@ bool parsePlan(FtIndex* ix, const(RVal)[] a, ref Plan pl, ref Arena ar, ref Byte
                 perr(o, "SEARCH_LIMIT_OVER", "The `offset` of the LIMIT must be 0 when `num` is 0");
                 return false;
             }
+            if (off > LIMIT_MOST)
+            {
+                perr(o, "SEARCH_LIMIT_OVER", "OFFSET exceeds maximum of 1000000");
+                return false;
+            }
+            if (num > 2_147_483_648)
+            {
+                perr(o, "SEARCH_LIMIT_OVER", "LIMIT exceeds maximum of 2147483648");
+                return false;
+            }
             auto st = arrangeStep(pl, ar);
             st.limSet = true;
             st.off = off;
@@ -2081,6 +2091,10 @@ private bool parseReducer(ref Plan pl, ref Arena ar, const(RVal)[] a, ref size_t
                         perr(o, "SEARCH_PARSE_ARGS", "LIMIT needs two numeric arguments");
                         return false;
                     }
+                    import std.algorithm.comparison : min;
+
+                    rd.off = min(rd.off, int.max); // (they are added)
+                    rd.cnt = min(rd.cnt, int.max);
                     j += 3;
                 }
                 else
@@ -5208,6 +5222,10 @@ private bool parseHybrid(const(RVal)[] a, ref Hyb h, ref Arena ar, ref ByteBuffe
             if (i + 2 >= a.length || !parseLong(a[i + 1].str, h.off) || !parseLong(a[i + 2].str, h.num)
                     || h.off < 0 || h.num < 0)
                 return hybErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for LIMIT: Could not convert argument to expected type");
+            import std.algorithm.comparison : min;
+
+            h.off = min(h.off, int.max); // (they are added)
+            h.num = min(h.num, int.max);
             i += 3;
             continue;
         }

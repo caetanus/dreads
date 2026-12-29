@@ -144,6 +144,12 @@ public struct ZSet
         scores.gatherBlocks(add);
     }
 
+    /// Calls `visit` with the members a scan comes to with `cursor`, in no order; its next one.
+    ulong scan(ulong cursor, scope void delegate(const(char)[] member, double score) @nogc nothrow visit) const @nogc nothrow
+    {
+        return scores.scan(cursor, (i) { visit(scores.keyAt(i), scores.valAt(i).d); });
+    }
+
     bool score(scope const(char)[] member, out double s) const @nogc nothrow
     {
         auto v = scores.get(member);
