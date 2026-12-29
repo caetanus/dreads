@@ -735,7 +735,7 @@ public void hrandfield(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
             repNullBulk(o);
         return;
     }
-    import dreads.rand : randBelow;
+    import dreads.rand : randBelow, sample;
     import dreads.resp : gRespProto;
 
     // Uniform live slot by REJECTION sampling: re-draw until a slot is live.
@@ -788,23 +788,6 @@ public void hrandfield(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
                 emit(i2);
         return;
     }
-    // distinct sample: reservoir over the live slots
-    auto res = arena.allocArray!size_t(n);
-    size_t seen = 0;
-    foreach (i2; 0 .. obj.hash.capacity)
-    {
-        if (!obj.hash.slotLive(i2))
-            continue;
-        if (seen < n)
-            res[seen] = i2;
-        else
-        {
-            auto j = randBelow(seen + 1);
-            if (j < n)
-                res[j] = i2;
-        }
-        seen++;
-    }
-    foreach (slot; res)
+    foreach (slot; sample(n, obj.hash.capacity, obj.hash.length, (i) => obj.hash.slotLive(i), arena))
         emit(slot);
 }

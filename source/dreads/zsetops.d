@@ -12,6 +12,7 @@ import dreads.mem : Arena, ByteBuffer;
 import dreads.obj : Keyspace, ObjType, RObj;
 import dreads.notify : notifyKeyspaceEvent, NClass;
 import dreads.resp;
+import dreads.smallzset : SmallZSet;
 
 private struct MS
 {
@@ -74,62 +75,66 @@ private struct RangeSpec
     long limitCnt = -1; // -1 = unlimited
 }
 
+/// The ranks [lo, hi) of a range.
+public struct Ranks
+{
+    size_t lo, hi;
+
+    @property size_t length() const @nogc nothrow
+    {
+        return hi > lo ? hi - lo : 0;
+    }
+}
+
+public Ranks scoreRanks(ref const SmallZSet z, double min, bool minX, double max, bool maxX) @nogc nothrow
+{
+    return Ranks(z.below((m, s) => minX ? s <= min : s < min), z.below((m, s) => maxX ? s < max : s <= max));
+}
+
+private Ranks lexRanks(ref const SmallZSet z, ref const LexBound min, ref const LexBound max) @nogc nothrow
+{
+    if (lexRangeEmpty(min, max))
+        return Ranks.init;
+    return Ranks(min.negInf ? 0 : z.below((m, s) => min.excl ? m <= min.v : m < min.v),
+            max.posInf ? z.length : z.below((m, s) => max.excl ? m < max.v : m <= max.v));
+}
+
 /// Collects the matching (member, score) pairs in reply order.
 private MS[] collectRange(RObj* obj, const ref RangeSpec sp, ref Arena arena) @nogc nothrow
 {
     if (obj is null)
         return null;
-    auto len = obj.zset.length;
-    auto buf = arena.allocArray!MS(len);
-    size_t n = 0;
-    final switch (sp.mode)
+    immutable len = obj.zset.length;
+    size_t start, count; // in the order of the reply
+    if (sp.mode == RangeMode.index)
     {
-    case RangeMode.index:
-        {
-            long start = sp.start, stop = sp.stop;
-            normalizeRange(start, stop, cast(long) len);
-            if (start > stop)
-                return null;
-            obj.zset.walkRange(cast(size_t) start, cast(size_t)(stop - start + 1), sp.rev, (m, s) {
-                buf[n++] = MS(m, s);
-                return 0;
-            });
-            return buf[0 .. n];
-        }
-    case RangeMode.score:
-        obj.zset.walkScoreRange(sp.smin, sp.sminX, sp.smax, sp.smaxX, (m, s) {
-            buf[n++] = MS(m, s);
-            return 0;
-        });
-        break;
-    case RangeMode.lex:
-        if (lexRangeEmpty(sp.lmin, sp.lmax))
+        long from = sp.start, to = sp.stop;
+        normalizeRange(from, to, cast(long) len);
+        if (from > to)
             return null;
-        obj.zset.walkLexRange(sp.lmin.v, sp.lmin.excl, sp.lmin.negInf,
-                sp.lmax.v, sp.lmax.excl, sp.lmax.posInf, (m, s) {
-            buf[n++] = MS(m, s);
-            return 0;
-        });
-        break;
+        start = from;
+        count = to - from + 1;
     }
-    auto hits = buf[0 .. n];
-    if (sp.rev) // collected ascending; reverse in place
+    else
     {
-        foreach (i; 0 .. n / 2)
-        {
-            auto t = hits[i];
-            hits[i] = hits[n - 1 - i];
-            hits[n - 1 - i] = t;
-        }
+        immutable r = sp.mode == RangeMode.score ? scoreRanks(obj.zset, sp.smin, sp.sminX, sp.smax, sp.smaxX)
+            : lexRanks(obj.zset, sp.lmin, sp.lmax);
+        // LIMIT offset count
+        if (sp.limitOff < 0 || sp.limitOff >= r.length)
+            return null;
+        immutable off = cast(size_t) sp.limitOff;
+        start = (sp.rev ? len - r.hi : r.lo) + off;
+        count = r.length - off;
+        if (sp.limitCnt >= 0 && count > cast(size_t) sp.limitCnt)
+            count = cast(size_t) sp.limitCnt;
     }
-    // LIMIT offset count (score/lex modes only)
-    auto off = cast(size_t)(sp.limitOff < 0 ? 0 : sp.limitOff);
-    if (off >= hits.length)
-        return null;
-    hits = hits[off .. $];
-    if (sp.limitCnt >= 0 && hits.length > cast(size_t) sp.limitCnt)
-        hits = hits[0 .. cast(size_t) sp.limitCnt];
-    return hits;
+    auto buf = arena.allocArray!MS(count);
+    size_t n = 0;
+    obj.zset.walkRange(start, count, sp.rev, (m, s) {
+        buf[n++] = MS(m, s);
+        return 0;
+    });
+    return buf[0 .. n];
 }
 
 private enum RangeErr
@@ -393,22 +398,22 @@ public void zlexRange(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
         repWrongTypeZ(o);
         return;
     }
-    if (obj is null || lexRangeEmpty(lmin, lmax))
+    if (obj is null)
     {
         repInt(o, 0);
         return;
     }
-    auto victims = arena.allocArray!(const(char)[])(obj.zset.length);
-    size_t n = 0;
-    obj.zset.walkLexRange(lmin.v, lmin.excl, lmin.negInf, lmax.v, lmax.excl, lmax.posInf, (m, s) {
-        if (remove)
-            victims[n] = arena.dupString(m);
-        n++;
-        return 0;
-    });
+    immutable r = lexRanks(obj.zset, lmin, lmax);
+    immutable n = r.length;
     if (remove)
     {
-        foreach (m; victims[0 .. n])
+        auto victims = arena.allocArray!(const(char)[])(n);
+        size_t got = 0;
+        obj.zset.walkRange(r.lo, n, false, (m, s) {
+            victims[got++] = arena.dupString(m);
+            return 0;
+        });
+        foreach (m; victims[0 .. got])
             obj.zset.remove(m);
         if (n > 0)
             notifyKeyspaceEvent(NClass.zset, "zremrangebylex", args[0].str);
@@ -417,8 +422,8 @@ public void zlexRange(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
     repInt(o, cast(long) n);
 }
 
-/// ZRANDMEMBER key [count [WITHSCORES]] — deterministic (first ranks).
-public void zrandmember(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc nothrow
+/// ZRANDMEMBER key [count [WITHSCORES]] — uniform draws.
+public void zrandmember(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Arena arena) @nogc nothrow
 {
     if (args.length < 1 || args.length > 3)
     {
@@ -460,7 +465,7 @@ public void zrandmember(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @
             repNullBulk(o);
         return;
     }
-    import dreads.rand : randBelow;
+    import dreads.rand : FEW, randBelow, sample;
     import dreads.resp : gRespProto;
 
     if (!withCount)
@@ -490,6 +495,15 @@ public void zrandmember(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @
     {
         foreach (_; 0 .. n)
             obj.zset.walkRange(randBelow(obj.zset.length), 1, false, (m, s) {
+                emit(m, s);
+                return 0;
+            });
+        return;
+    }
+    if (n <= obj.zset.length / FEW)
+    {
+        foreach (rank; sample(n, obj.zset.length, obj.zset.length, (i) => true, arena))
+            obj.zset.walkRange(rank, 1, false, (m, s) {
                 emit(m, s);
                 return 0;
             });
@@ -868,4 +882,52 @@ public void zsetCombine(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
             repDouble(o, s);
         return 0;
     });
+}
+
+unittest // the ranks of a range are those that a look at each member gives, big or small
+{
+    import std.conv : to;
+    import std.random : Random, uniform;
+
+    auto rnd = Random(3);
+    foreach (size; [0, 1, 5, 100, 700])
+    {
+        SmallZSet z, same;
+        scope (exit)
+        {
+            z.free();
+            same.free();
+        }
+        foreach (i; 0 .. size)
+        {
+            z.add(uniform(0, 40, rnd), "m" ~ i.to!string);
+            same.add(0, "m" ~ i.to!string);
+        }
+        foreach (_; 0 .. 300)
+        {
+            immutable a = uniform(-1, 42, rnd), b = uniform(-1, 42, rnd);
+            immutable ax = uniform(0, 2, rnd) == 0, bx = uniform(0, 2, rnd) == 0;
+            size_t before, inside;
+            z.walkRange(0, z.length, false, (m, s) {
+                immutable from = ax ? s > a : s >= a;
+                before += !from;
+                inside += from && (bx ? s < b : s <= b);
+                return 0;
+            });
+            immutable r = scoreRanks(z, a, ax, b, bx);
+            assert(r.lo == before && r.length == inside);
+
+            auto lo = LexBound(uniform(0, 9, rnd) == 0, false, ax, "m" ~ uniform(0, 800, rnd).to!string);
+            auto hi = LexBound(false, uniform(0, 9, rnd) == 0, bx, "m" ~ uniform(0, 800, rnd).to!string);
+            before = inside = 0;
+            same.walkRange(0, same.length, false, (m, s) {
+                immutable from = lo.negInf || (ax ? m > lo.v : m >= lo.v);
+                before += !from;
+                inside += from && (hi.posInf || (bx ? m < hi.v : m <= hi.v));
+                return 0;
+            });
+            immutable x = lexRanks(same, lo, hi);
+            assert(x.length == inside && (inside == 0 || x.lo == before));
+        }
+    }
 }

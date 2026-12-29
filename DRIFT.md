@@ -35,10 +35,9 @@ enforced — see the AUTH + ACL entry below.
 These exist but do not match Redis exactly:
 
 - **SET**: full option set implemented (`EX/PX/EXAT/PXAT/NX/XX/KEEPTTL/GET`).
-- **SRANDMEMBER/ZRANDMEMBER/HRANDFIELD**: real uniform draws (xorshift64*,
-  reservoir sampling for the distinct-count form). **SPOP/RANDOMKEY** remain
-  deterministic (first live slot). SPOP propagates as `SREM`, so
-  persistence/replication are unaffected.
+- **SPOP** takes any member, each with the same chance, and is in the AOF as the
+  `SREM` of what it took. With raft the log has the `SPOP` itself: the time of its
+  entry says which members go, the same on all nodes.
 - **SCAN family**: cursor is a slot index; a concurrent rehash can miss or
   duplicate elements (Redis's reverse-binary cursor guarantees stability).
   ZSCAN is rank-based (ordered).

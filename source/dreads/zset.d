@@ -251,13 +251,21 @@ public struct ZSet
         return 0;
     }
 
-    /// Lex iteration (assumes uniform scores, like Redis): ascending member
-    /// order, bounds optionally exclusive or infinite.
-    int walkLexRange(scope const(char)[] min, bool minExcl, bool minNegInf,
-            scope const(char)[] max, bool maxExcl, bool maxPosInf,
-            scope int delegate(const(char)[] m, double s) @nogc nothrow dg) const @nogc nothrow
+    /// How many come before the first for which `isBelow` does not hold; from there on it must
+    /// not hold for any. In O(log n).
+    size_t below(scope bool delegate(const(char)[] member, double score) @nogc nothrow isBelow) const @nogc nothrow
     {
-        return walkLexFrom(min, minExcl, minNegInf, max, maxExcl, maxPosInf, dg);
+        if (count == 0)
+            return 0;
+        size_t n = 0;
+        auto x = cast(ZNode*) header;
+        for (int i = levelCount - 1; i >= 0; i--)
+            while (x.levels[i].forward !is null && isBelow(x.levels[i].forward.member, x.levels[i].forward.score))
+            {
+                n += x.levels[i].span;
+                x = x.levels[i].forward;
+            }
+        return n;
     }
 
     /// Descends the skiplist to the lower bound — O(log n + hits). Assumes uniform scores (the set
