@@ -146,6 +146,9 @@ These exist but do not match Redis exactly:
 - **`MONITOR`**: with several shards the lines of one client are in order, those of two on different shards may be
   a little apart (the times in them are right). Lines are written before the command runs.
   Who monitors may still give other commands (Redis refuses those that touch keys).
+- **`CONFIG REWRITE`** writes what `CONFIG SET` changed since the start; options of the command line stay there. `port`,
+  `bind`, `tls-*`, `dir` and `appendfilename` are for the start only (Redis changes them while it runs), and
+  `CONFIG GET` has the options that dreads has, not all of Redis'.
 - **`client-output-buffer-limit`** looks at what others send to a client: messages, invalidations, `MONITOR`. Replies to
   a subscriber's own commands do not count: it is not served further while 1 MB of them waits. To a client that is
   not subscribed replies are written as they are made; one longer than the hard limit of `normal` ends the connection.

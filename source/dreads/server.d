@@ -1770,9 +1770,13 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     gPauseEvt = createManualEvent();
     tAclFree = createManualEvent();
     {
-        import dreads.notify : gNotifyPublish, gPublishHook, parseNotifyFlags;
+        import dreads.notify : gNotifyPublish, gPublishHook, notifyFlagsToString, parseNotifyFlags;
 
-        cast(void) parseNotifyFlags(gConfig.notifyKeyspaceEvents, gNotifyFlags);
+        if (parseNotifyFlags(gConfig.notifyKeyspaceEvents, gNotifyFlags))
+        {
+            char[24] fb = void; // (as CONFIG SET leaves it)
+            gConfig.notifyKeyspaceEvents = notifyFlagsToString(gNotifyFlags, fb[]).idup;
+        }
         {
             import dreads.notify : syncNotifyGate, gFtDirtyHook, gFtFlushHook, gFtClearHook;
             import dreads.ftindex : ftMarkDirty, ftFlush, ftOnClear;
@@ -13746,7 +13750,7 @@ private void shardsCmd(ref Conn c, ref ByteBuffer o) nothrow
 }
 
 /// Why CONFIG SET does nothing, with the name to blame.
-private void repConfigRefused(ref ByteBuffer o, string name, string value, bool twice) nothrow
+private void repConfigRefused(ref ByteBuffer o, string name, string value, bool twice, bool fixed) nothrow
 {
     import core.stdc.stdio : snprintf;
 
@@ -13756,6 +13760,8 @@ private void repConfigRefused(ref ByteBuffer o, string name, string value, bool 
     long v;
     if (twice)
         o.append("duplicate parameter");
+    else if (fixed)
+        o.append("can't set immutable config");
     else if (name == "maxmemory" || name == "lua-memory-limit" || name == "proto-max-bulk-len"
             || name == "auto-aof-rewrite-min-size" || name == "client-query-buffer-limit" || name == "stream-node-max-bytes")
         o.append("argument must be a memory value");
@@ -13804,6 +13810,81 @@ private void repConfigRefused(ref ByteBuffer o, string name, string value, bool 
             return;
         }
     o.append("\r\n");
+}
+
+/// What CONFIG SET changed since the start, for CONFIG REWRITE. (Any shard's client may do either.)
+private struct ConfigSet
+{
+    import core.internal.spinlock : SpinLock;
+
+    private static shared SpinLock lock;
+    private __gshared string[] names, values;
+
+    static void put(string name, string value) nothrow @trusted
+    {
+        lock.lock();
+        scope (exit)
+            lock.unlock();
+        foreach (i, n; names)
+            if (n == name)
+            {
+                values[i] = value;
+                return;
+            }
+        names ~= name;
+        values ~= value;
+    }
+
+    static string write() nothrow @trusted
+    {
+        import dreads.config : rewriteConfigFile;
+
+        lock.lock();
+        scope (exit)
+            lock.unlock();
+        return rewriteConfigFile(names, values);
+    }
+}
+
+private alias gConfigSet = ConfigSet;
+
+/// The value of a directive that is a field of Config, by its name: `raftNodeId` is `raft-node-id`.
+private void repConfigField(ref ByteBuffer o, string name) nothrow
+{
+    import core.stdc.stdio : snprintf;
+    import dreads.config : Config;
+
+    static string dashed(string s) pure
+    {
+        string r;
+        foreach (ch; s)
+            r ~= ch >= 'A' && ch <= 'Z' ? "-" ~ cast(char)(ch + 32) : [ch];
+        return r;
+    }
+
+    alias Of(string f) = typeof(__traits(getMember, Config, f));
+    switch (name)
+    {
+        static foreach (f; __traits(allMembers, Config))
+            static if (is(Of!f == string) || is(Of!f : long))
+            {
+    case dashed(f):
+                {
+                    const v = __traits(getMember, gConfig, f);
+                    static if (is(Of!f == bool))
+                        return repBulk(o, v ? "yes" : "no");
+                    else static if (is(Of!f == string))
+                        return repBulk(o, v);
+                    else
+                    {
+                        char[24] b = void;
+                        return repBulk(o, b[0 .. snprintf(b.ptr, b.length, "%lld", cast(long) v)]);
+                    }
+                }
+            }
+    default:
+        repBulk(o, "");
+    }
 }
 
 /// CONFIG GET pattern | SET name value | REWRITE | RESETSTAT
@@ -14017,6 +14098,18 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             case "requirepass":
                 repBulk(o, gConfig.requirePass);
                 break;
+            case "unixsocket":
+                repBulk(o, gConfig.unixSocket);
+                break;
+            case "unixsocketperm":
+                repBulk(o, b[0 .. snprintf(b.ptr, b.length, "%o", gConfig.unixSocketPerm)]);
+                break;
+            case "management-port":
+                repLong(o, b, gConfig.mgmtPort);
+                break;
+            case "daemonize", "protected-mode":
+                repBulk(o, "no");
+                break;
             case "bind":
                 repBulk(o, gConfig.bind.length ? gConfig.bind : "* -::*");
                 break;
@@ -14024,7 +14117,7 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
                 repBulk(o, ""); // no scheduled RDB save / no auth / no legacy replicaof
                 break;
             default:
-                repBulk(o, ""); // known name with no value formatter
+                repConfigField(o, nm);
             }
         }
         return;
@@ -14034,7 +14127,7 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
     {
         import std.uni : toLower;
 
-        // apply one directive to `cfg`; 0 = ok, 1 = unknown/startup-only, 2 = bad value
+        // apply one directive to `cfg`; 0 = ok, 1 = unknown, 2 = bad value, 3 = only at the start
         int applyOne(string lname, string value, ref typeof(gConfig) cfg, bool trial) nothrow
         {
             if (lname == "acllog-max-len") // maps to the ACL LOG cap, not gConfig
@@ -14055,7 +14148,10 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
                 // unknown name is still rejected.
                 if (isCompatModeParam(lname))
                     return 0;
-                return 1; // startup-only or unknown parameters
+                foreach (ref m; gCfgMeta)
+                    if (m.name == lname)
+                        return 3;
+                return 1;
             }
             foreach (ref m; gCfgMeta)
             {
@@ -14112,9 +14208,9 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             bool twice;
             foreach (n; names)
                 twice |= n == lname;
-            if (rc == 2 || twice)
+            if (rc >= 2 || twice)
             {
-                repConfigRefused(o, lname, value, twice);
+                repConfigRefused(o, lname, value, twice, rc == 3);
                 return;
             }
             names ~= lname;
@@ -14131,7 +14227,11 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
                     return o.append(reply.data);
             }
         foreach (i, n; names)
+        {
             cast(void) applyOne(n, values[i], gConfig, false);
+            if (!isCompatModeParam(n))
+                gConfigSet.put(n, values[i]);
+        }
         accessClock(); // (the policy may count uses now)
         aofSyncPolicy();
         slowlogSettle();
@@ -14157,7 +14257,22 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
         repSimple(o, "OK");
         return;
     }
-    if (eqICDebug(args[0].str, "REWRITE") || eqICDebug(args[0].str, "RESETSTAT"))
+    if (eqICDebug(args[0].str, "REWRITE"))
+    {
+        import dreads.config : gConfigFile;
+
+        if (!gConfigFile.length)
+            return repError(o, "ERR The server is running without a config file");
+        const why = gConfigSet.write();
+        if (why is null)
+            return repSimple(o, "OK");
+        ByteBuffer e;
+        e.append("ERR Rewriting config file: ");
+        foreach (ch; why)
+            e.appendByte(ch == '\r' || ch == '\n' ? ' ' : ch);
+        return repError(o, cast(const(char)[]) e.data);
+    }
+    if (eqICDebug(args[0].str, "RESETSTAT"))
     {
         if (eqICDebug(args[0].str, "RESETSTAT"))
         {
@@ -14259,6 +14374,48 @@ private static immutable CfgMeta[] gCfgMeta = [
     {"save", "special"},
     {"notify-keyspace-events", "special"},
     {"databases", "numeric", null, true, 1, 65_535, ["immutable"]},
+    {"bind", "string", null, false, 0, 0, ["immutable"]},
+    {"unixsocket", "string", null, false, 0, 0, ["immutable"]},
+    {"unixsocketperm", "string", null, false, 0, 0, ["immutable"]},
+    {"daemonize", "bool", null, false, 0, 0, ["immutable"]},
+    {"protected-mode", "bool", null, false, 0, 0, ["immutable"]},
+    {"logfile", "string", null, false, 0, 0, ["immutable"]},
+    {"aclfile", "string", null, false, 0, 0, ["immutable"]},
+    {"tls-port", "numeric", null, true, 0, 65_535, ["immutable"]},
+    {"tls-cert-file", "string", null, false, 0, 0, ["immutable"]},
+    {"tls-key-file", "string", null, false, 0, 0, ["immutable"]},
+    {"tls-ca-cert-file", "string", null, false, 0, 0, ["immutable"]},
+    {"tls-auth-clients", "enum", ["no", "optional", "yes"], false, 0, 0, ["immutable"]},
+    {"cluster-enabled", "bool", null, false, 0, 0, ["immutable"]},
+    {"cluster-nodes", "string", null, false, 0, 0, ["immutable"]},
+    {"cluster-proxy", "bool", null, false, 0, 0, ["immutable"]},
+    {"shards", "numeric", null, false, 0, 0, ["immutable"]},
+    {"shard-pin", "bool", null, false, 0, 0, ["immutable"]},
+    {"shard-port-base", "numeric", null, false, 0, 0, ["immutable"]},
+    {"shard-announce-ip", "string", null, false, 0, 0, ["immutable"]},
+    {"synchronous", "enum", ["off", "normal", "full"], false, 0, 0, ["immutable"]},
+    {"fsync-backend", "enum", ["threadpool", "io_uring"], false, 0, 0, ["immutable"]},
+    {"persist-scripts", "bool", null, false, 0, 0, ["immutable"]},
+    {"raft-node-id", "numeric", null, false, 0, 0, ["immutable"]},
+    {"raft-peers", "string", null, false, 0, 0, ["immutable"]},
+    {"raft-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"raft-compress", "bool", null, false, 0, 0, ["immutable"]},
+    {"mqtt-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"mqtt-tls-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"mqtt-ws-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"mqtt-durable-queue", "bool", null, false, 0, 0, ["immutable"]},
+    {"amqp-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"amqp-tls-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"amqp-durable-unacked", "bool", null, false, 0, 0, ["immutable"]},
+    {"kafka-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"kafka-tls-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"kafka-shard-ports", "bool", null, false, 0, 0, ["immutable"]},
+    {"kafka-require-sasl", "bool", null, false, 0, 0, ["immutable"]},
+    {"sqs-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"sqs-bind", "string", null, false, 0, 0, ["immutable"]},
+    {"management-port", "numeric", null, false, 0, 0, ["immutable"]},
+    {"dashboard", "bool", null, false, 0, 0, ["immutable"]},
+    {"dashboard-port", "numeric", null, false, 0, 0, ["immutable"]},
     {"requirepass", "string", null, false, 0, 0, ["sensitive"]},
     {"replicaof", "string", null, false, 0, 0, null, "slaveof"},
     {"slaveof", "string", null, false, 0, 0, ["alias"], "replicaof"},
