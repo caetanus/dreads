@@ -3295,7 +3295,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
         {
             import dreads.zsetops : zrandmember;
 
-            zrandmember(ks, args, o);
+            zrandmember(ks, args, o, arena);
             break;
         }
     case cmdIx!"zmpop":
@@ -3990,13 +3990,9 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repWrongType(o);
                 break;
             }
-            long n = 0;
-            if (obj !is null)
-                obj.zset.walkScoreRange(min, minExcl, max, maxExcl, (m, s) {
-                    n++;
-                    return 0;
-                });
-            repInt(o, n);
+            import dreads.zsetops : scoreRanks;
+
+            repInt(o, obj is null ? 0 : scoreRanks(obj.zset, min, minExcl, max, maxExcl).length);
             break;
         }
     case cmdIx!"zpopmin":
@@ -6148,8 +6144,8 @@ private void lmove(ref Keyspace ks, scope const(char)[] src, scope const(char)[]
     repBulk(o, v);
 }
 
-/// SPOP: deterministic pop of the first live slots, but always propagated as
-/// SREM of the removed members so the AOF never depends on table layout.
+/// SPOP: any members, each with the same chance; propagated as SREM of the
+/// removed members so the AOF never depends on table layout.
 private void spop(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Arena arena) @nogc nothrow
 {
     if (args.length < 1 || args.length > 2)
@@ -6187,14 +6183,19 @@ private void spop(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
     if (gApplying) // raft: the log has the SPOP itself, and the tables of two nodes differ
         foreach (m; obj.set.pick(detNow(), n, arena))
             members[got++] = arena.dupString(m);
-    else
+    else if (n == obj.set.length)
+    {
         foreach (i; 0 .. obj.set.capacity)
-        {
-            if (got == n)
-                break;
             if (obj.set.slotLive(i))
                 members[got++] = arena.dupString(obj.set.keyAt(i));
-        }
+    }
+    else
+    {
+        import dreads.rand : sample;
+
+        foreach (i; sample(n, obj.set.capacity, obj.set.length, (i) => obj.set.slotLive(i), arena))
+            members[got++] = arena.dupString(obj.set.keyAt(i));
+    }
     if (withCount)
         repSetHeader(o, n);
     foreach (m; members[0 .. n])
@@ -6248,7 +6249,7 @@ private void srandmember(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
             repNullBulk(o);
         return;
     }
-    import dreads.rand : randBelow;
+    import dreads.rand : randBelow, sample;
 
     // Uniform live slot by REJECTION sampling (re-draw until live). Scanning
     // forward to the next live slot biases toward slots after a run of empties
@@ -6286,24 +6287,7 @@ private void srandmember(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
                 repBulk(o, obj.set.keyAt(i));
         return;
     }
-    // distinct sample: reservoir over the live slots
-    auto res = arena.allocArray!size_t(n);
-    size_t seen = 0;
-    foreach (i; 0 .. obj.set.capacity)
-    {
-        if (!obj.set.slotLive(i))
-            continue;
-        if (seen < n)
-            res[seen] = i;
-        else
-        {
-            auto j = randBelow(seen + 1);
-            if (j < n)
-                res[j] = i;
-        }
-        seen++;
-    }
-    foreach (slot; res)
+    foreach (slot; sample(n, obj.set.capacity, obj.set.length, (i) => obj.set.slotLive(i), arena))
         repBulk(o, obj.set.keyAt(slot));
 }
 
@@ -6551,25 +6535,23 @@ private void zremrange(ref Keyspace ks, const(RVal)[] args, bool byRank,
         repInt(o, 0);
         return;
     }
-    auto victims = arena.allocArray!(const(char)[])(obj.zset.length);
-    size_t n = 0;
+    import dreads.zsetops : Ranks, scoreRanks;
+
+    Ranks r;
     if (byRank)
     {
-        auto len = cast(long) obj.zset.length;
-        normalizeRange(start, stop, len);
+        normalizeRange(start, stop, cast(long) obj.zset.length);
         if (start <= stop)
-            obj.zset.walkRange(cast(size_t) start, cast(size_t)(stop - start + 1), false, (m, s) {
-                victims[n++] = arena.dupString(m);
-                return 0;
-            });
+            r = Ranks(cast(size_t) start, cast(size_t) stop + 1);
     }
     else
-    {
-        obj.zset.walkScoreRange(min, minExcl, max, maxExcl, (m, s) {
-            victims[n++] = arena.dupString(m);
-            return 0;
-        });
-    }
+        r = scoreRanks(obj.zset, min, minExcl, max, maxExcl);
+    auto victims = arena.allocArray!(const(char)[])(r.length);
+    size_t n = 0;
+    obj.zset.walkRange(r.lo, r.length, false, (m, s) {
+        victims[n++] = arena.dupString(m);
+        return 0;
+    });
     foreach (m; victims[0 .. n])
         obj.zset.remove(m);
     if (n > 0)

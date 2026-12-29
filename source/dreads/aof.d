@@ -785,20 +785,20 @@ public void dumpKey(ref ByteBuffer buf, scope const(char)[] key, RObj* obj, bool
             break;
         case ObjType.list:
             {
+                // (in one walk: a place in it is found from its start)
                 size_t emitted = 0;
-                auto total = obj.list.length;
-                while (emitted < total)
-                {
-                    auto n = total - emitted > CHUNK ? CHUNK : total - emitted;
-                    repArrayHeader(buf, n + 2);
-                    repBulk(buf, "RPUSH");
-                    repBulk(buf, key);
-                    obj.list.walkRange(cast(long) emitted, n, (v) {
-                        repBulk(buf, v);
-                        return 0;
-                    });
-                    emitted += n;
-                }
+                immutable total = obj.list.length;
+                obj.list.walkRange(0, total, (v) {
+                    if (emitted % CHUNK == 0)
+                    {
+                        repArrayHeader(buf, 2 + (total - emitted > CHUNK ? CHUNK : total - emitted));
+                        repBulk(buf, "RPUSH");
+                        repBulk(buf, key);
+                    }
+                    emitted++;
+                    repBulk(buf, v);
+                    return 0;
+                });
                 break;
             }
         case ObjType.hash:
