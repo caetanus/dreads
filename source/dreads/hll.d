@@ -113,7 +113,7 @@ private char[] hllFor(ref Keyspace ks, scope const(char)[] key, bool create,
         ref ByteBuffer o, out bool err) @nogc nothrow
 {
     bool wrong;
-    auto obj = ks.lookupTyped(key, ObjType.str, wrong);
+    auto obj = create ? ks.lookupTyped(key, ObjType.str, wrong) : ks.lookTyped(key, ObjType.str, wrong);
     if (wrong)
     {
         err = true;

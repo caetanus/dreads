@@ -5,11 +5,13 @@ import core.atomic : atomicLoad, atomicOp;
 
 private shared ulong gClients; // of RESP, on all threads
 public shared ulong gRejectedConnections; // INFO
+public shared ulong gConnectionsCame; // INFO
 public shared ulong gOutputKills; // INFO: clients let go for all that waited to be sent to them
 
 /// A client has come. False: there are as many as there may be (`clientGone` is due all the same).
 bool clientCame(ulong most) @safe nothrow @nogc
 {
+    atomicOp!"+="(gConnectionsCame, 1);
     if (atomicOp!"+="(gClients, 1) <= most)
         return true;
     atomicOp!"+="(gRejectedConnections, 1);

@@ -76,12 +76,24 @@ public void statErrorReply(scope const(char)[] reply) nothrow @nogc
         (*p)++;
         return;
     }
+    if (tCodesOff)
+        return;
+    if (gErrorStats.length >= MAX_ERROR_CODES) // scripts make them up: as Redis, no more of it until RESETSTAT
+    {
+        tCodesOff = true;
+        gErrorStats.clear();
+        code = "ERRORSTATS_DISABLED";
+    }
     gErrorStats.set(code, 1);
 }
+
+private enum MAX_ERROR_CODES = 128;
+private bool tCodesOff;
 
 public void resetErrorStats() nothrow @nogc
 {
     gErrorStats.clear();
+    tCodesOff = false;
     gTotalErrorReplies = 0;
 }
 

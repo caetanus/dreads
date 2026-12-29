@@ -70,7 +70,7 @@ public void lpos(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
         }
     }
     bool wrong;
-    auto obj = ks.lookupTyped(args[0].str, ObjType.list, wrong);
+    auto obj = ks.lookTyped(args[0].str, ObjType.list, wrong);
     if (wrong)
     {
         repWrongTypeM(o);
@@ -366,7 +366,7 @@ public void sortCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
             return;
         }
     }
-    auto obj = ks.lookup(args[0].str);
+    auto obj = ks.look(args[0].str);
     if (obj !is null && obj.type != ObjType.list && obj.type != ObjType.set
             && obj.type != ObjType.zset)
     {
@@ -574,8 +574,8 @@ public void lcs(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Arena
         return;
     }
     bool w1, w2;
-    auto o1 = ks.lookupTyped(args[0].str, ObjType.str, w1);
-    auto o2 = ks.lookupTyped(args[1].str, ObjType.str, w2);
+    auto o1 = ks.lookTyped(args[0].str, ObjType.str, w1);
+    auto o2 = ks.lookTyped(args[1].str, ObjType.str, w2);
     if (w1 || w2)
     {
         repError(o, "ERR The specified keys must contain string values");
@@ -721,7 +721,7 @@ public void hrandfield(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
         return;
     }
     bool wrong;
-    auto obj = ks.lookupTyped(args[0].str, ObjType.hash, wrong);
+    auto obj = ks.lookTyped(args[0].str, ObjType.hash, wrong);
     if (wrong)
     {
         repWrongTypeM(o);
