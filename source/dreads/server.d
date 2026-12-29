@@ -9,7 +9,7 @@ import dreads.hot : hotText;
 // path). Once a connection subscribes it flips to an async output queue drained
 // by a dedicated writer fiber: the publisher never blocks on a slow subscriber's
 // socket, output stays ordered (replies and messages share the one queue), and
-// the bounded queue drops on overflow (pub/sub is fire-and-forget). See PUBSUB.md.
+// nothing is left out (who does not read is let go: client-output-buffer-limit). See PUBSUB.md.
 // vibe-core owns only the socket lifecycle; nothing here allocates on the GC
 // heap per request (the mutex and TCPConnection are one-time per connection).
 
@@ -1999,6 +1999,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             gSlowHook = &slowHere;
             slowlogStart(); // (what the log had is not looked at)
             laneSettle();
+            outLimitsSettle();
         }
 
         if (gConfig.clusterEnabled)
@@ -2782,7 +2783,8 @@ bool replyOff, replySkipNext, replyCmdExempt;
     // `oq` and drained by the `oqWriter` fiber, so the publisher never blocks.
     bool subMode;
     OutQueue oq;
-    LocalManualEvent oqEvt;
+    LocalManualEvent oqEvt, oqRoom; // there is something to write; replies have been written
+    bool outCut; // let go: see outOver
     Task oqWriter;
     bool oqClosing;
     // Blocked-client wait (BLPOP family — see the `event-driven` skill). One
@@ -2906,9 +2908,10 @@ private void unregisterConn(ulong id) @nogc nothrow
 /// one that waits for something: an answer, messages, the commands of others.
 private void idleTick() nothrow @trusted
 {
-    immutable limit = gConfig.timeout * 1000L;
-    if (limit == 0)
+    immutable limit = gConfig.timeout * 1000L, soft = tSoftOver;
+    if (limit == 0 && !soft)
         return;
+    tSoftOver = false;
     immutable now = nowMs();
     Vector!ulong ids;
     snapshotConnIds(ids);
@@ -2918,6 +2921,8 @@ private void idleTick() nothrow @trusted
         if (s.isNull)
             continue;
         auto c = &s.get();
+        if (soft && c.oq.softSince != 0 && outOver(c, c.oq.bytes) || limit == 0)
+            continue;
         if (c.inChunk || c.blocked || c.pauseBlocked || c.subMode
                 || (gMonitors.length && gMonitors.get(connIdKey(id)) !is null))
             c.busyMs = now;
@@ -3523,14 +3528,15 @@ private bool trackPush(ulong id, Dict!Unit* keys, bool own = false) nothrow @tru
     if (t.inChunk && (own || !t.blocked))
     {
         buildInvalFrame(t.pendingInval, t.resp3, keys);
+        if (expect(t.pendingInval.length >= gOutFloor, false))
+            cast(void) outOver(t, t.pendingInval.length);
         return true;
     }
     static ByteBuffer fb;
     fb.clear();
     buildInvalFrame(fb, t.resp3, keys);
     auto m = rcFromBytes(fb.data);
-    if (t.oq.push(m))
-        t.oqEvt.emit();
+    outPush(t, m);
     rcRelease(m);
     return true;
 }
@@ -4391,62 +4397,74 @@ private void aclKillRevokedSubscribers(const(AclUser)* u) nothrow
     }
 }
 
-private enum OUTQ_CAP = 4096; // buffered messages before a slow subscriber drops
-
-// Bounded ring of refcounted output frames for a subscriber connection. Single
-// event-loop thread, so no locking: the request/publisher fibers push, the
+// What is to be written to a connection with async output, in order: refcounted frames.
+// Single event-loop thread, so no locking: the request/publisher fibers push, the
 // writer fiber pops; neither yields between the index updates. The ring holds a
 // reference per slot (push retains, pop's consumer releases), so the shared
 // frame outlives every subscriber's queue without a per-subscriber copy.
+// Nothing is ever left out: a client that does not read is let go (see outOver).
 private struct OutQueue
 {
-    private RcMsg** ring;
-    private size_t cap, head, tail, count;
-    ulong dropped;
+    private RcMsg** ring; // a reply to its own command has bit 0 set
+    private size_t cap, head;
+    size_t count;
+    size_t bytes; // of what others sent it, until written
+    size_t own; // of replies to its own commands, ditto: who makes them waits (see OWN_MOST)
+    ulong softSince; // when `bytes` went beyond the soft limit, ms (0: it is not)
 
-    void setup(size_t capacity) @nogc nothrow @trusted
+    /// True: it was empty, whoever writes may be asleep.
+    pragma(inline, true) bool push(bool reply = false)(RcMsg* m) @nogc nothrow @trusted
     {
-        cap = capacity;
-        ring = cast(RcMsg**) ConnAllocator.instance.allocate(cap * (RcMsg*).sizeof).ptr;
-        assert(ring !is null, "out of memory");
-        head = tail = count = 0;
-    }
-
-    /// Enqueue a reference to the shared frame; returns false (and counts a
-    /// drop) when full. Retains on success.
-    bool push(RcMsg* m) @nogc nothrow
-    {
-        if (count == cap)
-        {
-            dropped++;
-            return false;
-        }
+        if (expect(count == cap, false))
+            resize(cap ? cap * 2 : 16);
         rcRetain(m);
-        ring[tail] = m;
-        tail = (tail + 1) % cap;
-        count++;
-        return true;
+        ring[(head + count) & (cap - 1)] = cast(RcMsg*)(cast(size_t) m | reply);
+        static if (reply)
+            own += m.len;
+        else
+            bytes += m.len;
+        return count++ == 0;
     }
 
-    bool pop(out RcMsg* m) @nogc nothrow
+    bool pop(out RcMsg* m, out bool reply) @nogc nothrow @trusted
     {
         if (count == 0)
+        {
+            if (cap > 1024)
+                resize(16); // (a burst is over)
             return false;
-        m = ring[head];
-        head = (head + 1) % cap;
+        }
+        immutable v = cast(size_t) ring[head];
+        m = cast(RcMsg*)(v & ~1UL);
+        reply = v & 1;
+        head = (head + 1) & (cap - 1);
         count--;
         return true;
+    }
+
+    private void resize(size_t to) @nogc nothrow @trusted
+    {
+        auto n = cast(RcMsg**) ConnAllocator.instance.allocate(to * (RcMsg*).sizeof).ptr;
+        assert(n !is null, "out of memory");
+        foreach (i; 0 .. count)
+            n[i] = ring[(head + i) & (cap - 1)];
+        if (ring !is null)
+            ConnAllocator.instance.deallocate((cast(void*) ring)[0 .. cap * (RcMsg*).sizeof]);
+        ring = n;
+        cap = to;
+        head = 0;
     }
 
     void free() @nogc nothrow
     {
         RcMsg* m;
-        while (pop(m))
+        bool reply;
+        while (pop(m, reply))
             rcRelease(m);
         if (ring !is null)
             ConnAllocator.instance.deallocate((cast(void*) ring)[0 .. cap * (RcMsg*).sizeof]);
         ring = null;
-        cap = head = tail = count = 0;
+        cap = head = count = bytes = own = 0;
     }
 
     // RAII: the ring (and the refs it still holds) is released when the owning
@@ -4454,6 +4472,94 @@ private struct OutQueue
     // (free() nulls ring). A raw-pointer resource ⇒ move-only, never copied.
     ~this() @nogc nothrow { free(); }
     @disable this(this);
+}
+
+unittest
+{
+    OutQueue q;
+    RcMsg* m;
+    bool reply;
+    uint put, got;
+    foreach (round; [5, 40, 3000, 7, 2000, 1])
+    {
+        foreach (_; 0 .. round) // (more come in than go out, at first)
+        {
+            uint[1] v = put++;
+            auto f = rcFromBytes(cast(ubyte[]) v[]);
+            if (v[0] & 1)
+                q.push!true(f);
+            else
+                q.push(f);
+            rcRelease(f);
+        }
+        foreach (_; 0 .. round / 2)
+        {
+            assert(q.pop(m, reply) && *cast(const(uint)*) rcData(m).ptr == got && reply == ((got & 1) == 1));
+            got++;
+            rcRelease(m);
+        }
+        assert(q.count == put - got);
+    }
+    while (q.pop(m, reply))
+    {
+        assert(*cast(const(uint)*) rcData(m).ptr == got++);
+        rcRelease(m);
+    }
+    assert(got == put && q.cap == 16);
+}
+
+private __gshared ulong gOutFloor = 8UL << 20; // the lowest of client-output-buffer-limit: below it nobody is looked at
+private bool tSoftOver; // TLS: somebody is beyond a soft limit
+private enum OWN_MOST = 1 << 20; // replies that wait for a client to read: then its next commands wait as well
+private enum WRITE_MOST = 1 << 20; // written at once to a connection with async output
+
+/// `client-output-buffer-limit` may have changed.
+private void outLimitsSettle() @trusted nothrow @nogc
+{
+    ulong least = ulong.max;
+    foreach (i; [0, 2])
+        foreach (v; [gConfig.outLimits[i].hard, gConfig.outLimits[i].soft])
+            if (v != 0 && v < least)
+                least = v;
+    gOutFloor = least;
+}
+
+/// `waits` bytes are to be sent to `c`, gOutFloor or more. True: too many, or for too long; it is let go.
+pragma(inline, false)
+private bool outOver(Conn* c, size_t waits) nothrow @trusted
+{
+    import core.atomic : atomicOp;
+    import dreads.limits : cutSocket, gOutputKills;
+
+    if (c.outCut)
+        return true;
+    auto l = &gConfig.outLimits[c.totalSubs != 0 ? 2 : 0];
+    bool over = l.hard != 0 && waits >= l.hard;
+    if (!over && l.soft != 0 && waits >= l.soft)
+    {
+        immutable now = nowMs();
+        if (c.oq.softSince == 0)
+            c.oq.softSince = now;
+        over = now - c.oq.softSince > l.seconds * 1000UL;
+        tSoftOver = true;
+    }
+    if (!over)
+        return false;
+    c.outCut = true;
+    atomicOp!"+="(gOutputKills, 1);
+    unregisterConn(c.id);
+    cutSocket(cast(int) __traits(getMember, c.tcp, "m_socket").value); // its fibers do the rest
+    return true;
+}
+
+/// A message for `c` from somebody else.
+private void outPush(Conn* c, RcMsg* m) nothrow
+{
+    immutable first = c.oq.push(m);
+    if (expect(c.oq.bytes >= gOutFloor, false))
+        cast(void) outOver(c, c.oq.bytes);
+    if (first) // (else it goes on by itself: it sleeps only when there is nothing)
+        c.oqEvt.emit();
 }
 
 // Drains a subscriber connection's output queue to its socket. The only writer
@@ -4513,15 +4619,19 @@ private void oqWriterLoop(Conn* c) nothrow
         {
             immutable ec = c.oqEvt.emitCount;
             RcMsg* m;
-            batch.clear();
-            while (c.oq.pop(m)) // drain the whole ring, staging into one buffer
+            bool reply;
+            size_t own;
+            batch.trim(WRITE_MOST * 2);
+            while (batch.length < WRITE_MOST && c.oq.pop(m, reply)) // staging into one buffer
             {
                 batch.append(rcData(m));
+                if (expect(reply, false))
+                    own += m.len;
                 rcRelease(m);
             }
             // One syscall for the batch instead of one per message — the fan-out
             // fix: under N subscribers a publish storm was N writes per message.
-            if (batch.length && c.tcp.connected)
+            if (batch.length && !c.outCut && c.tcp.connected)
             {
                 if (c.tls !is null)
                     tlsSend(c, cast(const(ubyte)[]) batch.data);
@@ -4534,6 +4644,16 @@ private void oqWriterLoop(Conn* c) nothrow
                     }
                 }
             }
+            c.oq.bytes -= batch.length - own;
+            if (c.oq.softSince != 0 && c.oq.bytes < gConfig.outLimits[c.totalSubs != 0 ? 2 : 0].soft)
+                c.oq.softSince = 0;
+            if (own != 0)
+            {
+                c.oq.own -= own;
+                c.oqRoom.emit();
+            }
+            if (c.oq.count != 0)
+                continue;
             if (c.oqClosing)
                 break;
             c.oqEvt.wait(ec); // returns immediately if an emit raced the drain
@@ -4550,8 +4670,8 @@ private void enterSubMode(ref Conn c) nothrow
     if (c.subMode)
         return;
     c.subMode = true;
-    c.oq.setup(OUTQ_CAP);
     c.oqEvt = createManualEvent();
+    c.oqRoom = createManualEvent();
     c.oqWriter = runTask(&oqWriterLoop, &c);
 }
 
@@ -4610,13 +4730,11 @@ private void connSink(void* ctx, RcMsg* msg) nothrow
     {
         // RESP3 wants Push framing; hand the queue our own reframed copy.
         auto pm = rcAsPush(msg);
-        if (c.oq.push(pm)) // push retains -> queue holds a ref
-            c.oqEvt.emit();
+        outPush(c, pm); // push retains -> queue holds a ref
         rcRelease(pm); // drop our ref: queue owns it, or it's freed if unqueued
         return;
     }
-    if (c.oq.push(msg)) // push retains; publisher owns the release
-        c.oqEvt.emit();
+    outPush(c, msg); // push retains; publisher owns the release
 }
 
 // Per-shard drain fiber (runs on each shard thread). Consumes THIS shard's one inbound
@@ -11599,6 +11717,14 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
         c.wlock = new TaskMutex;
         bool keep = true;
 
+        // `n` bytes are to be written; it may have no hard limit, a soft one is for what waits.
+        void tooMuch(size_t n)
+        {
+            if (expect(n >= gOutFloor, false) && gConfig.outLimits[0].hard != 0
+                    && n >= gConfig.outLimits[0].hard && outOver(c, n))
+                throw new Exception("more than may wait for it");
+        }
+
         // Write the accumulated reply buffer (shares the one ordered path with
         // pub/sub messages so a subscribe confirmation never trails a later message).
         // A tracking client's own-key invalidation is staged in pendingInval and
@@ -11612,20 +11738,29 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 if (!outb.empty)
                 {
                     auto m = rcFromBytes(outb.data);
-                    if (c.oq.push(m))
+                    if (c.oq.push!true(m))
                         c.oqEvt.emit();
                     rcRelease(m);
                 }
                 if (!c.pendingInval.empty)
                 {
                     auto pm = rcFromBytes(c.pendingInval.data);
-                    if (c.oq.push(pm))
-                        c.oqEvt.emit();
+                    outPush(c, pm);
                     rcRelease(pm);
                     c.pendingInval.clear();
                 }
+                c.totNetOut += outb.length;
+                outb.clear();
+                while (c.oq.own > OWN_MOST && !c.outCut && c.tcp.connected)
+                {
+                    immutable ec = c.oqRoom.emitCount;
+                    if (c.oq.own > OWN_MOST)
+                        c.oqRoom.wait(ec);
+                }
+                return;
             }
-            else if (c.tls !is null)
+            tooMuch(outb.length);
+            if (c.tls !is null)
                 tlsSend(c, cast(const(ubyte)[]) outb.data);
             else
             {
@@ -11654,6 +11789,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 {
                     logBeforeReply(); // durable before the reply ships (`r` may be local)
                     flushOut();
+                    tooMuch(r.length);
                     if (c.tls !is null)
                         tlsSend(c, r);
                     else
@@ -12029,7 +12165,7 @@ private void flushBeforeBlock(ref Conn c, ref ByteBuffer o) nothrow
             o.append(c.pendingInval.data); // (behind the replies)
             c.pendingInval.clear();
             auto m = rcFromBytes(o.data);
-            if (c.oq.push(m))
+            if (c.oq.push!true(m))
                 c.oqEvt.emit();
             rcRelease(m);
         }
@@ -15497,6 +15633,16 @@ private void repConfigRefused(ref ByteBuffer o, string name, string value, bool 
         o.append("argument must be a memory value");
     else if (name == "maxclients" && parseLong(value, v) && v > 0 && v <= uint.max)
         o.append("The operating system is not able to handle the specified number of clients");
+    else if (name == "client-output-buffer-limit")
+    {
+        import dreads.config : parseOutLimits;
+
+        auto l = gConfig.outLimits;
+        immutable why = parseOutLimits(value, l);
+        o.append(why == 1 ? "Invalid client class specified in buffer limit configuration."
+                : why == 2 ? "Wrong number of arguments in buffer limit configuration."
+                : "Error in hard, soft or soft_seconds setting in buffer limit configuration.");
+    }
     else if (name == "notify-keyspace-events")
         o.append("Invalid event class character. Use 'Ag$lshzxeKEtmdn'.");
     else
@@ -15700,6 +15846,18 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
                 auto n = snprintf(b.ptr, b.length, "%llu", gConfig.clientQueryBufferLimit);
                 repBulk(o, b[0 .. n]);
                 break;
+            case "client-output-buffer-limit":
+                ByteBuffer t;
+                foreach (i, ref l; gConfig.outLimits)
+                {
+                    import dreads.config : OUT_CLASSES;
+
+                    immutable k = snprintf(b.ptr, b.length, "%s%s %llu %llu %u", i ? " ".ptr : "".ptr,
+                            OUT_CLASSES[i].ptr, l.hard, l.soft, l.seconds);
+                    t.append(b[0 .. k]);
+                }
+                repBulk(o, cast(const(char)[]) t.data);
+                break;
             case "acllog-max-len":
                 auto n = snprintf(b.ptr, b.length, "%lld", gAclLogMaxLen);
                 repBulk(o, b[0 .. n]);
@@ -15862,6 +16020,7 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
         aofSyncPolicy();
         slowlogSettle();
         laneSettle();
+        outLimitsSettle();
         import dreads.notify : parseNotifyFlags, notifyFlagsToString;
         import dreads.obj : gActiveExpire, gActiveEviction;
 
@@ -15932,6 +16091,7 @@ private static immutable CfgMeta[] gCfgMeta = [
     {"appendfsync", "enum", ["always", "everysec", "no"]},
     {"appendfilename", "string"},
     {"aof-use-rdb-preamble", "bool"},
+    {"client-output-buffer-limit", "string"},
     {"slowlog-log-slower-than", "numeric", null, true, -1, long.max},
     {"slowlog-max-len", "numeric", null, true, 0, long.max},
     {"slowlog-entry-max-argc", "numeric", null, true, 2, long.max},
@@ -18577,7 +18737,7 @@ private void appendConnInfo(Conn* c, ref ByteBuffer o) nothrow
     foreach (k, ch; pf)
         flagsz[k] = ch;
     flagsz[pf.length] = '\0';
-    // Per-connection memory/buffer accounting (qbuf*, argv-mem, rbs, obl/oll/omem,
+    // Per-connection memory/buffer accounting (qbuf*, argv-mem, rbs, obl,
     // tot-mem) is NOT tracked — the input/output buffers live on the serve fiber's
     // stack, not on Conn. Report 0 (honest "not measured") rather than a fabricated
     // plausible number; the introspection globs accept it, and a monitoring client
@@ -18588,7 +18748,7 @@ private void appendConnInfo(Conn* c, ref ByteBuffer o) nothrow
     auto n = snprintf(b.ptr, b.length,
             "id=%llu addr=%.*s laddr=%.*s fd=%llu name=%.*s age=%lld idle=%lld flags=%s"
             ~ " capa=%s db=%d sub=%d psub=%d ssub=%d multi=%d watch=%d qbuf=0 qbuf-free=0"
-            ~ " argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=0 omem=0 tot-mem=0"
+            ~ " argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=%llu omem=%llu tot-mem=0"
             ~ " events=r cmd=%.*s user=%.*s redir=%lld resp=%d lib-name=%.*s lib-ver=%.*s"
             ~ " tot-net-in=%llu tot-net-out=%llu tot-cmds=%llu\n",
             c.id, cast(int) addr.length, addr.ptr, cast(int) laddr.length, laddr.ptr,
@@ -18598,6 +18758,7 @@ private void appendConnInfo(Conn* c, ref ByteBuffer o) nothrow
             c.dbp.db, cast(int) c.sub.channels.length, cast(int) c.sub.patterns.length,
             cast(int) c.shardSub.channels.length,
             c.inMulti ? cast(int) c.multiCount : -1, cast(int) c.watchedCount,
+            cast(ulong) c.oq.count, cast(ulong)(c.oq.bytes + c.oq.own),
             cast(int) lastCmd.length, lastCmd.ptr,
             cast(int)(c.user !is null ? c.user.name.length : 7),
             c.user !is null ? c.user.name.ptr : "default".ptr,

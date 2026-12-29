@@ -172,6 +172,7 @@ public struct Config
     ulong maxclients = 10_000;
     uint timeout = 0; // seconds without a command after which a client is let go (0: never)
     uint tcpKeepalive = 300; // see limits.keepAlive
+    OutLimit[3] outLimits = [{}, {256UL << 20, 64UL << 20, 60}, {32UL << 20, 8UL << 20, 60}]; // see OUT_CLASSES
     long slowlogLogSlowerThan = 10_000; // microseconds; 0: every command, -1: none (see dreads.slowlog)
     long slowlogMaxLen = 128, slowlogEntryMaxArgc = 32, slowlogEntryMaxStringLen = 128;
     ulong autoAofRewritePercentage = 100; // the log is rewritten when it grew by this much (0: never)...
@@ -877,6 +878,8 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
         catch (Exception)
             return false;
         return true;
+    case "client-output-buffer-limit":
+        return parseOutLimits(value, cfg.outLimits) == 0;
     case "slowlog-log-slower-than", "slowlog-max-len", "slowlog-entry-max-argc", "slowlog-entry-max-string-len":
         try
         {
@@ -997,12 +1000,67 @@ public bool isRuntimeSettable(string lname) nothrow
         "tracking-table-max-keys", "stream-node-max-entries", "stream-node-max-bytes",
         "proto-max-bulk-len", "client-query-buffer-limit", "auto-aof-rewrite-percentage", "auto-aof-rewrite-min-size",
         "maxclients", "timeout", "tcp-keepalive", "requirepass",
+        "client-output-buffer-limit",
         "slowlog-log-slower-than", "slowlog-max-len", "slowlog-entry-max-argc", "slowlog-entry-max-string-len",
         "rdb-version-check", "hll-sparse-max-bytes", "aof-use-rdb-preamble":
         return true;
     default:
         return false;
     }
+}
+
+/// What may wait to be sent to a client that does not read: beyond `hard`, or `soft` for `seconds`, it is
+/// let go. 0: no limit.
+public struct OutLimit
+{
+    ulong hard, soft;
+    uint seconds;
+}
+
+/// Whose the three are: of `pubsub` who is subscribed, of `normal` the others. (No client is a replica here.)
+public immutable string[3] OUT_CLASSES = ["normal", "slave", "pubsub"];
+
+/// "CLASS HARD SOFT SECONDS ...", all or nothing. 0: right, 1: no such class, 2: how many words, 3: a number.
+public int parseOutLimits(string s, ref OutLimit[3] limits) nothrow
+{
+    import std.algorithm : countUntil;
+    import std.conv : to;
+    import std.string : split, toLower;
+
+    try
+    {
+        if (s.length == 0)
+            return 0;
+        auto w = s.split;
+        if (w.length % 4 != 0 || w.length == 0)
+            return 2;
+        auto l = limits;
+        for (; w.length; w = w[4 .. $])
+        {
+            auto c = w[0].toLower;
+            immutable i = c == "replica" ? 1 : OUT_CLASSES[].countUntil(c);
+            if (i < 0)
+                return 1;
+            if (!parseMemory(w[1], l[i].hard) || !parseMemory(w[2], l[i].soft))
+                return 3;
+            l[i].seconds = w[3].to!uint;
+        }
+        limits = l;
+        return 0;
+    }
+    catch (Exception)
+        return 3;
+}
+
+unittest
+{
+    OutLimit[3] l;
+    assert(parseOutLimits("normal 0 0 0 PubSub 32mb 8mb 60", l) == 0 && l[2] == OutLimit(32 << 20, 8 << 20, 60));
+    assert(parseOutLimits("replica 1 2 3", l) == 0 && l[1] == OutLimit(1, 2, 3) && l[2].seconds == 60);
+    immutable was = l;
+    assert(parseOutLimits("pubsub 5 5 5 master 0 0 0", l) == 1);
+    assert(parseOutLimits("pubsub 1 2", l) == 2 && parseOutLimits("pubsub x 2 3", l) == 3);
+    assert(parseOutLimits("pubsub 1 2 -3", l) == 3 && l == was);
 }
 
 /// Directives that say who may do what, and that dreads does not know. To go on without them would

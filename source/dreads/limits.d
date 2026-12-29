@@ -5,6 +5,7 @@ import core.atomic : atomicLoad, atomicOp;
 
 private shared ulong gClients; // of RESP, on all threads
 public shared ulong gRejectedConnections; // INFO
+public shared ulong gOutputKills; // INFO: clients let go for all that waited to be sent to them
 
 /// A client has come. False: there are as many as there may be (`clientGone` is due all the same).
 bool clientCame(ulong most) @safe nothrow @nogc
@@ -19,6 +20,24 @@ bool clientCame(ulong most) @safe nothrow @nogc
 void clientGone() @safe nothrow @nogc
 {
     atomicOp!"-="(gClients, 1);
+}
+
+/// The connection is over for both sides, at once: whoever waits for it on this side gets to know. (Closing it
+/// may let other fibers run, this does not.)
+void cutSocket(int fd) @trusted nothrow @nogc
+{
+    version (Posix)
+    {
+        import core.sys.posix.sys.socket : shutdown, SHUT_RDWR;
+
+        cast(void) shutdown(fd, SHUT_RDWR);
+    }
+    else
+    {
+        import core.sys.windows.winsock2 : SD_BOTH, shutdown;
+
+        cast(void) shutdown(fd, SD_BOTH);
+    }
 }
 
 /// Has the system let us open as many files as `clients` need, with some for ourselves; how many clients fit.

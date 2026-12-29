@@ -3403,12 +3403,12 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             import core.atomic : atomicLoad, MemoryOrder;
             import dreads.obj : gBlockedClients, gConnectedClients, gDbs, gExpiredKeys, gExpiredFields,
                 gEvictedKeys, gPauseUntilMs, gPauseAll;
-            import dreads.limits : gRejectedConnections;
+            import dreads.limits : gOutputKills, gRejectedConnections;
             import dreads.stream : nowMs;
 
             static ByteBuffer ib; // TLS scratch: INFO payload
             ib.clear();
-            char[192] b = void;
+            char[1024] b = void;
             {
                 import dreads.config : redisCompatVersion;
 
@@ -3450,9 +3450,10 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 n = snprintf(b.ptr, b.length,
                         "# Stats\r\nexpired_keys:%llu\r\nexpired_fields:%llu\r\nexpired_subkeys:0\r\n"
                         ~ "evicted_keys:%llu\r\ntotal_error_replies:%llu\r\nmigrate_cached_sockets:%zu\r\n"
-                        ~ "rejected_connections:%llu\r\n",
+                        ~ "rejected_connections:%llu\r\nclient_output_buffer_limit_disconnections:%llu\r\n",
                         gExpiredKeys, gExpiredFields, gEvictedKeys, gTotalErrorReplies,
-                        migrateCachedCount(), atomicLoad!(MemoryOrder.raw)(gRejectedConnections));
+                        migrateCachedCount(), atomicLoad!(MemoryOrder.raw)(gRejectedConnections),
+                        atomicLoad!(MemoryOrder.raw)(gOutputKills));
                 ib.append(b[0 .. n]);
                 long trackers;
                 size_t keys, readers, prefixes;
@@ -3531,7 +3532,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             // raw dict count, like Redis/DBSIZE: a logically-expired key that
             // hasn't been reaped yet still counts (the test with active-expire
             // off relies on this). `expires` counts keys carrying a TTL.
-            static void dbLine(ref ByteBuffer ib, ref char[192] b, size_t idx,
+            static void dbLine(ref ByteBuffer ib, ref char[1024] b, size_t idx,
                     ref Keyspace db) @nogc nothrow
             {
                 size_t live = 0, volatileKeys = 0, volatileItems = 0;
