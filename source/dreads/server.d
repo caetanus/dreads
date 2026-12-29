@@ -37,6 +37,7 @@ import dreads.cluster : isForeign;
 import dreads.cmdform : gFormChecked, isWord, refusedForm;
 import dreads.authpw : initAuthPw;
 import dreads.aof : Aof, aofLoad, aofRewrite, aofShardFile;
+import dreads.monitor : monitored;
 import dreads.commands : dispatch, dispatchPlain, globMatch, globMatchAny, isWriteCommand, isPausedByWrite,
     cmdWriteByIdx, cmdDenyOomByIdx, raftLogsByIdx, gScriptWritesHook, propagationOverride, parseLong, gWriteNoOp, dispatchWrite, markNothing, plainIncr;
 import dreads.shard : sharded, myKeyspace, ShardPending;
@@ -1552,9 +1553,7 @@ private Conn* gCmdConn;
 // MONITOR feed: the SET of monitor conn ids (not raw Conn*), resolved to a strong
 // lock via connById at feed time — so a monitor freed cross-fiber can never dangle.
 // Mirrors the CLIENT TRACKING id-set registries (gBcastConns), the Phase-C model.
-// THREAD-LOCAL: a monitor watches ITS OWN shard's command stream (same v1 shard
-// scope as tConnById, which the feed resolves through anyway); a shared Dict here
-// is a rehash double-free across listener threads.
+// THREAD-LOCAL, as tConnById: what they see comes from all threads (dreads.monitor).
 private Dict!Unit gMonitors;
 
 // blocked clients (BLPOP & co.) wake on any write and re-check their keys.
@@ -11306,7 +11305,7 @@ private bool expressEligible(ref Conn c, const ref RVal cmd) nothrow @nogc
             || c.totalSubs != 0)
         return false;
     if (tSlowGate != 0 || (gAclActive && c.user !is null)
-            || gConfig.clusterEnabled || gMonitors.length > 0 || gReplicator !is null)
+            || gConfig.clusterEnabled || monitored() || gReplicator !is null)
         return false;
     if (cmd.type != RType.Array || cmd.arr.length == 0)
         return false;
@@ -12147,6 +12146,10 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
         }
     }
 
+    if (expect(monitored(), false) && (!c.inMulti || opcode == cmdIx!"discard" || opcode == cmdIx!"reset"
+            || opcode == cmdIx!"watch"))
+        feedMonitors(c, cmd.arr);
+
     // A command answered right here, while replies of earlier ones are on their
     // way from other shards: those go first. (The keyed ones are put in order
     // further on, without waiting.)
@@ -12225,6 +12228,8 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             immutable argsWrong = cmd.arr.length != 1;
             if (c.multiDirty || argsWrong)
             {
+                if (expect(monitored(), false))
+                    feedMonitors(c, cmd.arr);
                 c.inMulti = false;
                 c.multiHasWrite = false;
                 c.multiDirty = false;
@@ -12256,10 +12261,14 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             if (c.watchedCount && !watchHolds(c, unitOwner))
             {
                 gRespProto = c.resp3 ? 3 : 2; // it may have waited
+                if (expect(monitored(), false))
+                    feedMonitors(c, cmd.arr);
                 repNullArray(o); // aborted EXEC: RESP3 null
                 return true;
             }
             gRespProto = c.resp3 ? 3 : 2;
+            if (expect(monitored(), false))
+                feedMonitorsExec(c, cmd, arena);
             // Same-slot transaction whose keys live on a REMOTE owner: ship it
             // as ONE atomic unit (phase 2.5d). Falls through to the per-command
             // replay when it cannot (mixed owners, server-layer commands,
@@ -12335,6 +12344,15 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
         }
     case "RESET":
         {
+            if (txArgsWrong(c, opcode, lname, cmd.arr.length, o))
+                return true;
+            // as a connection just made: whoever lends connections counts on it
+            c.dbp = sharded() ? myKeyspace(0) : &gDbs[0];
+            c.resp3 = false;
+            gRespProto = 2;
+            c.replyOff = c.replySkipNext = false;
+            c.clientName.clear();
+            unregisterMonitor(&c);
             c.inMulti = false;
             c.multiHasWrite = false;
             c.multiDirty = false;
@@ -12629,9 +12647,6 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         else if (redirectIfForeign(opcode, lname, cmd.arr, o))
             return true;
     }
-
-    if (gMonitors.length > 0)
-        feedMonitors(c, cmd);
 
     // A RESP3 client may run ANY command while subscribed (push frames keep
     // messages out-of-band); a RESP2 client is restricted to the pub/sub verbs
@@ -13004,14 +13019,21 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
                 repError(o, "ERR MONITOR isn't allowed for DENY BLOCKING client");
                 return true;
             }
-            if (gMonitors.length < 64)
+            import dreads.monitor : monitorAdd;
+
+            if (gMonitors.get(connIdKey(c.id)) !is null)
+                return true; // (once is enough: Redis says nothing the second time)
+            bool first;
+            if (gMonitors.length >= 64 || !monitorAdd(first))
             {
-                enterSubMode(c); // monitors receive an async stream, like subscribers
-                gMonitors.set(connIdKey(c.id), Unit());
-                repSimple(o, "OK");
-            }
-            else
                 repError(o, "ERR too many monitors");
+                return true;
+            }
+            enterSubMode(c); // monitors receive an async stream, like subscribers
+            gMonitors.set(connIdKey(c.id), Unit());
+            if (first)
+                runTask(() nothrow { monitorLoop(); });
+            repSimple(o, "OK");
             return true;
         }
     case "SAVE":
@@ -16641,90 +16663,67 @@ private void logEffect(string verb, scope const(char)[] key) nothrow
 
 private void unregisterMonitor(Conn* c) nothrow
 {
-    gMonitors.remove(connIdKey(c.id));
+    import dreads.monitor : monitorRemove;
+
+    if (gMonitors.remove(connIdKey(c.id)))
+        monitorRemove();
 }
 
-/// MONITOR feed line: +<unix>.<usec> [0 ?] "CMD" "arg" ...
-private void feedMonitors(ref Conn from, const ref RVal cmd) nothrow
+/// `cmd` of `c` is about to run: to whom does MONITOR.
+private void feedMonitors(ref Conn c, scope const(RVal)[] cmd) nothrow
 {
-    import core.stdc.stdio : snprintf;
+    import dreads.monitor : monitorFeed;
 
-    import dreads.stream : nowMs;
+    uint db = c.dbp.db;
+    long n;
+    if (cmd.length == 2 && c.lastOpcode == cmdIx!"select" && parseLong(cmd[1].str, n) && n >= 0 && n < RESP_DBS)
+        db = cast(uint) n; // (the new one, as in Redis)
+    monitorFeed(db, c.addr.length ? cast(const(char)[]) c.addr[] : "?", cmd);
+}
 
-    static ByteBuffer line; // TLS; single-threaded event loop
-    line.clear();
-    auto ms = nowMs();
-    char[64] hdr = void;
-    auto n = snprintf(hdr.ptr, hdr.length, "+%llu.%03llu000 [0 client:%llu]",
-            ms / 1000, ms % 1000, from.id);
-    line.append(hdr[0 .. n]);
-    foreach (ref a; cmd.arr)
+/// EXEC of `c` goes ahead: what it queued, then itself.
+private void feedMonitorsExec(ref Conn c, const ref RVal exec, ref Arena arena) nothrow
+{
+    size_t pos;
+    foreach (_; 0 .. c.multiCount)
     {
-        line.append(` "`);
-        // sdscatrepr: named escapes for the common controls, \xHH for the rest,
-        // everything else printable verbatim (matches Redis MONITOR quoting).
-        foreach (ch; a.str)
+        RVal q;
+        if (parseValue(c.multiQueue.data, pos, arena, q) != ParseStatus.ok)
+            break;
+        feedMonitors(c, q.arr);
+    }
+    feedMonitors(c, exec.arr);
+}
+
+/// Hands this thread's monitors what they are to see, as long as the thread lives.
+private void monitorLoop() nothrow
+{
+    import dreads.monitor : tMonitorBox;
+
+    ByteBuffer lines;
+    int seen = tMonitorBox.event.emitCount;
+    for (;;)
+    {
+        tMonitorBox.take(lines);
+        if (lines.length == 0)
         {
-            switch (ch)
-            {
-            case '\\':
-                line.append(`\\`);
-                break;
-            case '"':
-                line.append(`\"`);
-                break;
-            case '\n':
-                line.append(`\n`);
-                break;
-            case '\r':
-                line.append(`\r`);
-                break;
-            case '\t':
-                line.append(`\t`);
-                break;
-            case '\a':
-                line.append(`\a`);
-                break;
-            case '\b':
-                line.append(`\b`);
-                break;
-            default:
-                if (ch >= 0x20 && ch < 0x7f)
-                    line.appendByte(ch);
-                else
-                {
-                    char[8] hx = void;
-                    auto hn = snprintf(hx.ptr, hx.length, "\\x%02x",
-                            cast(uint)(cast(ubyte) ch));
-                    line.append(hx[0 .. hn]);
-                }
-                break;
-            }
+            seen = tMonitorBox.event.waitUninterruptible(seen);
+            continue;
         }
-        line.appendByte('"');
+        auto m = rcFromBytes(lines.data); // shared by them all
+        // (nothing here yields: the table stays as it is)
+        foreach (i; 0 .. gMonitors.capacity)
+        {
+            if (!gMonitors.slotLive(i))
+                continue;
+            auto key = gMonitors.keyAt(i);
+            auto s = connById(*cast(const(ulong)*) key.ptr);
+            if (!s.isNull)
+                connSink(cast(void*)&s.get(), m);
+        }
+        rcRelease(m);
+        lines.trim(1 << 16);
     }
-    line.append("\r\n");
-    auto m = rcFromBytes(line.data); // encode once, share across monitors
-    // Resolve each monitor id to a STRONG lock so it can't be freed under the
-    // delivery; a monitor that died is simply skipped. Index iteration (not the
-    // @nogc opApply — connSink isn't @nogc); feedMonitors never yields, so walking
-    // the table directly is safe (no concurrent mutation).
-    foreach (i; 0 .. gMonitors.capacity)
-    {
-        if (!gMonitors.slotLive(i))
-            continue;
-        auto key = gMonitors.keyAt(i);
-        if (key.length != ulong.sizeof)
-            continue;
-        immutable id = *cast(const(ulong)*) key.ptr;
-        if (id == from.id)
-            continue; // a monitor never sees its own command
-        auto s = connById(id);
-        if (s.isNull)
-            continue;
-        connSink(cast(void*)&s.get(), m);
-    }
-    rcRelease(m);
 }
 
 /// CLIENT GETNAME/SETNAME/ID/INFO/NO-EVICT/NO-TOUCH/LIST (minimal).
