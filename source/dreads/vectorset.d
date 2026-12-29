@@ -1004,7 +1004,7 @@ struct VectorSet
     }
 
     /// Raw stored row of `id`.
-    const(ubyte)[] row(uint id) const @nogc nothrow @trusted
+    pragma(inline, true) const(ubyte)[] row(uint id) const @nogc nothrow @trusted
     {
         return rowPtr(id)[0 .. stride];
     }
