@@ -102,7 +102,7 @@ struct Segment
         ensureTail(OVH + len);
         wr32(buf + tail, len);
         if (len)
-            (cast(ubyte*) buf)[tail + HDR .. tail + HDR + len] = cast(const(ubyte)[]) v;
+            memcpy(buf + tail + HDR, v.ptr, len); // (room: ensureTail)
         wr32(buf + tail + HDR + len, len);
         tail += OVH + len;
         cnt++;
@@ -149,7 +149,7 @@ struct Segment
         head -= need;
         wr32(buf + head, len);
         if (len)
-            (cast(ubyte*) buf)[head + HDR .. head + HDR + len] = cast(const(ubyte)[]) v;
+            memcpy(buf + head + HDR, v.ptr, len);
         wr32(buf + head + HDR + len, len);
         cnt++;
     }

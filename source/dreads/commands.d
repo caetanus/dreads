@@ -200,12 +200,13 @@ public bool dispatchPlain(bool isGet)(const ref RVal cmd, ref Keyspace ks, ref B
         return a.type == RType.BulkString || a.type == RType.SimpleString;
     }
 
+    const w = cmd.arr.ptr; // (2 words of a GET, 3 of a SET: gPlainArgs, or more than any command has)
     if (cmd.type != RType.Array || cmd.arr.length != gPlainArgs[isGet]
-            || !text(cmd.arr[0]) || !text(cmd.arr[1]) || (!isGet && !text(cmd.arr[2])))
+            || !text(w[0]) || !text(w[1]) || (!isGet && !text(w[2])))
         return false;
     freezeClock(0);
     gNotifyDb = ks.db;
-    auto key = cmd.arr[1].str;
+    auto key = w[1].str;
     static if (isGet)
     {
         bool wrong;
@@ -222,7 +223,7 @@ public bool dispatchPlain(bool isGet)(const ref RVal cmd, ref Keyspace ks, ref B
         repSimple(o, "OK");
         ulong oldTtl;
         bool isNew;
-        auto obj = ks.setStrGet!false(key, cmd.arr[2].str, oldTtl, isNew);
+        auto obj = ks.setStrGet!false(key, w[2].str, oldTtl, isNew);
         if (oldTtl != 0)
             ks.retimeExpire(key, oldTtl, 0);
         obj.expireAtMs = 0;

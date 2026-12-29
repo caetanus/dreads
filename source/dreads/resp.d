@@ -143,7 +143,7 @@ private bool parseBulkFast(scope const(ubyte)[] buf, ref size_t pos, ref RVal va
     if (w16(b + i + n) != CRLF)
         return false;
     val.type = RType.BulkString;
-    val.str = cast(const(char)[]) b[i .. i + n];
+    val.str = (cast(const(char)*)(b + i))[0 .. n];
     pos = i + n + 2;
     return true;
 }
@@ -232,10 +232,11 @@ public ParseStatus parseValue(scope const(ubyte)[] buf, ref size_t pos,
                 return ParseStatus.protocolError;
             if (p + n + 2 > buf.length)
                 return ParseStatus.incomplete;
-            if (buf[p + n] != '\r' || buf[p + n + 1] != '\n')
+            const s = buf.ptr + p; // (n + 2 bytes from there are in `buf`: just looked at)
+            if (s[cast(size_t) n] != '\r' || s[cast(size_t) n + 1] != '\n')
                 return ParseStatus.protocolError;
             val.type = RType.BulkString;
-            val.str = cast(const(char)[]) buf[p .. p + n];
+            val.str = (cast(const(char)*) s)[0 .. cast(size_t) n];
             pos = p + n + 2;
             return ParseStatus.ok;
         }
@@ -245,10 +246,10 @@ public ParseStatus parseValue(scope const(ubyte)[] buf, ref size_t pos,
             long n;
             ParseStatus st;
             // `*<one digit>\r\n`, nearly every command: no general integer parse
-            if (buf.length - pos >= 4 && cast(uint)(buf[pos + 1] - '0') <= 9
-                    && buf[pos + 2] == '\r' && buf[pos + 3] == '\n')
+            const b = buf.ptr + pos; // (read behind the look at the length only)
+            if (buf.length - pos >= 4 && cast(uint)(b[1] - '0') <= 9 && b[2] == '\r' && b[3] == '\n')
             {
-                n = buf[pos + 1] - '0';
+                n = b[1] - '0';
                 p = pos + 4;
             }
             else
@@ -266,12 +267,12 @@ public ParseStatus parseValue(scope const(ubyte)[] buf, ref size_t pos,
             if (n < 0 || n > MAX_ARRAY)
                 return ParseStatus.protocolError;
             auto items = arena.allocArray!RVal(cast(size_t) n);
-            foreach (i; 0 .. cast(size_t) n)
+            foreach (ref item; items)
             {
                 // a command's arguments: complete bulk strings with a plain length
-                if (parseBulkFast(buf, p, items[i]))
+                if (parseBulkFast(buf, p, item))
                     continue;
-                st = parseValue(buf, p, arena, items[i], depth + 1);
+                st = parseValue(buf, p, arena, item, depth + 1);
                 if (st != ParseStatus.ok)
                     return st;
             }
@@ -506,19 +507,19 @@ private ParseStatus parseQuoted(scope const(ubyte)[] line, ref Arena arena, out 
 /// Decimal digits of `v` written right-aligned into `tmp`; returns the start.
 /// Hand-rolled because every reply carries at least one integer (a bulk length,
 /// an array header, an INCR result) and libc's vfprintf costs ~3% of a GET.
-private size_t formatLong(ref char[20] tmp, long v) @safe @nogc nothrow pure
+private size_t formatLong(ref char[20] tmp, long v) @trusted @nogc nothrow pure
 {
     size_t i = tmp.length;
     // negate in unsigned space so long.min (no positive twin) is exact
     ulong u = v < 0 ? 0UL - cast(ulong) v : cast(ulong) v;
     do
     {
-        tmp[--i] = cast(char)('0' + u % 10);
+        tmp.ptr[--i] = cast(char)('0' + u % 10); // (20 places: 19 digits and a sign)
         u /= 10;
     }
     while (u);
     if (v < 0)
-        tmp[--i] = '-';
+        tmp.ptr[--i] = '-';
     return i;
 }
 
@@ -537,7 +538,7 @@ private void appendInt(ref ByteBuffer o, long v) @nogc nothrow
 {
     char[20] tmp = void;
     immutable i = formatLong(tmp, v);
-    o.append(tmp[i .. $]);
+    o.append((tmp.ptr + i)[0 .. tmp.length - i]); // (i <= 20: formatLong)
 }
 
 @hotText
