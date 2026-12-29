@@ -9,7 +9,7 @@ import core.stdc.string : memcpy, memset;
 
 import dreads.commands : eqICKeyword, normalizeRange, parseLong, gWriteNoOp;
 import dreads.alloc : KeyspaceAllocator;
-import dreads.mem : Arena, ByteBuffer, allocZeroed;
+import dreads.mem : Arena, ByteBuffer, allocUnset, allocZeroed;
 import dreads.notify : NClass, notifyKeyspaceEvent;
 import dreads.obj : Keyspace, ObjType, RObj;
 import dreads.resp;
@@ -353,7 +353,87 @@ public void bitpos(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         repInt(o, -1);
 }
 
-/// BITOP AND|OR|XOR|NOT dest src [src ...]
+private enum BitOp : ubyte
+{
+    and,
+    or,
+    xor,
+    not,
+    diff, /// in the first, in none of the others
+    diff1, /// in one of the others or more, not in the first
+    andor, /// in the first and in one of the others or more
+    one, /// in one of them and no more
+}
+
+/// `dst` = one stretch of what `op` makes of `views`, from `at` on. A view that ends earlier goes on
+/// in zeros. Whole slices at a time: the compiler works on 32 bytes at once.
+private void combine(BitOp op, scope const(char[])[] views, size_t at, scope ubyte[] dst) @nogc nothrow @safe
+{
+    static const(ubyte)[] part(return scope const(char)[] v, size_t at, size_t n) @trusted
+    {
+        return v.length <= at ? null : cast(const(ubyte)[]) v[at .. v.length - at < n ? v.length : at + n];
+    }
+
+    auto first = part(views[0], at, dst.length);
+    dst[0 .. first.length] = first[];
+    dst[first.length .. $] = 0;
+    ubyte[BIT_STRETCH] more = void; // of the others: what any has; or, for `one`, what two have
+    auto m = more[0 .. dst.length];
+    if (op >= BitOp.diff)
+        m[] = 0;
+    foreach (v; views[1 .. $])
+    {
+        auto p = part(v, at, dst.length);
+        final switch (op)
+        {
+        case BitOp.and:
+            dst[0 .. p.length] &= p[];
+            dst[p.length .. $] = 0;
+            break;
+        case BitOp.or:
+            dst[0 .. p.length] |= p[];
+            break;
+        case BitOp.xor:
+            dst[0 .. p.length] ^= p[];
+            break;
+        case BitOp.diff, BitOp.diff1, BitOp.andor:
+            m[0 .. p.length] |= p[];
+            break;
+        case BitOp.one:
+            foreach (i, x; p)
+            {
+                m[i] |= dst[i] & x;
+                dst[i] ^= x;
+            }
+            break;
+        case BitOp.not:
+            assert(0);
+        }
+    }
+    switch (op)
+    {
+    case BitOp.not:
+        foreach (ref x; dst)
+            x = cast(ubyte)~cast(int) x;
+        break;
+    case BitOp.andor:
+        dst[] &= m[];
+        break;
+    case BitOp.diff, BitOp.one:
+        foreach (i, ref x; dst)
+            x &= ~cast(int) m[i];
+        break;
+    case BitOp.diff1:
+        foreach (i, ref x; dst)
+            x = cast(ubyte)(m[i] & ~cast(int) x);
+        break;
+    default:
+    }
+}
+
+private enum BIT_STRETCH = 8192;
+
+/// BITOP AND|OR|XOR|NOT|DIFF|DIFF1|ANDOR|ONE dest src [src ...]
 public void bitop(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Arena arena) @nogc nothrow
 {
     if (args.length < 3)
@@ -361,24 +441,27 @@ public void bitop(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
         repError(o, "ERR wrong number of arguments for 'bitop' command");
         return;
     }
-    char op;
-    if (eqICKeyword(args[0].str, "AND"))
-        op = '&';
-    else if (eqICKeyword(args[0].str, "OR"))
-        op = '|';
-    else if (eqICKeyword(args[0].str, "XOR"))
-        op = '^';
-    else if (eqICKeyword(args[0].str, "NOT"))
-        op = '~';
-    else
+    static immutable string[BitOp.max + 1] names = ["AND", "OR", "XOR", "NOT", "DIFF", "DIFF1", "ANDOR", "ONE"];
+    size_t which = 0;
+    while (which < names.length && !eqICKeyword(args[0].str, names[which]))
+        which++;
+    if (which == names.length)
     {
         repError(o, "ERR syntax error");
         return;
     }
+    immutable op = cast(BitOp) which;
     auto srcs = args[2 .. $];
-    if (op == '~' && srcs.length != 1)
+    if (op == BitOp.not && srcs.length != 1)
     {
         repError(o, "ERR BITOP NOT must be called with a single source key.");
+        return;
+    }
+    if (srcs.length < 2 && (op == BitOp.diff || op == BitOp.diff1 || op == BitOp.andor))
+    {
+        repError(o, op == BitOp.diff ? "ERR BITOP DIFF must be called with at least two source keys."
+                : op == BitOp.diff1 ? "ERR BITOP DIFF1 must be called with at least two source keys."
+                : "ERR BITOP ANDOR must be called with at least two source keys.");
         return;
     }
     size_t maxLen = 0;
@@ -406,34 +489,89 @@ public void bitop(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
         repInt(o, 0);
         return;
     }
-    auto outBuf = arena.allocArray!char(maxLen);
-    foreach (i; 0 .. maxLen)
+    if (maxLen <= BIT_STRETCH)
     {
-        ubyte acc = op == '&' ? 0xFF : 0;
-        foreach (vi, v; views)
-        {
-            ubyte b = i < v.length ? cast(ubyte) v[i] : 0;
-            final switch (op)
-            {
-            case '&':
-                acc &= b;
-                break;
-            case '|':
-                acc |= b;
-                break;
-            case '^':
-                acc = vi == 0 ? b : cast(ubyte)(acc ^ b);
-                break;
-            case '~':
-                acc = cast(ubyte) ~cast(int) b;
-                break;
-            }
-        }
-        outBuf[i] = acc;
+        ubyte[BIT_STRETCH] few = void;
+        combine(op, views, 0, few[0 .. maxLen]);
+        ks.setStr(args[1].str, cast(const(char)[]) few[0 .. maxLen]);
     }
-    ks.setStr(args[1].str, outBuf);
+    else // made where it is to stay: a copy of 512 MB is time and memory
+    {
+        auto made = allocUnset!KeyspaceAllocator(maxLen);
+        for (size_t at = 0; at < maxLen; at += BIT_STRETCH)
+            combine(op, views, at, cast(ubyte[]) made[at .. maxLen - at < BIT_STRETCH ? maxLen : at + BIT_STRETCH]);
+        RObj no;
+        no.type = ObjType.str;
+        no.str.setRaw(made);
+        ks.put(args[1].str, no); // (frees what was there: a source may be the destination)
+    }
     notifyKeyspaceEvent(NClass.str, "set", args[1].str);
     repInt(o, cast(long) maxLen);
+}
+
+unittest
+{
+    // against the plain definition, bit by bit
+    static ubyte plain(BitOp op, scope const(ubyte)[] b)
+    {
+        ubyte r = 0;
+        foreach (bit; 0 .. 8)
+        {
+            immutable first = (b[0] >> bit) & 1;
+            uint others = 0;
+            foreach (x; b[1 .. $])
+                others += (x >> bit) & 1;
+            immutable all = first + others;
+            bool on;
+            final switch (op)
+            {
+            case BitOp.and: on = all == b.length; break;
+            case BitOp.or: on = all > 0; break;
+            case BitOp.xor: on = (all & 1) != 0; break;
+            case BitOp.not: on = !first; break;
+            case BitOp.diff: on = first && !others; break;
+            case BitOp.diff1: on = !first && others; break;
+            case BitOp.andor: on = first && others; break;
+            case BitOp.one: on = all == 1; break;
+            }
+            r |= on << bit;
+        }
+        return r;
+    }
+
+    char[BIT_STRETCH * 2 + 77][3] src;
+    uint seed = 7;
+    foreach (ref s; src)
+        foreach (ref c; s)
+        {
+            seed = seed * 1_103_515_245 + 12_345;
+            c = cast(char)(seed >> 16);
+        }
+    static immutable size_t[3][] lens = [[1, 0, 5], [40, 33, 7], [BIT_STRETCH, 3, 100], [BIT_STRETCH + 1, BIT_STRETCH * 2 + 77, 9],
+        [0, 70, 64]];
+    foreach (l; lens)
+        foreach (o; BitOp.min .. cast(BitOp)(BitOp.max + 1))
+        {
+            immutable op = cast(BitOp) o;
+            immutable n = op == BitOp.not ? 1 : 3;
+            const(char)[][3] v = [src[0][0 .. l[0]], src[1][0 .. l[1]], src[2][0 .. l[2]]];
+            size_t top;
+            foreach (x; v[0 .. n])
+                top = x.length > top ? x.length : top;
+            ubyte[BIT_STRETCH] got = void;
+            for (size_t at = 0; at < top; at += BIT_STRETCH)
+            {
+                auto g = got[0 .. top - at < BIT_STRETCH ? top - at : BIT_STRETCH];
+                combine(op, v[0 .. n], at, g);
+                foreach (i, x; g)
+                {
+                    ubyte[3] b;
+                    foreach (k, w; v[0 .. n])
+                        b[k] = at + i < w.length ? w[at + i] : 0;
+                    assert(x == plain(op, b[0 .. n]));
+                }
+            }
+        }
 }
 
 // ---------------------------------------------------------------------------

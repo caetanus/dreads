@@ -15,7 +15,7 @@ import dreads.dict : canonicalInt, Dict, StrVal, Unit, ValKind;
 import dreads.aclcat : gCmdCats, cmdIx;
 import dreads.acl : aclCmdIndex;
 import dreads.smallset : SmallSet;
-import dreads.mem : Arena, ByteBuffer, mallocAppend;
+import dreads.mem : Arena, ByteBuffer, mallocAppend, written;
 import dreads.amqpdry : listGrew;
 import dreads.notify : notifyKeyspaceEvent, notifyKeyspaceEventDb, NClass, gNotifyDb;
 import dreads.obj : gKeysFound, gKeysMissed, dbNumber, Keyspace, ObjType, RObj, gDbs, NUM_DBS, RESP_DBS, gExpiredFields, gImportMode,
@@ -3700,7 +3700,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repError(o, "ERR increment would produce NaN or Infinity");
                 break;
             }
-            char[64] b = void;
+            RealText b = void;
             auto res = fmtReal(b, nv);
             ulong keptTtl = obj is null ? 0 : obj.expireAtMs;
             if (obj is null)
@@ -5016,7 +5016,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repError(o, "ERR increment would produce NaN or Infinity");
                 break;
             }
-            char[64] b = void;
+            RealText b = void;
             auto res = fmtReal(b, nv);
             if (obj is null)
                 obj = ks.getOrCreate(args[0].str, ObjType.hash, wrong);
@@ -7633,9 +7633,9 @@ public bool parseReal(scope const(char)[] s, out real v) @nogc nothrow @trusted
 {
     import core.stdc.stdlib : strtold;
 
-    if (s.length == 0 || s.length >= 512 || s[0] == ' ' || s[0] == '\t')
+    if (s.length == 0 || s.length >= RealText.length || s[0] == ' ' || s[0] == '\t')
         return false;
-    char[512] buf = void;
+    RealText buf = void;
     buf[0 .. s.length] = s[];
     buf[s.length] = 0;
     char* end;
@@ -7643,12 +7643,15 @@ public bool parseReal(scope const(char)[] s, out real v) @nogc nothrow @trusted
     return end == buf.ptr + s.length; // the whole string must be consumed
 }
 
+/// The largest long double has 4932 digits before the point.
+public alias RealText = char[5120];
+
 /// Redis "human" long-double representation (INCRBYFLOAT/HINCRBYFLOAT reply):
 /// fixed `%.17Lf`, then strip trailing zeros and a trailing '.'. Long double keeps
 /// values like 1.9 exact enough that 17 decimals round cleanly (issue #2846).
-public const(char)[] fmtReal(return ref char[64] buf, real d) @nogc nothrow
+public const(char)[] fmtReal(return ref RealText buf, real d) @nogc nothrow
 {
-    int n = snprintf(buf.ptr, buf.length, "%.17Lf", d);
+    size_t n = written(buf[], snprintf(buf.ptr, buf.length, "%.17Lf", d)).length;
     bool hasDot = false;
     foreach (c; buf[0 .. n])
         if (c == '.')
