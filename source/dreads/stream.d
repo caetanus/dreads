@@ -9,7 +9,7 @@ import core.stdc.string : memmove;
 import dreads.dict : Dict, Unit;
 import dreads.alloc : KeyspaceAllocator;
 import emplace.hashmap : HashMap;
-import std.experimental.allocator : reallocate;
+import dreads.alloc : regrow;
 import dreads.mem : memFreeSlice = freeSlice, memMallocDup = mallocDup;
 
 // Stream payload is keyspace data — its field/value byte copies route through the
@@ -249,7 +249,7 @@ public struct Group
         assert(pskip == 0);
         immutable ncap = pcap ? pcap * 2 : 8;
         void[] blk = pel is null ? null : (cast(void*) pel)[0 .. pcap * PelEntry.sizeof];
-        immutable ok = reallocate(KeyspaceAllocator.instance, blk, ncap * PelEntry.sizeof);
+        immutable ok = regrow(KeyspaceAllocator.instance, blk, ncap * PelEntry.sizeof);
         assert(ok, "out of memory");
         pel = cast(PelEntry*) blk.ptr;
         pcap = ncap;
@@ -485,7 +485,7 @@ public struct Stream
     {
         immutable ncap = cap ? cap * 2 : 8;
         void[] blk = entries is null ? null : (cast(void*) entries)[0 .. cap * SEntry.sizeof];
-        immutable ok = reallocate(KeyspaceAllocator.instance, blk, ncap * SEntry.sizeof);
+        immutable ok = regrow(KeyspaceAllocator.instance, blk, ncap * SEntry.sizeof);
         assert(ok, "out of memory");
         entries = cast(SEntry*) blk.ptr;
         cap = ncap;

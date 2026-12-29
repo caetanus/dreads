@@ -544,9 +544,16 @@ private void appendInt(ref ByteBuffer o, long v) @nogc nothrow
 @hotText
 public void repSimple(ref ByteBuffer o, scope const(char)[] s) @nogc nothrow
 {
-    o.appendByte('+');
-    o.append(s);
-    o.append("\r\n");
+    auto d = o.freeSpace(s.length + 3);
+    if (d.length == 0)
+        return; // OOM (as in repBulk)
+    (() @trusted {
+        d.ptr[0] = '+';
+        memcpy(d.ptr + 1, s.ptr, s.length);
+        d.ptr[s.length + 1] = '\r';
+        d.ptr[s.length + 2] = '\n';
+    })();
+    o.grow(s.length + 3);
 }
 
 public void repError(ref ByteBuffer o, scope const(char)[] s) @nogc nothrow
@@ -574,11 +581,30 @@ public void repSimpleData(ref ByteBuffer o, scope const(char)[] s) @nogc nothrow
     appendLine(o, s);
 }
 
+@hotText
 public void repInt(ref ByteBuffer o, long v) @nogc nothrow
 {
-    o.appendByte(':');
-    appendInt(o, v);
-    o.append("\r\n");
+    enum MOST = 1 + 20 + 2;
+    auto d = o.freeSpace(MOST); // (at once, as in repBulk)
+    if (d.length == 0)
+        return;
+    immutable n = (() @trusted {
+        auto p = d.ptr;
+        *p++ = ':';
+        if (cast(ulong) v < 10) // most: how many were new
+            *p++ = cast(ubyte)('0' + v);
+        else
+        {
+            char[20] tmp = void;
+            immutable i = formatLong(tmp, v);
+            memcpy(p, tmp.ptr + i, tmp.length - i);
+            p += tmp.length - i;
+        }
+        *p++ = '\r';
+        *p++ = '\n';
+        return p - d.ptr;
+    })();
+    o.grow(n);
 }
 
 @hotText

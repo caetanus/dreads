@@ -55,6 +55,13 @@ ushort crc16(scope const(ubyte)[] buf) @nogc nothrow pure @safe
                 ^ crc16x[3][b[4]] ^ crc16x[2][b[5]]
                 ^ crc16x[1][b[6]] ^ crc16x[0][b[7]]);
     }
+    if (i + 4 <= buf.length)
+    {
+        const ubyte[4] b = buf[i .. i + 4];
+        crc = cast(ushort)(crc16x[3][((crc >> 8) ^ b[0]) & 0xFF]
+                ^ crc16x[2][(crc ^ b[1]) & 0xFF] ^ crc16x[1][b[2]] ^ crc16x[0][b[3]]);
+        i += 4;
+    }
     for (; i < buf.length; i++)
         crc = cast(ushort)((crc << 8) ^ crc16tab[((crc >> 8) ^ buf[i]) & 0xFF]);
     return crc;
@@ -65,19 +72,28 @@ ushort crc16(scope const(ubyte)[] buf) @nogc nothrow pure @safe
 /// fast "no" and hashSlice returns the whole key without its byte loop.
 private bool hasBrace(scope const(char)[] key) @nogc nothrow pure @safe
 {
-    size_t i = 0;
-    for (; i + 8 <= key.length; i += 8)
+    static bool within(ref const char[8] b) @nogc nothrow pure @safe
     {
-        const char[8] b = key[i .. i + 8];
         ulong x = 0;
         foreach (j; 0 .. 8)
             x |= cast(ulong) cast(ubyte) b[j] << (8 * j);
         x ^= 0x7B7B_7B7B_7B7B_7B7BUL;
-        if (((x - 0x0101_0101_0101_0101UL) & ~x & 0x8080_8080_8080_8080UL) != 0)
-            return true;
+        return ((x - 0x0101_0101_0101_0101UL) & ~x & 0x8080_8080_8080_8080UL) != 0;
     }
-    for (; i < key.length; i++)
-        if (key[i] == '{')
+
+    if (key.length >= 8)
+    {
+        for (size_t i = 0; i + 8 < key.length; i += 8)
+        {
+            const char[8] b = key[i .. i + 8];
+            if (within(b))
+                return true;
+        }
+        const char[8] last = key[$ - 8 .. $]; // (some of it perhaps seen already)
+        return within(last);
+    }
+    foreach (ch; key)
+        if (ch == '{')
             return true;
     return false;
 }

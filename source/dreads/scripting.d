@@ -3014,6 +3014,17 @@ private void luaToResp(lua_State* L, int idx, ref ByteBuffer o, int depth = 0) n
 
 private void sha1Hex(scope const(char)[] body_, ref char[40] outHex) nothrow @nogc
 {
+    import dreads.mem : copyTo;
+
+    // a client mostly sends the same script again
+    static char[1024] last; // TLS
+    static char[40] lastHex;
+    static size_t lastLen; // 0: none
+    if (body_.length == lastLen && lastLen != 0 && last[0 .. lastLen] == body_)
+    {
+        outHex = lastHex;
+        return;
+    }
     static immutable hexDigits = "0123456789abcdef";
     SHA1 sha;
     sha.start();
@@ -3024,6 +3035,26 @@ private void sha1Hex(scope const(char)[] body_, ref char[40] outHex) nothrow @no
         outHex[i * 2] = hexDigits[b >> 4];
         outHex[i * 2 + 1] = hexDigits[b & 0xF];
     }
+    if (body_.length > last.length)
+        return;
+    copyTo(last[], body_);
+    lastHex = outHex;
+    lastLen = body_.length;
+}
+
+unittest // the digest remembered is that of the same script only
+{
+    char[40] a, b, c, d;
+    sha1Hex("return 1", a);
+    sha1Hex("return 1", b);
+    sha1Hex("return 2", c); // (as long as the one before)
+    sha1Hex("return 1", d);
+    assert(a == "e0e1f9fabfc9d4800c877a703b823ac0578ff8db" && b == a && d == a && c != a);
+    char[2000] big = ' ';
+    sha1Hex(big[], b);
+    sha1Hex(big[], c);
+    sha1Hex(big[0 .. 1999], d);
+    assert(b == c && d != b && b != a);
 }
 
 /// EVAL script numkeys key [key ...] arg [arg ...]  (bySha: EVALSHA)

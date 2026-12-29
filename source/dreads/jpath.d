@@ -1059,13 +1059,16 @@ struct JRefs
     void put(JRef r) @nogc nothrow @trusted
     {
         if (n == v.length)
-        {
-            immutable nc = v.length ? v.length * 2 : 16;
-            auto nv = (cast(JRef*) ar.alloc(JRef.sizeof * nc, JRef.alignof))[0 .. nc];
-            nv[0 .. n] = v[0 .. n];
-            v = nv;
-        }
-        v[n++] = r;
+            widen();
+        v.ptr[n++] = r; // (n < v.length: just looked)
+    }
+
+    pragma(inline, false) private void widen() @nogc nothrow @trusted
+    {
+        immutable nc = v.length ? v.length * 2 : 16;
+        auto nv = (cast(JRef*) ar.alloc(JRef.sizeof * nc, JRef.alignof))[0 .. nc];
+        nv[0 .. n] = v[0 .. n];
+        v = nv;
     }
 
     JNode* own(JNode* x) @nogc nothrow @trusted

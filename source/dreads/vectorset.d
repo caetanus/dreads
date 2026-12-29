@@ -408,6 +408,7 @@ private struct Scratch
     Cand[] tmp; // selection / repair work
     Cand[] tmp2;
     uint[] ids; // graphInsert: the chosen neighbours / graphDelete: x's neighbours
+    uint[] fresh; // the neighbours of one node not visited yet
     uint[] ids2; // connect: b's candidate ids BEFORE selection (to find the dropped)
 }
 
@@ -496,9 +497,21 @@ private struct NodeSim(VMetric M)
 {
     const(VectorSet)* vs;
     uint q;
+    const(ubyte)* row; // q's, looked up once (rows never move)
+
+    this(const(VectorSet)* vs, uint q) @nogc nothrow @trusted
+    {
+        this.vs = vs;
+        this.q = q;
+        row = vs.row(q).ptr;
+    }
+
     float at(uint x) const @nogc nothrow
     {
-        return vs.simN!M(q, x);
+        static if (M == VMetric.l2)
+            return 2.0f * vs.cosOfRow(row, q, x) - vs.c.nodes[q].sq - vs.c.nodes[x].sq;
+        else
+            return vs.cosOfRow(row, q, x);
     }
 }
 
@@ -1308,7 +1321,7 @@ struct VectorSet
         if (n.links is null || l > n.level)
             return null;
         auto p = n.links + linkOff(l);
-        return p[1 .. 1 + p[0]];
+        return (p + 1)[0 .. p[0]];
     }
 
     private void freeLinks(ref VNode n) @nogc nothrow @trusted
@@ -1356,24 +1369,30 @@ struct VectorSet
 
     private float nodeCosRaw(uint a, uint b) const @nogc nothrow @trusted
     {
-        auto ra = row(a), rb = row(b);
+        return cosOfRow(row(a).ptr, a, b);
+    }
+
+    /// The same with a's row at hand: one node against many.
+    private float cosOfRow(const(ubyte)* ra, uint a, uint b) const @nogc nothrow @trusted
+    {
+        auto rb = rowPtr(b);
         final switch (c.quant)
         {
         case VQuant.f32:
-            return dotF32(cast(const(float)*) ra.ptr, cast(const(float)*) rb.ptr, c.dim);
+            return dotF32(cast(const(float)*) ra, cast(const(float)*) rb, c.dim);
         case VQuant.q8:
-            return dotI8(cast(const(byte)*) ra.ptr, cast(const(byte)*) rb.ptr, c.dim)
+            return dotI8(cast(const(byte)*) ra, cast(const(byte)*) rb, c.dim)
                 * (c.nodes[a].range / 127.0f) * (c.nodes[b].range / 127.0f);
         case VQuant.bin:
             import core.bitop : popcnt;
 
-            auto wa = cast(const(ulong)*) ra.ptr, wb = cast(const(ulong)*) rb.ptr;
+            auto wa = cast(const(ulong)*) ra, wb = cast(const(ulong)*) rb;
             size_t ham = 0;
             foreach (k; 0 .. stride / 8)
                 ham += popcnt(wa[k] ^ wb[k]);
             return 1.0f - 2.0f * cast(float) ham / cast(float) c.dim;
         case VQuant.f16:
-            return dotF16(cast(const(ushort)*) ra.ptr, cast(const(ushort)*) rb.ptr, c.dim);
+            return dotF16(cast(const(ushort)*) ra, cast(const(ushort)*) rb, c.dim);
         }
     }
 
@@ -1425,9 +1444,10 @@ struct VectorSet
         immutable ep = sc.epoch;
         Heap!true C = Heap!true(&sc.cands, 0);
         Heap!false W = Heap!false(&sc.res, 0);
-        sc.visit[entry] = ep;
+        auto visit = sc.visit;
+        visit[entry] = ep;
         if (skip != uint.max)
-            sc.visit[skip] = ep;
+            visit[skip] = ep;
         if (entry != skip)
         {
             immutable s0 = Cand(sim.at(entry), entry);
@@ -1442,14 +1462,8 @@ struct VectorSet
             auto nbs = links(cur.id, l);
             // issue every unvisited neighbour's row fetch BEFORE scoring any of
             // them, so the cache misses overlap instead of serializing
-            foreach (nb; nbs)
-                if (sc.visit[nb] != ep)
-                    prefetchRow(rowPtr(nb));
-            foreach (nb; nbs)
+            foreach (nb; unseen(sc, visit, ep, nbs))
             {
-                if (sc.visit[nb] == ep)
-                    continue;
-                sc.visit[nb] = ep;
                 immutable x = Cand(sim.at(nb), nb);
                 if (W.n < ef || better(x, W.top()))
                 {
@@ -1461,6 +1475,25 @@ struct VectorSet
             }
         }
         return W.n;
+    }
+
+    /// Those of `nbs` that this search had not visited: marked now (a node's
+    /// neighbours have no repeats), their rows on the way.
+    private const(uint)[] unseen(Scratch* sc, uint[] visit, uint ep, scope const(uint)[] nbs) const @nogc nothrow @trusted
+    {
+        growTo(sc.fresh, nbs.length);
+        auto to = sc.fresh.ptr; // (at most nbs.length are written)
+        size_t n = 0;
+        foreach (nb; nbs)
+        {
+            auto mark = &visit[nb];
+            if (*mark == ep)
+                continue;
+            *mark = ep;
+            prefetchRow(rowPtr(nb));
+            to[n++] = nb;
+        }
+        return to[0 .. n];
     }
 
     /// Greedy descent on layer `l` (ef = 1): the local best from `cur`.
@@ -1502,8 +1535,9 @@ struct VectorSet
                 break;
             auto x = cands[i];
             bool good = true;
-            foreach (k; 0 .. kept)
-                if (simN!M(x.id, cands[k].id) > x.s)
+            const simX = NodeSim!M(&this, x.id);
+            foreach (ref const other; cands[0 .. kept])
+                if (simX.at(other.id) > x.s)
                 {
                     good = false;
                     break;
@@ -1779,7 +1813,8 @@ struct VectorSet
         Heap!true C = Heap!true(&sc.cands, 0);
         Heap!false W = Heap!false(&sc.res, 0);
         size_t expanded = 0;
-        sc.visit[cur] = ep;
+        auto visit = sc.visit;
+        visit[cur] = ep;
         {
             immutable x = Cand(simV.at(cur), cur);
             C.push(x);
@@ -1794,14 +1829,8 @@ struct VectorSet
             if (maxExpand != 0 && expanded++ >= maxExpand)
                 break;
             auto nbs = self.links(cn.id, 0);
-            foreach (nb; nbs)
-                if (sc.visit[nb] != ep)
-                    prefetchRow(rowPtr(nb));
-            foreach (nb; nbs)
+            foreach (nb; unseen(sc, visit, ep, nbs))
             {
-                if (sc.visit[nb] == ep)
-                    continue;
-                sc.visit[nb] = ep;
                 immutable x = Cand(simV.at(nb), nb);
                 if (W.n < ef || better(x, W.top()))
                 {
