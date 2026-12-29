@@ -170,11 +170,20 @@ private void escapeInto(ref ByteBuffer o, scope const(char)[] s) nothrow @nogc
     o.appendByte('"');
 }
 
+/// Lua gives a function 20 places on its stack and checks none of them: what goes deeper asks
+/// first, or it writes into what lies behind.
+package void roomFor(lua_State* L, int n) nothrow @nogc
+{
+    if (lua_checkstack(L, n) == 0)
+        luaL_error(L, "stack overflow");
+}
+
 /// Encodes the value at absolute index idx. Errors longjmp via luaL_error.
 private void encodeValue(lua_State* L, int idx, ref ByteBuffer o, int depth) nothrow @nogc
 {
     if (depth > gEncodeMaxDepth)
         luaL_error(L, "Cannot serialise: excessive nesting");
+    roomFor(L, 6);
     switch (lua_type(L, idx))
     {
     case LUA_TNIL:
@@ -353,6 +362,7 @@ private struct Parser
     {
         if (depth > gDecodeMaxDepth)
             luaL_error(L, "Found too many nested data structures");
+        roomFor(L, 4);
         skipWs();
         if (i >= s.length)
             fail();
