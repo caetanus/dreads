@@ -10,7 +10,7 @@ import core.stdc.stdio : snprintf;
 import dreads.commands : eqICKeyword, parseLong, parseDouble;
 import dreads.json;
 import dreads.jpath;
-import dreads.mem : Arena, ByteBuffer;
+import dreads.mem : written, Arena, ByteBuffer;
 import dreads.notify : notifyKeyspaceEvent, NClass;
 import dreads.obj : Keyspace, ObjType, RObj;
 import dreads.resp;
@@ -1268,7 +1268,7 @@ void jsonStrappend(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Ar
     {
         char[200] eb = void;
         immutable k = snprintf(eb.ptr, eb.length, "ERR %.*s", cast(int) je.text.length, je.text.ptr);
-        return repError(o, eb[0 .. k]);
+        return repError(o, written(eb[], k));
     }
     scope (exit)
         jfree(v);
@@ -1420,7 +1420,7 @@ private void numCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref A
     {
         char[200] eb = void;
         immutable k = snprintf(eb.ptr, eb.length, "ERR %.*s", cast(int) je.text.length, je.text.ptr);
-        return repError(o, eb[0 .. k]);
+        return repError(o, written(eb[], k));
     }
     scope (exit)
         jfree(by);

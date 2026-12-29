@@ -114,8 +114,8 @@ private immutable CmdArity[] gAritySrc = [
     {"incrbyfloat", 3},
     {"info", -1},
     {"keys", 2},
-    {"lastsave", 0},  // dreads accepts more than Valkey's 1 — unchecked (DRIFT)
-    {"latency", 0},  // dreads accepts more than Valkey's -2 — unchecked (DRIFT)
+    {"lastsave", 1},
+    {"latency", -2},
     {"lcs", -3},
     {"lindex", 3},
     {"linsert", 5},
@@ -160,7 +160,7 @@ private immutable CmdArity[] gAritySrc = [
     {"pubsub", -2},
     {"punsubscribe", -1},
     {"quit", -1},
-    {"randomkey", 0},  // dreads accepts more than Valkey's 1 — unchecked (DRIFT)
+    {"randomkey", 1},
     {"readonly", 1},
     {"readwrite", 1},
     {"rename", 3},
@@ -170,7 +170,7 @@ private immutable CmdArity[] gAritySrc = [
     {"reset", 1},
     {"restore", -4},
     {"restore-asking", UNIMPL},  // in the table, not implemented
-    {"role", 0},  // dreads accepts more than Valkey's 1 — unchecked (DRIFT)
+    {"role", 1},
     {"rpop", -2},
     {"rpoplpush", 3},
     {"rpush", -3},
@@ -195,7 +195,7 @@ private immutable CmdArity[] gAritySrc = [
     {"sinterstore", -3},
     {"sismember", 3},
     {"slaveof", 3},
-    {"slowlog", 0},  // dreads accepts more than Valkey's -2 — unchecked (DRIFT)
+    {"slowlog", -2},
     {"smembers", 2},
     {"smismember", -3},
     {"smove", 4},
@@ -215,7 +215,7 @@ private immutable CmdArity[] gAritySrc = [
     {"sunsubscribe", -1},
     {"swapdb", 3},
     {"sync", 1},
-    {"time", 0},  // dreads accepts more than Valkey's 1 — unchecked (DRIFT)
+    {"time", 1},
     {"touch", -2},
     {"ttl", 2},
     {"type", 2},

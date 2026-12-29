@@ -555,7 +555,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 else
                 {
                     o.append("-ERR Unsupported option ");
-                    o.append(a.str.length > 128 ? a.str[0 .. 128] : a.str);
+                    appendSanitized(o, a.str);
                     o.append("\r\n");
                     badOpt = true;
                     break;
@@ -1850,7 +1850,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 else
                 {
                     o.append("-ERR Unsupported option ");
-                    o.append(args[fi].str.length > 128 ? args[fi].str[0 .. 128] : args[fi].str);
+                    appendSanitized(o, args[fi].str);
                     o.append("\r\n");
                     badOpt = true;
                     break;
@@ -3376,12 +3376,15 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
         }
     case cmdIx!"time":
         {
-            auto ms = detNow();
+            // (to a script time stands still; the clock commands share is kept by the ms)
+            import dreads.stream : nowUs;
+
+            immutable us = gInScript || applyTime ? detNow() * 1000 : nowUs();
             char[24] b = void;
             repArrayHeader(o, 2);
-            auto n = snprintf(b.ptr, b.length, "%llu", ms / 1000);
+            auto n = snprintf(b.ptr, b.length, "%llu", us / 1_000_000);
             repBulk(o, b[0 .. n]);
-            n = snprintf(b.ptr, b.length, "%llu", (ms % 1000) * 1000);
+            n = snprintf(b.ptr, b.length, "%llu", us % 1_000_000);
             repBulk(o, b[0 .. n]);
             break;
         }
@@ -7729,7 +7732,7 @@ package void unknownCmd(ref ByteBuffer o, scope const(char)[] name, scope const(
 }
 
 /// Client-provided text going into an error reply must not inject CRLF.
-private void appendSanitized(ref ByteBuffer o, scope const(char)[] s) @nogc nothrow
+package void appendSanitized(ref ByteBuffer o, scope const(char)[] s) @nogc nothrow
 {
     if (s.length > 128)
         s = s[0 .. 128];

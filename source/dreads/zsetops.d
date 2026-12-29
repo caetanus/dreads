@@ -228,7 +228,11 @@ public void zrangeGeneric(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
 {
     if (args.length < 3)
     {
-        repError(o, "ERR wrong number of arguments");
+        import dreads.commands : arityErr;
+
+        static immutable string[6] names = ["zrange", "zrevrange", "zrangebyscore", "zrevrangebyscore", "zrangebylex",
+            "zrevrangebylex"];
+        arityErr(o, names[form]);
         return;
     }
     RangeSpec sp;

@@ -48,6 +48,7 @@ package immutable Container[] gContainers = [
             Sub("history", 3), Sub("latest", 2), Sub("reset", -2)]),
     Container("memory", [Sub("doctor", 2), Sub("help", 2), Sub("malloc-stats", 2), Sub("purge", 2),
             Sub("stats", 2), Sub("usage", -3)]),
+    Container("module", [Sub("help", 2), Sub("list", 2), Sub("load", -3), Sub("loadex", -3), Sub("unload", 3)]),
     Container("object", [Sub("encoding", 3), Sub("freq", 3), Sub("help", 2), Sub("idletime", 3),
             Sub("refcount", 3)]),
     Container("pubsub", [Sub("channels", -2), Sub("help", 2), Sub("numpat", 2), Sub("numsub", -2),
@@ -60,8 +61,20 @@ package immutable Container[] gContainers = [
     Container("xinfo", [Sub("consumers", 4), Sub("groups", 3), Sub("help", 2), Sub("stream", -3)]),
 ];
 
-private immutable string[] gPlain = ["asking", "bgrewriteaof", "dbsize", "flushall", "flushdb", "monitor", "reset",
-    "save", "wait"]; // (TIME, ROLE and LASTSAVE take more on purpose: see DRIFT.md)
+private immutable string[] gPlain = ["asking", "bgrewriteaof", "bgsave", "bitfield_ro", "blmove", "blmpop", "blpop",
+    "brpop", "brpoplpush", "bzmpop", "bzpopmax", "bzpopmin", "dbsize", "eval_ro", "evalsha_ro", "exec", "flushall",
+    "flushdb", "georadius", "georadius_ro", "georadiusbymember", "georadiusbymember_ro", "geosearch", "geosearchstore",
+    "lastsave", "monitor", "randomkey", "readonly", "readwrite", "reset", "role", "save", "sort_ro", "substr", "time",
+    "unwatch", "wait", "waitaof", "xread", "xreadgroup", "xrevrange", "xtrim", "zdiff", "zdiffstore", "zinter",
+    "zintercard", "zinterstore", "zunion", "zunionstore"];
+
+private immutable bool[gCmdCats.length] gContains = () {
+    bool[gCmdCats.length] t;
+    foreach (i, ref c; gCmdCats)
+        foreach (ref k; gContainers)
+            t[i] |= k.name == c.name;
+    return t;
+}();
 
 /// The commands `refusedForm` has something to say about.
 public immutable bool[gCmdCats.length] gFormChecked = () {
@@ -130,7 +143,7 @@ public bool refusedForm(int op, scope const(char)[] lname, scope const(RVal)[] a
         arityErr(o, lname);
         return true;
     }
-    foreach (ref k; gContainers)
+    if (gContains[op]) foreach (ref k; gContainers)
     {
         if (k.name != lname)
             continue;
@@ -161,6 +174,8 @@ public bool refusedForm(int op, scope const(char)[] lname, scope const(RVal)[] a
                 if (arr.length > 2 && s.name == "flush" && (arr.length > 3 || !flushArgsOk(arr[2 .. $])))
                     return op == cmdIx!"script" ? err("ERR SCRIPT FLUSH only support SYNC|ASYNC option")
                         : err("ERR FUNCTION FLUSH only supports SYNC|ASYNC option");
+                if (op == cmdIx!"module" && arr.length > 2)
+                    return err("ERR MODULE command not allowed: the modules are built in, see MODULE LIST");
                 long n;
                 if (op == cmdIx!"slowlog" && arr.length > 2 && (!parseLong(arr[2].str, n) || n < -1))
                     return err("ERR count should be greater than or equal to -1");
@@ -183,6 +198,20 @@ public bool refusedForm(int op, scope const(char)[] lname, scope const(RVal)[] a
         return false;
     if (op == cmdIx!"flushall" || op == cmdIx!"flushdb")
         return !flushArgsOk(arr[1 .. $]) && err("ERR syntax error");
+    if (op == cmdIx!"bgsave")
+        return arr.length > 1 && (arr.length > 2 || !isWord(arr[1].str, "schedule")) && err("ERR syntax error");
+    if (op == cmdIx!"waitaof")
+    {
+        long n;
+        if (!parseLong(arr[1].str, n) || n < 0 || n > 1)
+            return err("ERR value is out of range, value must between 0 and 1");
+        if (!parseLong(arr[2].str, n) || n < 0)
+            return err("ERR value is out of range, must be positive");
+        if (!parseLong(arr[3].str, n))
+            return err("ERR timeout is not an integer or out of range");
+        if (n < 0)
+            return err("ERR timeout is negative");
+    }
     if (op == cmdIx!"wait")
     {
         long n;

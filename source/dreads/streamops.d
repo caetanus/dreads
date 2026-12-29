@@ -5,6 +5,7 @@ module dreads.streamops;
 
 import core.stdc.stdio : snprintf;
 
+import dreads.commands : appendSanitized;
 import dreads.commands : gWriteNoOp, eqICKeyword, parseLong, parseUlong;
 import dreads.mem : Arena, ByteBuffer;
 import dreads.notify : notifyKeyspaceEvent, NClass;
@@ -873,9 +874,9 @@ private void repNoGroup(ref ByteBuffer o, scope const(char)[] group,
         scope const(char)[] key) @nogc nothrow
 {
     o.append("-NOGROUP No such consumer group '");
-    o.append(group);
+    appendSanitized(o, group);
     o.append("' for key name '");
-    o.append(key);
+    appendSanitized(o, key);
     o.append("'\r\n");
 }
 
@@ -884,11 +885,11 @@ private void repNoKeyGroup(ref ByteBuffer o, scope const(char)[] key, scope cons
         string where = "") @nogc nothrow
 {
     o.append("-NOGROUP No such key '");
-    o.append(key);
+    appendSanitized(o, key);
     o.append("' or consumer group '");
-    o.append(group);
+    appendSanitized(o, group);
     o.append("'");
-    o.append(where);
+    appendSanitized(o, where);
     o.append("\r\n");
 }
 
