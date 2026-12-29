@@ -2,6 +2,13 @@
 	"authors": [
 		"Marcelo Aires Caetano"
 	],
+	"buildTypes": {
+		"release": {
+			"comment": "a release build that keeps the bounds checks in all of the code: an index past the end stops the server and names the line, instead of giving away or overwriting what lies there",
+			"buildOptions": ["releaseMode", "optimize", "inline"],
+			"dflags-ldc": ["-boundscheck=on", "-checkaction=C"]
+		}
+	},
 	"configurations": [
 		{
 			"name": "executable",
