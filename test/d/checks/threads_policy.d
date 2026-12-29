@@ -253,7 +253,7 @@ private final class Policy
         a("FLUSHALL");
         foreach (i; 0 .. 100)
             a("SET", format("i%d", i), i);
-        auto info = a("INFO").s.splitter("\r\n").array;
+        auto info = a("INFO", "all").s.splitter("\r\n").array;
         auto db = info.filter!(l => l.startsWith("db0")).array;
         if (db.length != 1 || !db[0].canFind("keys=100,"))
             rep.fail(format("INFO, the keys: %s", db));
