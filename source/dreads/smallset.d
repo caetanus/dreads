@@ -93,6 +93,17 @@ struct SmallSet
         return big ? large.keyAt(i) : at(i);
     }
 
+    /// Calls `visit` with the slots a scan comes to with `cursor`, and returns its next one (0:
+    /// it is over). A small one is gone through at once: its slots move when a member goes.
+    ulong scan(ulong cursor, scope void delegate(size_t slot) @nogc nothrow visit) const @nogc nothrow
+    {
+        if (big)
+            return large.scan(cursor, visit);
+        foreach (i; 0 .. count)
+            visit(i);
+        return 0;
+    }
+
     // ----- a choice that every replica makes alike -----
 
     /// `n` (<= length) members, chosen by `seed` and the CONTENT alone: neither the

@@ -186,6 +186,17 @@ struct SmallZSet
         return count;
     }
 
+    /// Calls `visit` with the members a scan comes to with `cursor`, and returns its next one (0:
+    /// it is over). A small one is gone through at once: the places move when a member goes.
+    ulong scan(ulong cursor, scope void delegate(const(char)[] member, double score) @nogc nothrow visit) const @nogc nothrow
+    {
+        if (big)
+            return large.scan(cursor, visit);
+        foreach (i; 0 .. count)
+            visit(memberAt(i), scores[i]);
+        return 0;
+    }
+
     // ----- lifecycle -----
 
     SmallZSet dup() const @nogc nothrow @trusted

@@ -34,6 +34,9 @@ module dreads.ftindex;
 //
 // Redis Search indexes database 0 only; so does this.
 
+/// The most that LIMIT can ask for, as offset or as count.
+public enum LIMIT_MOST = 1_000_000;
+
 import core.stdc.stdlib : malloc, calloc, realloc, free;
 import core.stdc.string : memcpy, memmove, memcmp, memset;
 import emplace.hashmap : HashMap;
@@ -12010,6 +12013,17 @@ bool parseSearchOpts(const(RVal)[] a, ref SearchOpts so, ref ByteBuffer o) @nogc
             if (!parseLong(a[i + 1].str, off) || !parseLong(a[i + 2].str, num) || off < 0 || num < 0)
             {
                 ftErr(o, "SEARCH_PARSE_ARGS", "LIMIT needs two numeric arguments");
+                return false;
+            }
+            if (num == 0 && off != 0)
+            {
+                ftErr(o, "SEARCH_LIMIT_OVER", "The `offset` of the LIMIT must be 0 when `num` is 0");
+                return false;
+            }
+            if (off > LIMIT_MOST || num > LIMIT_MOST)
+            {
+                ftErr(o, "SEARCH_LIMIT_OVER", off > LIMIT_MOST ? "OFFSET exceeds maximum of 1000000"
+                        : "LIMIT exceeds maximum of 1000000");
                 return false;
             }
             so.offset = off;
