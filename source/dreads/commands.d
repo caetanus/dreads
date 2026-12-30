@@ -7588,39 +7588,54 @@ public void normalizeRange(ref long start, ref long stop, long len) @nogc nothro
 package bool gReadsOldNumbers;
 
 /// A number, written as one is: "010", "+10" and "-0" are none.
-public bool parseLong(scope const(char)[] s, out long v) @nogc nothrow
+pragma(inline, true)
+public bool parseLong(scope const(char)[] s, out long v) @nogc nothrow @trusted
 {
-    if (s.length == 0)
-        return false;
-    immutable neg = s[0] == '-';
-    size_t i = neg;
-    if (i == s.length)
-        return false;
-    if (s.length > 1 && s[i] <= '0' && !oldNumber(s, i)) // (a sign is below '0')
-        return false;
-    ulong acc = 0;
-    for (; i < s.length; i++)
+    if (s.length == 1) // the most common: an index, how many fields
     {
-        auto c = s[i];
-        if (c < '0' || c > '9')
-            return false;
-        auto digit = cast(ulong)(c - '0');
-        if (acc > (ulong.max - digit) / 10)
+        immutable digit = cast(uint) s.ptr[0] - '0';
+        v = digit;
+        return digit <= 9;
+    }
+    return parseLonger(s, v);
+}
+
+pragma(inline, false)
+private bool parseLonger(scope const(char)[] s, ref long v) @nogc nothrow @trusted
+{
+    immutable n = s.length;
+    auto p = s.ptr;
+    if (n == 0)
+        return false;
+    immutable neg = p[0] == '-';
+    size_t i = neg;
+    if (i == n)
+        return false;
+    immutable first = cast(uint) p[i] - '0';
+    if (first - 1 > 8 && !oldNumber(s, i)) // not 1 to 9
+        return false;
+    if (n > 18)
+        return parseLongest(s[i .. $], neg, v);
+    ulong acc = 0;
+    for (; i < n; i++)
+    {
+        immutable digit = cast(uint) p[i] - '0';
+        if (digit > 9)
             return false;
         acc = acc * 10 + digit;
     }
-    if (neg)
-    {
-        if (acc > cast(ulong) long.max + 1)
-            return false;
-        v = acc == cast(ulong) long.max + 1 ? long.min : -cast(long) acc;
-    }
-    else
-    {
-        if (acc > cast(ulong) long.max)
-            return false;
-        v = cast(long) acc;
-    }
+    v = neg ? -cast(long) acc : cast(long) acc;
+    return true;
+}
+
+/// Of so many digits that it may be too much.
+pragma(inline, false)
+private bool parseLongest(scope const(char)[] digits, bool neg, ref long v) @nogc nothrow
+{
+    ulong acc;
+    if (!parseUlong(digits, acc) || acc > cast(ulong) long.max + neg)
+        return false;
+    v = neg ? cast(long)(0 - acc) : cast(long) acc;
     return true;
 }
 
@@ -7640,11 +7655,16 @@ private bool oldNumber(scope const(char)[] s, ref size_t from) @nogc nothrow
 
 unittest
 {
+    import std.conv : to;
+
     long v;
     foreach (s; ["0", "7", "10", "-10", "9223372036854775807", "-9223372036854775808"])
         assert(parseLong(s, v) && v == s.to!long, s);
+    foreach (s; ["999999999999999999", "-99999999999999999", "-999999999999999999", "1000000000000000000", "-1000000000000000000"])
+        assert(parseLong(s, v) && v == s.to!long, s);
     static immutable OLD = ["010", "+10", "-010", "-0", "00", "+0"];
-    foreach (s; OLD ~ ["", "-", "+", "--1", "+-1", "1x", " 1", "1 ", "/1", "9223372036854775808", "-9223372036854775809"])
+    foreach (s; OLD ~ ["", "-", "+", "--1", "+-1", "1x", " 1", "1 ", "/1", "9223372036854775808", "-9223372036854775809",
+            "18446744073709551616", "99999999999999999999999", "123456789012345678x", "x", "-x"])
         assert(!parseLong(s, v), s);
     gReadsOldNumbers = true;
     scope (exit)
@@ -7743,12 +7763,35 @@ private bool eqICWithScores(scope const(char)[] s) @nogc nothrow
 /// Redis's double formatting: integers print without decimals.
 public const(char)[] fmtDouble(return ref char[40] buf, double d) @nogc nothrow
 {
-    int n;
-    if (d == cast(long) d && d > -1e17 && d < 1e17)
-        n = snprintf(buf.ptr, buf.length, "%lld", cast(long) d);
-    else
-        n = snprintf(buf.ptr, buf.length, "%.17g", d);
-    return buf[0 .. n];
+    if (d > -1e17 && d < 1e17 && d == cast(long) d)
+    {
+        immutable neg = d < 0;
+        auto v = cast(ulong)(neg ? -d : d);
+        size_t i = buf.length;
+        do
+        {
+            buf.ptr[--i] = cast(char)('0' + v % 10); // (17 digits and a sign, of 40 places)
+            v /= 10;
+        }
+        while (v);
+        if (neg)
+            buf.ptr[--i] = '-';
+        return buf[i .. $];
+    }
+    return buf[0 .. snprintf(buf.ptr, buf.length, "%.17g", d)];
+}
+
+unittest
+{
+    import std.conv : to;
+    import std.format : format;
+
+    char[40] b = void;
+    foreach (n; [0L, 1, -1, 9, 10, -10, 12_345, 1L << 53, -(1L << 53), 99_999_999_999_999_984, -99_999_999_999_999_984])
+        assert(fmtDouble(b, n) == n.to!string, n.to!string);
+    foreach (d; [0.5, -1.25, 1e17, -1e17, 1e300, double.infinity, -double.infinity, double.nan, 3.0000000000000004])
+        assert(fmtDouble(b, d) == format("%.17g", d));
+    assert(fmtDouble(b, -0.0) == "0");
 }
 
 /// Parse a full-string long double (80-bit `real`), for the INCRBYFLOAT family's
