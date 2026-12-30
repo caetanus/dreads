@@ -10,6 +10,7 @@ import core.stdc.stdio : snprintf;
 import core.stdc.stdlib : qsort;
 
 import dreads.commands : gWriteNoOp, eqICKeyword, parseDouble, parseLong;
+import dreads.words : is_, wordOf;
 import dreads.mem : Arena, ByteBuffer;
 import dreads.notify : NClass, notifyKeyspaceEvent;
 import dreads.obj : Keyspace, ObjType, RObj;
@@ -85,14 +86,23 @@ public double haversine(double lon1, double lat1, double lon2, double lat2) @nog
 
 private bool unitFactor(scope const(char)[] u, out double toMeters) @nogc nothrow
 {
-    if (eqICKeyword(u, "M"))
+    if (u.length == 1 && (u[0] | 0x20) == 'm')
         toMeters = 1;
-    else if (eqICKeyword(u, "KM"))
-        toMeters = 1000;
-    else if (eqICKeyword(u, "MI"))
-        toMeters = 1609.34;
-    else if (eqICKeyword(u, "FT"))
-        toMeters = 0.3048;
+    else if (u.length == 2)
+        switch ((u[0] | 0x20) << 8 | (u[1] | 0x20))
+        {
+        case 'k' << 8 | 'm':
+            toMeters = 1000;
+            break;
+        case 'm' << 8 | 'i':
+            toMeters = 1609.34;
+            break;
+        case 'f' << 8 | 't':
+            toMeters = 0.3048;
+            break;
+        default:
+            return false;
+        }
     else
         return false;
     return true;
@@ -366,28 +376,28 @@ private bool parseSearchOpts(const(RVal)[] opts, ref SearchSpec sp, bool allowSt
     size_t i = 0;
     while (i < opts.length)
     {
-        auto w = opts[i].str;
-        if (eqICKeyword(w, "FROMMEMBER") && i + 1 < opts.length)
+        immutable word = wordOf(opts[i].str);
+        if (word.is_!"FROMMEMBER" && i + 1 < opts.length)
         {
             sp.fromMember = true;
             sp.member = opts[i + 1].str;
             i += 2;
         }
-        else if (eqICKeyword(w, "FROMLONLAT") && !sp.fromMember && i + 2 < opts.length)
+        else if (word.is_!"FROMLONLAT" && !sp.fromMember && i + 2 < opts.length)
         {
             sp.hasFromLonLat = true;
             if (!centre(opts[i + 1 .. i + 3], sp, o))
                 return false;
             i += 3;
         }
-        else if (eqICKeyword(w, "BYRADIUS") && i + 2 < opts.length)
+        else if (word.is_!"BYRADIUS" && i + 2 < opts.length)
         {
             sp.hasByRadius = true;
             if (!radius(opts[i + 1 .. i + 3], sp, o))
                 return false;
             i += 3;
         }
-        else if (eqICKeyword(w, "BYBOX") && i + 3 < opts.length)
+        else if (word.is_!"BYBOX" && i + 3 < opts.length)
         {
             sp.byBox = true;
             if (!parseDouble(opts[i + 1].str, sp.widthM))
@@ -402,57 +412,57 @@ private bool parseSearchOpts(const(RVal)[] opts, ref SearchSpec sp, bool allowSt
             sp.heightM *= sp.unit;
             i += 4;
         }
-        else if (eqICKeyword(w, "ASC"))
+        else if (word.is_!"ASC")
         {
             sp.asc = true;
             i++;
         }
-        else if (eqICKeyword(w, "DESC"))
+        else if (word.is_!"DESC")
         {
             sp.desc = true;
             i++;
         }
-        else if (eqICKeyword(w, "COUNT") && i + 1 < opts.length)
+        else if (word.is_!"COUNT" && i + 1 < opts.length)
         {
             if (!parseLong(opts[i + 1].str, sp.count))
                 return no(o, "ERR value is not an integer or out of range");
             if (sp.count <= 0)
                 return no(o, "ERR COUNT must be > 0");
             i += 2;
-            if (i < opts.length && eqICKeyword(opts[i].str, "ANY"))
+            if (i < opts.length && wordOf(opts[i].str).is_!"ANY")
             {
                 sp.countAny = true;
                 sp.hasAny = true;
                 i++;
             }
         }
-        else if (eqICKeyword(w, "ANY")) // bare ANY (no preceding COUNT) — flagged,
+        else if (word.is_!"ANY") // bare ANY (no preceding COUNT) — flagged,
         {
             sp.hasAny = true; // validated to a specific "ANY requires COUNT" error
             i++;
         }
-        else if (eqICKeyword(w, "WITHCOORD"))
+        else if (word.is_!"WITHCOORD")
         {
             sp.withCoord = true;
             i++;
         }
-        else if (eqICKeyword(w, "WITHDIST"))
+        else if (word.is_!"WITHDIST")
         {
             sp.withDist = true;
             i++;
         }
-        else if (eqICKeyword(w, "WITHHASH"))
+        else if (word.is_!"WITHHASH")
         {
             sp.withHash = true;
             i++;
         }
-        else if (allowStore && eqICKeyword(w, "STORE") && i + 1 < opts.length)
+        else if (allowStore && word.is_!"STORE" && i + 1 < opts.length)
         {
             sp.storeKey = opts[i + 1].str; // (the last one counts)
             sp.storeDistKey = null;
             i += 2;
         }
-        else if (allowStore && eqICKeyword(w, "STOREDIST") && i + 1 < opts.length)
+        else if (allowStore && word.is_!"STOREDIST" && i + 1 < opts.length)
         {
             sp.storeDistKey = opts[i + 1].str;
             sp.storeKey = null;
@@ -502,11 +512,11 @@ private bool radius(const(RVal)[] at, ref SearchSpec sp, ref ByteBuffer o) @nogc
     return true;
 }
 
-/// WRONGTYPE, before any word is looked at.
-private bool notGeo(ref Keyspace ks, scope const(char)[] key, ref ByteBuffer o) @nogc nothrow
+/// The key (null: not there), before any word is looked at; true: WRONGTYPE, said in `o`.
+private bool notGeo(ref Keyspace ks, scope const(char)[] key, out RObj* obj, ref ByteBuffer o) @nogc nothrow
 {
     bool wrong;
-    cast(void) ks.lookTyped(key, ObjType.zset, wrong);
+    obj = ks.lookTyped(key, ObjType.zset, wrong);
     if (wrong)
         repWrongTypeGeo(o);
     return wrong;
@@ -592,16 +602,8 @@ private Cells[] cellsOf(const ref SearchSpec sp, return scope ref Cells[MOST_CEL
 }
 
 /// Runs the scan+filter; hits are arena-owned. Returns -1 on missing member.
-private long runSearch(ref Keyspace ks, ref SearchSpec sp, ref Arena arena,
-        out GeoHit[] outHits, out bool wrongType) @nogc nothrow
+private long runSearch(RObj* obj, ref SearchSpec sp, ref Arena arena, out GeoHit[] outHits) @nogc nothrow
 {
-    bool wrong;
-    auto obj = ks.lookTyped(sp.key, ObjType.zset, wrong);
-    if (wrong)
-    {
-        wrongType = true;
-        return 0;
-    }
     if (obj is null)
     {
         outHits = null;
@@ -751,9 +753,10 @@ public void geosearch(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref
         repError(o, "ERR wrong number of arguments for 'geosearch' command");
         return;
     }
+    RObj* obj;
     SearchSpec sp;
     sp.key = args[0].str;
-    if (notGeo(ks, sp.key, o) || !parseSearchOpts(args[1 .. $], sp, false, o))
+    if (notGeo(ks, sp.key, obj, o) || !parseSearchOpts(args[1 .. $], sp, false, o))
         return;
     if (auto e = geoSearchValidate(sp))
     {
@@ -766,13 +769,7 @@ public void geosearch(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref
         return;
     }
     GeoHit[] hits;
-    bool wrong;
-    auto r = runSearch(ks, sp, arena, hits, wrong);
-    if (wrong)
-    {
-        repWrongTypeGeo(o);
-        return;
-    }
+    auto r = runSearch(obj, sp, arena, hits);
     if (r < 0)
     {
         repNoMember(o);
@@ -796,9 +793,10 @@ public void geosearchstore(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o
         storeDist = true;
         opts = opts[0 .. $ - 1];
     }
+    RObj* obj;
     SearchSpec sp;
     sp.key = args[1].str;
-    if (notGeo(ks, sp.key, o) || !parseSearchOpts(opts, sp, false, o))
+    if (notGeo(ks, sp.key, obj, o) || !parseSearchOpts(opts, sp, false, o))
         return;
     if (sp.withCoord || sp.withDist || sp.withHash)
     {
@@ -816,13 +814,7 @@ public void geosearchstore(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o
         return;
     }
     GeoHit[] hits;
-    bool wrong;
-    auto r = runSearch(ks, sp, arena, hits, wrong);
-    if (wrong)
-    {
-        repWrongTypeGeo(o);
-        return;
-    }
+    auto r = runSearch(obj, sp, arena, hits);
     if (r < 0)
     {
         repNoMember(o);
@@ -842,9 +834,10 @@ public void georadius(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
         repError(o, "ERR wrong number of arguments");
         return;
     }
+    RObj* obj;
     SearchSpec sp;
     sp.key = args[0].str;
-    if (notGeo(ks, sp.key, o))
+    if (notGeo(ks, sp.key, obj, o))
         return;
     size_t at = 1;
     if (byMember)
@@ -877,13 +870,7 @@ public void georadius(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
         return;
     }
     GeoHit[] hits;
-    bool wrong;
-    auto r = runSearch(ks, sp, arena, hits, wrong);
-    if (wrong)
-    {
-        repWrongTypeGeo(o);
-        return;
-    }
+    auto r = runSearch(obj, sp, arena, hits);
     if (r < 0)
     {
         repNoMember(o);
