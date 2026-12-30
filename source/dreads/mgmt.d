@@ -544,12 +544,18 @@ private size_t queueCount() @trusted
 
 private bool authOk(scope const(char)[] req) @trusted
 {
-    import dreads.acl : aclUser, aclCheckPassword, aclUserCount;
+    import dreads.acl : aclCanRunCmdSub, aclCmdIndex, aclLogin, aclLoginNeeded, AclUser;
     import dreads.tls : b64dec;
 
-    // only the seeded default user => accept-any (mirrors the skins' gate)
-    if (aclUserCount() <= 1)
-        return true;
+    // It shows and changes everything there is: only for who may do as much by RESP.
+    static bool manages(const(AclUser)* u) nothrow @nogc
+    {
+        return u is null || u.root.allKeys && aclCanRunCmdSub(u, aclCmdIndex("config"), "set");
+    }
+
+    AclUser* u;
+    if (!aclLoginNeeded())
+        return aclLogin(null, null, u) && manages(u);
     auto h = httpHeader(req, "Authorization");
     if (h.length < 6 || h[0 .. 6] != "Basic ")
         return false;
@@ -565,13 +571,7 @@ private bool authOk(scope const(char)[] req) @trusted
         return false;
     auto user = s[0 .. c];
     auto pass = s[c + 1 .. $];
-    auto u = aclUser(user);
-    if (u is null || !u.enabled)
-        return false;
-    try
-        return aclCheckPassword(u, pass);
-    catch (Exception)
-        return false;
+    return aclLogin(user, pass, u) && manages(u);
 }
 
 private bool isQueuePath(scope const(char)[] path) @safe @nogc nothrow

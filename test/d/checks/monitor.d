@@ -106,6 +106,21 @@ private void one(Env e, string mode, ushort port, Report rep)
     c("SET", "a", "last");
     rep.want("its own, too", lines("?", "last").map!(x => x.findSplitAfter("] ")[1]).join("\n"), "\"PING\"\n\"SET\" \"a\" \"last\"");
 
+    foreach (k; 0 .. 200) // what ran before MONITOR is not for it, though the one before it was not told yet
+    {
+        c("SET", "a", "early");
+        auto n = new Raw(port, 5.seconds);
+        n.send(enc("MONITOR") ~ enc("ECHO", "mine"));
+        n.expect("+OK\r\n$4\r\nmine\r\n");
+        const got = n.line;
+        if (!got.canFind("ECHO"))
+        {
+            rep.fail("a new monitor was told of: " ~ got);
+            break;
+        }
+        n.sock.close;
+    }
+
     // RESET: as a connection just made, whatever it was before.
     auto r = new Raw(port, 5.seconds);
     c("SET", "where", "zero");

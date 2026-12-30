@@ -1611,7 +1611,7 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
     // (SET, GET, …) and is checked transparently, keys and all.
     if (userId != 0 && arr.length > 0)
     {
-        import dreads.acl : aclLogAdd, aclRefusal, aclUserById, aclUnrestricted;
+        import dreads.acl : aclLogAdd, aclLogReason, AclRefusal, aclRefusal, aclTellRefusal, aclUserById, aclUnrestricted;
         import dreads.stream : nowMs;
 
         auto u = aclUserById(userId);
@@ -1637,34 +1637,20 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
 
             auto nm = arr[0].str;
             char[32] lbuf = void;
+            AclRefusal no = AclRefusal("unknown", nm); // (there is no name so long)
             if (nm.length <= lbuf.length)
             {
                 foreach (i, ch; nm)
                     lbuf[i] = (ch >= 'A' && ch <= 'Z') ? cast(char)(ch + 32) : ch;
-                auto lname = cast(const(char)[]) lbuf[0 .. nm.length];
-                const no = aclRefusal(u, lname, arr, ks.db);
-                if (no.kind !is null)
-                {
-                    logDenial(no.kind, no.what, u.name);
-                    reply.clear();
-                    static ByteBuffer eb; // TLS scratch for the message text
-                    eb.clear();
-                    if (no.kind == "command")
-                    {
-                        eb.append("NOPERM User ");
-                        eb.append(u.name);
-                        eb.append(" has no permissions to run the '");
-                        eb.append(no.what);
-                        eb.append("' command");
-                    }
-                    else
-                    {
-                        eb.append(no.kind == "database" ? "NOPERM No permissions to access " : "NOPERM No permissions to access a ");
-                        eb.append(no.kind);
-                    }
-                    repError(reply, cast(const(char)[]) eb.data);
-                    return 0;
-                }
+                no = aclRefusal(u, cast(const(char)[]) lbuf[0 .. nm.length], arr, ks.db);
+            }
+            if (no.kind !is null)
+            {
+                if (auto reason = aclLogReason(no.kind))
+                    logDenial(reason, no.what, u.name);
+                reply.clear();
+                aclTellRefusal(reply, u, no, arr);
+                return 0;
             }
         }
     }
