@@ -81,7 +81,7 @@ private void answers(Client[2] cs, Report rep)
     foreach (k, v; KEYS)
         rep.want("COMMAND, " ~ k, where(every[k]), v);
     rep.want("COMMAND COUNT", a("COMMAND", "COUNT").num, every.length);
-    rep.want("COMMAND LIST", a("COMMAND", "LIST").a.length, every.length);
+    rep.want("COMMAND LIST", a("COMMAND", "LIST").a.count!(x => !x.toString.canFind('|')), every.length); // (and the subcommands)
     auto i = a("COMMAND", "INFO", "GET", "nosuch", "object|encoding").a;
     rep.want("COMMAND INFO GET", i[0].toString, every["get"].toString);
     rep.want("COMMAND INFO nosuch", i[1].toString, "nil");

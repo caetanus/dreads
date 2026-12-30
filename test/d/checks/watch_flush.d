@@ -39,5 +39,5 @@ private immutable Case[] CASES = [
     {["SET k 1"], ["FLUSHALL"], false}, {["SET k 1"], ["FLUSHDB"], false}, {["SET k 1"], ["SWAPDB 0 1"], false},
     {["SELECT 1", "SET k 1", "SELECT 0"], ["SWAPDB 0 1"], false}, {["SET k 1"], ["FLUSHALL", "SET k 1"], false},
     {["SET k 1"], ["SWAPDB 0 1", "SWAPDB 0 1"], false}, {[], ["SET k 1", "FLUSHALL"], false}, {[], ["SET k 1", "DEL k"], false},
-    {["SET k 1", "PEXPIRE k 1"], [], true}, {["SET k 1"], ["GET k"], true}, {["SET k 1"], ["DEBUG RELOAD"], false},
+    {["SET k 1", "PEXPIRE k 1", "DEBUG SLEEP 0.02"], [], true}, {["SET k 1"], ["GET k"], true}, {["SET k 1"], ["DEBUG RELOAD"], false},
 ];
