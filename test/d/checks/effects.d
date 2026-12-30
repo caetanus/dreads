@@ -22,6 +22,21 @@ SET k abc ; SET k q NX GET ; 0
 - ; SET k q XX ; 0
 SET k abc ; SET k q XX PX 90000 ; 1
 SET k abc ; SET k abc ; 1
+SET k abc ; SET k q IFEQ abc ; 1
+SET k abc ; SET k q IFEQ abd ; 0
+- ; SET k q IFEQ abc ; 0
+SET k abc ; SET k q IFNE abc ; 0
+SET k abc ; SET k q IFNE abd PX 90000 ; 1
+- ; SET k q IFNE abc ; 1
+SET k abc ; SET k q IFDEQ 0000000000000000 ; 0
+SET k abc ; SET k q IFDNE 0000000000000000 ; 1
+- ; DELEX k ; 0
+RPUSH k a ; DELEX k ; 1
+SET k abc ; DELEX k IFEQ abc ; 1
+SET k abc ; DELEX k IFEQ abd ; 0
+SET k abc ; DELEX k IFNE abc ; 0
+SET k abc ; DELEX k IFDNE 0000000000000000 ; 1
+SET k abc ; DELEX k IFDEQ 0000000000000000 ; 0
 SET k abc ; MSETNX k 1 k:o 2 ; 0
 SET k abc ; SETRANGE k 0 '' ; 0
 - ; SETRANGE k 3 x ; 1

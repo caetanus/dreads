@@ -7525,7 +7525,7 @@ private immutable bool[gCmdCats.length] gUnitCmd = () {
         t[i] = pure_;
     foreach (i, c; gCmdCats)
     {
-        foreach (name; ["bitfield", "bitfield_ro", "bitop", "copy", "delifeq", "dump", "geoadd",
+        foreach (name; ["bitfield", "bitfield_ro", "bitop", "copy", "delex", "delifeq", "digest", "dump", "geoadd",
                 "geodist", "geohash", "geopos", "georadius", "georadius_ro", "georadiusbymember",
                 "georadiusbymember_ro", "geosearch", "geosearchstore", "hexpire", "hexpireat",
                 "hexpiretime", "hgetdel", "hgetex", "hpersist", "hpexpire", "hpexpireat",
