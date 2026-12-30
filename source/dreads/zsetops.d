@@ -615,7 +615,8 @@ private enum Agg
 {
     sum,
     min,
-    max
+    max,
+    count // in how many (by weight); a score counts as 1
 }
 
 /// Iterates (member, weighted score) of a zset or plain set (score 1).
@@ -662,7 +663,7 @@ private double aggregate(Agg agg, double a, double b) @nogc nothrow
 
     final switch (agg)
     {
-    case Agg.sum:
+    case Agg.sum, Agg.count:
         auto r = a + b;
         return isNaN(r) ? 0 : r; // Redis: +inf + -inf aggregates to 0
     case Agg.min:
@@ -746,6 +747,8 @@ public void zsetCombine(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
                 agg = Agg.min;
             else if (eqICKeyword(opts[i + 1].str, "MAX"))
                 agg = Agg.max;
+            else if (eqICKeyword(opts[i + 1].str, "COUNT"))
+                agg = Agg.count;
             else
             {
                 repError(o, "ERR syntax error");
@@ -800,6 +803,8 @@ public void zsetCombine(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
         {
             cast(void) eachMemberScore(srcs[k], weights[k], (m, s) {
                 double cur;
+                if (agg == Agg.count)
+                    s = weights[k];
                 if (acc.zset.score(m, cur))
                     acc.zset.add(aggregate(agg, cur, s), m);
                 else
@@ -812,13 +817,13 @@ public void zsetCombine(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
     {
         long found = 0;
         cast(void) eachMemberScore(srcs[0], weights[0], (m, s) {
-            double total = s;
+            double total = agg == Agg.count ? weights[0] : s;
             foreach (k; 1 .. srcs.length)
             {
                 double other;
                 if (!memberScore(srcs[k], m, other))
                     return 0;
-                total = aggregate(agg, total, other * weights[k]);
+                total = aggregate(agg, total, agg == Agg.count ? weights[k] : other * weights[k]);
             }
             if (mode == 2)
             {

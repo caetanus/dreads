@@ -17,7 +17,7 @@ final class Commands
         => 1, 'HGETDEL' => 1, 'HGETEX' => 1, 'HINCRBY' => 1, 'HINCRBYFLOAT' => 1, 'HKEYS' => 1, 'HLEN' => 1,
         'HMGET' => 1, 'HMSET' => 1, 'HPERSIST' => 1, 'HPEXPIRE' => 1, 'HPEXPIREAT' => 1, 'HPEXPIRETIME' => 1,
         'HPTTL' => 1, 'HRANDFIELD' => 1, 'HSCAN' => 1, 'HSET' => 1, 'HSETEX' => 1, 'HSETNX' => 1, 'HSTRLEN' => 1,
-        'HTTL' => 1, 'HVALS' => 1, 'INCR' => 1, 'INCRBY' => 1, 'INCRBYFLOAT' => 1, 'JSON.ARRAPPEND' => 1,
+        'HTTL' => 1, 'HVALS' => 1, 'INCR' => 1, 'INCRBY' => 1, 'INCRBYFLOAT' => 1, 'INCREX' => 1, 'JSON.ARRAPPEND' => 1,
         'JSON.ARRINDEX' => 1, 'JSON.ARRINSERT' => 1, 'JSON.ARRLEN' => 1, 'JSON.ARRPOP' => 1, 'JSON.ARRTRIM' => 1,
         'JSON.CLEAR' => 1, 'JSON.DEL' => 1, 'JSON.FORGET' => 1, 'JSON.GET' => 1, 'JSON.MERGE' => 1,
         'JSON.NUMINCRBY' => 1, 'JSON.NUMMULTBY' => 1, 'JSON.OBJKEYS' => 1, 'JSON.OBJLEN' => 1, 'JSON.RESP' => 1,
