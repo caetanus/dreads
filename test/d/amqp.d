@@ -29,6 +29,7 @@ struct Msg
     ulong tag;
     bool again; /// marked redelivered
     int priority;
+    string about; /// its properties as they came
 }
 
 /// The value of a table's field: an integer or a string.
@@ -427,6 +428,7 @@ final class Amqp
             p = p[4 .. $];
             missing = cast(size_t) num(p, 8);
             immutable flags = num(p, 2);
+            coming.about = p;
             foreach (bit; [15, 14]) // content type and encoding
                 if (flags >> bit & 1)
                     text(p);

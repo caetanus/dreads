@@ -708,11 +708,19 @@ unittest
     assert(l.length == 19 && l.bodyBytes == 12 + 160); // 82 .. 99, of which 88 and 99 have none
 }
 
+/// x-overflow: what a full queue does.
+private enum Overflow : ubyte
+{
+    dropHead, /// the oldest go
+    reject, /// it refuses the new one
+    rejectDead, /// the same, and that one is a dead letter
+}
+
 /// How much a queue may hold (each the bound + 1; 0: none), and whether it refuses what goes beyond.
 private struct Bounds
 {
     long most, bytes;
-    bool refuses;
+    bool refuses, kills;
     uint prio; // the queue's levels
 
     this(scope const(char)[] q) nothrow @trusted
@@ -722,7 +730,8 @@ private struct Bounds
             {
                 most = m.maxLen;
                 bytes = m.maxBytes;
-                refuses = m.overflow == 1 && any;
+                refuses = m.overflow != Overflow.dropHead && any;
+                kills = m.overflow == Overflow.rejectDead;
                 prio = m.maxPrio;
             }
         catch (Exception)
@@ -732,10 +741,14 @@ private struct Bounds
 
     bool any() const @nogc nothrow { return (most | bytes) > 0; } // (neither is below 0)
 
-    /// It has no room for a body of `takes` bytes and says no. Asking yields: `q` is the caller's own.
-    bool refusesNow(scope const(char)[] q, size_t takes) const nothrow
+    /// It has no room for `record`, with a body of `takes` bytes, and says no. Asking yields: `q` is the
+    /// caller's own.
+    bool refusesNow(scope const(char)[] q, scope const(char)[] record, size_t takes, int depth = 0) const nothrow @trusted
     {
-        return refuses && (bytes > 0 && noRoom(q, takes, bytes - 1, prio) || most > 0 && queueDepth(q, prio) >= most - 1);
+        immutable no = refuses && (bytes > 0 && noRoom(q, takes, bytes - 1, prio) || most > 0 && queueDepth(q, prio) >= most - 1);
+        if (no && kills && depth < DEEPEST)
+            deadLetter(q, cast(const(ubyte)[]) record, "maxlen", depth + 1);
+        return no;
     }
 }
 
@@ -5293,17 +5306,16 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     immutable ttl = tk > 0 ? ttlV : 0;
                     long mxl2;
                     immutable mlPresent = tableIntKind(argsTbl, "x-max-length", mxl2) > 0;
-                    // x-overflow: "drop-head" (default) or "reject-publish".
-                    // reject-publish-dlx is NOT claimed — silently treating it
-                    // as plain reject would drop messages a client expects to
-                    // find in its dead-letter queue.
-                    ubyte ovfEnc = 0;
+                    // x-overflow: "drop-head" (default), "reject-publish" or "reject-publish-dlx".
+                    ubyte ovfEnc = Overflow.dropHead;
                     {
                         auto ovs = tableGetStr(argsTbl, "x-overflow");
                         if (ovs !is null)
                         {
                             if (ovs == "reject-publish")
-                                ovfEnc = 1;
+                                ovfEnc = Overflow.reject;
+                            else if (ovs == "reject-publish-dlx")
+                                ovfEnc = Overflow.rejectDead;
                             else if (ovs != "drop-head")
                                 return badArg(c, o, chan, qq, argsTbl, "x-overflow", "invalid_overflow");
                         }
@@ -6426,7 +6438,7 @@ private bool commitTx(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuffer o)
                 copyTo(mine[], q);
                 name = mine[0 .. q.length];
             }
-            if (bounds.refusesNow(name, body_.length))
+            if (bounds.refusesNow(name, payload, body_.length))
             {
                 refused = true;
                 return;
@@ -6825,7 +6837,7 @@ private void enforceMaxLen(scope const(char)[] q, int depth = 0) nothrow @truste
             mb = m.maxBytes;
             mp = m.maxPrio;
             keep = gAmqpKeep && m.dlxSet; // until it is where the dead ones go
-            if (m.overflow == 1)
+            if (m.overflow != Overflow.dropHead)
                 return; // it refuses new ones: what it has was confirmed, and stays
         }
     catch (Exception)
@@ -7311,13 +7323,15 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
             copyTo(mine[], q);
             q = mine[0 .. q.length];
         }
-        if (bounded && ovf == 1 && mbP1 > 0 && gAmqpBytes !is null
+        if (bounded && ovf && mbP1 > 0 && gAmqpBytes !is null
                 && noRoom(q, ch.pub.payload.length, mbP1 - 1, mpP))
         {
             pubRejected = true;
+            if (ovf == Overflow.rejectDead)
+                deadLetter(q, cast(const(ubyte)[]) payload, "maxlen");
             return; // over the BYTE bound and configured to refuse
         }
-        if (bounded && ovf == 1 && mlP1 > 0 && gAmqpLen !is null)
+        if (bounded && ovf && mlP1 > 0 && gAmqpLen !is null)
         {
             // the bound is the QUEUE's: on a priority queue the level key alone
             // would let each level fill to the whole allowance
@@ -7326,10 +7340,12 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
             if (curN >= mlP1 - 1)
             {
                 pubRejected = true;
+                if (ovf == Overflow.rejectDead)
+                    deadLetter(q, cast(const(ubyte)[]) payload, "maxlen");
                 return; // not enqueued: routed stays 0 for this queue
             }
         }
-        if (bounded && ovf == 1) // the probes yielded: another publisher here has written its queue's key over ours
+        if (bounded && ovf) // the probes yielded: another publisher here has written its queue's key over ours
             queueKeyPrio(q, lvlP, kb3);
         // FIRE the RPUSH: a local key applies inline, a remote one is enqueued into
         // the owner's ring and forgotten (the ring guarantees delivery — see
@@ -7339,7 +7355,7 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
         else if (gAmqpPush !is null)
             gAmqpPush(kb3.data.asChars, payload);
         routed++;
-        if (bounded && ovf != 1) // either bound is reason to enforce
+        if (bounded && !ovf) // either bound is reason to enforce
             enforceMaxLen(q);
     };
     if (!drDirect)
@@ -8312,12 +8328,14 @@ private void mergeXDeath(ref ByteBuffer dst, scope const(ubyte)[] props,
     dst.append(cast(const(char)[]) props[i .. $]); // message-id onward verbatim
 }
 
+private enum DEEPEST = 16;
+
 /// `depth`: how many full queues it was pushed out of on the way here. (Queues may send to each other
-/// in a circle, and this is a call within a call: beyond `MOST` the next one to come sees to the bound.)
+/// in a circle, and this is a call within a call: beyond `DEEPEST` the next one to come sees to the bound.)
 private void deadLetter(scope const(char)[] queue, scope const(ubyte)[] blob,
         scope const(char)[] reason, int depth = 0) nothrow @trusted
 {
-    enum MOST = 16;
+
     QueueMeta meta;
     try
         if (auto m = queue in gQueueMeta)
@@ -8424,7 +8442,7 @@ private void deadLetter(scope const(char)[] queue, scope const(ubyte)[] blob,
         {
             copyTo(mine[], q);
             q = mine[0 .. q.length];
-            if (bounds.refusesNow(q, body_.length))
+            if (bounds.refusesNow(q, blobc, body_.length, depth))
                 return; // it is gone, as in RabbitMQ
         }
         static ByteBuffer kb5; // TLS
@@ -8435,7 +8453,7 @@ private void deadLetter(scope const(char)[] queue, scope const(ubyte)[] blob,
         }
         if (gAmqpPush !is null)
             gAmqpPush(kb5.data.asChars, blobc);
-        if (bounds.any && depth < MOST)
+        if (bounds.any && depth < DEEPEST)
             enforceMaxLen(q, depth + 1);
     });
     if (gAmqpKeep)
@@ -8522,7 +8540,7 @@ package int a10Publish(scope const(char)[] exchange, scope const(char)[] rkey,
         {
             copyTo(mine[], q); // (asking how long it is yields)
             name = mine[0 .. q.length];
-            if (bounds.refusesNow(name, body_.length))
+            if (bounds.refusesNow(name, payload, body_.length))
             {
                 if (refused.length == 0)
                     refused.append(name);
@@ -8618,7 +8636,7 @@ package bool a10DeclareQueue(scope const(char)[] q, ubyte flags, scope const(uby
                 case "x-dead-letter-routing-key": dlrk = v; tb[16] |= 2; break;
                 case "x-expires": be(17, n); tb[16] |= 8; break;
                 case "x-single-active-consumer": tb[16] |= v == "true" ? 16 : 0; break;
-                case "x-overflow": tb[25] = v == "reject-publish"; break;
+                case "x-overflow": tb[25] = v == "reject-publish" ? Overflow.reject : v == "reject-publish-dlx" ? Overflow.rejectDead : 0; break;
                 case "x-delivery-limit": if (n >= 0) be(26, n + 1); break;
                 case "x-max-length-bytes": be(35, n + 1); break;
                 default: break;

@@ -1,6 +1,6 @@
-/// AMQP queues with a bound: what is given to them by other queues, and what counts. [SHARDS,... | at:PORT]
+/// AMQP queues with a bound: what is given to them by other queues, and what counts. [SHARDS,... | at:PORT [old]]
 ///
-/// at:PORT puts the same questions to a server that is there (a RabbitMQ).
+/// at:PORT puts the same questions to a server that is there (a RabbitMQ; old: 3.13, without AMQP 1.0).
 module checks.amqp_full;
 
 import lib, amqp;
@@ -33,7 +33,7 @@ private void ends(Report rep, Amqp c, string what, string queue, string want)
     rep.want(what, bodies(c, queue), want);
 }
 
-private void ask(ushort port, Report rep)
+private void ask(ushort port, Report rep, bool ten = true)
 {
     auto c = new Amqp(port);
     scope (exit) c.cut();
@@ -90,12 +90,78 @@ private void ask(ushort port, Report rep)
     ends(rep, c, "to the one that lets go", "full oldest", "3 4");
     ends(rep, c, "to the one that refuses", "full refuses", "0 1");
 
+    // refused, and dead at once
+    Msg m;
+    d.args = to("last", ["x-max-length": Val(2), "x-overflow": Val("reject-publish-dlx")]).args;
+    c.queue("full kills", d);
+    string said;
+    foreach (i; 0 .. 5)
+        said ~= c.publish("", "full kills", i.to!string)[0];
+    rep.want("the publisher hears", said, "oonnn");
+    ends(rep, c, "what it took", "full kills", "0 1");
+    ends(rep, c, "what it did not take", "last", "2 3 4");
+    foreach (i; 0 .. 3)
+        c.publish("", "full kills", i.to!string);
+    eventually(() => c.get("last", m), 2.seconds);
+    foreach (w; ["maxlen", "full kills", "x-death"])
+        rep.want("why: " ~ w, m.about.canFind(w), true);
+    c.nack(m.tag, false);
+    c.queue("from 7", to("full kills"));
+    die(c, "from 7", 3);
+    ends(rep, c, "dead ones that find it full", "last", "0 1 2");
+    ends(rep, c, "it still has", "full kills", "0 1");
+    auto tx = new Amqp(port);
+    scope (exit) tx.cut();
+    tx.select();
+    foreach (i; 0 .. 4)
+        tx.post("", "full kills", i.to!string);
+    string end = "committed";
+    try
+        tx.commit();
+    catch (Exception x)
+        end = x.msg;
+    rep.want("a transaction", end.canFind("406"), true);
+    ends(rep, c, "of a transaction, taken", "full kills", "0 1");
+    ends(rep, c, "of a transaction, dead", "last", "2 3");
+    d.args.remove("x-dead-letter-exchange");
+    d.args.remove("x-dead-letter-routing-key");
+    c.queue("full kills, to nowhere", d);
+    said = null;
+    foreach (i; 0 .. 4)
+        said ~= c.publish("", "full kills, to nowhere", i.to!string)[0];
+    rep.want("with nowhere to go", said, "oonn");
+    ends(rep, c, "with nowhere to go, taken", "full kills, to nowhere", "0 1");
+    d.args["x-overflow"] = Val("reject-publish");
+    end = "same";
+    try
+        c.queue("full kills, to nowhere", d);
+    catch (Exception x)
+        end = x.msg;
+    rep.want("declared as another", end.canFind("406"), true);
+    c.reopen();
+    d.args = ["x-queue-type": Val("quorum"), "x-overflow": Val("reject-publish-dlx")];
+    end = "taken";
+    try
+        c.queue("full quorum", d);
+    catch (Exception x)
+        end = x.msg;
+    rep.want("a quorum queue", end, "taken");
+    c.confirms();
+    import amqp10 : Sender;
+
+    if (ten)
+    {
+        auto s = new Sender(port, "/queues/full%20kills");
+        foreach (i; 0 .. 4)
+            rep.want("AMQP 1.0", s.outcome(i.to!string)[0], i < 2 ? '\x24' : '\x25');
+        ends(rep, c, "by AMQP 1.0, dead", "last", "2 3");
+    }
+
     // two that send to each other, both full
     c.queue("here", to("there", ["x-max-length": Val(1)]));
     c.queue("there", to("here", ["x-max-length": Val(1)]));
     foreach (i; 0 .. 40)
         c.publish("", i & 1 ? "here" : "there", i.to!string);
-    Msg m;
     foreach (i; 0 .. 40)
         if (c.get(i & 1 ? "here" : "there", m))
         {
@@ -113,7 +179,7 @@ private void ask(ushort port, Report rep)
     rep.want("ten of ten bytes", c.drain("hundred").map!(m => m.body_[0 .. 2]).join(" "), iota(15, 25).map!(i => i.to!string).join(" "));
     d.args["x-overflow"] = Val("reject-publish");
     c.queue("hundred refuses", d);
-    string said;
+    said = null;
     foreach (i; 10 .. 25)
         said ~= c.publish("", "hundred refuses", format("%d        ", i))[0];
     rep.want("ten, then no more", said, "oooooooooonnnnn");
@@ -149,7 +215,7 @@ int run(Env e)
     if (e.args.length && e.args[0].startsWith("at:"))
     {
         auto rep = new Report;
-        ask(e.args[0][3 .. $].to!ushort, rep);
+        ask(e.args[0][3 .. $].to!ushort, rep, e.args.length < 2);
         return rep.end(e.args[0]);
     }
     bool ok = true;
