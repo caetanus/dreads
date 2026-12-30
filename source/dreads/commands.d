@@ -1526,7 +1526,9 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             // tracks it). LLEN answers "how many"; a byte-bounded queue needs
             // "how big", and summing the elements would be O(n) per publish.
             // Separate from qstats so the dashboard's reply shape is untouched.
-            if (args.length != 1)
+            // With a bound: of AMQP messages the bodies alone (all of it when that is within the bound).
+            long enough = long.max;
+            if (args.length == 2 && !parseLong(args[1].str, enough) || args.length < 1 || args.length > 2)
             {
                 arityErr(o, "qbytes");
                 break;
@@ -1535,8 +1537,14 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             auto obj = ks.lookupTyped(args[0].str, ObjType.list, wrong);
             if (wrong)
                 repWrongType(o);
-            else
+            else if (obj is null || obj.list.usedBytes <= enough)
                 repInt(o, obj is null ? 0 : cast(long) obj.list.usedBytes);
+            else
+            {
+                import dreads.amqp : bodyBytes;
+
+                repInt(o, bodyBytes(obj.list));
+            }
             break;
         }
     case cmdIx!"qstats":

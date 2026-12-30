@@ -35,6 +35,7 @@ import vibe.core.sync : createManualEvent, createSharedManualEvent, LocalManualE
 import core.time : msecs;
 
 import dreads.dict : fmtLong;
+import dreads.list : DList;
 import dreads.mem : copyTo, ByteBuffer;
 import dreads.stream : nowMs;
 import dreads.alloc : MAX_SHARDS;
@@ -256,9 +257,9 @@ public __gshared bool delegate(scope const(char)[] key, ref ByteBuffer outPayloa
 public __gshared int delegate(scope const(char)[] key, uint count,
         ref ByteBuffer outRaw) nothrow gAmqpPopN;
 public __gshared long delegate(scope const(char)[] key) nothrow gAmqpLen;
-/// Live bytes of a queue's backing list (the `qbytes` command), O(1) on the
+/// The bytes of the bodies in a queue's backing list (the `qbytes` command with a bound), O(1) on the
 /// owner. x-max-length-bytes needs "how big", and LLEN only answers "how many".
-public __gshared long delegate(scope const(char)[] key) nothrow gAmqpBytes;
+public __gshared long delegate(scope const(char)[] key, long enough) nothrow gAmqpBytes;
 public __gshared void delegate(scope const(char)[] key) nothrow gAmqpDelKey;
 /// Non-destructive head read (LINDEX key 0) for the active-TTL reaper; false =
 /// empty queue. Installed by server.d.
@@ -580,10 +581,15 @@ private bool queueKeyEvict(scope const(char)[] q, ref ByteBuffer o) nothrow @tru
 /// Total depth across every priority level (the number a client must see).
 private long queueDepth(scope const(char)[] q) nothrow @trusted
 {
+    return queueDepth(q, queueMaxPrio(q));
+}
+
+/// The same when its levels are known.
+private long queueDepth(scope const(char)[] q, uint mp) nothrow @trusted
+{
     if (gAmqpLen is null)
         return 0;
     static ByteBuffer kdq; // TLS: consumed immediately, no yield
-    immutable mp = queueMaxPrio(q);
     long tot = 0;
     foreach (lvl; 0 .. mp + 1)
     {
@@ -597,24 +603,109 @@ private long queueDepth(scope const(char)[] q) nothrow @trusted
     return tot;
 }
 
-/// Total live bytes across every priority level.
-private long queueBytes(scope const(char)[] q) nothrow @trusted
+/// The bytes of all bodies in it, every level taken together. When what is kept with them does not come
+/// to more than `enough` either, it may be that, which is known without looking.
+private long queueBytes(scope const(char)[] q, long enough, uint mp) nothrow @trusted
 {
     if (gAmqpBytes is null)
         return 0;
     static ByteBuffer kbq; // TLS: consumed immediately, no yield
-    immutable mp = queueMaxPrio(q);
     long tot = 0;
     foreach (lvl; 0 .. mp + 1)
     {
         if (lvl > 0 && !prioBitGet(q, lvl))
             continue;
         queueKeyPrio(q, lvl, kbq);
-        immutable n = gAmqpBytes(kbq.data.asChars);
+        immutable n = gAmqpBytes(kbq.data.asChars, mp ? 0 : enough);
         if (n > 0)
             tot += n;
     }
     return tot;
+}
+
+/// The bodies in it and one more of `takes` bytes are more than `most`.
+private bool noRoom(scope const(char)[] q, size_t takes, long most, uint mp) nothrow
+{
+    immutable room = most - cast(long) takes;
+    return room < 0 || queueBytes(q, room, mp) > room;
+}
+
+/// How long the body of a record is.
+private size_t bodyLen(scope const(ubyte)[] rec) @nogc nothrow @trusted
+{
+    // (splitRecord's walk, for the form that is written now)
+    if (rec.length >= 18 && *cast(const(uint)*) rec.ptr == ('\x05' | 'A' << 8 | 'M' << 16 | 'Q' << 24))
+    {
+        size_t at = 16 + (rec.ptr[14] << 8 | rec.ptr[15]);
+        if (at + 2 <= rec.length)
+        {
+            at += 2 + (rec.ptr[at] << 8 | rec.ptr[at + 1]);
+            if (at + 4 <= rec.length)
+            {
+                import core.bitop : bswap;
+
+                at += 4 + cast(size_t) bswap(*cast(const(uint)*)(rec.ptr + at));
+                if (at <= rec.length)
+                    return rec.length - at;
+            }
+        }
+    }
+    long pm;
+    int deaths;
+    const(char)[] rk;
+    const(ubyte)[] props, body_;
+    splitRecord(rec, pm, deaths, rk, props, body_);
+    return body_.length;
+}
+
+/// Of a list of records: the bytes of the bodies, by themselves. All are looked at when they are few;
+/// of many the four at each end, and the rest are taken to be like those (like the end where less is
+/// kept beside the bodies: whoever sends a few with much of it must not make room for others).
+package long bodyBytes(ref const DList l) @nogc nothrow
+{
+    enum FEW = 32, END = 4;
+    static size_t beside(scope const(char)[] rec) @nogc nothrow
+    {
+        return DList.entryCost(rec.length) - bodyLen(cast(const(ubyte)[]) rec);
+    }
+
+    immutable n = l.length;
+    size_t first, last;
+    l.walkRange(0, n <= FEW ? n : END, (scope const(char)[] v) @nogc nothrow { first += beside(v); return 0; });
+    if (n <= FEW)
+        return cast(long)(l.usedBytes - first);
+    int k;
+    l.walkBack((scope const(char)[] v) @nogc nothrow { last += beside(v); return ++k == END; });
+    immutable all = (first < last ? first : last) * n / END;
+    return all < l.usedBytes ? cast(long)(l.usedBytes - all) : 0;
+}
+
+unittest
+{
+    static ByteBuffer rec;
+    DList l;
+    scope (exit)
+        l.free();
+    ulong want;
+    foreach (i; 0 .. 100)
+    {
+        rec.clear();
+        buildRecord(rec, i, 0, "key", cast(const(ubyte)[]) "props", cast(const(ubyte)[]) "0123456789"[0 .. i % 11 ? 10 : 0], "ex");
+        want += i % 11 ? 10 : 0;
+        l.pushBack(rec.data.asChars);
+        assert(l.bodyBytes == want); // (the same beside each)
+    }
+    foreach (i; 0 .. 8) // much beside the first ones: of no use to the others
+    {
+        rec.clear();
+        buildRecord(rec, i, 0, "key", new ubyte[9000], cast(const(ubyte)[]) "0123456789");
+        l.pushFront(rec.data.asChars);
+    }
+    assert(l.bodyBytes >= want);
+    l.pushBack("not a record");
+    foreach (_; 0 .. 90)
+        l.popFront();
+    assert(l.length == 19 && l.bodyBytes == 12 + 160); // 82 .. 99, of which 88 and 99 have none
 }
 
 /// How much a queue may hold (each the bound + 1; 0: none), and whether it refuses what goes beyond.
@@ -622,6 +713,7 @@ private struct Bounds
 {
     long most, bytes;
     bool refuses;
+    uint prio; // the queue's levels
 
     this(scope const(char)[] q) nothrow @trusted
     {
@@ -631,6 +723,7 @@ private struct Bounds
                 most = m.maxLen;
                 bytes = m.maxBytes;
                 refuses = m.overflow == 1 && any;
+                prio = m.maxPrio;
             }
         catch (Exception)
         {
@@ -639,10 +732,10 @@ private struct Bounds
 
     bool any() const @nogc nothrow { return (most | bytes) > 0; } // (neither is below 0)
 
-    /// It has no room for a record of `takes` bytes and says no. Asking yields: `q` is the caller's own.
+    /// It has no room for a body of `takes` bytes and says no. Asking yields: `q` is the caller's own.
     bool refusesNow(scope const(char)[] q, size_t takes) const nothrow
     {
-        return refuses && (bytes > 0 && queueBytes(q) + takes > bytes - 1 || most > 0 && queueDepth(q) >= most - 1);
+        return refuses && (bytes > 0 && noRoom(q, takes, bytes - 1, prio) || most > 0 && queueDepth(q, prio) >= most - 1);
     }
 }
 
@@ -6333,7 +6426,7 @@ private bool commitTx(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuffer o)
                 copyTo(mine[], q);
                 name = mine[0 .. q.length];
             }
-            if (bounds.refusesNow(name, payload.length))
+            if (bounds.refusesNow(name, body_.length))
             {
                 refused = true;
                 return;
@@ -6723,12 +6816,14 @@ private void requeueAndDropChannel(AmqpConn c, ushort chan) nothrow @trusted
 private void enforceMaxLen(scope const(char)[] q, int depth = 0) nothrow @trusted
 {
     long ml = 0, mb = 0;
+    uint mp;
     bool keep;
     try
         if (auto m = cast(string) q in gQueueMeta) // reinterpret: read-only probe
         {
             ml = m.maxLen;
             mb = m.maxBytes;
+            mp = m.maxPrio;
             keep = gAmqpKeep && m.dlxSet; // until it is where the dead ones go
             if (m.overflow == 1)
                 return; // it refuses new ones: what it has was confirmed, and stays
@@ -6746,7 +6841,6 @@ private void enforceMaxLen(scope const(char)[] q, int depth = 0) nothrow @truste
     immutable kl = mkq.length <= ks.length ? mkq.length : ks.length;
     copyTo(ks[], cast(const(char)[]) mkq.data[0 .. kl]);
     auto key = cast(const(char)[]) ks[0 .. kl];
-    immutable mp = queueMaxPrio(q);
     int guard = 0;
     while (guard++ < 1024)
     {
@@ -6754,10 +6848,9 @@ private void enforceMaxLen(scope const(char)[] q, int depth = 0) nothrow @truste
         // levels and evict from the LOWEST non-empty one.
         // x-max-length and x-max-length-bytes are BOTH bounds: whichever is
         // exceeded evicts, exactly like RabbitMQ.
-        immutable overCount = ml >= 0
-            && (mp == 0 ? gAmqpLen(key) : queueDepth(q)) > ml;
-        immutable overBytes = mb >= 0 && queueBytes(q) > mb;
-        if (!overCount && !overBytes)
+        immutable have = ml < 0 ? 0 : mp == 0 ? gAmqpLen(key) : queueDepth(q, mp);
+        immutable size = mb < 0 ? 0 : queueBytes(q, mb, mp);
+        if ((ml < 0 || have <= ml) && (mb < 0 || size <= mb))
             break; // a zero bound evicts everything, hence > and not >=
         ByteBuffer pay; // local: the pop yields
         ulong id;
@@ -6779,6 +6872,9 @@ private void enforceMaxLen(scope const(char)[] q, int depth = 0) nothrow @truste
         }
         deadLetter(q, cast(const(ubyte)[]) pay.data, "maxlen", depth); // drops if no DLX
         doneOne(q, cast(const(ubyte)[]) pay.data, id);
+        // with that one gone it is within: no need to ask again
+        if ((ml < 0 || have - 1 <= ml) && (mb < 0 || size - cast(long) bodyLen(cast(const(ubyte)[]) pay.data) <= mb))
+            break;
     }
 }
 
@@ -7186,12 +7282,12 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
             return;
         static ByteBuffer kb3; // TLS
         queueKey(q, kb3);
-        uint lvlP;
+        uint lvlP, mpP;
         // x-max-priority: the message lands in the list for ITS priority level.
         // Level 0 is the queue's own key, so a plain FIFO queue never takes this
         // branch and its key is unchanged.
         {
-            immutable mp = queueMaxPrio(q);
+            immutable mp = mpP = queueMaxPrio(q);
             if (mp > 0)
             {
                 long pmP;
@@ -7216,7 +7312,7 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
             q = mine[0 .. q.length];
         }
         if (bounded && ovf == 1 && mbP1 > 0 && gAmqpBytes !is null
-                && queueBytes(q) + payload.length > mbP1 - 1)
+                && noRoom(q, ch.pub.payload.length, mbP1 - 1, mpP))
         {
             pubRejected = true;
             return; // over the BYTE bound and configured to refuse
@@ -7225,8 +7321,8 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
         {
             // the bound is the QUEUE's: on a priority queue the level key alone
             // would let each level fill to the whole allowance
-            immutable curN = queueMaxPrio(q) == 0
-                ? gAmqpLen(kb3.data.asChars) : queueDepth(q);
+            immutable curN = mpP == 0
+                ? gAmqpLen(kb3.data.asChars) : queueDepth(q, mpP);
             if (curN >= mlP1 - 1)
             {
                 pubRejected = true;
@@ -8328,7 +8424,7 @@ private void deadLetter(scope const(char)[] queue, scope const(ubyte)[] blob,
         {
             copyTo(mine[], q);
             q = mine[0 .. q.length];
-            if (bounds.refusesNow(q, blobc.length))
+            if (bounds.refusesNow(q, body_.length))
                 return; // it is gone, as in RabbitMQ
         }
         static ByteBuffer kb5; // TLS
@@ -8426,7 +8522,7 @@ package int a10Publish(scope const(char)[] exchange, scope const(char)[] rkey,
         {
             copyTo(mine[], q); // (asking how long it is yields)
             name = mine[0 .. q.length];
-            if (bounds.refusesNow(name, payload.length))
+            if (bounds.refusesNow(name, body_.length))
             {
                 if (refused.length == 0)
                     refused.append(name);

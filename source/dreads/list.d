@@ -38,6 +38,9 @@ public struct DList
         return seg.usedBytes;
     }
 
+    /// What a value of `n` bytes takes of them.
+    static size_t entryCost(size_t n) @nogc nothrow { return Segment.entryCost(n); }
+
     @property ulong enqueued() const @nogc nothrow
     {
         return enq_;

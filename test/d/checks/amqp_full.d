@@ -4,6 +4,7 @@
 module checks.amqp_full;
 
 import lib, amqp;
+import raw : spread;
 
 private string bodies(Amqp c, string queue) { return c.drain(queue).map!(m => m.body_).join(" "); }
 
@@ -104,16 +105,18 @@ private void ask(ushort port, Report rep)
     foreach (q; ["here", "there"])
         rep.want("one at most", c.drain(q).length <= 1, true);
 
-    // in bytes (RabbitMQ counts the bodies alone, dreads what it keeps with them, too)
+    // in bytes: the bodies alone
     d.args = ["x-max-length-bytes": Val(100)];
     c.queue("hundred", d);
+    foreach (i; 10 .. 25)
+        c.publish("", "hundred", format("%d        ", i));
+    rep.want("ten of ten bytes", c.drain("hundred").map!(m => m.body_[0 .. 2]).join(" "), iota(15, 25).map!(i => i.to!string).join(" "));
     d.args["x-overflow"] = Val("reject-publish");
     c.queue("hundred refuses", d);
     string said;
     foreach (i; 10 .. 25)
         said ~= c.publish("", "hundred refuses", format("%d        ", i))[0];
-    note(said);
-    rep.want("some, then no more", said.length == 15 && said[0] == 'o' && said[$ - 1] == 'n' && !said.canFind("no"), true);
+    rep.want("ten, then no more", said, "oooooooooonnnnn");
     rep.want("those that were confirmed", c.drain("hundred refuses").length, said.count('o'));
     foreach (i; 0 .. 3)
         c.publish("", "hundred", "x".replicate(60));
@@ -121,6 +124,24 @@ private void ask(ushort port, Report rep)
     foreach (i; 0 .. 3)
         c.publish("", "hundred", "x".replicate(101));
     rep.want("one that is too large", c.drain("hundred").length, 0);
+    foreach (i; 0 .. 300)
+        c.publish("", "hundred", "");
+    rep.want("without a body", c.drain("hundred").length, 300);
+
+    // many, more than are looked at one by one
+    d.args = ["x-max-length-bytes": Val(10_000)];
+    c.queue("many", d);
+    d.args["x-overflow"] = Val("reject-publish");
+    c.queue("many refuses", d);
+    d.args = ["x-max-length-bytes": Val(10_000), "x-max-priority": Val(3)];
+    c.queue("many levels", d);
+    foreach (q; ["many", "many refuses", "many levels"])
+    {
+        foreach (i; 0 .. 1500)
+            c.post("", q, "0123456789", Props.init);
+        c.settle();
+        rep.want(q, c.drain(q).length, 1000);
+    }
 }
 
 int run(Env e)
@@ -136,7 +157,7 @@ int run(Env e)
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * i), at = cast(ushort)(port + 10);
-        auto s = new Server(e.bin, format("%s/amqp_full%s", e.dir, shards), port, "--shards", shards, "--amqp-port", at.to!string);
+        auto s = new Server(e.bin, format("%s/amqp_full%s", e.dir, shards), port, spread(shards) ~ ["--amqp-port", at.to!string]);
         scope (exit) s.stop();
         try
         {
