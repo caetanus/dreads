@@ -9408,7 +9408,7 @@ private immutable bool[gCmdCats.length] gPureDispatch = () {
                 "zincrby", "zrange", "zrevrange", "zrangebyscore",
                 "zrevrangebyscore", "zrangebylex", "zrevrangebylex", "zrank",
                 "zrevrank", "zpopmin", "zpopmax", "zmpop", "zrandmember",
-                "xadd", "xlen", "xrange", "xrevrange", "xdel", "xack",
+                "xadd", "xlen", "xrange", "xrevrange", "xdel", "xack", "xnack",
                 "setbit", "getbit", "bitcount", "bitpos", "pfadd", "pfcount",
                 "hscan", "sscan", "zscan", "ping", "echo"])
             if (c.name == name)

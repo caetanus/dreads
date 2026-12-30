@@ -58,6 +58,25 @@ public void repClaimEnd(ref ByteBuffer o, ulong timeMs, ulong count) @nogc nothr
     repBulk(o, "JUSTID");
 }
 
+/// Gives entries back, as they are: their `n` ids go between this and repNackEnd.
+public void repNack(ref ByteBuffer o, scope const(char)[] key, scope const(char)[] group, size_t n) @nogc nothrow
+{
+    repArrayHeader(o, 6 + n + 3);
+    repBulk(o, "XNACK");
+    repBulk(o, key);
+    repBulk(o, group);
+    repBulk(o, "FAIL");
+    repBulk(o, "IDS");
+    repNumber(o, n);
+}
+
+public void repNackEnd(ref ByteBuffer o, ulong count) @nogc nothrow
+{
+    repBulk(o, "RETRYCOUNT");
+    repNumber(o, count);
+    repBulk(o, "FORCE");
+}
+
 private void repNumber(ref ByteBuffer o, long n) @nogc nothrow
 {
     char[24] b = void;
@@ -223,9 +242,14 @@ public void streamDumpCmds(ref ByteBuffer o, scope const(char)[] key, ref Stream
         auto left = g.pending;
         while (left.length)
         {
+            if (left[0].nobodys)
+            {
+                left = left[1 .. $];
+                continue;
+            }
             // together, the ones delivered together
             size_t n = 1;
-            while (n < left.length && n < 128 && left[n].consumer == left[0].consumer
+            while (n < left.length && n < 128 && left[n].of(left[0].consumer)
                     && left[n].deliveryTimeMs == left[0].deliveryTimeMs
                     && left[n].deliveryCount == left[0].deliveryCount)
                 n++;
@@ -235,6 +259,7 @@ public void streamDumpCmds(ref ByteBuffer o, scope const(char)[] key, ref Stream
             repClaimEnd(o, left[0].deliveryTimeMs, left[0].deliveryCount);
             left = left[n .. $];
         }
+        dumpGivenBack(o, key, gname, *g);
         foreach (ci; 0 .. g.consumers.capacity)
             if (g.consumers.slotLive(ci))
                 repGroupConsumer(o, key, gname, g.consumers.keyAt(ci),
@@ -243,6 +268,127 @@ public void streamDumpCmds(ref ByteBuffer o, scope const(char)[] key, ref Stream
     ghosts.remove(o, key);
     repStreamEnd(o, key, make, st.lastId,
             st.entriesAdded > st.length ? st.entriesAdded : st.length, st.maxDeletedId);
+}
+
+/// Those that are nobody's, in their line.
+private void dumpGivenBack(ref ByteBuffer o, scope const(char)[] key, scope const(char)[] gname, ref Group g) @nogc nothrow @trusted
+{
+    import emplace.vector : Vector;
+    import std.algorithm.sorting : sort;
+
+    Vector!PelEntry line;
+    foreach (ref pe; g.pending)
+        if (pe.nobodys)
+            line.put(PelEntry(pe.id, null, pe.deliveryTimeMs, pe.deliveryCount));
+    if (line.length == 0)
+        return;
+    cast(void) sort!((ref a, ref b) => a.deliveryTimeMs < b.deliveryTimeMs)(line[]);
+    for (size_t at = 0, n; at < line.length; at += n)
+    {
+        n = 1;
+        while (at + n < line.length && n < 128 && line[at + n].deliveryCount == line[at].deliveryCount)
+            n++;
+        repNack(o, key, gname, n);
+        foreach (i; at .. at + n)
+            repStreamId(o, line[i].id);
+        repNackEnd(o, line[at].deliveryCount);
+    }
+}
+
+/// XNACK key group SILENT|FAIL|FATAL IDS n id [id ...] [RETRYCOUNT count] [FORCE]
+///
+/// Who has them pending gives entries back: they are nobody's, and the first that XREADGROUP CLAIM delivers.
+/// SILENT: the delivery does not count; FATAL: it counts as if there had been too many.
+public void xnack(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc nothrow
+{
+    enum BAD_ID = "ERR Invalid stream ID specified as stream command argument";
+    if (args.length < 6)
+    {
+        repError(o, "ERR wrong number of arguments for 'xnack' command");
+        return;
+    }
+    bool wrong;
+    auto obj = ks.lookupTyped(args[0].str, ObjType.stream, wrong);
+    if (wrong)
+    {
+        repWrongTypeS(o);
+        return;
+    }
+    auto g = obj is null ? null : obj.stream.groups.get(args[1].str);
+    if (g is null)
+    {
+        repNoKeyGroup(o, args[0].str, args[1].str);
+        return;
+    }
+    immutable silent = eqICKeyword(args[2].str, "SILENT"), fatal = eqICKeyword(args[2].str, "FATAL");
+    if (!silent && !fatal && !eqICKeyword(args[2].str, "FAIL"))
+    {
+        repError(o, "ERR mode must be SILENT, FAIL, or FATAL");
+        return;
+    }
+    static void unknown(ref ByteBuffer o, scope const(char)[] word)
+    {
+        import dreads.commands : appendSanitized;
+
+        o.append("-ERR Unrecognized XNACK option '");
+        appendSanitized(o, word);
+        o.append("'\r\n");
+    }
+
+    if (!eqICKeyword(args[3].str, "IDS"))
+        return unknown(o, args[3].str);
+    long n, retry = -1;
+    if (!parseLong(args[4].str, n) || n < 1 || n > int.max)
+    {
+        repError(o, "ERR numids must be a positive integer");
+        return;
+    }
+    if (n > args.length - 5)
+    {
+        repError(o, "ERR number of IDs doesn't match numids");
+        return;
+    }
+    auto ids = args[5 .. 5 + cast(size_t) n], rest = args[5 + cast(size_t) n .. $];
+    bool force;
+    for (size_t i = 0; i < rest.length; i++)
+    {
+        if (eqICKeyword(rest[i].str, "FORCE"))
+            force = true;
+        else if (eqICKeyword(rest[i].str, "RETRYCOUNT") && i + 1 < rest.length)
+        {
+            if (!parseLong(rest[++i].str, retry))
+            {
+                repError(o, "ERR value is not an integer or out of range");
+                return;
+            }
+            if (retry < 0)
+            {
+                repError(o, "ERR Invalid RETRYCOUNT value, must be >= 0");
+                return;
+            }
+        }
+        else
+            return unknown(o, rest[i].str);
+    }
+    StreamID id;
+    foreach (ref a; ids)
+        if (!parseId(a.str, 0, id))
+        {
+            repError(o, BAD_ID);
+            return;
+        }
+    long done = 0;
+    foreach (ref a; ids)
+    {
+        cast(void) parseId(a.str, 0, id);
+        immutable at = g.pelFind(id);
+        if (at < 0 && (!force || obj.stream.getEntry(id, (pairs) => 0) < 0))
+            continue;
+        immutable was = at < 0 ? 0 : g.pending[at].deliveryCount;
+        g.giveBack(id, retry >= 0 ? retry : fatal ? long.max : silent && was ? was - 1 : was);
+        done++;
+    }
+    repInt(o, done);
 }
 
 /// What a claim did, for the log: run again it would find other times.
@@ -668,22 +814,35 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
             foreach (i; sortSlotsInto(obj.stream.groups, arena.allocArray!size_t(obj.stream.groups.length)))
             {
                 auto g = obj.stream.groups.valAt(i);
-                repMapHeader(o, 7);
+                repMapHeader(o, 8);
                 repBulk(o, "name");
                 repBulk(o, obj.stream.groups.keyAt(i));
                 repBulk(o, "last-delivered-id");
                 repStreamId(o, g.lastDelivered);
+                repBulk(o, "entries-read");
+                if (g.entriesRead < 0)
+                    repNullBulk(o);
+                else
+                    repInt(o, g.entriesRead);
+                repBulk(o, "lag");
+                repGroupLag(o, obj.stream, *g);
                 repBulk(o, "pel-count");
                 repInt(o, cast(long) g.pending.length);
-                // the group PEL: [id, delivery-time, delivery-count] per entry
+                repBulk(o, "nacked-count");
+                size_t nobodys;
+                foreach (ref pe; g.pending)
+                    nobodys += pe.nobodys;
+                repInt(o, cast(long) nobodys);
+                // the group PEL: [id, consumer, delivery-time, delivery-count] per entry
                 repBulk(o, "pending");
                 immutable most = lim && lim < g.pending.length ? lim : g.pending.length;
                 repArrayHeader(o, most);
                 foreach (ref pe; g.pending[0 .. most])
                 {
-                    repArrayHeader(o, 3);
+                    repArrayHeader(o, 4);
                     repStreamId(o, pe.id);
-                    repInt(o, cast(long) pe.deliveryTimeMs);
+                    repBulk(o, pe.consumer);
+                    repInt(o, pe.nobodys ? 0 : cast(long) pe.deliveryTimeMs);
                     repInt(o, cast(long) pe.deliveryCount);
                 }
                 // per-consumer detail (name-sorted), each with its PEL slice
@@ -712,7 +871,7 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
                     {
                         if (left == 0)
                             break;
-                        if (pe.consumer != cn)
+                        if (!pe.of(cn))
                             continue;
                         left--;
                         repArrayHeader(o, 3);
@@ -721,13 +880,6 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
                         repInt(o, cast(long) pe.deliveryCount);
                     }
                 }
-                repBulk(o, "entries-read");
-                if (g.entriesRead < 0)
-                    repNullBulk(o);
-                else
-                    repInt(o, g.entriesRead);
-                repBulk(o, "lag");
-                repGroupLag(o, obj.stream, *g);
             }
             return;
         }
@@ -1310,7 +1462,7 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
             {
                 auto e = g.pending[g.pelFind(id)];
                 obj.stream.getEntry(id, (pairs) { repEntry(o, id, pairs, 4); return 0; });
-                repInt(o, cast(long)(now > e.deliveryTimeMs ? now - e.deliveryTimeMs : 0));
+                repInt(o, cast(long)(e.nobodys ? now : now > e.deliveryTimeMs ? now - e.deliveryTimeMs : 0));
                 repInt(o, cast(long) e.deliveryCount);
                 g.pelSet(id, consumer, now, e.deliveryCount + 1);
             }
@@ -1341,7 +1493,7 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
             size_t n = 0;
             foreach (ref pe; g.pendingFrom(after))
             {
-                if (pe.id > after && pe.consumer == cname)
+                if (pe.id > after && pe.of(cname))
                 {
                     n++;
                     if (count && n == cast(size_t) count)
@@ -1354,7 +1506,7 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
             {
                 if (emitted == n)
                     break;
-                if (pe.id > after && pe.consumer == cname)
+                if (pe.id > after && pe.of(cname))
                 {
                     auto id = pe.id;
                     if (obj.stream.getEntry(id, (pairs) { repEntry(o, id, pairs); return 0; }) >= 0)
@@ -1612,7 +1764,7 @@ public void xpending(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nog
     {
         if (pe.id < start || pe.id > end)
             return false;
-        if (onlyConsumer !is null && pe.consumer != onlyConsumer)
+        if (onlyConsumer !is null && !pe.of(onlyConsumer))
             return false;
         immutable idle = now > pe.deliveryTimeMs ? now - pe.deliveryTimeMs : 0;
         if (minIdleFilter > 0 && idle < cast(ulong) minIdleFilter)
@@ -1639,7 +1791,7 @@ public void xpending(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nog
         repArrayHeader(o, 4);
         repStreamId(o, pe.id);
         repBulk(o, pe.consumer);
-        repInt(o, cast(long)(now > pe.deliveryTimeMs ? now - pe.deliveryTimeMs : 0));
+        repInt(o, pe.nobodys ? -1 : cast(long)(now > pe.deliveryTimeMs ? now - pe.deliveryTimeMs : 0));
         repInt(o, cast(long) pe.deliveryCount);
         emitted++;
     }

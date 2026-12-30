@@ -285,6 +285,7 @@ immutable CmdCats[] gCmdCats = [
     {"xgroup", AclCat.slow | AclCat.stream},
     {"xinfo", AclCat.slow | AclCat.stream},
     {"xlen", AclCat.fast | AclCat.read | AclCat.stream},
+    {"xnack", AclCat.fast | AclCat.stream | AclCat.write},
     {"xpending", AclCat.read | AclCat.slow | AclCat.stream},
     {"xrange", AclCat.read | AclCat.slow | AclCat.stream},
     {"xread", AclCat.blocking | AclCat.read | AclCat.slow | AclCat.stream},

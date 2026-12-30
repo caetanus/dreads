@@ -29,7 +29,7 @@ final class Commands
         'SETRANGE' => 1, 'SISMEMBER' => 1, 'SMEMBERS' => 1, 'SMISMEMBER' => 1, 'SPOP' => 1, 'SRANDMEMBER' => 1,
         'SREM' => 1, 'SSCAN' => 1, 'STRLEN' => 1, 'SUBSTR' => 1, 'TTL' => 1, 'TYPE' => 1, 'VADD' => 1, 'VCARD' =>
         1, 'VDIM' => 1, 'VEMB' => 1, 'VGETATTR' => 1, 'VINFO' => 1, 'VISMEMBER' => 1, 'VLINKS' => 1,
-        'VRANDMEMBER' => 1, 'VREM' => 1, 'VSETATTR' => 1, 'VSIM' => 1, 'XACK' => 1, 'XADD' => 1, 'XAUTOCLAIM' =>
+        'VRANDMEMBER' => 1, 'VREM' => 1, 'VSETATTR' => 1, 'VSIM' => 1, 'XACK' => 1, 'XNACK' => 1, 'XADD' => 1, 'XAUTOCLAIM' =>
         1, 'XCLAIM' => 1, 'XDEL' => 1, 'XLEN' => 1, 'XPENDING' => 1, 'XRANGE' => 1, 'XREVRANGE' => 1, 'XSETID' =>
         1, 'XTRIM' => 1, 'ZADD' => 1, 'ZCARD' => 1, 'ZCOUNT' => 1, 'ZINCRBY' => 1, 'ZLEXCOUNT' => 1, 'ZMSCORE' =>
         1, 'ZPOPMAX' => 1, 'ZPOPMIN' => 1, 'ZRANDMEMBER' => 1, 'ZRANGE' => 1, 'ZRANGEBYLEX' => 1, 'ZRANGEBYSCORE'

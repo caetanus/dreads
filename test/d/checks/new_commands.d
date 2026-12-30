@@ -1,4 +1,4 @@
-/// The commands redis 8.8 and 8.10 brought: SUNIONCARD, SDIFFCARD, AGGREGATE COUNT, INCREX, LMOVEM and BLMOVEM
+/// The commands redis 8.8 and 8.10 brought: SUNIONCARD, SDIFFCARD, AGGREGATE COUNT, INCREX, LMOVEM and BLMOVEM, XNACK
 /// answer as redis 8.10.2 did; who waits for several elements does not hold up who waits for one. [MODE,...]
 module checks.new_commands;
 
@@ -15,14 +15,87 @@ int run(Env e)
             foreach (l; part.splitter('\n'))
             {
                 auto p = l.findSplit(" -> ");
-                r.want(p[0], c(p[0].split(" ")).toString, p[2]);
+                r.want(p[0], p[0].untimed(c(p[0].split(" ").map!(w => w == "E" ? "" : w).array).toString), p[2]);
                 n++;
             }
         }
-        r.want("questions asked", n, 345);
+        r.want("questions asked", n, 451);
         inLine(r, port);
         told(r, port, c, mode);
+        givenBack(r, port, c, mode);
+        signed(r, c);
     });
+}
+
+/// A DUMP says it is of the first version that has its type: others than Valkey 9 take it too.
+private void signed(Report r, Client c)
+{
+    c("FLUSHALL");
+    c("SET", "{v}str", "abc");
+    c("HSET", "{v}h", "f", 1);
+    c("HSET", "{v}ttl", "f", 1);
+    c("HEXPIRE", "{v}ttl", 1000, "FIELDS", 1, "f");
+    c("XADD", "{v}x", "1-1", "a", 1);
+    c("XGROUP", "CREATE", "{v}x", "g", 0);
+    int of(string k) { auto d = c("DUMP", "{v}" ~ k).s; return d[$ - 10] | d[$ - 9] << 8; }
+    r.want("version of a string, a hash, one with a TTL in it, a stream", [of("str"), of("h"), of("ttl"), of("x")], [11, 11, 80, 11]);
+    c("XNACK", "{v}x", "g", "FAIL", "IDS", 1, "1-1", "FORCE");
+    r.want("version of a stream with something given back", of("x"), 15);
+}
+
+/// The answer without the times in it.
+private string untimed(string cmd, string got)
+{
+    import std.regex : regex, replaceAll;
+
+    return cmd.startsWith("XPENDING") ? got.replaceAll(regex(`, :\d+, :`), ", :T, :") : got.replaceAll(regex(`\], :\d{13}, `), "], :T, ");
+}
+
+/// What was given back is given out in the same line after the stream was copied, or read from the disk; who waits
+/// with CLAIM has it at once.
+private void givenBack(Report r, ushort port, Client c, string mode)
+{
+    foreach (how; ["nothing", "RESTORE", "COPY", "RELOAD"])
+    {
+        if (how == "RELOAD" && mode.startsWith("raft"))
+            continue;
+        c("FLUSHALL");
+        foreach (id; 1 .. 7)
+            c("XADD", "{x}", format("%d-1", id), "a", 1);
+        c("XGROUP", "CREATE", "{x}", "g", 0);
+        c("XREADGROUP", "GROUP", "g", "c", "COUNT", 5, "STREAMS", "{x}", ">");
+        c("XDEL", "{x}", "5-1");
+        r.want("XNACK", c("XNACK", "{x}", "g", "FAIL", "IDS", 3, "3-1", "1-1", "5-1").toString, ":3");
+        r.want("XNACK FATAL", c("XNACK", "{x}", "g", "FATAL", "IDS", 1, "2-1").toString, ":1");
+        r.want("XNACK FORCE", c("XNACK", "{x}", "g", "SILENT", "IDS", 1, "6-1", "RETRYCOUNT", 4, "FORCE").toString, ":1");
+        if (how == "RESTORE")
+        {
+            immutable d = c("DUMP", "{x}").s;
+            c("DEL", "{x}");
+            r.want("RESTORE", c("RESTORE", "{x}", 0, d).toString, "OK");
+        }
+        else if (how == "COPY")
+        {
+            c("COPY", "{x}", "{x}2");
+            c("DEL", "{x}");
+            c("RENAME", "{x}2", "{x}");
+        }
+        else if (how == "RELOAD")
+            r.want("DEBUG RELOAD", c("DEBUG", "RELOAD").toString, "OK");
+        r.want("pending after " ~ how, "XPENDING".untimed(c("XPENDING", "{x}", "g", "-", "+", 9).toString),
+                "[[1-1, , :-1, :1], [2-1, , :-1, :9223372036854775807], [3-1, , :-1, :1], [4-1, c, :T, :1], [5-1, , :-1, :1], [6-1, , :-1, :4]]");
+        string[] line;
+        foreach (_; 0 .. 4)
+            line ~= c("XREADGROUP", "GROUP", "g", "d", "COUNT", 1, "CLAIM", 100000, "STREAMS", "{x}", ">").a[0].a[1].a[0].a[0].s;
+        r.want("given out after " ~ how, line, ["3-1", "1-1", "2-1", "6-1"]);
+    }
+    auto w = new Client(port, 10.seconds);
+    c("XACK", "{x}", "g", "4-1");
+    c("XREADGROUP", "GROUP", "g", "e", "STREAMS", "{x}", ">");
+    w.post(q("XREADGROUP", "GROUP", "g", "e", "BLOCK", 0, "CLAIM", 100000, "STREAMS", "{x}", ">"));
+    eventually(() => c.info("clients", "blocked_clients") == "1");
+    c("XNACK", "{x}", "g", "FAIL", "IDS", 1, "1-1");
+    r.want("who waits has", w.read.a[0].a[1].a[0].a[0].s, "1-1");
 }
 
 /// Those who wait for `{l}s`, one after the other, and what each has after each push.
@@ -453,4 +526,110 @@ BLMOVEM {t}none {t}str LEFT RIGHT 0.05 -> nil
 BLMOVEM {t}d {t}str LEFT RIGHT 0.05 -> -WRONGTYPE Operation against a key holding the wrong kind of value
 MULTI -> OK
 BLMOVEM {t}none {t}d LEFT RIGHT 0 COUNT 1 OBO -> QUEUED
-EXEC -> [nil]`];
+EXEC -> [nil]`,
+`XADD x 1-1 a 1 -> 1-1
+XADD x 2-1 a 1 -> 2-1
+XADD x 3-1 a 1 -> 3-1
+XADD x 4-1 a 1 -> 4-1
+XGROUP CREATE x g 0 -> OK
+XREADGROUP GROUP g c COUNT 3 STREAMS x > -> [[x, [[1-1, [a, 1]], [2-1, [a, 1]], [3-1, [a, 1]]]]]
+XREADGROUP GROUP g c STREAMS x 0 -> [[x, [[1-1, [a, 1]], [2-1, [a, 1]], [3-1, [a, 1]]]]]
+XREADGROUP GROUP g c STREAMS x 0 -> [[x, [[1-1, [a, 1]], [2-1, [a, 1]], [3-1, [a, 1]]]]]
+XPENDING x g - + 9 -> [[1-1, c, :T, :3], [2-1, c, :T, :3], [3-1, c, :T, :3]]
+XNACK x g SILENT IDS 1 1-1 -> :1
+XNACK x g FAIL IDS 1 2-1 -> :1
+XPENDING x g - + 9 -> [[1-1, , :-1, :2], [2-1, , :-1, :3], [3-1, c, :T, :3]]
+XNACK x g SILENT IDS 1 1-1 -> :1
+XPENDING x g - + 9 -> [[1-1, , :-1, :1], [2-1, , :-1, :3], [3-1, c, :T, :3]]
+XNACK x g FATAL IDS 1 1-1 -> :1
+XNACK x g SILENT IDS 1 1-1 -> :1
+XPENDING x g - + 9 -> [[1-1, , :-1, :9223372036854775806], [2-1, , :-1, :3], [3-1, c, :T, :3]]
+XNACK x g FATAL IDS 1 2-1 RETRYCOUNT 5 -> :1
+XPENDING x g - + 9 -> [[1-1, , :-1, :9223372036854775806], [2-1, , :-1, :5], [3-1, c, :T, :3]]
+XNACK x g SILENT IDS 1 4-1 FORCE -> :1
+XPENDING x g - + 9 -> [[1-1, , :-1, :9223372036854775806], [2-1, , :-1, :5], [3-1, c, :T, :3], [4-1, , :-1, :0]]
+XNACK x g FATAL IDS 1 4-1 -> :1
+XPENDING x g - + 9 -> [[1-1, , :-1, :9223372036854775806], [2-1, , :-1, :5], [3-1, c, :T, :3], [4-1, , :-1, :9223372036854775807]]
+XACK x g 4-1 -> :1
+XNACK x g FATAL IDS 1 4-1 FORCE -> :1
+XPENDING x g - + 9 -> [[1-1, , :-1, :9223372036854775806], [2-1, , :-1, :5], [3-1, c, :T, :3], [4-1, , :-1, :9223372036854775807]]
+XACK x g 4-1 -> :1
+XNACK x g FAIL IDS 1 4-1 FORCE RETRYCOUNT 6 -> :1
+XPENDING x g - + 9 -> [[1-1, , :-1, :9223372036854775806], [2-1, , :-1, :5], [3-1, c, :T, :3], [4-1, , :-1, :6]]`,
+`XADD x 1-1 a 1 -> 1-1
+XADD x 2-1 a 1 -> 2-1
+XADD x 3-1 a 1 -> 3-1
+XADD x 4-1 a 1 -> 4-1
+XGROUP CREATE x g 0 -> OK
+XREADGROUP GROUP g c COUNT 3 STREAMS x > -> [[x, [[1-1, [a, 1]], [2-1, [a, 1]], [3-1, [a, 1]]]]]
+XDEL x 2-1 -> :1
+XNACK x g FAIL IDS 3 1-1 2-1 3-1 -> :3
+XPENDING x g - + 9 -> [[1-1, , :-1, :1], [2-1, , :-1, :1], [3-1, , :-1, :1]]
+XREADGROUP GROUP g d CLAIM 5 STREAMS x > -> [[x, [[1-1, [a, 1], :T, :1], [3-1, [a, 1], :T, :1], [4-1, [a, 1], :0, :0]]]]
+XPENDING x g - + 9 -> [[1-1, d, :T, :2], [2-1, , :-1, :1], [3-1, d, :T, :2], [4-1, d, :T, :1]]
+XAUTOCLAIM x g e 0 0 -> [0-0, [[1-1, [a, 1]], [3-1, [a, 1]], [4-1, [a, 1]]], [2-1]]
+XPENDING x g - + 9 -> [[1-1, e, :T, :3], [3-1, e, :T, :3], [4-1, e, :T, :2]]`,
+`XADD x 1-1 a 1 -> 1-1
+XADD x 2-1 a 1 -> 2-1
+XADD x 3-1 a 1 -> 3-1
+XADD x 4-1 a 1 -> 4-1
+XGROUP CREATE x g 0 -> OK
+XREADGROUP GROUP g c COUNT 3 STREAMS x > -> [[x, [[1-1, [a, 1]], [2-1, [a, 1]], [3-1, [a, 1]]]]]
+XNACK x g FAIL IDS 3 3-1 1-1 2-1 -> :3
+XREADGROUP GROUP g d CLAIM 5 COUNT 2 STREAMS x > -> [[x, [[3-1, [a, 1], :T, :1], [1-1, [a, 1], :T, :1]]]]
+XPENDING x g - + 9 -> [[1-1, d, :T, :2], [2-1, , :-1, :1], [3-1, d, :T, :2]]
+XCLAIM x g e 100000 2-1 -> [[2-1, [a, 1]]]
+XPENDING x g - + 9 -> [[1-1, d, :T, :2], [2-1, e, :T, :2], [3-1, d, :T, :2]]
+XNACK x g FAIL IDS 1 2-1 -> :1
+XCLAIM x g e 0 2-1 JUSTID -> [2-1]
+XPENDING x g - + 9 -> [[1-1, d, :T, :2], [2-1, e, :T, :2], [3-1, d, :T, :2]]`,
+`XADD x 1-1 a 1 -> 1-1
+XADD x 2-1 a 1 -> 2-1
+XADD x 3-1 a 1 -> 3-1
+XADD x 4-1 a 1 -> 4-1
+XGROUP CREATE x g 0 -> OK
+XREADGROUP GROUP g c COUNT 3 STREAMS x > -> [[x, [[1-1, [a, 1]], [2-1, [a, 1]], [3-1, [a, 1]]]]]
+XNACK x g FAIL IDS 2 1-1 2-1 -> :2
+XPENDING x g IDLE 100000 - + 9 -> [[1-1, , :-1, :1], [2-1, , :-1, :1]]
+XGROUP DELCONSUMER x g c -> :1
+XPENDING x g - + 9 -> [[1-1, , :-1, :1], [2-1, , :-1, :1]]
+XPENDING x g -> [:2, 1-1, 2-1, []]
+XGROUP CREATECONSUMER x g E -> :1
+XPENDING x g - + 9 E -> []
+XREADGROUP GROUP g E STREAMS x 0 -> [[x, []]]
+XGROUP DELCONSUMER x g E -> :0
+XPENDING x g - + 9 -> [[1-1, , :-1, :1], [2-1, , :-1, :1]]
+XCLAIM x g E 0 1-1 -> [[1-1, [a, 1]]]
+XPENDING x g -> [:2, 1-1, 2-1, [[, 1]]]
+XREADGROUP GROUP g E STREAMS x 0 -> [[x, [[1-1, [a, 1]]]]]`,
+`XADD x 1-1 a 1 -> 1-1
+XADD x 2-1 a 1 -> 2-1
+XADD x 3-1 a 1 -> 3-1
+XADD x 4-1 a 1 -> 4-1
+XGROUP CREATE x g 0 -> OK
+XREADGROUP GROUP g c COUNT 3 STREAMS x > -> [[x, [[1-1, [a, 1]], [2-1, [a, 1]], [3-1, [a, 1]]]]]
+XNACK x g FOO IDS x abc FOO -> -ERR mode must be SILENT, FAIL, or FATAL
+XNACK x g FAIL FOO x abc FOO -> -ERR Unrecognized XNACK option 'FOO'
+XNACK x g FAIL IDS x abc FOO -> -ERR numids must be a positive integer
+XNACK x g FAIL IDS 1 abc FOO -> -ERR Unrecognized XNACK option 'FOO'
+XNACK x g FAIL IDS 2 abc FOO -> -ERR Invalid stream ID specified as stream command argument
+XNACK x g FAIL IDS 3 abc FOO -> -ERR number of IDs doesn't match numids
+XNACK x g FAIL IDS 1 1-1 RETRYCOUNT x FOO -> -ERR value is not an integer or out of range
+XNACK x g FAIL IDS 1 1-1 FORCE RETRYCOUNT -> -ERR Unrecognized XNACK option 'RETRYCOUNT'
+XNACK x g FAIL IDS 1 1-1 RETRYCOUNT 1 RETRYCOUNT 2 -> :1
+XPENDING x g - + 9 -> [[1-1, , :-1, :2], [2-1, c, :T, :1], [3-1, c, :T, :1]]
+XNACK x g FAIL IDS 1 - -> -ERR Invalid stream ID specified as stream command argument
+XNACK x g FAIL IDS 1 $ -> -ERR Invalid stream ID specified as stream command argument
+XNACK x g FAIL IDS 1 1-* -> -ERR Invalid stream ID specified as stream command argument
+XNACK x g FAIL IDS -1 1-1 -> -ERR numids must be a positive integer
+XNACK x g FAIL IDS 99999999999 1-1 -> -ERR numids must be a positive integer
+XNACK -> -ERR wrong number of arguments for 'xnack' command
+XNACK x g FAIL -> -ERR wrong number of arguments for 'xnack' command
+XNACK x g FAIL IDS 1 -> -ERR wrong number of arguments for 'xnack' command
+XACKDEL x g KEEPREF IDS 1 1-1 -> [:1]
+XNACK x g FAIL IDS 1 2-1 -> :1
+XACKDEL x g ACKED IDS 1 2-1 -> [:1]
+XPENDING x g -> [:1, 3-1, 3-1, [[c, 1]]]
+XNACK x g FAIL IDS 1 3-1 -> :1
+XDELEX x DELREF IDS 1 3-1 -> [:1]
+XPENDING x g -> [:0, nil, nil, nil]`];

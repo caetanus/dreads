@@ -165,7 +165,7 @@ private immutable ubyte[gCmdCats.length] gNothing = () {
     put(ZERO, "del", "unlink", "delex", "delifeq", "setnx", "msetnx", "msetex", "renamenx", "copy", "move",
         "expire", "pexpire", "expireat", "pexpireat", "persist", "lrem", "linsert", "lpushx",
         "rpushx", "hdel", "hsetnx", "hsetex", "sadd", "srem", "smove", "zrem", "zremrangebyrank",
-        "zremrangebyscore", "zremrangebylex", "xdel", "xtrim", "xack", "pfadd", "json.del",
+        "zremrangebyscore", "zremrangebylex", "xdel", "xtrim", "xack", "xnack", "pfadd", "json.del",
         "json.forget", "vrem");
     put(NIL, "getdel", "lpop", "rpop", "lmove", "lmovem", "rpoplpush", "lmpop", "zmpop", "spop", "xadd",
         "json.set");
@@ -4165,6 +4165,13 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             xack(ks, args, o);
             break;
         }
+    case cmdIx!"xnack":
+        {
+            import dreads.streamops : xnack;
+
+            xnack(ks, args, o);
+            break;
+        }
     case cmdIx!"xackdel":
         {
             import dreads.streamops : xdelRefs;
@@ -7716,7 +7723,7 @@ public bool isWriteCommand(scope const(char)[] uname) @nogc nothrow
     case "ZADD", "ZREM", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZMPOP":
     case "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZREMRANGEBYLEX", "ZRANGESTORE":
     case "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE":
-    case "XADD", "XDEL", "XTRIM", "XSETID", "XGROUP", "XREADGROUP", "XACK", "XACKDEL", "XDELEX",
+    case "XADD", "XDEL", "XTRIM", "XSETID", "XGROUP", "XREADGROUP", "XACK", "XNACK", "XACKDEL", "XDELEX",
         "XCLAIM", "XAUTOCLAIM":
     case "GEOADD", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER":
     case "SETBIT", "BITOP", "BITFIELD":
@@ -7754,7 +7761,7 @@ public bool isDenyOomCommand(scope const(char)[] uname) @nogc nothrow
     case "SREM", "SPOP", "SMOVE":
     case "ZREM", "ZPOPMIN", "ZPOPMAX", "ZMPOP",
         "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZREMRANGEBYLEX":
-    case "XDEL", "XTRIM", "XSETID", "XGROUP", "XREADGROUP", "XACK", "XACKDEL", "XDELEX",
+    case "XDEL", "XTRIM", "XSETID", "XGROUP", "XREADGROUP", "XACK", "XNACK", "XACKDEL", "XDELEX",
         "XCLAIM", "XAUTOCLAIM":
     case "DREADS.AMQPTAKE", "DREADS.AMQPDONE", "DREADS.AMQPBACK":
     case "VREM", "VSETATTR": // redis:8 flags neither denyoom (VSETATTR: Redis's call)
