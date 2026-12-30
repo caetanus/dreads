@@ -14489,7 +14489,7 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             c.replyOff = c.replySkipNext = false;
             c.clientName.clear();
             unregisterMonitor(&c);
-            c.noEvict = c.noTouch = false;
+            c.noEvict = c.noTouch = c.importSource = false;
             c.inMulti = false;
             c.multiHasWrite = false;
             c.multiDirty = false;
