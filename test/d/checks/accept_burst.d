@@ -118,7 +118,7 @@ private void one(Env e, string mode, ushort p0, Report rep)
 
     foreach (p; ports)
     {
-        immutable t = clock;
+        immutable t = clock, turns0 = turns[].sum;
         Raw[] cs;
         foreach (_; 0 .. N)
             cs ~= p.to();
@@ -131,7 +131,8 @@ private void one(Env e, string mode, ushort p0, Report rep)
                 silent += c.some(b[]) == 0;
             catch (Exception)
                 silent++;
-        immutable took = clock - t;
+        // the rounds the load had meanwhile: by the clock, who takes the cores from both would count too
+        immutable took = clock - t, rounds = double(turns[].sum - turns0) / n;
         if (p.resp && !silent)
             foreach (c; cs)
             {
@@ -148,9 +149,9 @@ private void one(Env e, string mode, ushort p0, Report rep)
             }
         foreach (c; cs)
             c.close();
-        immutable told = format("%s %s: %d clients in %.1f ms = %.1f rounds of %.1f ms", mode, p.name, N, took * 1e3, took / turn, turn * 1e3);
+        immutable told = format("%s %s: %d clients in %.1f ms = %.1f rounds (one alone %.1f ms)", mode, p.name, N, took * 1e3, rounds, turn * 1e3);
         note(told);
-        if (silent || strangers || took >= ROUNDS * turn)
+        if (silent || strangers || rounds >= ROUNDS)
             rep.fail(format("%s; silent %d, wrong address %d", told, silent, strangers));
     }
     if (broke.length)
