@@ -66,9 +66,10 @@ private void one(Env e, string mode, ushort port, Report rep)
     rep.want("DELCONSUMER", took(200, "XGROUP", "DELCONSUMER", "x", "g", "me"), ":13000");
     rep.want("the others", c("XPENDING", "x", "g").a[3].toString, "[[he, 14000], [you, 13000]]");
     auto full = c("XINFO", "STREAM", "x", "FULL", "COUNT", 3).a[$ - 1].a[0].a;
-    rep.want("FULL: all of them", full[5].toString, ":27000");
-    rep.want("FULL: no more than asked", full[7].a.length, 3);
-    rep.want("nor of a consumer", full[9].a.map!(x => x.a[9].a.length).array, [3UL, 3]);
+    R field(R[] of, string name) { return of[of.countUntil!(x => x.s == name) + 1]; }
+    rep.want("FULL: all of them", field(full, "pel-count").toString, ":27000");
+    rep.want("FULL: no more than asked", field(full, "pending").a.length, 3);
+    rep.want("nor of a consumer", field(full, "consumers").a.map!(x => field(x.a, "pending").a.length).array, [3UL, 3]);
 
     // A stream with a most: each new one takes the place of the oldest
     foreach (part; 0 .. N / 1000)
