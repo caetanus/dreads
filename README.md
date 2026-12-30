@@ -316,7 +316,7 @@ turning the server into a maze of callback state machines.
 That matters most where Redis-like systems are event-heavy rather than purely
 request/response:
 
-- blocking commands (`BLPOP`, `BZPOPMIN`, `XREAD BLOCK`, `XREADGROUP BLOCK`, ...)
+- blocking commands (`BLPOP`, `BZPOPMIN`, `XREAD BLOCK`, `XREADGROUP BLOCK [CLAIM min-idle]`, ...)
   park a fiber and resume it when the keyspace event arrives;
 - Pub/Sub subscribers get ordered async delivery without forcing the publisher
   to block on slow sockets;

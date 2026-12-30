@@ -7111,6 +7111,11 @@ private void xread(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
             }
             i += 2;
         }
+        else if (eqICKeyword(args[i].str, "CLAIM"))
+        {
+            repError(o, "ERR The CLAIM option is only supported by XREADGROUP. You called XREAD instead.");
+            return;
+        }
         else
         {
             repError(o, "ERR syntax error");
