@@ -6,7 +6,7 @@ import "strings"
 var oneKey = func() map[string]bool {
 	m := map[string]bool{}
 	for _, n := range strings.Fields(`
-append bitcount bitfield bitfield_ro bitpos decr decrby delifeq dump expire expireat expiretime geoadd
+append bitcount bitfield bitfield_ro bitpos decr decrby delex delifeq digest dump expire expireat expiretime geoadd
 geodist geohash geopos georadiusbymember_ro georadius_ro geosearch get getbit getdel getex getrange
 getset hdel hexists hexpire hexpireat hexpiretime hget hgetall hgetdel hgetex hincrby hincrbyfloat hkeys
 hlen hmget hmset hpersist hpexpire hpexpireat hpexpiretime hpttl hrandfield hscan hset hsetex hsetnx

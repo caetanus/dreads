@@ -101,6 +101,50 @@ private bool saysNothing(ubyte means, scope const(ubyte)[] r) @nogc nothrow
     }
 }
 
+/// The conditions of SET and DELEX on the value a key has.
+private enum StrCond : ubyte { none, eq, ne, digestEq, digestNe }
+
+private StrCond strCond(scope const(char)[] w) nothrow @nogc
+{
+    return eqICKeyword(w, "IFEQ") ? StrCond.eq : eqICKeyword(w, "IFNE") ? StrCond.ne
+        : eqICKeyword(w, "IFDEQ") ? StrCond.digestEq : eqICKeyword(w, "IFDNE") ? StrCond.digestNe : StrCond.none;
+}
+
+/// The digest of a string.
+private ulong digestOf(const(RObj)* obj) nothrow @nogc
+{
+    import dreads.xxh3 : xxh3;
+
+    char[24] sb = void;
+    return xxh3(cast(const(ubyte)[]) obj.str.bytes(sb));
+}
+
+private bool condHolds(StrCond cond, scope const(char)[] val, const(RObj)* obj) nothrow @nogc
+{
+    if (cond >= StrCond.digestEq)
+    {
+        ulong want;
+        bool hex = true;
+        foreach (c; val)
+        {
+            immutable l = c | 0x20, d = c >= '0' && c <= '9' ? c - '0' : l >= 'a' && l <= 'f' ? l - 'a' + 10 : 16;
+            hex &= d < 16;
+            want = want << 4 | d & 15;
+        }
+        return (hex && want == digestOf(obj)) == (cond == StrCond.digestEq);
+    }
+    char[24] sb = void;
+    return (obj.str.bytes(sb) == val) == (cond == StrCond.eq);
+}
+
+private bool badDigest(StrCond cond, scope const(char)[] val, ref ByteBuffer o) nothrow @nogc
+{
+    if (cond < StrCond.digestEq || val.length == 16)
+        return false;
+    repError(o, "ERR must be exactly 16 hexadecimal characters");
+    return true;
+}
+
 /// What each write command answers when it changed nothing. Those that say the same when
 /// they did (ZADD: 0 added, one moved) are not here: they set gWriteNoOp.
 private immutable ubyte[gCmdCats.length] gNothing = () {
@@ -117,7 +161,7 @@ private immutable ubyte[gCmdCats.length] gNothing = () {
                 }
         n -= names.length;
     }
-    put(ZERO, "del", "unlink", "delifeq", "setnx", "msetnx", "msetex", "renamenx", "copy", "move",
+    put(ZERO, "del", "unlink", "delex", "delifeq", "setnx", "msetnx", "msetex", "renamenx", "copy", "move",
         "expire", "pexpire", "expireat", "pexpireat", "persist", "lrem", "linsert", "lpushx",
         "rpushx", "hdel", "hsetnx", "hsetex", "sadd", "srem", "smove", "zrem", "zremrangebyrank",
         "zremrangebyscore", "zremrangebylex", "xdel", "xtrim", "xack", "pfadd", "json.del",
@@ -844,8 +888,9 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             long absExpire = -1; // resolved absolute ms; -1 = leave untouched
-            bool nx, xx, wantGet, keepttl, badSyntax, badExpire, hasIfeq;
-            const(char)[] ifeqVal;
+            bool nx, xx, wantGet, keepttl, badSyntax, badExpire;
+            StrCond cond;
+            const(char)[] condVal;
             size_t i = 2;
             while (i < args.length)
             {
@@ -860,17 +905,16 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                     xx = true;
                     i++;
                 }
-                else if (eqICKeyword(opt, "IFEQ"))
+                else if (opt.length >= 4 && strCond(opt) != StrCond.none)
                 {
-                    // Valkey compare-and-set: write only if the current value
-                    // equals this string (incompatible with NX/XX)
-                    if (i + 1 >= args.length)
+                    // compare-and-set: only if the value, or its digest, is (not) this
+                    if (i + 1 >= args.length || (cond != StrCond.none && cond != strCond(opt)))
                     {
                         badSyntax = true;
                         break;
                     }
-                    hasIfeq = true;
-                    ifeqVal = args[i + 1].str;
+                    cond = strCond(opt);
+                    condVal = args[i + 1].str;
                     i += 2;
                 }
                 else if (eqICKeyword(opt, "GET"))
@@ -913,28 +957,29 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             if (badSyntax || (nx && xx) || (keepttl && absExpire >= 0)
-                    || (hasIfeq && (nx || xx)))
+                    || (cond != StrCond.none && (nx || xx)))
             {
                 repError(o, "ERR syntax error");
                 break;
             }
             auto existing = ks.lookup(args[0].str);
-            // GET and IFEQ both require the current value (if any) to be a string
-            if ((wantGet || hasIfeq) && existing !is null && existing.type != ObjType.str)
+            // GET and a condition both require the current value (if any) to be a string
+            if ((wantGet || cond != StrCond.none) && existing !is null && existing.type != ObjType.str)
             {
                 repWrongType(o);
                 break;
             }
-            // IFEQ fails to match when the key is absent or holds a different value
-            bool ifeqFail = false;
-            if (hasIfeq)
+            bool condFail;
+            if (cond != StrCond.none)
             {
-                char[24] sb = void;
-                ifeqFail = existing is null || existing.str.bytes(sb) != ifeqVal;
+                if (existing !is null && badDigest(cond, condVal, o))
+                    break;
+                condFail = existing is null ? cond == StrCond.eq || cond == StrCond.digestEq
+                    : !condHolds(cond, condVal, existing);
             }
             if (wantGet)
                 *(existing is null ? &gKeysMissed : &gKeysFound) += 1;
-            if ((nx && existing !is null) || (xx && existing is null) || ifeqFail)
+            if ((nx && existing !is null) || (xx && existing is null) || condFail)
             {
                 gWriteNoOp = true;
                 if (wantGet && existing !is null)
@@ -1114,6 +1159,73 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             repStrVal(o, obj.str);
             ks.del(args[0].str);
             notifyKeyspaceEvent(NClass.generic, "del", args[0].str);
+            break;
+        }
+    case cmdIx!"digest":
+        {
+            if (args.length != 1)
+            {
+                arityErr(o, "digest");
+                break;
+            }
+            bool wrong;
+            auto obj = ks.lookTyped(args[0].str, ObjType.str, wrong);
+            if (wrong)
+                repWrongType(o);
+            else if (obj is null)
+                repNullBulk(o);
+            else
+            {
+                char[16] hex = void;
+                ulong h = digestOf(obj);
+                foreach_reverse (ref d; hex)
+                {
+                    d = "0123456789abcdef"[h & 15];
+                    h >>= 4;
+                }
+                repBulk(o, hex[]);
+            }
+            break;
+        }
+    case cmdIx!"delex":
+        {
+            // DELEX key [IFEQ|IFNE|IFDEQ|IFDNE value]: without a condition any key goes, as with DEL
+            if (args.length != 1 && args.length != 3)
+            {
+                arityErr(o, "delex");
+                break;
+            }
+            immutable cond = args.length == 3 ? strCond(args[1].str) : StrCond.none;
+            auto obj = ks.lookup(args[0].str);
+            if (args.length == 3 && obj !is null)
+            {
+                if (obj.type != ObjType.str)
+                {
+                    repError(o, "ERR Key should be of string type if conditions are specified");
+                    break;
+                }
+                if (cond == StrCond.none)
+                {
+                    repError(o, "ERR Invalid condition. Use IFEQ, IFNE, IFDEQ, or IFDNE");
+                    break;
+                }
+                if (badDigest(cond, args[2].str, o))
+                    break;
+                if (!condHolds(cond, args[2].str, obj))
+                    obj = null;
+            }
+            if (obj is null)
+            {
+                repInt(o, 0);
+                break;
+            }
+            ks.del(args[0].str);
+            notifyKeyspaceEvent(NClass.generic, "del", args[0].str);
+            propagationOverride.clear();
+            repArrayHeader(propagationOverride, 2);
+            repBulk(propagationOverride, "DEL");
+            repBulk(propagationOverride, args[0].str);
+            repInt(o, 1);
             break;
         }
     case cmdIx!"delifeq":
@@ -7797,7 +7909,7 @@ public bool isWriteCommand(scope const(char)[] uname) @nogc nothrow
     switch (uname)
     {
     case "SET", "SETNX", "GETSET", "APPEND", "INCR", "DECR", "INCRBY", "DECRBY", "MSET":
-    case "SETEX", "PSETEX", "GETDEL", "DELIFEQ", "SETRANGE", "INCRBYFLOAT", "MSETNX", "MSETEX":
+    case "SETEX", "PSETEX", "GETDEL", "DELEX", "DELIFEQ", "SETRANGE", "INCRBYFLOAT", "MSETNX", "MSETEX":
     case "DEL", "UNLINK", "FLUSHALL", "FLUSHDB", "RENAME", "RENAMENX", "COPY", "RESTORE":
     case "SWAPDB", "MOVE":
     case "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST":
@@ -7839,7 +7951,7 @@ public bool isDenyOomCommand(scope const(char)[] uname) @nogc nothrow
         return false;
     switch (uname)
     {
-    case "DEL", "UNLINK", "GETDEL", "DELIFEQ", "FLUSHALL", "FLUSHDB", "FT.DROPINDEX":
+    case "DEL", "UNLINK", "GETDEL", "DELEX", "DELIFEQ", "FLUSHALL", "FLUSHDB", "FT.DROPINDEX":
     case "RENAME", "RENAMENX", "SWAPDB", "MOVE":
     case "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST":
     case "LPOP", "RPOP", "LREM", "LTRIM", "LMPOP":
