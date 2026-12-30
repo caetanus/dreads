@@ -103,6 +103,7 @@ private immutable CmdArity[] gAritySrc = [
     {"hpexpire", -6},
     {"hpexpireat", -6},
     {"hpexpiretime", -5},
+    {"hotkeys", -2},
     {"hpttl", -5},
     {"hrandfield", -2},
     {"hscan", -3},

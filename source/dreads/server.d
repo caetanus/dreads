@@ -57,6 +57,7 @@ private bool heldByWritePause(scope const(char)[] uname, const ref RVal cmd) @no
 import dreads.config : applyDirective, gConfig, isRuntimeSettable, isCompatModeParam, parseMemory;
 import dreads.tls : SSL_CTX, TlsClientAuth, TlsConn, tlsServerCtx, gTlsCtx;
 import dreads.mem : Arena, ByteBuffer, copyTo;
+import dreads.hotkeys : gHotKeys, hotkeysCommand, hotkeysNote, hotkeysStart, hotkeysTick;
 import dreads.slowlog : gSlowEvery, gSlowTicks, slowlogNote, slowlogSettle, slowlogStart, ticks;
 import dreads.alloc : ConnAllocator;
 import emplace.vector : Vector;
@@ -1897,6 +1898,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             import dreads.commands : gSlowHook;
 
             gSlowHook = &slowHere;
+            hotkeysStart();
             slowlogStart(); // (what the log had is not looked at)
             laneSettle();
             outLimitsSettle();
@@ -2019,6 +2021,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             maintEvictionTick(); // clock pin + LRU clock + eviction + AOF fsync
             autoRewriteTick();
             idleTick();
+            hotkeysOver();
             releaseIdleMigrateConns(); // close MIGRATE sockets idle > 10s
         }, true);
         if (gConfig.amqpPort != 0)
@@ -4965,7 +4968,7 @@ private void shardDrainLoop() nothrow
                     immutable from = ticks();
                     debugCmd(cx, cmd.arr[1 .. $], reply); // SLEEP only (see router)
                     if (ticks() - from > gSlowTicks)
-                        slowHere(cmd.arr, ticks() - from);
+                        slowHere(cmd.arr, ticks() - from, 0);
                 }
                 else if (gConfig.maxmemory && refusedByMaxmemory(opcode, reply))
                 {
@@ -9409,7 +9412,18 @@ private immutable bool[gCmdCats.length] gPureDispatch = () {
                 "zrevrank", "zpopmin", "zpopmax", "zmpop", "zrandmember",
                 "xadd", "xcfgset", "xidmprecord", "xlen", "xrange", "xrevrange", "xdel", "xack", "xnack",
                 "setbit", "getbit", "bitcount", "bitpos", "pfadd", "pfcount",
-                "hscan", "sscan", "zscan", "ping", "echo"])
+                "hscan", "sscan", "zscan", "ping", "echo",
+                "bitfield", "bitfield_ro", "bitop", "delex", "delifeq", "digest", "lcs", "msetex", "pfmerge",
+                "geoadd", "geodist", "geohash", "geopos", "geosearch", "geosearchstore",
+                "georadius", "georadius_ro", "georadiusbymember", "georadiusbymember_ro",
+                "hexpire", "hexpireat", "hexpiretime", "hpexpire", "hpexpireat", "hpexpiretime",
+                "httl", "hpttl", "hpersist", "hgetdel", "hgetex", "hsetex",
+                "xackdel", "xautoclaim", "xclaim", "xdelex", "xpending", "xsetid", "xtrim",
+                "zdiff", "zdiffstore", "zinter", "zintercard", "zinterstore", "zlexcount", "zrangestore",
+                "zremrangebylex", "zremrangebyrank", "zremrangebyscore", "zunion", "zunionstore",
+                "json.arrappend", "json.arrindex", "json.arrinsert", "json.arrlen", "json.arrpop", "json.arrtrim",
+                "json.clear", "json.del", "json.get", "json.merge", "json.numincrby", "json.objkeys", "json.objlen",
+                "json.set", "json.strappend", "json.strlen", "json.toggle", "json.type"])
             if (c.name == name)
                 t[i] = true;
     return t;
@@ -11541,17 +11555,32 @@ private bool laneAsked() @trusted nothrow @nogc
     return gExpressLaneState == 1;
 }
 
-/// (`gSlowEvery` may have changed)
+/// Which commands are timed, and which of them are told of, may have changed.
+private void timingSettle() nothrow
+{
+    slowlogSettle();
+    laneSettle();
+}
+
+/// Every second, on the main thread.
+private void hotkeysOver() nothrow
+{
+    if (hotkeysTick())
+        timingSettle();
+}
+
+/// (`gSlowEvery` or `gHotKeys` may have changed)
 private void laneSettle() @trusted nothrow @nogc
 {
     import dreads.commands : timeAll;
 
+    immutable every = gSlowEvery || gHotKeys;
     cast(void) gExpressLane; // (known now)
     if (gExpressLaneState != 2)
-        gExpressLaneState = gSlowEvery ? 3 : 1;
-    timeAll(gSlowEvery);
+        gExpressLaneState = every ? 3 : 1;
+    timeAll(every);
     foreach (i, ref t; gTimedNow)
-        t = gSlowEvery || gTimedHere[i];
+        t = every || gTimedHere[i];
 }
 
 // THE EXPRESS LANE. True when `cmd` is a pure data command AND every gate that
@@ -11665,7 +11694,7 @@ private bool handleTimed(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
     scope (exit)
         c.timing = false;
     immutable own = gTimedHere[op], pend = c.shardPendCount, multi = c.inMulti && execs is null;
-    immutable from = ticks();
+    immutable from = ticks(), at = o.length;
     tNoted = null;
     immutable keep = execs is null ? handleCommandFull(c, cmd, rawCmd, o, arena)
         : executeCommand(c, cmd, rawCmd, o, arena, op, execs);
@@ -11674,15 +11703,24 @@ private bool handleTimed(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
     if (took > gSlowTicks && !gCmdBlockingHop.ofOp(op) && op != cmdIx!"exec" && !(multi && !gAnsweredHere.ofOp(op))
             && c.shardPendCount <= pend && tNoted !is cmd.arr.ptr
             && op != cmdIx!"slowlog" && op != cmdIx!"commandlog" && (own || !sharded() || gAnsweredHere.ofOp(op) || !gUnitCmd[op]))
+    {
         slowlogNote(cmd.arr, took, c.addr[], c.clientName[]);
+        if (own || gReplicator is null || !cmdWriteByIdx(op) && !raftLogsByIdx(op)) // (others are told of when the log has them)
+            hotkeysNote(cmd.arr, took, o.length > at ? o.length - at : 0);
+    }
     return keep;
 }
 
 private const(RVal)* tNoted; // TLS: the last one that dispatch found slow
 
 /// See dreads.commands.gSlowHook.
-private void slowHere(const(RVal)[] cmd, ulong took) nothrow
+private void slowHere(const(RVal)[] cmd, ulong took, size_t answered) nothrow
 {
+    import dreads.notify : gNotifyDb;
+    import dreads.obj : AMQP_SLOT;
+
+    if (gNotifyDb < AMQP_SLOT) // (not in the database of a skin)
+        hotkeysNote(cmd, took, answered);
     tNoted = cmd.ptr;
     auto c = tInDrain ? null : gCmdConn;
     if (c is null || !c.inExec && (c.lastOpcode < 0 || !isWord(cmd[0].str, gCmdCats[c.lastOpcode].name)))
@@ -11954,7 +11992,9 @@ private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
                         }
                     }
                     const no = aclRefusal(du, tlname, targ, c.dbp.db);
-                    if (no.kind !is null)
+                    import dreads.aclcat : cmdIx;
+
+                    if (no.kind !is null && tci != cmdIx!"auth" && tci != cmdIx!"hello" && tci != cmdIx!"quit" && tci != cmdIx!"reset") // (for everybody)
                     {
                         de.append("User ");
                         de.append(du.name);
@@ -13064,6 +13104,12 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             afterWait(c); // (for a password)
             if (gConfig.appendonly != was)
                 switchAof(c, at, o);
+            return true;
+        }
+    case "HOTKEYS":
+        {
+            if (hotkeysCommand(args, o))
+                timingSettle();
             return true;
         }
     case "RAFT":

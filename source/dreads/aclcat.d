@@ -146,6 +146,7 @@ immutable CmdCats[] gCmdCats = [
     {"hpexpire", AclCat.fast | AclCat.hash | AclCat.write},
     {"hpexpireat", AclCat.fast | AclCat.hash | AclCat.write},
     {"hpexpiretime", AclCat.fast | AclCat.hash | AclCat.read},
+    {"hotkeys", AclCat.slow},
     {"hpttl", AclCat.fast | AclCat.hash | AclCat.read},
     {"hrandfield", AclCat.hash | AclCat.read | AclCat.slow},
     {"hscan", AclCat.hash | AclCat.read | AclCat.slow},

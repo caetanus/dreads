@@ -13,7 +13,7 @@ import dreads.commands : cmdDenyOomByIdx, eqICKeyword, globMatchFull;
 import dreads.mem : ByteBuffer;
 import dreads.resp;
 
-private bool among(string s, scope const string[] list...) @safe pure nothrow @nogc
+private bool among(scope const(char)[] s, scope const string[] list...) @safe pure nothrow @nogc
 {
     foreach (x; list)
         if (x == s)
@@ -27,7 +27,7 @@ private bool listed(size_t i) @safe nothrow @nogc
     return gCmdArity[i] != UNIMPL && !(n.length > 7 && n[0 .. 7] == "dreads.");
 }
 
-private bool isScript(string n) @safe pure nothrow @nogc
+private bool isScript(scope const(char)[] n) @safe pure nothrow @nogc
 {
     return among(n, "eval", "evalsha", "eval_ro", "evalsha_ro", "fcall", "fcall_ro");
 }
@@ -350,10 +350,31 @@ public void commandList(scope const(RVal)[] args, ref ByteBuffer o) nothrow @nog
                     repBulk(o, whole(k.name, s.name));
 }
 
+/// The keys of a command, `name` in small letters, those that a script is given too; and whether it reads and writes them.
+public void eachKey(scope const(char)[] name, scope const(RVal)[] cmd,
+        scope void delegate(scope const(char)[], bool, bool) nothrow @nogc f) nothrow @nogc
+{
+    import dreads.acl : forEachCommandKey;
+    import dreads.commands : parseLong;
+
+    if (name.length > 3 && isScript(name))
+    {
+        long nk;
+        if (cmd.length > 2 && parseLong(cmd[2].str, nk) && nk > 0 && nk <= cmd.length - 3)
+            foreach (ref k; cmd[3 .. 3 + cast(size_t) nk])
+                f(k.str, true, name[$ - 1] != 'o');
+        return;
+    }
+    cast(void) forEachCommandKey!((scope const(char)[] key, bool r, bool w) {
+        f(key, r, w);
+        return true;
+    })(name, cmd);
+}
+
 /// COMMAND GETKEYS / GETKEYSANDFLAGS command [arg ...]: the keys the command would touch.
 public void commandGetKeys(bool flags)(scope const(RVal)[] cmd, ref ByteBuffer o) nothrow @nogc
 {
-    import dreads.acl : aclCmdIndex, forEachCommandKey;
+    import dreads.acl : aclCmdIndex;
 
     auto raw = cmd[0].str;
     char[32] lb = void;
@@ -375,20 +396,7 @@ public void commandGetKeys(bool flags)(scope const(RVal)[] cmd, ref ByteBuffer o
     size_t n;
     void each(scope void delegate(scope const(char)[], bool, bool) nothrow @nogc f)
     {
-        if (isScript(name))
-        {
-            import dreads.commands : parseLong;
-
-            long nk;
-            if (parseLong(cmd[2].str, nk) && nk > 0 && nk <= cmd.length - 3)
-                foreach (ref k; cmd[3 .. 3 + cast(size_t) nk])
-                    f(k.str, true, name[$ - 1] != 'o');
-            return;
-        }
-        cast(void) forEachCommandKey!((scope const(char)[] key, bool r, bool w) {
-            f(key, r, w);
-            return true;
-        })(name, cmd);
+        eachKey(name, cmd, f);
     }
 
     each((scope const(char)[] k, bool r, bool w) { n++; });
