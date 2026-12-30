@@ -23,7 +23,7 @@ import dreads.resp : RVal, RType, ParseStatus, parseValue, repArrayHeader, repBu
 import dreads.commands : parseLong, parseDouble, fmtDouble;
 import dreads.det : detNow = now;
 import dreads.stream : StreamID;
-import dreads.streamops : Ghosts, repClaim, repClaimEnd, repGroupConsumer, repGroupCreate,
+import dreads.streamops : Ghosts, repClaim, repClaimEnd, repGroupConsumer, repGroupCreate, repNack, repNackEnd,
     repStreamEnd, repStreamId;
 import emplace.vector : Vector;
 
@@ -32,6 +32,12 @@ import emplace.vector : Vector;
 // ---------------------------------------------------------------------------
 
 enum ushort RDB_VERSION = 80;
+/// Of a DUMP: the first version that has the type (those older than 11 are signed as that, of Redis 7.2). Signed with
+/// ours, only Valkey 9 took it, and who moves to another server or MIGRATEs to one was refused.
+ushort versionOf(ubyte type) @nogc nothrow
+{
+    return type == RDB_TYPE_STREAM_REDIS_8 ? 15 : type >= RDB_TYPE_HASH_2 ? RDB_VERSION : 11;
+}
 /// The newest version RESTORE takes: Valkey 9.2 writes 81 (what we know of it is as in 80).
 enum ushort RDB_VERSION_READ = 81;
 /// Of FUNCTION DUMP: what it has is older than this, which every Redis since 7.2 and
@@ -59,7 +65,7 @@ enum ubyte RDB_TYPE_SET_LISTPACK = 20;
 enum ubyte RDB_TYPE_STREAM_LISTPACKS = 15; // rax(id->listpack) + meta + cgroups
 enum ubyte RDB_TYPE_STREAM_LISTPACKS_2 = 19; // + first_id/max_deleted_id/entries_added
 enum ubyte RDB_TYPE_STREAM_LISTPACKS_3 = 21; // + consumer active_time
-enum ubyte RDB_TYPE_STREAM_REDIS_8 = 27; // + a count per group, and at the end what XADD IDMP remembers
+enum ubyte RDB_TYPE_STREAM_REDIS_8 = 27; // + what is nobody's of each group, and at the end what XADD IDMP remembers
 enum ubyte RDB_TYPE_HASH_2 = 22; // len + N (field, value, expiry-ms 8B); 0 = no TTL
 /// dreads-PRIVATE: a vector set, as its exact-restore command list
 /// (DREADS.VINIT + DREADS.VADDRAW, the aof dumpKey form). Redis keeps vector
@@ -539,7 +545,12 @@ struct RdbReader
 // ---------------------------------------------------------------------------
 
 /// Append the version + CRC64 footer over everything already in `o` (the value).
-void appendFooter(ref ByteBuffer o, ushort ver = RDB_VERSION) @nogc nothrow
+void appendFooter(ref ByteBuffer o) @nogc nothrow
+{
+    appendFooter(o, o.length ? versionOf(o.data[0]) : RDB_VERSION);
+}
+
+void appendFooter(ref ByteBuffer o, ushort ver) @nogc nothrow
 {
     o.appendByte(ver & 0xFF);
     o.appendByte((ver >> 8) & 0xFF);
@@ -652,6 +663,8 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
     Vector!StreamID stPId;
     Vector!ulong stPTime, stPCount;
     Vector!size_t stPCons; // index in stCName
+    enum NOBODY = size_t.max; // (given back: these come in their line)
+    bool givenBack;
     Vector!size_t stPGroup;
 
     // the consumer of that name in the last group; a new one if there is none
@@ -856,6 +869,25 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
                 stPGroup.put(stGName.length - 1);
             }
         }
+        else if (verb == "XNACK")
+        {
+            // XNACK key group FAIL IDS n id... RETRYCOUNT n FORCE
+            long count;
+            if (cmd.arr.length < 10 || stGName.length == 0 || !parseLong(cmd.arr[$ - 2].str, count))
+                return false;
+            givenBack = true;
+            foreach (ref a; cmd.arr[6 .. $ - 3])
+            {
+                StreamID id;
+                if (!parseStreamId(a.str, id.ms, id.seq))
+                    return false;
+                stPId.put(id);
+                stPTime.put(0);
+                stPCount.put(count);
+                stPCons.put(NOBODY);
+                stPGroup.put(stGName.length - 1);
+            }
+        }
         else if (verb == "FT.SUGADD")
         {
             // FT.SUGADD key term score [PAYLOAD p]
@@ -969,7 +1001,7 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
         break;
     case Kind.stream:
         {
-            w.u8(RDB_TYPE_STREAM_LISTPACKS_3);
+            w.u8(givenBack ? RDB_TYPE_STREAM_REDIS_8 : RDB_TYPE_STREAM_LISTPACKS_3); // (the first that has them)
             size_t live = 0;
             foreach (j; 0 .. stMs.length)
                 if (!stDel[j])
@@ -1052,7 +1084,20 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
                 while (c1 < stCName.length && stCGroup[c1] == g)
                     c1++;
                 w.saveLen(p1 - p0);
-                foreach (p; p0 .. p1)
+                auto byId = arena.allocArray!size_t(p1 - p0);
+                size_t nobodys;
+                foreach (i, ref p; byId)
+                {
+                    p = p0 + i;
+                    nobodys += stPCons[p] == NOBODY;
+                }
+                if (nobodys)
+                {
+                    import std.algorithm.sorting : sort;
+
+                    cast(void) sort!((a, b) => stPId[a] < stPId[b])(byId);
+                }
+                foreach (p; byId)
                 {
                     rawId(stPId[p]);
                     u64(stPTime[p]);
@@ -1063,12 +1108,14 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
                 auto ends = arena.allocArray!size_t(c1 - c0 + 1);
                 ends[] = 0;
                 foreach (p; p0 .. p1)
-                    ends[stPCons[p] - c0 + 1]++;
+                    if (stPCons[p] != NOBODY)
+                        ends[stPCons[p] - c0 + 1]++;
                 foreach (c; 1 .. ends.length)
                     ends[c] += ends[c - 1];
                 auto order = arena.allocArray!size_t(p1 - p0);
                 foreach (p; p0 .. p1)
-                    order[ends[stPCons[p] - c0]++] = p;
+                    if (stPCons[p] != NOBODY)
+                        order[ends[stPCons[p] - c0]++] = p;
                 size_t from = 0;
                 foreach (c; c0 .. c1)
                 {
@@ -1081,8 +1128,21 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
                         rawId(stPId[p]);
                     from = to;
                 }
+                if (givenBack)
+                {
+                    w.saveLen(nobodys);
+                    foreach (p; p0 .. p1)
+                        if (stPCons[p] == NOBODY)
+                            rawId(stPId[p]);
+                }
                 p0 = p1;
                 c0 = c1;
+            }
+            if (givenBack) // XADD IDMP: how long and how many to remember, and nothing remembered
+            {
+                static immutable ulong[5] NOTHING = [100, 100, 0, 0, 0];
+                foreach (n; NOTHING)
+                    w.saveLen(n);
             }
             break;
         }
@@ -1681,6 +1741,20 @@ private bool decodeStream(ref RdbReader r, scope const(char)[] key, ubyte type,
             pel.put(p);
             ghosts.pending.put(p.id);
         }
+        size_t placeOf(StreamID id) @nogc nothrow // pel.length: it is not there
+        {
+            size_t lo = 0, hi = pel.length;
+            while (lo < hi)
+            {
+                immutable mid = lo + (hi - lo) / 2;
+                if (pel[mid].id < id)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            return lo < pel.length && pel[lo].id == id ? lo : pel.length;
+        }
+
         if (!r.loadLen(consN, enc)) return false;
         foreach (_2; 0 .. consN) // consumer: name + seen(8) + active(8) + pel ids(16 each)
         {
@@ -1709,16 +1783,8 @@ private bool decodeStream(ref RdbReader r, scope const(char)[] key, ubyte type,
             {
                 StreamID id;
                 if (!rawId(r, id)) return false;
-                size_t lo = 0, hi = pel.length;
-                while (lo < hi)
-                {
-                    immutable mid = lo + (hi - lo) / 2;
-                    if (pel[mid].id < id)
-                        lo = mid + 1;
-                    else
-                        hi = mid;
-                }
-                if (lo == pel.length || pel[lo].id != id)
+                immutable lo = placeOf(id);
+                if (lo == pel.length)
                     return false;
                 if (n == run.length || n && (pel[lo].time != of.time || pel[lo].count != of.count))
                     flush();
@@ -1729,8 +1795,19 @@ private bool decodeStream(ref RdbReader r, scope const(char)[] key, ubyte type,
             repGroupConsumer(groups, key, gname, cname, seen && seen <= long.max ? seen : 1,
                     active <= long.max ? active : 0);
         }
-        ulong more; // seen as 0 only: what follows another number is not known here
-        if (redis8 && (!r.loadLen(more, enc) || more != 0)) return false;
+        ulong back; // those that are nobody's, in their line
+        if (redis8 && (!r.loadLen(back, enc) || back > pel.length)) return false;
+        for (; back > 0; back--)
+        {
+            StreamID id;
+            if (!rawId(r, id)) return false;
+            immutable place = placeOf(id);
+            if (place == pel.length)
+                return false;
+            repNack(groups, key, gname, 1);
+            repStreamId(groups, id);
+            repNackEnd(groups, pel[place].count);
+        }
     }
     // (the rest, of XADD IDMP, has no place here)
     ghosts.sort();

@@ -242,6 +242,7 @@ private immutable CmdArity[] gAritySrc = [
     {"xgroup", -2},
     {"xinfo", -2},
     {"xlen", 2},
+    {"xnack", -7},
     {"xpending", -3},
     {"xrange", -4},
     {"xread", -4},

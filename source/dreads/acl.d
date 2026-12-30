@@ -1622,7 +1622,7 @@ private immutable KeyUse[gCmdCats.length] gKeyUse = () {
     all(["append", "setrange", "expire", "pexpire", "expireat", "pexpireat", "persist", "lpush", "rpush", "lpushx", "rpushx",
             "lset", "lrem", "ltrim", "linsert", "sadd", "srem", "hset", "hmset", "hsetnx", "hdel", "hexpire", "hpexpire", "hexpireat",
             "hpexpireat", "hpersist", "hsetex", "zadd", "zrem", "zremrangebyrank", "zremrangebyscore", "zremrangebylex", "geoadd",
-            "pfadd", "xadd", "xdel", "xtrim", "xack", "xackdel", "xdelex", "xclaim", "xautoclaim", "xsetid", "json.set", "json.del",
+            "pfadd", "xadd", "xdel", "xtrim", "xack", "xnack", "xackdel", "xdelex", "xclaim", "xautoclaim", "xsetid", "json.set", "json.del",
             "json.forget", "json.merge", "json.clear", "json.arrappend", "json.arrinsert", "json.arrtrim", "json.strappend"], KeyUse.write);
     all(["strlen", "exists", "touch", "type", "object", "memory", "llen", "scard", "sismember", "hlen", "hexists", "hstrlen", "zcard",
             "xlen", "watch", "json.type", "json.arrlen", "json.objlen", "json.strlen"], KeyUse.either);

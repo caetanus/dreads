@@ -90,9 +90,13 @@ private struct SEntry
 public struct PelEntry
 {
     StreamID id;
-    const(char)[] consumer; // the ConsumerInfo's name
-    ulong deliveryTimeMs;
-    ulong deliveryCount;
+    const(char)[] consumer; // the ConsumerInfo's name; null (not empty): nobody's, it was given back (XNACK)
+    ulong deliveryTimeMs; // of nobody's, its place among them: 1 is the first given back
+    ulong deliveryCount; // to long.max
+
+nothrow @nogc:
+    bool nobodys() const { return consumer.ptr is null; }
+    bool of(scope const(char)[] name) const { return !nobodys && consumer == name; }
 }
 
 /// Per-consumer activity clocks (XINFO CONSUMERS idle/inactive).
@@ -105,9 +109,16 @@ public struct ConsumerInfo
     const(char)[] name;
     long pending; // see countPending
 
+    /// A copy of a name, to be its own. (That of an empty one is empty, not null.)
+    static const(char)[] own(scope const(char)[] name) @nogc nothrow
+    {
+        return name.length ? mallocDup(name) : "";
+    }
+
     void free() @nogc nothrow
     {
-        freeSlice(name);
+        if (name.length)
+            freeSlice(name);
         name = null;
     }
 }
@@ -138,6 +149,7 @@ public struct Group
     // thrown away on reaching the top.
     private Aged* age;
     private size_t alen, acap;
+    private ulong given; // how many were given back so far
     HashMap!(ConsumerInfo, KeyspaceAllocator) consumers;
 
     void free() @nogc nothrow @trusted
@@ -160,17 +172,17 @@ public struct Group
         Group g;
         g.lastDelivered = lastDelivered;
         g.entriesRead = entriesRead;
+        g.given = given;
         foreach (ci; 0 .. src.consumers.capacity) // consumers first
             if (src.consumers.slotLive(ci))
             {
                 auto info = *src.consumers.valAt(ci);
-                info.name = mallocDup(info.name);
+                info.name = ConsumerInfo.own(info.name);
                 g.consumers.set(info.name, info);
             }
         foreach (pe; src.pending) // then the PEL, pointing into the copy's dict
         {
-            auto ci = g.consumers.get(pe.consumer);
-            g.pelSet(pe.id, ci.name, pe.deliveryTimeMs, pe.deliveryCount);
+            g.pelSet(pe.id, pe.nobodys ? null : g.consumers.get(pe.consumer).name, pe.deliveryTimeMs, pe.deliveryCount);
         }
         return g;
     }
@@ -198,7 +210,7 @@ public struct Group
             return ci.name;
         }
         created = true;
-        auto own = mallocDup(name);
+        auto own = ConsumerInfo.own(name);
         consumers.set(own, ConsumerInfo(now, 0, own));
         return own;
     }
@@ -224,10 +236,18 @@ public struct Group
         return lo;
     }
 
+    /// Makes a pending entry nobody's, the last in the line of those.
+    void giveBack(StreamID id, ulong deliveryCount) @nogc nothrow
+    {
+        pelSet(id, null, ++given, deliveryCount);
+    }
+
     /// Adds or reassigns a pending entry.
     void pelSet(StreamID id, scope const(char)[] consumer, ulong nowMillis,
             ulong deliveryCount) @nogc nothrow
     {
+        if (deliveryCount > long.max)
+            deliveryCount = long.max;
         if (age !is null)
             addAge(Aged(nowMillis, id));
         auto i = pelLowerBound(id);
@@ -382,7 +402,7 @@ public struct Group
             if (consumers.slotLive(i))
                 consumers.valAt(i).pending = 0;
         foreach (ref e; pending)
-            if (auto c = consumers.get(e.consumer))
+            if (auto c = e.nobodys ? null : consumers.get(e.consumer))
                 c.pending++;
     }
 
@@ -391,7 +411,7 @@ public struct Group
     {
         size_t keep;
         foreach (i; 0 .. plen)
-            if (pel[i].consumer != name)
+            if (!pel[i].of(name))
             {
                 if (keep != i)
                     pel[keep] = pel[i];

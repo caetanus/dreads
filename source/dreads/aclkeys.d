@@ -225,6 +225,7 @@ immutable CmdKeySpec[] gCmdKeySpecs = [
     {"xdel", 1, 0, 1, true, true},
     {"xdelex", 1, 0, 1, true, true},
     {"xlen", 1, 0, 1, true, false},
+    {"xnack", 1, 0, 1, true, true},
     {"xpending", 1, 0, 1, true, false},
     {"xrange", 1, 0, 1, true, false},
     {"xrevrange", 1, 0, 1, true, false},
