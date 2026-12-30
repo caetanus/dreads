@@ -207,6 +207,20 @@ final class Sender : Link
             left -= last - first + 1;
         }
     }
+
+    /// Send one; the state the server gives it ('\x24' accepted, '\x25' rejected, '\x26' released) and what it says of it.
+    string outcome(string body_)
+    {
+        write(framed(list('\x14', uint_(0), uint_(sent++), binary("t"), uint_(0), FALSE) ~ "\0\x53\x75" ~ binary(body_)));
+        auto p = until('\x15');
+        size_t at = p[3] == 0xD0 ? 13 : 7;
+        number(p, at);
+        if (p[at] == '\x40') // (no last: the one)
+            at++;
+        else
+            number(p, at);
+        return p[at + 3 .. $];
+    }
 }
 
 /// One that declares by way of the management node.
