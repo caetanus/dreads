@@ -1269,7 +1269,7 @@ package bool forEachCommandKey(alias fn)(scope const(char)[] name, scope const(R
 /// Has the command keys that its words tell (the switch below)?
 private immutable bool[gCmdCats.length] gKeysByWord = () {
     bool[gCmdCats.length] t;
-    foreach (n; ["georadius", "georadiusbymember", "sort", "sort_ro", "xread", "xreadgroup", "migrate", "xgroup", "xinfo", "object", "memory"])
+    foreach (n; ["georadius", "georadiusbymember", "sort", "xread", "xreadgroup", "migrate", "xgroup", "xinfo", "object", "memory"])
         t[aclCmdIndex(n)] = true;
     return t;
 }();
@@ -1320,7 +1320,7 @@ private bool forEachCommandKeyIx(alias fn)(int ci, scope const(char)[] name, sco
     // keyword-positioned keys (STORE dests, XREAD STREAMS keys, MIGRATE KEYS)
     switch (name)
     {
-    case "georadius", "georadiusbymember", "sort", "sort_ro":
+    case "georadius", "georadiusbymember", "sort":
         // STORE and STOREDIST are distinct destinations, each LAST-wins (SORT/
         // GEORADIUS only write the last of each) — so a `STORE a STORE b` writes
         // only b, and ACL/GETKEYS must report exactly the written key(s).
