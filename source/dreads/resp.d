@@ -607,6 +607,20 @@ public void repInt(ref ByteBuffer o, long v) @nogc nothrow
     o.grow(n);
 }
 
+/// A number as a string, as a command in the log has it.
+public void repBulkNum(ref ByteBuffer o, ulong v) @nogc nothrow
+{
+    char[20] tmp = void;
+    size_t i = tmp.length;
+    do
+    {
+        tmp[--i] = cast(char)('0' + v % 10);
+        v /= 10;
+    }
+    while (v);
+    repBulk(o, tmp[i .. $]);
+}
+
 @hotText
 public void repBulk(ref ByteBuffer o, scope const(char)[] s) @nogc nothrow
 {
@@ -837,9 +851,27 @@ public void repHelp(string cmd)(ref ByteBuffer o) @nogc nothrow
 
 public void repArrayHeader(ref ByteBuffer o, size_t n) @nogc nothrow
 {
-    o.appendByte('*');
-    appendInt(o, cast(long) n);
-    o.append("\r\n");
+    enum MOST = 1 + 20 + 2;
+    auto d = o.freeSpace(MOST); // (at once, as in repBulk)
+    if (d.length == 0)
+        return;
+    immutable wrote = (() @trusted {
+        auto p = d.ptr;
+        *p++ = '*';
+        if (n < 10)
+            *p++ = cast(ubyte)('0' + n);
+        else
+        {
+            char[20] tmp = void;
+            immutable i = formatLong(tmp, cast(long) n);
+            memcpy(p, tmp.ptr + i, tmp.length - i);
+            p += tmp.length - i;
+        }
+        *p++ = '\r';
+        *p++ = '\n';
+        return p - d.ptr;
+    })();
+    o.grow(wrote);
 }
 
 /// Generic encoder (round-trips parseValue output).

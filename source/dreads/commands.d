@@ -873,8 +873,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repArrayHeader(propagationOverride, 3);
                 repBulk(propagationOverride, "PEXPIREAT");
                 repBulk(propagationOverride, args[0].str);
-                char[24] pb = void;
-                repBulk(propagationOverride, pb[0 .. snprintf(pb.ptr, pb.length, "%llu", absMs)]);
+                repBulkNum(propagationOverride, absMs);
             }
             repSimple(o, "OK");
             break;
@@ -1558,9 +1557,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 else if (xx)
                     repBulk(propagationOverride, "XX");
                 repBulk(propagationOverride, "PXAT");
-                char[24] eb = void;
-                auto en = snprintf(eb.ptr, eb.length, "%lld", absExpire);
-                repBulk(propagationOverride, eb[0 .. en]);
+                repBulkNum(propagationOverride, absExpire);
             }
             repInt(o, 1);
             break;
@@ -2038,12 +2035,9 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                     repArrayHeader(propagationOverride, 5 + affected.length);
                     repBulk(propagationOverride, "HPEXPIREAT");
                     repBulk(propagationOverride, args[0].str);
-                    char[24] wb = void;
-                    repBulk(propagationOverride, wb[0 .. snprintf(wb.ptr, wb.length, "%llu", newAt)]);
+                    repBulkNum(propagationOverride, newAt);
                     repBulk(propagationOverride, "FIELDS");
-                    char[24] cb = void;
-                    repBulk(propagationOverride,
-                            cb[0 .. snprintf(cb.ptr, cb.length, "%llu", cast(ulong) affected.length)]);
+                    repBulkNum(propagationOverride, affected.length);
                     foreach (ai; affected[])
                         repBulk(propagationOverride, fields[ai].str);
                 }
@@ -2148,9 +2142,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repBulk(propagationOverride, "HPERSIST");
                 repBulk(propagationOverride, args[0].str);
                 repBulk(propagationOverride, "FIELDS");
-                char[24] cb = void;
-                repBulk(propagationOverride,
-                        cb[0 .. snprintf(cb.ptr, cb.length, "%llu", cast(ulong) affected.length)]);
+                repBulkNum(propagationOverride, affected.length);
                 foreach (ai; affected[])
                     repBulk(propagationOverride, fields[ai].str);
             }
@@ -2225,9 +2217,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                         repBulk(propagationOverride, "HPERSIST");
                         repBulk(propagationOverride, args[0].str);
                         repBulk(propagationOverride, "FIELDS");
-                        char[24] cb = void;
-                        repBulk(propagationOverride,
-                                cb[0 .. snprintf(cb.ptr, cb.length, "%llu", cast(ulong) affected.length)]);
+                        repBulkNum(propagationOverride, affected.length);
                         foreach (ai; affected[])
                             repBulk(propagationOverride, fields[ai].str);
                     }
@@ -2246,12 +2236,9 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                         repArrayHeader(propagationOverride, 5 + affected.length);
                         repBulk(propagationOverride, "HPEXPIREAT");
                         repBulk(propagationOverride, args[0].str);
-                        char[24] wb = void;
-                        repBulk(propagationOverride, wb[0 .. snprintf(wb.ptr, wb.length, "%llu", newAt)]);
+                        repBulkNum(propagationOverride, newAt);
                         repBulk(propagationOverride, "FIELDS");
-                        char[24] cb = void;
-                        repBulk(propagationOverride,
-                                cb[0 .. snprintf(cb.ptr, cb.length, "%llu", cast(ulong) affected.length)]);
+                        repBulkNum(propagationOverride, affected.length);
                         foreach (ai; affected[])
                             repBulk(propagationOverride, fields[ai].str);
                     }
@@ -2370,8 +2357,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                     repArrayHeader(propagationOverride, 6);
                     repBulk(propagationOverride, "HPEXPIREAT");
                     repBulk(propagationOverride, args[0].str);
-                    char[24] tb = void;
-                    repBulk(propagationOverride, tb[0 .. snprintf(tb.ptr, tb.length, "%llu", ttl)]);
+                    repBulkNum(propagationOverride, ttl);
                     repBulk(propagationOverride, "FIELDS");
                     repBulk(propagationOverride, "1");
                     repBulk(propagationOverride, pairs[i].str);
@@ -6808,10 +6794,8 @@ private ulong scanSome(ulong cursor, long count, ref const size_t visited,
 /// *2 [next-cursor][items...]
 private void scanReply(ref ByteBuffer o, ulong nextCursor, const(const(char)[])[] items) @nogc nothrow
 {
-    char[24] b = void;
-    auto n = snprintf(b.ptr, b.length, "%llu", cast(ulong) nextCursor);
     repArrayHeader(o, 2);
-    repBulk(o, b[0 .. n]);
+    repBulkNum(o, nextCursor);
     repArrayHeader(o, items.length);
     foreach (it; items)
         repBulk(o, it);
@@ -7371,9 +7355,7 @@ private void propagatePexpireat(scope const(char)[] key, ulong absMs) @nogc noth
     repArrayHeader(propagationOverride, 3);
     repBulk(propagationOverride, "PEXPIREAT");
     repBulk(propagationOverride, key);
-    char[24] b = void;
-    auto n = snprintf(b.ptr, b.length, "%llu", absMs);
-    repBulk(propagationOverride, b[0 .. n]);
+    repBulkNum(propagationOverride, absMs);
 }
 
 private void propagatePersist(scope const(char)[] key) @nogc nothrow
@@ -7395,9 +7377,7 @@ private void propagateSet(scope const(char)[] key, scope const(char)[] val, ulon
     if (absMs != 0)
     {
         repBulk(propagationOverride, "PXAT");
-        char[24] b = void;
-        auto n = snprintf(b.ptr, b.length, "%llu", absMs);
-        repBulk(propagationOverride, b[0 .. n]);
+        repBulkNum(propagationOverride, absMs);
     }
 }
 

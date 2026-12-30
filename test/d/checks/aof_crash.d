@@ -169,7 +169,9 @@ private string replay(Server s, int round, Report rep)
                 case 8: cmds ~= q("MSET", k("s"), 1, k("s"), 2, k("n"), 3); break;
                 case 9: cmds ~= q("SET", k("e"), 1, "PX", uniform(1, 40, r)); break;
                 case 10: cmds ~= q("GET", k("e")); break;
-                case 11: cmds ~= q("SET", format("big%d", uniform(0, 3, r)), "B".replicate(uniform(0, 200_000, r))); break;
+                case 11: // (a big one in ten: all of them are gigabytes a second, and it is the disk that is tested)
+                    cmds ~= q("SET", format("big%d", uniform(0, 3, r)), "B".replicate(uniform(0, uniform(0, 10, r) ? 200 : 200_000, r)));
+                    break;
                 default: cmds ~= q("UNLINK", k("q"), k("h")); break;
                 }
             cmds ~= [q("MULTI"), q("INCR", "t{x}"), q("RPUSH", "u{x}", 1), q("EXEC")];

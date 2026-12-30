@@ -2,9 +2,10 @@
 /// kin, HGETEX, HSETEX; and the plain FIELDS n f... of HTTL, HPERSIST and HGETDEL.
 module dreads.hashopts;
 
-import dreads.commands : appendSanitized, eqICKeyword, parseLong, resolveExpireMs;
+import dreads.commands : appendSanitized, parseLong, resolveExpireMs;
 import dreads.mem : ByteBuffer;
 import dreads.resp : repError, RVal;
+import dreads.words : is_, wordOf;
 
 nothrow @nogc:
 
@@ -57,8 +58,8 @@ bool hashOpts(HashForm form, string cmd, const(RVal)[] args, ref HashOpts r, ref
     for (size_t i = 0; i < args.length; i++)
     {
         auto w = args[i].str;
-        bool is_(string k) => eqICKeyword(w, k);
-        if (is_("FIELDS"))
+        immutable word = wordOf(w);
+        if (word.is_!"FIELDS")
         {
             if (have)
                 return no(o, "ERR FIELDS keyword specified multiple times");
@@ -76,27 +77,27 @@ bool hashOpts(HashForm form, string cmd, const(RVal)[] args, ref HashOpts r, ref
             r.fields = args[i + 2 .. i + 2 + need];
             i += 1 + need;
         }
-        else if ((expire || setex) && is_("NX"))
+        else if ((expire || setex) && word.is_!"NX")
             r.nx = true;
-        else if ((expire || setex) && is_("XX"))
+        else if ((expire || setex) && word.is_!"XX")
             r.xx = true;
-        else if (expire && is_("GT"))
+        else if (expire && word.is_!"GT")
             r.gt = true;
-        else if (expire && is_("LT"))
+        else if (expire && word.is_!"LT")
             r.lt = true;
-        else if (setex && (is_("FNX") || is_("FXX")))
+        else if (setex && (word.is_!"FNX" || word.is_!"FXX"))
         {
             if (r.fnx || r.fxx)
                 return no(o, "ERR Only one of FXX or FNX arguments can be specified");
-            (is_("FNX") ? r.fnx : r.fxx) = true;
+            (word.is_!"FNX" ? r.fnx : r.fxx) = true;
         }
-        else if (setex ? is_("KEEPTTL") : !expire && is_("PERSIST"))
+        else if (setex ? word.is_!"KEEPTTL" : !expire && word.is_!"PERSIST")
         {
             if (timed)
                 return no(o, twice);
             (setex ? r.keepTtl : r.persist) = true;
         }
-        else if (!expire && (is_("EX") || is_("PX") || is_("EXAT") || is_("PXAT")))
+        else if (!expire && (word.is_!"EX" || word.is_!"PX" || word.is_!"EXAT" || word.is_!"PXAT"))
         {
             if (timed)
                 return no(o, twice);
@@ -105,7 +106,7 @@ bool hashOpts(HashForm form, string cmd, const(RVal)[] args, ref HashOpts r, ref
                 return no(o, "ERR missing expire time");
             if (!parseLong(args[i + 1].str, v))
                 return no(o, "ERR value is not an integer or out of range");
-            if (!hashTime(v, is_("EX") || is_("EXAT"), w.length == 2, cmd, r.absMs, o))
+            if (!hashTime(v, word.is_!"EX" || word.is_!"EXAT", w.length == 2, cmd, r.absMs, o))
                 return false;
             r.hasTtl = true;
             i++;
@@ -129,7 +130,7 @@ bool hashOpts(HashForm form, string cmd, const(RVal)[] args, ref HashOpts r, ref
 bool hashFields(const(RVal)[] args, ref const(RVal)[] fields, ref ByteBuffer o)
 {
     long n;
-    if (args.length < 3 || !eqICKeyword(args[0].str, "FIELDS"))
+    if (args.length < 3 || !wordOf(args[0].str).is_!"FIELDS")
         return no(o, "ERR Mandatory argument FIELDS is missing or not at the right position");
     if (!parseLong(args[1].str, n) || n <= 0)
         return no(o, "ERR Number of fields must be a positive integer");
