@@ -1230,9 +1230,10 @@ public void xgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
 
 /// What the log has of a XREADGROUP: with the time at which it was, as BLOCK. Nobody waits when a log is
 /// read, so that says nothing else there, and an older server that reads it takes no notice.
-private void logReadAt(ref ByteBuffer o, const(RVal)[] args, long count, bool noack, long minIdle, const(RVal)[] streams, ulong now) @nogc nothrow
+private void logReadAt(ref ByteBuffer o, const(RVal)[] args, long count, ref const ReadLimits lim, bool noack, long minIdle,
+        const(RVal)[] streams, ulong now) @nogc nothrow
 {
-    repArrayHeader(o, 4 + (minIdle >= 0 ? 2 : 0) + (count ? 2 : 0) + (noack ? 1 : 0) + 2 + 1 + streams.length);
+    repArrayHeader(o, 4 + (lim.count != ulong.max ? 2 : 0) + (lim.size != ulong.max ? 2 : 0) + (minIdle >= 0 ? 2 : 0) + (count ? 2 : 0) + (noack ? 1 : 0) + 2 + 1 + streams.length);
     repBulk(o, "XREADGROUP");
     repBulk(o, "GROUP");
     repBulk(o, args[1].str);
@@ -1241,6 +1242,16 @@ private void logReadAt(ref ByteBuffer o, const(RVal)[] args, long count, bool no
     {
         repBulk(o, "COUNT");
         repNumber(o, count);
+    }
+    if (lim.count != ulong.max)
+    {
+        repBulk(o, "MAXCOUNT");
+        repNumber(o, lim.count);
+    }
+    if (lim.size != ulong.max)
+    {
+        repBulk(o, "MAXSIZE");
+        repNumber(o, lim.size);
     }
     if (noack)
         repBulk(o, "NOACK");
@@ -1287,7 +1298,121 @@ public ulong untilClaimed(ref Keyspace ks, const(RVal)[] keys, scope const(char)
     return least;
 }
 
-/// XREADGROUP GROUP g c [COUNT n] [NOACK] [CLAIM min-idle] STREAMS key [key...] id [id...]
+/// MAXCOUNT and MAXSIZE of XREAD and XREADGROUP: how much a reply has at most, of all its streams together. The size
+/// is of the reply itself, in bytes; what goes over it is the last entry, and there is always one.
+public struct ReadLimits
+{
+nothrow @nogc:
+    ulong count = ulong.max, size = ulong.max;
+    bool resp3; // the size is as in RESP3; of what goes to the log always as in RESP2: all are to read the same from it
+    private ulong given, used;
+
+    bool on() const pure @safe
+    {
+        return count != ulong.max || size != ulong.max;
+    }
+
+    /// `MAXCOUNT n` or `MAXSIZE n`; false: said what is wrong.
+    bool parse(const(RVal)[] a, ref ByteBuffer o)
+    {
+        immutable ofCount = eqICKeyword(a[0].str, "MAXCOUNT");
+        long n;
+        if (a.length < 2 || !parseLong(a[1].str, n))
+            repError(o, "ERR value is not an integer or out of range");
+        else if (n <= 0)
+            repError(o, ofCount ? "ERR MAXCOUNT must be a positive integer" : "ERR MAXSIZE must be a positive integer");
+        else
+        {
+            (ofCount ? count : size) = n;
+            return true;
+        }
+        return false;
+    }
+
+    /// Does it go with this COUNT? Else said so.
+    bool fits(long perStream, ref ByteBuffer o)
+    {
+        if (perStream <= 0 || count >= perStream)
+            return true;
+        repError(o, "ERR MAXCOUNT must be greater than or equal to COUNT");
+        return false;
+    }
+
+    /// Is there room for one more?
+    bool room() const pure @safe
+    {
+        return given == 0 || given < count && used < size;
+    }
+
+    void open(scope const(char)[] stream) pure @safe
+    {
+        used += (resp3 ? 0 : 4) + bulk(stream.length);
+    }
+
+    void took(StreamID id, scope const(FieldPair)[] pairs) pure @safe
+    {
+        ulong n = 4 + bulk(digits(id.ms) + 1 + digits(id.seq)) + 3 + digits(pairs.length * 2);
+        foreach (ref p; pairs)
+            n += bulk(p.field.length) + bulk(p.value.length);
+        given++;
+        used += n;
+    }
+
+    /// One that is no longer there.
+    void tookGone(StreamID id) pure @safe
+    {
+        given++;
+        used += 4 + bulk(digits(id.ms) + 1 + digits(id.seq)) + (resp3 ? 3 : 5);
+    }
+
+    /// A number after the fields.
+    void also(ulong n) pure @safe
+    {
+        used += 3 + digits(n);
+    }
+
+    /// The stream is done, with `n` entries.
+    void close(size_t n) pure @safe
+    {
+        used += 3 + digits(n);
+    }
+
+    private static ulong bulk(ulong len) pure @safe
+    {
+        return 5 + digits(len) + len;
+    }
+
+    private static uint digits(ulong n) pure @safe
+    {
+        uint d = 1;
+        while (n >= 10)
+        {
+            n /= 10;
+            d++;
+        }
+        return d;
+    }
+}
+
+unittest // MAXSIZE counts what is written
+{
+    ByteBuffer o;
+    ReadLimits l;
+    auto st = StreamID(1234, 56);
+    FieldPair[2] p = [FieldPair("f", "value ten!"), FieldPair("", "x")];
+    repArrayHeader(o, 2);
+    repBulk(o, "name");
+    l.open("name");
+    repEntry(o, st, p[], 4);
+    repInt(o, 1000);
+    repInt(o, 0);
+    l.took(st, p[]);
+    l.also(1000);
+    l.also(0);
+    assert(l.used == o.length);
+}
+
+/// XREADGROUP GROUP g c [COUNT n] [MAXCOUNT n] [MAXSIZE bytes] [NOACK] [CLAIM min-idle] STREAMS key [key...] id [id...]
 public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Arena arena) @nogc nothrow
 {
     if (args.length < 6 || !eqICKeyword(args[0].str, "GROUP"))
@@ -1300,17 +1425,26 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
     long count = 0;
     bool noack = false;
     long minIdle = -1; // of CLAIM: what was delivered that long ago is given too, before the new
+    ReadLimits lim;
     ulong now = nowMs();
     size_t i = 3;
     while (i < args.length && !eqICKeyword(args[i].str, "STREAMS"))
     {
         if (eqICKeyword(args[i].str, "COUNT") && i + 1 < args.length)
         {
-            if (!parseLong(args[i + 1].str, count) || count < 0)
+            if (!parseLong(args[i + 1].str, count))
             {
                 repError(o, "ERR value is not an integer or out of range");
                 return;
             }
+            if (count < 0) // (all)
+                count = 0;
+            i += 2;
+        }
+        else if (eqICKeyword(args[i].str, "MAXCOUNT") || eqICKeyword(args[i].str, "MAXSIZE"))
+        {
+            if (!lim.parse(args[i .. $], o))
+                return;
             i += 2;
         }
         else if (eqICKeyword(args[i].str, "NOACK"))
@@ -1335,7 +1469,7 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
             long ms;
             if (!parseLong(args[i + 1].str, ms) || ms < 0)
             {
-                repError(o, "ERR timeout is not an integer or out of range");
+                repError(o, ms < 0 ? "ERR timeout is negative" : "ERR timeout is not an integer or out of range");
                 return;
             }
             if (ms >= READ_AT_MIN && ms <= now) // from the log: see logReadAt
@@ -1348,19 +1482,21 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
             return;
         }
     }
-    if (i >= args.length)
+    if (i + 1 >= args.length)
     {
         repError(o, "ERR syntax error");
         return;
     }
     auto rest = args[i + 1 .. $];
-    if (rest.length == 0 || rest.length % 2 != 0)
+    if (rest.length % 2 != 0)
     {
         repError(o,
                 "ERR Unbalanced 'xreadgroup' list of streams: for each stream key an ID or '>' must be specified.");
         return;
     }
     auto half = rest.length / 2;
+    if (!lim.fits(count, o))
+        return;
 
     // validate everything upfront
     foreach (k; 0 .. half)
@@ -1378,6 +1514,12 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
             return;
         }
         StreamID ignored;
+        if (rest[half + k].str == "$" || rest[half + k].str == "+")
+        {
+            repError(o, rest[half + k].str == "$" ? "ERR The $ ID" ~ NO_SUCH_ID ~ "$" ~ NO_SUCH_ID_END
+                    : "ERR The + ID" ~ NO_SUCH_ID ~ "+" ~ NO_SUCH_ID_END);
+            return;
+        }
         if (rest[half + k].str != ">" && !parseId(rest[half + k].str, 0, ignored))
         {
             repError(o, "ERR Invalid stream ID specified as stream command argument");
@@ -1423,10 +1565,33 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
         return;
     }
     propagationOverride.clear();
-    logReadAt(propagationOverride, args, count, noack, minIdle, rest, now);
+    logReadAt(propagationOverride, args, count, lim, noack, minIdle, rest, now);
+    if (!lim.on)
+    {
+        repStreamsHeader(o, withData);
+        cast(void) readGroups(ks, rest, gname, cname, count, lim, noack, minIdle, now, o, arena);
+        return;
+    }
+    ByteBuffer streams; // (how many there are is known after)
+    withData = readGroups(ks, rest, gname, cname, count, lim, noack, minIdle, now, streams, arena);
     repStreamsHeader(o, withData);
+    o.append(streams.data);
+}
+
+private enum NO_SUCH_ID = " is meaningless in the context of XREADGROUP: you want to read the history of this consumer by "
+    ~ "specifying a proper ID, or use the > ID to get new messages. The ";
+private enum NO_SUCH_ID_END = " ID would just return an empty result set.";
+
+/// What XREADGROUP has to say of each stream; of how many it did.
+private size_t readGroups(ref Keyspace ks, const(RVal)[] rest, scope const(char)[] gname, scope const(char)[] cname,
+        long count, ref ReadLimits lim, bool noack, long minIdle, ulong now, ref ByteBuffer o, ref Arena arena) @nogc nothrow
+{
+    immutable half = rest.length / 2, limited = lim.on;
+    size_t streams;
     foreach (k; 0 .. half)
     {
+        if (limited && !lim.room)
+            break;
         auto obj = ks.lookup(rest[k].str);
         auto g = obj.stream.groups.get(gname);
         auto spec = rest[half + k].str;
@@ -1435,13 +1600,30 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
             bool ok;
             obj.stream.nextAfter(g.lastDelivered, ok);
             StreamID[] again;
-            if (minIdle >= 0 && claims(*g, obj.stream, now, minIdle))
+            immutable claimed = minIdle >= 0 && claims(*g, obj.stream, now, minIdle);
+            if (!ok && !claimed)
+                continue;
+            if (limited)
+                lim.open(rest[k].str);
+            if (claimed)
             {
                 again = arena.allocArray!StreamID(count && count < g.pending.length ? cast(size_t) count : g.pending.length);
-                again = again[0 .. g.takeOldest(obj.stream, now - minIdle, again)];
+                if (!limited)
+                    again = again[0 .. g.takeOldest(obj.stream, now - minIdle, again)];
+                else
+                {
+                    size_t n; // one by one: those taken are to be delivered
+                    while (n < again.length && lim.room && g.takeOldest(obj.stream, now - minIdle, again[n .. n + 1]))
+                    {
+                        immutable id = again[n++];
+                        obj.stream.getEntry(id, (pairs) { lim.took(id, pairs); return 0; });
+                        auto e = g.pending[g.pelFind(id)];
+                        lim.also(idleOf(e, now));
+                        lim.also(e.deliveryCount);
+                    }
+                    again = again[0 .. n];
+                }
             }
-            if (!ok && again.length == 0)
-                continue;
             auto consumer = g.ensureConsumer(cname, now);
             // count deliverable first
             size_t n = 0;
@@ -1452,17 +1634,31 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
                 auto id = obj.stream.nextAfter(cur, more);
                 if (!more || (count && again.length + n == cast(size_t) count))
                     break;
+                if (limited)
+                {
+                    if (!lim.room)
+                        break;
+                    obj.stream.getEntry(id, (pairs) { lim.took(id, pairs); return 0; });
+                    if (minIdle >= 0)
+                    {
+                        lim.also(0);
+                        lim.also(0);
+                    }
+                }
                 n++;
                 cur = id;
             }
             if (again.length + n > 0)
                 g.markActive(cname, now); // read real data
+            if (limited)
+                lim.close(again.length + n);
+            streams++;
             repStreamHead(o, rest[k].str, again.length + n);
             foreach (id; again)
             {
                 auto e = g.pending[g.pelFind(id)];
                 obj.stream.getEntry(id, (pairs) { repEntry(o, id, pairs, 4); return 0; });
-                repInt(o, cast(long)(e.nobodys ? now : now > e.deliveryTimeMs ? now - e.deliveryTimeMs : 0));
+                repInt(o, cast(long) idleOf(e, now));
                 repInt(o, cast(long) e.deliveryCount);
                 g.pelSet(id, consumer, now, e.deliveryCount + 1);
             }
@@ -1491,15 +1687,28 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
             // deleted from the stream (XDEL/trim) still appear — with a nil field
             // list — so the client can see which pending ids are now gone (#5570).
             size_t n = 0;
+            if (limited)
+                lim.open(rest[k].str);
             foreach (ref pe; g.pendingFrom(after))
             {
                 if (pe.id > after && pe.of(cname))
                 {
+                    if (limited)
+                    {
+                        if (!lim.room)
+                            break;
+                        immutable id = pe.id;
+                        if (obj.stream.getEntry(id, (pairs) { lim.took(id, pairs); return 0; }) < 0)
+                            lim.tookGone(id);
+                    }
                     n++;
                     if (count && n == cast(size_t) count)
                         break;
                 }
             }
+            if (limited)
+                lim.close(n);
+            streams++;
             repStreamHead(o, rest[k].str, n);
             size_t emitted = 0;
             foreach (ref pe; g.pendingFrom(after))
@@ -1510,7 +1719,7 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
                 {
                     auto id = pe.id;
                     if (obj.stream.getEntry(id, (pairs) { repEntry(o, id, pairs); return 0; }) >= 0)
-                        g.pelSet(id, pe.consumer, now, pe.deliveryCount + 1); // (delivered again)
+                        g.pelAgain(pe, now);
                     else
                     {
                         repArrayHeader(o, 2); // gone from the stream: [id, nil]
@@ -1522,6 +1731,13 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
             }
         }
     }
+    return streams;
+}
+
+/// For how long it is with who has it, as CLAIM says it: of what nobody has, since ever.
+private ulong idleOf(ref const PelEntry e, ulong now) @nogc nothrow
+{
+    return e.nobodys ? now : now > e.deliveryTimeMs ? now - e.deliveryTimeMs : 0;
 }
 
 /// XACK key group id [id ...]

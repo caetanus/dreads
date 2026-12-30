@@ -16336,7 +16336,7 @@ private bool serveBlockingSwitch(ref Conn c, scope const(char)[] uname,
             if (blockAt + 1 >= args.length || !parseLong(args[blockAt + 1].str, blockMs)
                     || blockMs < 0)
             {
-                repError(o, "ERR timeout is not an integer or out of range");
+                badBlockTime(o, blockMs);
                 return true;
             }
             xreadBlock(c, args, cast(size_t) blockAt, cast(ulong) blockMs, o, arena);
@@ -16379,7 +16379,7 @@ private bool serveBlockingSwitch(ref Conn c, scope const(char)[] uname,
             if (blockAt + 1 >= cast(ptrdiff_t) args.length
                     || !parseLong(args[blockAt + 1].str, blockMs) || blockMs < 0)
             {
-                repError(o, "ERR timeout is not an integer or out of range");
+                badBlockTime(o, blockMs);
                 return true;
             }
             immutable xrgErrPrev = gTotalErrorReplies;
@@ -16444,6 +16444,11 @@ private void raftServe(ref Conn c, scope const(ubyte)[] cmd, ref ByteBuffer rep)
     gRespProto = c.resp3 ? 3 : 2; // others ran meanwhile
     if (tScriptHold)
         scriptHoldWait();
+}
+
+pragma(inline, false) private void badBlockTime(ref ByteBuffer o, long ms) nothrow
+{
+    repError(o, ms < 0 ? "ERR timeout is negative" : "ERR timeout is not an integer or out of range");
 }
 
 /// Is this XREADGROUP one that waits: BLOCK, only new messages, not in a
