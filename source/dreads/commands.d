@@ -167,7 +167,7 @@ private immutable ubyte[gCmdCats.length] gNothing = () {
         "rpushx", "hdel", "hsetnx", "hsetex", "sadd", "srem", "smove", "zrem", "zremrangebyrank",
         "zremrangebyscore", "zremrangebylex", "xdel", "xtrim", "xack", "pfadd", "json.del",
         "json.forget", "vrem");
-    put(NIL, "getdel", "lpop", "rpop", "lmove", "rpoplpush", "lmpop", "zmpop", "spop", "xadd",
+    put(NIL, "getdel", "lpop", "rpop", "lmove", "lmovem", "rpoplpush", "lmpop", "zmpop", "spop", "xadd",
         "json.set");
     put(EMPTY, "lpop", "rpop", "spop", "zpopmin", "zpopmax");
     assert(n == 0, "a name above is not a command");
@@ -3540,6 +3540,13 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             repInt(o, cast(long) newLen);
             break;
         }
+    case cmdIx!"increx":
+        {
+            import dreads.increx : increx;
+
+            increx(ks, args, o);
+            break;
+        }
     case cmdIx!"incrbyfloat":
         {
             if (args.length != 2)
@@ -3705,6 +3712,13 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             lmove(ks, args[0].str, args[1].str, fromLeft, toLeft, o, arena);
             break;
         }
+    case cmdIx!"lmovem":
+        {
+            import dreads.listmove : lmovem;
+
+            lmovem(ks, args, o, arena);
+            break;
+        }
     case cmdIx!"rpoplpush":
         {
             if (args.length != 2)
@@ -3829,8 +3843,10 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             break;
         }
     case cmdIx!"sintercard":
+    case cmdIx!"sunioncard":
+    case cmdIx!"sdiffcard":
         {
-            sintercard(ks, args, o, arena);
+            setCard(ks, args, letter(1), o, arena);
             break;
         }
     case cmdIx!"sinterstore":
@@ -5037,33 +5053,38 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
         }
     case cmdIx!"brpoplpush":
     case cmdIx!"blmove":
+    case cmdIx!"blmovem":
     case cmdIx!"blmpop":
     case cmdIx!"bzmpop":
         {
             // rewrite into the non-blocking command and run it in place
             // (BLMPOP/BZMPOP carry the timeout FIRST; the others carry it last)
             bool leading = uname == "BLMPOP" || uname == "BZMPOP";
-            size_t minArgs = leading ? 4 : (uname == "BLMOVE" ? 5 : 3);
+            immutable many = uname == "BLMOVEM"; // (its timeout is in the middle)
+            size_t minArgs = leading ? 4 : (many || uname == "BLMOVE" ? 5 : 3);
             if (args.length < minArgs)
             {
                 repError(o, "ERR wrong number of arguments");
                 break;
             }
-            auto tmoTok = leading ? args[0].str : args[$ - 1].str;
+            auto tmoTok = args[leading ? 0 : many ? 4 : args.length - 1].str;
             double tmo;
             if (!parseDouble(tmoTok, tmo) || tmo < 0)
             {
                 repError(o, "ERR timeout is not a float or out of range");
                 break;
             }
-            auto rest = leading ? args[1 .. $] : args[0 .. $ - 1];
+            auto rest = leading ? args[1 .. $] : args[0 .. many ? 4 : args.length - 1];
+            auto more = many ? args[5 .. $] : null;
             auto verb = uname == "BRPOPLPUSH" ? "RPOPLPUSH"
-                : (uname == "BLMOVE" ? "LMOVE" : (uname == "BLMPOP" ? "LMPOP" : "ZMPOP"));
-            auto sub = arena.allocArray!RVal(1 + rest.length);
+                : many ? "LMOVEM" : (uname == "BLMOVE" ? "LMOVE" : (uname == "BLMPOP" ? "LMPOP" : "ZMPOP"));
+            auto sub = arena.allocArray!RVal(1 + rest.length + more.length);
             sub[0].type = RType.BulkString;
             sub[0].str = verb;
             foreach (i, ref a; rest)
                 sub[1 + i] = a;
+            foreach (i, ref a; more)
+                sub[1 + rest.length + i] = a;
             RVal cmd2;
             cmd2.type = RType.Array;
             cmd2.arr = sub;
@@ -5966,7 +5987,7 @@ private void listPop(ref Keyspace ks, const(RVal)[] args, bool fromHead, ref Byt
     ks.delIfEmpty(args[0].str, obj);
 }
 
-private bool parseSide(scope const(char)[] s, out bool left) @nogc nothrow
+package bool parseSide(scope const(char)[] s, out bool left) @nogc nothrow
 {
     if (eqICKeyword(s, "LEFT"))
     {
@@ -6161,11 +6182,12 @@ private void srandmember(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
         repBulk(o, obj.set.keyAt(slot));
 }
 
-private void sintercard(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Arena arena) @nogc nothrow
+/// SINTERCARD, SUNIONCARD, SDIFFCARD (op: 'I', 'U', 'D'). APPROX allows a guess; ours is the number.
+private void setCard(ref Keyspace ks, const(RVal)[] args, char op, ref ByteBuffer o, ref Arena arena) @nogc nothrow
 {
     if (args.length < 2)
     {
-        arityErr(o, "sintercard");
+        arityErr(o, op == 'I' ? "sintercard" : op == 'U' ? "sunioncard" : "sdiffcard");
         return;
     }
     long numkeys;
@@ -6174,28 +6196,32 @@ private void sintercard(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, r
         repError(o, "ERR numkeys should be greater than 0");
         return;
     }
-    if (args.length < 1 + cast(size_t) numkeys)
+    if (numkeys > args.length - 1)
     {
         repError(o, "ERR Number of keys can't be greater than number of args");
         return;
     }
     long limit = 0;
     auto rest = args[1 + cast(size_t) numkeys .. $];
-    if (rest.length == 2 && eqICKeyword(rest[0].str, "LIMIT"))
+    for (size_t i = 0; i < rest.length; i++)
     {
-        if (!parseLong(rest[1].str, limit) || limit < 0)
+        if (op == 'U' && eqICKeyword(rest[i].str, "APPROX"))
+            continue;
+        if (!eqICKeyword(rest[i].str, "LIMIT") || i + 1 >= rest.length)
+        {
+            repError(o, "ERR syntax error");
+            return;
+        }
+        if (!parseLong(rest[++i].str, limit) || limit < 0)
         {
             repError(o, "ERR LIMIT can't be negative");
             return;
         }
     }
-    else if (rest.length != 0)
-    {
-        repError(o, "ERR syntax error");
-        return;
-    }
     auto keys = args[1 .. 1 + cast(size_t) numkeys];
     auto sets = arena.allocArray!(const(SmallSet)*)(keys.length);
+    size_t k; // those that are there
+    bool empty; // no member can count
     foreach (i, ref a; keys)
     {
         bool wrong;
@@ -6205,29 +6231,36 @@ private void sintercard(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, r
             repWrongType(o);
             return;
         }
-        if (obj is null)
-        {
-            repInt(o, 0);
-            return;
-        }
-        sets[i] = &obj.set();
+        if (obj !is null)
+            sets[k++] = &obj.set();
+        else if (op == 'I' || op == 'D' && i == 0)
+            empty = true;
     }
-    long n = 0;
-    outer: foreach (i; 0 .. sets[0].capacity)
+    if (empty || k == 0)
     {
-        if (!sets[0].slotLive(i))
-            continue;
-        auto m = sets[0].keyAt(i);
-        foreach (s; sets[1 .. $])
-        {
-            if (!s.exists(m))
-                continue outer;
-        }
-        n++;
-        if (limit && n == limit)
-            break;
+        repInt(o, 0);
+        return;
     }
-    repInt(o, n);
+    // of the first set those in all the others, or in none; of a union, of each set those in none before it
+    long n = op == 'U' ? cast(long) sets[0].length : 0;
+    outer: foreach (of; (op == 'U' ? 1 : 0) .. (op == 'U' ? k : 1))
+    {
+        auto others = op == 'U' ? sets[0 .. of] : sets[1 .. k];
+        if (limit && n >= limit)
+            break;
+        next: foreach (i; 0 .. sets[of].capacity)
+        {
+            if (!sets[of].slotLive(i))
+                continue;
+            auto m = sets[of].keyAt(i);
+            foreach (s; others)
+                if (s.exists(m) != (op == 'I'))
+                    continue next;
+            if (++n == limit)
+                break outer;
+        }
+    }
+    repInt(o, limit && n > limit ? limit : n);
 }
 
 /// SINTERSTORE / SUNIONSTORE / SDIFFSTORE (op: 'I', 'U', 'D').
@@ -7362,7 +7395,7 @@ private void propagatePersist(scope const(char)[] key) @nogc nothrow
 }
 
 /// SET with any option is logged canonically: SET key val [PXAT absMs].
-private void propagateSet(scope const(char)[] key, scope const(char)[] val, ulong absMs) @nogc nothrow
+package void propagateSet(scope const(char)[] key, scope const(char)[] val, ulong absMs) @nogc nothrow
 {
     propagationOverride.clear();
     repArrayHeader(propagationOverride, absMs != 0 ? 5 : 3);
@@ -7671,12 +7704,12 @@ public bool isWriteCommand(scope const(char)[] uname) @nogc nothrow
     switch (uname)
     {
     case "SET", "SETNX", "GETSET", "APPEND", "INCR", "DECR", "INCRBY", "DECRBY", "MSET":
-    case "SETEX", "PSETEX", "GETDEL", "DELEX", "DELIFEQ", "SETRANGE", "INCRBYFLOAT", "MSETNX", "MSETEX":
+    case "SETEX", "PSETEX", "GETDEL", "DELEX", "DELIFEQ", "SETRANGE", "INCRBYFLOAT", "INCREX", "MSETNX", "MSETEX":
     case "DEL", "UNLINK", "FLUSHALL", "FLUSHDB", "RENAME", "RENAMENX", "COPY", "RESTORE":
     case "SWAPDB", "MOVE":
     case "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST":
     case "LPUSH", "RPUSH", "LPOP", "RPOP", "LSET", "LREM", "LPUSHX", "RPUSHX":
-    case "LTRIM", "LINSERT", "LMOVE", "RPOPLPUSH":
+    case "LTRIM", "LINSERT", "LMOVE", "LMOVEM", "RPOPLPUSH":
     case "HSET", "HMSET", "HDEL", "HINCRBY", "HSETNX", "HINCRBYFLOAT", "HGETDEL":
     case "HEXPIRE", "HPEXPIRE", "HEXPIREAT", "HPEXPIREAT", "HPERSIST", "HSETEX":
     case "SADD", "SREM", "SPOP", "SMOVE", "SINTERSTORE", "SUNIONSTORE", "SDIFFSTORE":
@@ -7795,13 +7828,13 @@ private immutable bool[gCmdCats.length] gRaftLogsByIdx = () {
     size_t n;
     foreach (i, c; gCmdCats)
         foreach (name; ["getex", "hgetex", "blpop", "brpop", "bzpopmin", "bzpopmax",
-                "blmove", "brpoplpush", "blmpop", "bzmpop"])
+                "blmove", "blmovem", "brpoplpush", "blmpop", "bzmpop"])
             if (c.name == name)
             {
                 t[i] = true;
                 n++;
             }
-    assert(n == 10, "a name above is not a command");
+    assert(n == 11, "a name above is not a command");
     return t;
 }();
 

@@ -2656,6 +2656,7 @@ bool replyOff, replySkipNext, replyCmdExempt;
     // self-invalidate (they carry the gen they were registered with); who is woken looks again.
     LocalManualEvent blockEvt;
     ObjType waitsFor; // a list or a sorted set: what else comes to the key is not for it
+    size_t waitsMany; // it is served when there are so many (BLMOVEM ... EXACTLY): until then the next in line is
     bool popSent; // under raft: what it waits for is asked for
     bool popAwaited; // another waits for that, to ask after it
     bool blockEvtInit;
@@ -3636,22 +3637,22 @@ private struct WaiterQ
         return true;
     }
 
-    // The first live one that waits for a `kind`, or null.
-    Conn* front(ObjType kind) nothrow @trusted
+    // The first live one that waits for a `kind` and is content with `items`, or null.
+    Conn* front(ObjType kind, size_t items) nothrow @trusted
     {
         Conn* got;
         if (!empty)
-            first(1, kind, (Conn* w) nothrow { got = w; return false; });
+            first(1, items, kind, (Conn* w) nothrow { got = w; return false; });
         return got;
     }
 
-    // Visit the first `n` live waiters for a `kind` in order, until `dg` says stop.
-    void first(size_t n, ObjType kind, scope bool delegate(Conn*) nothrow dg) nothrow @trusted
+    // Visit the first `n` live waiters for a `kind`, content with `items`, in order, until `dg` says stop.
+    void first(size_t n, size_t items, ObjType kind, scope bool delegate(Conn*) nothrow dg) nothrow @trusted
     {
         foreach (i; 0 .. q.length)
         {
             auto e = q[i];
-            if (e.c is null || e.c.bwGen != e.gen || e.c.waitsFor != kind || !connAlive(e.c))
+            if (e.c is null || e.c.bwGen != e.gen || e.c.waitsFor != kind || e.c.waitsMany > items || !connAlive(e.c))
                 continue;
             if (n-- == 0 || !dg(e.c))
                 return;
@@ -3881,9 +3882,10 @@ private WaiterQ* waitQ(int db, scope const(char)[] key, bool create) nothrow @tr
 // Register `c` as a waiter on each key (dedup) for a fresh block. Bumps the
 // connection's generation so any lingering entries from a previous block become
 // stale (trimmed lazily). Call once, at the start of blocking.
-private void waitRegister(int db, scope const(RVal)[] keys, ObjType kind, Conn* c) nothrow @trusted
+private void waitRegister(int db, scope const(RVal)[] keys, ObjType kind, Conn* c, size_t many = 1) nothrow @trusted
 {
     c.waitsFor = kind;
+    c.waitsMany = many;
     c.bwGen++;
     foreach (i, ref k; keys)
     {
@@ -3948,12 +3950,12 @@ private void wakeAllBlockWaiters() nothrow @trusted
 
 // Wake the live front waiter of `key` (posts the wake; the fiber resumes in loop
 // context and re-verifies via lookup). Front-trims stale/dead first.
-private void signalKey(int db, scope const(char)[] key, ObjType kind) nothrow @trusted
+private void signalKey(int db, scope const(char)[] key, ObjType kind, size_t items) nothrow @trusted
 {
     auto p = gWaiters[db].get(key);
     if (p is null)
         return;
-    auto c = p.front(kind);
+    auto c = p.front(kind, items);
     if (c is null)
         return;
     if (c.blockEvtInit)
@@ -3967,12 +3969,15 @@ private void signalKey(int db, scope const(char)[] key, ObjType kind) nothrow @t
 // hasn't resumed between the two pipelined commands, and without this gate the
 // second command would steal the value it just pushed. The woken front waiter, by
 // contrast, IS the front (or the deque is empty), so it serves normally.
-private bool keyHeldByOther(int db, scope const(char)[] key, ObjType kind, Conn* c) nothrow @trusted
+private bool keyHeldByOther(ref Keyspace ks, scope const(char)[] key, ObjType kind, Conn* c) nothrow @trusted
 {
-    auto p = gWaiters[db].get(key);
+    auto p = gWaiters[ks.db].get(key);
     if (p is null)
         return false;
-    auto f = p.front(kind);
+    auto o = ks.lookup(key);
+    if (o is null || o.type != kind)
+        return false; // (there is nothing to take before one's turn)
+    auto f = p.front(kind, o.containerLen);
     return f !is null && f !is c;
 }
 
@@ -3987,7 +3992,7 @@ private bool mayAsk(int db, scope const(char)[] key, Conn* c, size_t items) noth
     if (p is null)
         return true;
     bool mine = false;
-    p.first(items, c.waitsFor, (Conn* w) nothrow {
+    p.first(items, items, c.waitsFor, (Conn* w) nothrow {
         mine = w is c;
         if (!mine && !w.popSent)
         {
@@ -4122,9 +4127,9 @@ private void wakeKey(int db, ref Keyspace ks, scope const(char)[] key) nothrow @
     if (o !is null && o.type != ObjType.str && o.containerLen > 0)
     {
         if (gReplicator is null)
-            signalKey(db, key, o.type);
+            signalKey(db, key, o.type, o.containerLen);
         else
-            p.first(o.containerLen, o.type, (Conn* w) nothrow {
+            p.first(o.containerLen, o.containerLen, o.type, (Conn* w) nothrow {
                 if (w.blockEvtInit)
                     w.blockEvt.emit();
                 return true;
@@ -9392,13 +9397,13 @@ private immutable bool[gCmdCats.length] gPureDispatch = () {
                 "expire", "pexpire", "expireat", "pexpireat", "ttl", "pttl",
                 "persist", "expiretime", "pexpiretime", "lpush", "rpush",
                 "lpushx", "rpushx", "lpop", "rpop", "llen", "lrange", "lindex",
-                "lset", "linsert", "lrem", "ltrim", "lpos", "lmove",
+                "lset", "linsert", "lrem", "ltrim", "lpos", "lmove", "lmovem",
                 "rpoplpush", "lmpop", "hset", "hget", "hdel", "hlen", "hmget",
                 "hmset", "hgetall", "hkeys", "hvals", "hexists", "hincrby",
                 "hincrbyfloat", "hsetnx", "hstrlen", "hrandfield", "sadd",
                 "srem", "sismember", "smismember", "scard", "smembers", "spop",
                 "srandmember", "smove", "sinter", "sunion", "sdiff",
-                "sinterstore", "sunionstore", "sdiffstore", "sintercard",
+                "sinterstore", "sunionstore", "sdiffstore", "sintercard", "sunioncard", "sdiffcard", "increx",
                 "zadd", "zrem", "zscore", "zmscore", "zcard", "zcount",
                 "zincrby", "zrange", "zrevrange", "zrangebyscore",
                 "zrevrangebyscore", "zrangebylex", "zrevrangebylex", "zrank",
@@ -9419,7 +9424,7 @@ private immutable bool[gCmdCats.length] gPureDispatch = () {
 private immutable bool[gCmdCats.length] gCmdBlockingHop = () {
     bool[gCmdCats.length] t;
     foreach (i, c; gCmdCats)
-        foreach (name; ["blpop", "brpop", "bzpopmin", "bzpopmax", "blmove",
+        foreach (name; ["blpop", "brpop", "bzpopmin", "bzpopmax", "blmove", "blmovem",
                 "brpoplpush", "blmpop", "bzmpop", "xread", "xreadgroup"])
             if (c.name == name)
                 t[i] = true;
@@ -13067,7 +13072,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             raftCmd(cmd, rawCmd, o);
             return true;
         }
-    case "BLPOP", "BRPOP", "BZPOPMIN", "BZPOPMAX", "BLMOVE", "BRPOPLPUSH",
+    case "BLPOP", "BRPOP", "BZPOPMIN", "BZPOPMAX", "BLMOVE", "BLMOVEM", "BRPOPLPUSH",
          "XREAD", "XREADGROUP", "BLMPOP", "BZMPOP":
         // Blocking family: served by the shared switch (also entered by
         // remoteBlockServe for hopped blocks — phase 2.5b). False ⇒ not a
@@ -16011,7 +16016,7 @@ private void migrateCommand(ref Conn c, const(RVal)[] arr, ref ByteBuffer o) not
 /// Redis timeouts are seconds as a double; 0 = block forever.
 // Parse a blocking timeout (seconds, float). Returns null on success, else the
 // exact Redis error: negative, out of range, or not-a-float.
-private const(char)[] parseTimeout(scope const(char)[] s, out ulong ms) nothrow
+private string parseTimeout(scope const(char)[] s, out ulong ms) nothrow
 {
     import dreads.commands : parseDouble;
 
@@ -16291,6 +16296,26 @@ private bool serveBlockingSwitch(ref Conn c, scope const(char)[] uname,
             statBlockingReply(uname, o, ob, eb);
             return true;
         }
+    case "BLMOVEM":
+        {
+            import dreads.listmove : ManyAsked, manyNeeded;
+
+            ManyAsked a; // the sides are looked at before the timeout, the count after it
+            ulong timeoutMs;
+            string wrong = args.length < 5 ? "ERR wrong number of arguments for 'blmovem' command"
+                : a.read(args[2].str, args[3].str, null);
+            if (wrong is null)
+                wrong = parseTimeout(args[4].str, timeoutMs);
+            if (wrong !is null)
+            {
+                repError(o, wrong);
+                return true;
+            }
+            immutable eb = gTotalErrorReplies, ob = o.length;
+            blockingRetry(c, cmd.arr[0 .. 5], "LMOVEM", "*-1\r\n", timeoutMs, o, arena, args[5 .. $], manyNeeded(args));
+            statBlockingReply(uname, o, ob, eb);
+            return true;
+        }
     case "XREAD":
         {
             // only the BLOCK form is handled here; plain XREAD dispatches
@@ -16382,7 +16407,7 @@ private bool serveBlockingSwitch(ref Conn c, scope const(char)[] uname,
             }
             immutable eb = gTotalErrorReplies, ob = o.length;
             blockingRetry(c, cmd.arr[1 .. $], uname == "BLMPOP" ? "LMPOP" : "ZMPOP",
-                    "*-1\r\n", timeoutMs, o, arena, true);
+                    "*-1\r\n", timeoutMs, o, arena);
             statBlockingReply(uname, o, ob, eb);
             return true;
         }
@@ -16487,6 +16512,10 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
     }
     immutable isStream = uname == "XREADGROUP";
     immutable leading = uname == "BLMPOP" || uname == "BZMPOP";
+    immutable many = uname == "BLMOVEM";
+    import dreads.listmove : manyNeeded;
+
+    immutable size_t needed = many ? manyNeeded(args) : 1;
     immutable anyKey = uname == "BLPOP" || uname == "BRPOP" || uname == "BZPOPMIN" || uname == "BZPOPMAX";
     bool oneShot = c.inMulti || c.inExec;
     ulong timeoutMs;
@@ -16501,15 +16530,15 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
     }
     else
     {
-        immutable size_t least = leading ? 4 : uname == "BLMOVE" ? 5 : uname == "BRPOPLPUSH" ? 3 : 2;
-        if (args.length < least || (!leading && !anyKey && args.length != least))
+        immutable size_t least = leading ? 4 : many || uname == "BLMOVE" ? 5 : uname == "BRPOPLPUSH" ? 3 : 2;
+        if (args.length < least || (!leading && !anyKey && !many && args.length != least))
         {
             repError(o, uname == "BLMPOP" ? "ERR wrong number of arguments for 'blmpop' command"
                     : uname == "BZMPOP" ? "ERR wrong number of arguments for 'bzmpop' command"
-                    : "ERR wrong number of arguments");
+                    : many ? "ERR wrong number of arguments for 'blmovem' command" : "ERR wrong number of arguments");
             return true;
         }
-        if (auto terr = parseTimeout(args[leading ? 0 : args.length - 1].str, timeoutMs))
+        if (auto terr = parseTimeout(args[leading ? 0 : many ? 4 : args.length - 1].str, timeoutMs))
         {
             repError(o, terr);
             return true;
@@ -16523,7 +16552,7 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
             keys = args[2 .. 2 + cast(size_t) nk];
     }
     immutable type = isStream ? ObjType.stream : uname[0 .. 2] == "BZ" ? ObjType.zset : ObjType.list;
-    immutable nil = gRespProto >= 3 ? "_\r\n" : !isStream && !anyKey && !leading ? "$-1\r\n" : "*-1\r\n";
+    immutable nil = gRespProto >= 3 ? "_\r\n" : !isStream && !anyKey && !leading && !many ? "$-1\r\n" : "*-1\r\n";
     // the client's, when nothing came: BLMOVE has a null array too, but in a transaction
     immutable gone = oneShot ? nil : gRespProto >= 3 ? nil : "*-1\r\n";
     immutable db = c.dbp.db;
@@ -16559,7 +16588,7 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
             if (!registered)
             {
                 ensureBlockEvt(&c);
-                waitRegister(db, keys, type, &c);
+                waitRegister(db, keys, type, &c, needed);
                 registered = true;
             }
             ec = c.blockEvt.emitCount;
@@ -16602,7 +16631,7 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
                     repError(o, "WRONGTYPE Operation against a key holding the wrong kind of value");
                     return true;
                 }
-                if (obj is null || obj.containerLen == 0)
+                if (obj is null || obj.containerLen < needed)
                     continue;
                 if ((anyKey || keys.length == 1) && !mayAsk(db, k.str, &c, obj.containerLen))
                 {
@@ -16773,7 +16802,7 @@ private void blockingPop(ref Conn c, const(RVal)[] args, bool fromLeft,
             }
             if (obj is null || obj.list.length == 0)
                 continue;
-            if (keyHeldByOther(db, k.str, ObjType.list, &c))
+            if (keyHeldByOther(*c.dbp, k.str, ObjType.list, &c))
                 continue; // FIFO: an earlier-blocked client serves this key first
             repArrayHeader(o, 2);
             repBulk(o, k.str);
@@ -16865,7 +16894,7 @@ private void blockingZPop(ref Conn c, const(RVal)[] args, bool popMax,
             }
             if (obj is null || obj.zset.length == 0)
                 continue;
-            if (keyHeldByOther(db, k.str, ObjType.zset, &c))
+            if (keyHeldByOther(*c.dbp, k.str, ObjType.zset, &c))
                 continue; // FIFO: an earlier-blocked client serves this key first
             const(char)[] victim;
             repArrayHeader(o, 3);
@@ -16937,7 +16966,7 @@ private int blockSourceState(ref Conn c, const(RVal)[] keys, ObjType t) nothrow
 /// AOF sees (via the normal executeCommand path is bypassed here, so log it).
 private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
         string nilReply, ulong timeoutMs, ref ByteBuffer o, ref Arena arena,
-        bool skipFirst = false) nothrow
+        const(RVal)[] more = null, size_t needed = 1) nothrow
 {
     // NOT static: a blocked fiber yields while OTHER fibers run blockingRetry, and
     // a shared TLS buffer would be overwritten with another client's command — the
@@ -16945,16 +16974,19 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
     ByteBuffer synth; // rebuilt command bytes (must survive across the block's yields)
     ByteBuffer attempt; // dispatch reply staging
     synth.clear();
-    auto argTokens = skipFirst ? parts[1 .. $] : parts[1 .. $];
-    repArrayHeader(synth, 1 + argTokens.length);
+    auto argTokens = parts[1 .. $];
+    repArrayHeader(synth, 1 + argTokens.length + more.length); // (`more`: what came after the timeout)
     repBulk(synth, verb);
     foreach (ref p; argTokens)
+        repBulk(synth, p.str);
+    foreach (ref p; more)
         repBulk(synth, p.str);
 
     // the blocking key set: LMOVE/RPOPLPUSH block on the source (argTokens[0]);
     // LMPOP/ZMPOP block on the `numkeys` keys after the count (argTokens[1..1+N]).
     const(RVal)[] blockKeys;
-    if (verb == "LMOVE" || verb == "RPOPLPUSH")
+    immutable moves = verb == "LMOVE" || verb == "RPOPLPUSH" || verb == "LMOVEM";
+    if (moves)
     {
         if (argTokens.length >= 1)
             blockKeys = argTokens[0 .. 1];
@@ -16977,7 +17009,7 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
     scope (exit)
         if (registered)
         {
-            waitOver(&c, blockKeys, verb == "LMOVE" || verb == "RPOPLPUSH" ? argTokens[1].str : null);
+            waitOver(&c, blockKeys, moves ? argTokens[1].str : null);
         }
     // the rewritten command replies through the connection's protocol, so the
     // "nothing to serve" sentinel is `_` under RESP3
@@ -16985,7 +17017,7 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
     // nothing came: BLMOVE and BRPOPLPUSH say so with a null array, though what they move is
     // a string
     // (in a transaction, where nobody waits, a null string)
-    auto gone = gRespProto >= 3 ? nil : c.inMulti || c.inExec ? "$-1\r\n" : "*-1\r\n";
+    auto gone = gRespProto >= 3 ? nil : c.inMulti || c.inExec ? nil : "*-1\r\n";
     for (;;)
     {
         servePass(c);
@@ -17007,7 +17039,7 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
         // inline — queue behind it (see keyHeldByOther / blockingPop). Multi-key
         // BLMPOP/BZMPOP is left to dispatch's own first-with-data pick.
         immutable srcHeld = blockKeys.length == 1
-            && keyHeldByOther(db, blockKeys[0].str, srcType, &c);
+            && keyHeldByOther(*c.dbp, blockKeys[0].str, srcType, &c);
         if ((firstPass || st == 1) && !srcHeld)
         {
             dispatch(cmd2, *c.dbp, attempt, arena);
@@ -17049,7 +17081,7 @@ private void blockingRetry(ref Conn c, const(RVal)[] parts, string verb,
         {
             ensureBlockEvt(&c);
             if (blockKeys.length)
-                waitRegister(db, blockKeys, srcType, &c);
+                waitRegister(db, blockKeys, srcType, &c, needed);
             registered = true;
         }
         flushBeforeBlock(c, o); // send replies to earlier pipelined cmds before parking

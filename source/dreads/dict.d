@@ -352,7 +352,10 @@ public bool canonicalInt(scope const(char)[] v, out long iv) @nogc nothrow @trus
         if (c < '0' || c > '9')
             return false;
         if (acc > (long.max - (c - '0')) / 10)
-            return false; // magnitude overflow (long.min still caught by round-trip)
+        {
+            iv = long.min;
+            return v == "-9223372036854775808"; // (the one that has no positive)
+        }
         acc = acc * 10 + (c - '0');
     }
     iv = neg ? -acc : acc;

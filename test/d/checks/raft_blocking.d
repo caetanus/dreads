@@ -29,6 +29,7 @@ private immutable Case[] CASES = [
     Case("BLPOP", &list, (k, t) => q("BLPOP", k, t)),
     Case("BRPOP", &list, (k, t) => q("BRPOP", none(k), k, t)),
     Case("BLMOVE", &list, (k, t) => q("BLMOVE", k, other(k), "LEFT", "RIGHT", t)),
+    Case("BLMOVEM", &list, (k, t) => q("BLMOVEM", k, other(k), "LEFT", "LEFT", t, "EXACTLY", 2, "OBO")),
     Case("BRPOPLPUSH", &list, (k, t) => q("BRPOPLPUSH", k, other(k), t)),
     Case("BLMPOP", &list, (k, t) => q("BLMPOP", t, 2, none(k), k, "LEFT", "COUNT", 2)),
     Case("BZPOPMIN", &zset, (k, t) => q("BZPOPMIN", k, t)),
