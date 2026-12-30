@@ -3025,7 +3025,8 @@ private struct TxPub
     string exchange;
     string rkey;
     bool mandatory;
-    immutable(ubyte)[] record; // the framed record, ready to route on commit
+    ubyte[] record; // the framed record, ready to route on commit (nobody else's)
+    string[] copies; // routing keys of CC and BCC
 }
 
 private struct TxSettle
@@ -6220,8 +6221,13 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     c.chans.remove(chan);
                     return true;
                 }
-                commitTx(c, chan, *ch, o);
-                method(o, chan, 90, 21); // commit-ok
+                if (commitTx(c, chan, *ch, o))
+                    method(o, chan, 90, 21); // commit-ok
+                else
+                {
+                    channelClose(o, chan, 406, "PRECONDITION_FAILED - partial tx completion", 0, 0);
+                    requeueAndDropChannel(c, chan);
+                }
             }
             else if (mth == 30) // rollback: drop the buffers (acks stay un-applied
             {                    //  -> messages remain unacked / redeliverable)
@@ -6249,8 +6255,15 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
 
 /// Apply a channel's buffered transaction (tx.commit): route the buffered
 /// publishes then apply the buffered acks/nacks/rejects, then clear the buffers.
-private void commitTx(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuffer o) nothrow @trusted
+/// False: a queue that refuses when it is full (x-overflow) refused one; the others are in.
+private bool commitTx(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuffer o) nothrow @trusted
 {
+    import dreads.shard : sharded, shardOfSlot;
+    import dreads.slots : keyToSlot;
+
+    bool refused;
+    ulong[(MAX_SHARDS + 63) / 64] sentTo; // the shards that were sent something,
+    string[] oneOf; // and a queue of each
     foreach (ref tp; ch.txPubs)
     {
         long pm;
@@ -6261,26 +6274,79 @@ private void commitTx(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuffer o)
         // the TTL clock starts at COMMIT, not at the buffered publish: an
         // uncommitted message isn't in the queue yet (transactionalPublishWithGet
         // pins this). Re-stamp publishMs (record bytes 4..12, after the magic).
-        auto stamped = cast(ubyte[]) tp.record.dup;
-        if (stamped.length >= 12 && (stamped[0] == 0x04 || stamped[0] == 0x05))
+        if (tp.record.length >= 12 && (tp.record[0] == 0x04 || tp.record[0] == 0x05))
         {
             immutable nowc = cast(ulong) nowMs();
             foreach (k; 0 .. 8)
-                stamped[4 + k] = cast(ubyte)(nowc >> ((7 - k) * 8));
+                tp.record[4 + k] = cast(ubyte)(nowc >> ((7 - k) * 8));
         }
-        auto payload = (cast(const(ubyte)[]) stamped).asChars;
+        auto payload = (cast(const(ubyte)[]) tp.record).asChars;
         int routed = 0;
+        string[] had; // (with copies only: a queue has it once)
         scope void delegate(scope const(char)[]) nothrow txSink = (scope const(char)[] q) nothrow {
+            foreach (h; had)
+                if (h == q)
+                    return;
             if (!queueExists(q))
                 return; // same existing-queues-only rule as the live publish path
-            static ByteBuffer kbT; // TLS
-            queueKey(q, kbT);
-            if (gAmqpPush !is null)
-                gAmqpPush(kbT.data.asChars, payload);
             routed++;
-            enforceMaxLen(q);
+            char[256] mine = void; // (a name has 255 at most)
+            const(char)[] name = q;
+            long most, bytes;
+            bool refuses;
+            try
+            {
+                if (tp.copies.length)
+                    had ~= q.idup;
+                if (auto m = cast(string) q in gQueueMeta) // reinterpret: read-only probe
+                {
+                    most = m.maxLen; // (each the bound + 1; 0: none)
+                    bytes = m.maxBytes;
+                    refuses = m.overflow == 1;
+                }
+            }
+            catch (Exception)
+            {
+            }
+            if (most > 0 || bytes > 0) // (asking how long it is yields: `q` may be another's then)
+            {
+                copyTo(mine[], q);
+                name = mine[0 .. q.length];
+            }
+            if (refuses && (bytes > 0 && queueBytes(name) + payload.length > bytes - 1 || most > 0 && queueDepth(name) >= most - 1))
+            {
+                refused = true;
+                return;
+            }
+            immutable mp = queueMaxPrio(name);
+            immutable lvl = mp > 0 ? propsPriority(props, mp) : 0;
+            if (lvl)
+                prioAnnounce(name, lvl);
+            static ByteBuffer kbT; // TLS
+            queueKeyPrio(name, lvl, kbT);
+            // Sent on its way, not waited for: that is done once for all of them, below.
+            if (sharded())
+            {
+                immutable owner = shardOfSlot(keyToSlot(kbT.data.asChars));
+                if (!(sentTo[owner / 64] >> owner % 64 & 1))
+                {
+                    sentTo[owner / 64] |= 1UL << owner % 64;
+                    try
+                        oneOf ~= kbT.data.asChars.idup;
+                    catch (Exception)
+                    {
+                    }
+                }
+            }
+            gAmqpPushStage(kbT.data.asChars, payload);
+            if (!refuses && (most > 0 || bytes > 0))
+                enforceMaxLen(name);
         };
-        routeTo(tp.exchange, tp.rkey, propsHeaders(props), txSink);
+        const(char)[][32] cc = void;
+        foreach (i, k; tp.copies)
+            cc[i] = k;
+        auto copies = cc[0 .. tp.copies.length];
+        routeTo(tp.exchange, tp.rkey, propsHeaders(props), txSink, copies);
         if (routed == 0) // alternate-exchange cascade, as in finishPublish
         {
             string[8] seenAE;
@@ -6304,7 +6370,7 @@ private void commitTx(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuffer o)
                 if (revisit)
                     break;
                 seenAE[nAE++] = ae;
-                routeTo(ae, tp.rkey, propsHeaders(props), txSink);
+                routeTo(ae, tp.rkey, propsHeaders(props), txSink, copies);
                 cur = ae;
             }
         }
@@ -6323,6 +6389,12 @@ private void commitTx(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuffer o)
             amqpCountRet();
         }
     }
+    // A shard answers after what it was sent before, and what it did is in its log then: whoever is told that
+    // this is committed finds all of it, on any connection.
+    if (gAmqpAofFlush !is null)
+        gAmqpAofFlush();
+    foreach (k; oneOf)
+        cast(void) gAmqpLen(k);
     foreach (ref ts; ch.txSettles)
         if (ts.ack)
             dropUnacked(c, ts.tag);
@@ -6331,6 +6403,7 @@ private void commitTx(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuffer o)
     ch.txPubs = null;
     ch.txSettles = null;
     ch.txBytes = 0;
+    return !refused;
 }
 
 private auto asChars(const(ubyte)[] b) @nogc nothrow
@@ -6637,6 +6710,8 @@ private void enforceMaxLen(scope const(char)[] q) nothrow @trusted
             ml = m.maxLen;
             mb = m.maxBytes;
             keep = gAmqpKeep && m.dlxSet; // until it is where the dead ones go
+            if (m.overflow == 1)
+                return; // it refuses new ones: what it has was confirmed, and stays
         }
     catch (Exception)
     {
@@ -6685,6 +6760,32 @@ private void enforceMaxLen(scope const(char)[] q) nothrow @trusted
         deadLetter(q, cast(const(ubyte)[]) pay.data, "maxlen"); // drops if no DLX
         doneOne(q, cast(const(ubyte)[]) pay.data, id);
     }
+}
+
+/// transaction: buffer the framed publish; it routes on tx.commit and is
+/// discarded on tx.rollback. False if that is over budget: the channel closes, and with it the whole
+/// transaction. (By itself: no publication outside of a transaction pays for it.)
+pragma(inline, false)
+private bool bufferForCommit(ref Channel ch, scope const(ubyte)[] record, bool mandatory,
+        scope const(char[])[] copies) nothrow @trusted
+{
+    size_t takes = record.length + TxPub.sizeof;
+    foreach (ck; copies)
+        takes += ck.length + string.sizeof;
+    if (ch.txBytes + takes > AMQP_MAX_TX_BYTES)
+        return false;
+    try
+    {
+        string[] keys;
+        foreach (ck; copies)
+            keys ~= ck.idup;
+        ch.txPubs ~= TxPub(ch.pub.exchange.idup, ch.pub.rkey.idup, mandatory, record.dup, keys);
+        ch.txBytes += takes;
+    }
+    catch (Exception)
+    {
+    }
+    return true;
 }
 
 private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuffer o) nothrow @trusted
@@ -6972,23 +7073,10 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
             ch.pub.payload.data, ch.pub.exchange);
     if (ch.txMode)
     {
-        // transaction: buffer the framed publish; it routes on tx.commit and is
-        // discarded on tx.rollback. exchange/rkey are already idup'd strings.
-        // Over budget: the channel closes, and with it the whole transaction.
-        immutable size_t takes = rec.data.length + TxPub.sizeof;
-        if (ch.txBytes + takes > AMQP_MAX_TX_BYTES)
+        if (!bufferForCommit(ch, cast(const(ubyte)[]) rec.data, mandatory, ccKeys[0 .. nCc]))
         {
             channelClose(o, chan, 406, "PRECONDITION_FAILED - transaction too large", 60, 40);
             requeueAndDropChannel(c, chan);
-            return;
-        }
-        try
-        {
-            ch.txPubs ~= TxPub(ch.pub.exchange.idup, ch.pub.rkey.idup, mandatory, rec.data.idup);
-            ch.txBytes += takes;
-        }
-        catch (Exception)
-        {
         }
         return;
     }
@@ -7009,12 +7097,14 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
     uint[64] seenOff = void;
     uint[64] seenLen = void;
     size_t ns = 0;
+    immutable several = ch.pub.exchange.length != 0 || nCc != 0;
     bool pubRejected = false; // x-overflow reject-publish refused a target queue
     scope void delegate(scope const(char)[]) nothrow pushSink = (scope const(char)[] q) nothrow {
         foreach (di; 0 .. ns)
             if (seenArena[seenOff[di] .. seenOff[di] + seenLen[di]] == q)
                 return; // already delivered for this publish (noDuplicates)
-        if (ns < seenOff.length && seenUsed + q.length <= seenArena.length)
+        // (by the default exchange, without copies: there is no second one)
+        if (several && ns < seenOff.length && seenUsed + q.length <= seenArena.length)
         {
             copyTo(seenArena[seenUsed .. $], q);
             seenOff[ns] = cast(uint) seenUsed;
@@ -7098,13 +7188,20 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
         // HEAD after the push; reject-publish refuses the message instead, and a
         // publisher in confirm mode is nacked rather than acked. The length probe
         // costs a keyspace read, so it runs ONLY for a queue configured this way.
-        if (ovf == 1 && mbP1 > 0 && gAmqpBytes !is null
-                && queueBytes(q) >= mbP1 - 1)
+        immutable bounded = (mlP1 | mbP1) > 0; // (neither is below 0)
+        char[256] mine = void; // (a name has 255 at most)
+        if (bounded) // how long it is, is asked: that yields, and the walk's name may be another's then
+        {
+            copyTo(mine[], q);
+            q = mine[0 .. q.length];
+        }
+        if (bounded && ovf == 1 && mbP1 > 0 && gAmqpBytes !is null
+                && queueBytes(q) + payload.length > mbP1 - 1)
         {
             pubRejected = true;
             return; // over the BYTE bound and configured to refuse
         }
-        if (ovf == 1 && mlP1 > 0 && gAmqpLen !is null)
+        if (bounded && ovf == 1 && mlP1 > 0 && gAmqpLen !is null)
         {
             // the bound is the QUEUE's: on a priority queue the level key alone
             // would let each level fill to the whole allowance
@@ -7116,7 +7213,7 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
                 return; // not enqueued: routed stays 0 for this queue
             }
         }
-        if (ovf == 1) // the probes yielded: another publisher here has written its queue's key over ours
+        if (bounded && ovf == 1) // the probes yielded: another publisher here has written its queue's key over ours
             queueKeyPrio(q, lvlP, kb3);
         // FIRE the RPUSH: a local key applies inline, a remote one is enqueued into
         // the owner's ring and forgotten (the ring guarantees delivery — see
@@ -7126,14 +7223,15 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
         else if (gAmqpPush !is null)
             gAmqpPush(kb3.data.asChars, payload);
         routed++;
-        if (mlP1 > 0 || mbP1 > 0) // either bound is reason to enforce
+        if (bounded && ovf != 1) // either bound is reason to enforce
             enforceMaxLen(q);
     };
     if (!drDirect)
         routeTo(ch.pub.exchange, ch.pub.rkey, hdrs, pushSink, ccKeys[0 .. nCc]);
     // alternate-exchange: an UNROUTED message cascades through the AE chain
     // (same routing key + CC); a revisit or depth cap breaks x->u->v->x cycles
-    if (routed == 0)
+    // (one that a full queue refused had somewhere to go)
+    if (routed == 0 && !pubRejected)
     {
         string[8] seenAE;
         size_t nAE = 0;
@@ -7170,7 +7268,7 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
     }
     // [basic.return] a mandatory publish that matched no queue must come BACK
     // to the publisher (312 NO_ROUTE) instead of vanishing while confirmed
-    if (mandatory && routed == 0)
+    if (mandatory && routed == 0 && !pubRejected)
     {
         auto exn = ch.pub.exchange;
         auto rkn = ch.pub.rkey;
@@ -8236,9 +8334,9 @@ package void a10EnsureQueue(scope const(char)[] q) nothrow @trusted
 }
 
 /// Publish one already-encoded (0-9-1 props + body) message through the
-/// routing walk. Returns the number of queues routed to.
+/// routing walk. Returns the number of queues routed to. `refused`: the first that is full and has it not.
 package int a10Publish(scope const(char)[] exchange, scope const(char)[] rkey,
-        scope const(ubyte)[] props, scope const(ubyte)[] body_) nothrow @trusted
+        scope const(ubyte)[] props, scope const(ubyte)[] body_, ref ByteBuffer refused) nothrow @trusted
 {
     // `payload` slices `rec` and is re-read by the sink on EACH routed queue —
     // across gAmqpPush's cross-shard park. A bare TLS static would be clobbered by
@@ -8285,16 +8383,42 @@ package int a10Publish(scope const(char)[] exchange, scope const(char)[] rkey,
         }
         if (!queueExists(q))
             return;
+        long most, bytes;
+        bool refuses;
+        try
+            if (auto m = cast(string) q in gQueueMeta) // reinterpret: read-only probe
+            {
+                most = m.maxLen;
+                bytes = m.maxBytes;
+                refuses = m.overflow == 1 && (most > 0 || bytes > 0);
+            }
+        catch (Exception)
+        {
+        }
+        char[256] mine = void; // (a name has 255 at most)
+        const(char)[] name = q;
+        if (refuses)
+        {
+            copyTo(mine[], q); // (asking how long it is yields)
+            name = mine[0 .. q.length];
+            if (bytes > 0 && queueBytes(name) + payload.length > bytes - 1 || most > 0 && queueDepth(name) >= most - 1)
+            {
+                if (refused.length == 0)
+                    refused.append(name);
+                routed++;
+                return;
+            }
+        }
         static ByteBuffer kb10; // TLS
         {
-            immutable l10 = recordPrio(q, cast(const(ubyte)[]) payload);
-            prioAnnounce(q, l10);
-            queueKeyPrio(q, l10, kb10);
+            immutable l10 = recordPrio(name, cast(const(ubyte)[]) payload);
+            prioAnnounce(name, l10);
+            queueKeyPrio(name, l10, kb10);
         }
         if (gAmqpPush !is null)
             gAmqpPush(kb10.data.asChars, payload);
         routed++;
-        enforceMaxLen(q);
+        enforceMaxLen(name);
     };
     routeTo(exchange, rkey, propsHeaders(props), sink);
     return routed;
@@ -8510,19 +8634,6 @@ package ulong a10ExclusiveOwner(scope const(char)[] q) nothrow @trusted
     {
     }
     return 0;
-}
-
-/// Is the queue at (or beyond) its x-max-length bound?
-package bool a10QueueFull(scope const(char)[] q) nothrow @trusted
-{
-    try
-        if (auto m = (cast(string) q) in gQueueMeta)
-            if (m.maxLen > 0) // +1-encoded: bound = maxLen-1
-                return a10QueueLen(q) >= m.maxLen - 1;
-    catch (Exception)
-    {
-    }
-    return false;
 }
 
 package ubyte a10ExchangeFlags(scope const(char)[] x) nothrow @trusted
