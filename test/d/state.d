@@ -236,6 +236,18 @@ final class Waits
         return longest(disk, since, now);
     }
 
+    /// All the time since then that appends waited for the disk, where one took more than 20 ms.
+    double stood(double since) const
+    {
+        double all = 0;
+        foreach (x; disk)
+            if (x.to > since)
+                all += x.to - max(x.from, since);
+        if (began > ended && clock - began > .02) // (one is still at it)
+            all += clock - max(began, since);
+        return all;
+    }
+
     /// The same of our own loop.
     double ours(double since) { return longest(own, since, clock); }
 

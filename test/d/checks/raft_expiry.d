@@ -6,7 +6,7 @@
 /// uploaded through any shard are on all of them.
 module checks.raft_expiry;
 
-import lib;
+import lib, state;
 import std.exception : enforce;
 import std.stdio : writefln;
 
@@ -118,17 +118,23 @@ private bool one(Env e, string sh, ushort port)
             ask(at, iota(1000).map!(j => q("SET", format("crowd%d:%d", n, j), 1, "PX", 300)).array);
         sleep(400.msecs);
         ask(at, q("CONFIG", "SET", "active-expire", "sweep"));
+        // (each step waits for a write to be on the disk: what that takes beside us is not the servers' time)
+        auto waits = new Waits(e, true);
+        scope (exit)
+            waits.end();
         immutable t = clock;
         double worst = 0;
         long size()
         {
             immutable b = clock;
             enforce(ask(at, q("SET", "served", 1))[0] == "OK", "a write is refused while the crowd goes");
-            worst = max(worst, clock - b);
+            immutable took = clock - b;
+            if (took > worst)
+                worst = max(worst, took - (took > .5 ? 3 * waits.disks(b) : 0)); // (a write, its commit, its answer)
             return ask(at, q("DBSIZE"))[0].num;
         }
         immutable few = WRITERS * 8 + again.length + 1 + 65; // (Raft.level and up: 65)
-        if (!eventually(() => size <= few, 12.seconds, 5.msecs))
+        if (!eventually(() => size <= few || clock - t - waits.stood(t) > 12, 60.seconds, 5.msecs) || size > few)
         {
             long[string] kinds; // (which are left)
             foreach (k; ask(at, q("KEYS", "*"))[0].a)
@@ -139,7 +145,8 @@ private bool one(Env e, string sh, ushort port)
             rep.fail(format("a write waited %.1f s", worst));
         if (!eventually(() => r.nodes.all!(n => ask(n.port, q("DBSIZE"))[0].num <= few), 5.seconds))
             rep.fail("the followers keep the crowd");
-        writefln("       the crowd is gone in %.1f s, a write waited %.0f ms at most", clock - t, worst * 1000);
+        writefln("       the crowd is gone in %.1f s, of which the disk stood still for %.1f; a write waited %.0f ms at most",
+                clock - t, waits.stood(t), worst * 1000);
 
         // looked for by itself: also the same keys, set again as soon as they have run out
         ask(at, q("CONFIG", "SET", "active-expire", "yes"));
