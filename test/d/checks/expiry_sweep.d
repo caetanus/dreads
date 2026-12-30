@@ -95,7 +95,8 @@ private void one(Env e, string mode, ushort port, Report rep)
 
     // while asked for others: nobody waits long
     auto w = new Client(port, 20.seconds);
-    double worst = 0;
+    double worst = 0, ours = 0, disk = 0; // (the longest; of it, what our own loop or the disk stood still)
+    auto waits = new Waits(e, false);
     foreach (i; 0 .. MANY / 1000)
         c.many(iota(i * 1000, i * 1000 + 1000).map!(n => q("SET", format("gone:%d", n), n, "PX", 1200)).array);
     immutable end = clock + 2.5;
@@ -103,10 +104,18 @@ private void one(Env e, string mode, ushort port, Report rep)
     {
         immutable b = clock;
         w("GET", "plain:7");
-        worst = max(worst, clock - b);
+        immutable took1 = clock - b;
+        if (took1 > worst)
+        {
+            worst = took1;
+            disk = waits.disks(b); // (waits: the other loop has been there then)
+            ours = waits.ours(b);
+        }
         sleep(1.msecs);
     }
-    if (worst > 0.05)
+    waits.end();
+    note(format("the longest read took %.0f ms; of these our own loop stood still for %.0f, and the disk for %.0f", worst * 1000, ours * 1000, disk * 1000));
+    if (worst - ours > 0.05)
         rep.fail(format("a read waited %.0f ms", worst * 1000));
     if (!eventually(() => c("DBSIZE").num == want, 10.seconds))
         rep.fail("the second time some are left");
