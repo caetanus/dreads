@@ -967,9 +967,9 @@ private void a10Write(A10Conn c, scope const(ubyte)[] bytes) nothrow
 /// PLAIN initial-response: authzid NUL authcid NUL passwd (same as 0-9-1).
 private bool a10SaslCheck(scope const(ubyte)[] mech, scope const(ubyte)[] resp, ref string user) nothrow @trusted
 {
-    import dreads.acl : aclUser, aclCheckPassword, aclUserCount;
+    import dreads.acl : aclLogin, aclLoginNeeded, AclUser;
 
-    immutable any = aclUserCount() <= 1; // legacy accept-any (same gate as every other skin)
+    immutable any = !aclLoginNeeded();
     if (mech == cast(const(ubyte)[]) "ANONYMOUS")
         return any; // ACL configured: anonymous is refused
     if (mech != cast(const(ubyte)[]) "PLAIN")
@@ -996,10 +996,8 @@ private bool a10SaslCheck(scope const(ubyte)[] mech, scope const(ubyte)[] resp, 
         user = auser.idup;
     catch (Exception)
         return false;
-    if (any)
-        return true;
-    auto au = aclUser(auser.length ? auser : "default");
-    return au !is null && au.enabled && aclCheckPassword(au, apass);
+    AclUser* au;
+    return aclLogin(auser, apass, au);
 }
 
 // ---------------------------------------------------------------------------
@@ -1113,12 +1111,12 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
     }
     else
     {
-        import dreads.acl : aclUserCount;
+        import dreads.acl : aclLoginNeeded;
 
         // ACL configured: a bare (SASL-less) header MUST NOT reach the AMQP
         // layer unauthenticated. Offer the SASL header and hang up so the
-        // client renegotiates with credentials. (accept-any stays for <=1 user.)
-        if (aclUserCount() > 1)
+        // client renegotiates with credentials.
+        if (aclLoginNeeded())
         {
             a10Send(c, AMQP10_HDR_SASL[]);
             return;

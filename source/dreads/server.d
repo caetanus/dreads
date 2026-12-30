@@ -11335,9 +11335,17 @@ private bool aclDenies(ref Conn c, const ref RVal cmd,
     // anything — skip the per-command lookup entirely.
     if (c.authed && aclUnrestricted(c.user))
         return false;
-    char[32] lb = void;
-    if (name.length > lb.length)
-        return false; // >32-char names aren't ACL-catalogued; dispatch handles them
+    import dreads.acl : aclLogReason, aclTellRefusal, AclRefusal;
+
+    char[CMD_NAME_MAX] lb = void;
+    if (name.length > lb.length) // there is none so long
+    {
+        if (c.authed)
+            aclTellRefusal(o, c.user, AclRefusal("unknown", name), cmd.arr);
+        else
+            repError(o, "NOAUTH Authentication required.");
+        return true;
+    }
     foreach (i, ch; name)
         lb[i] = (ch >= 'A' && ch <= 'Z') ? cast(char)(ch + 32) : ch;
     auto lname = cast(const(char)[]) lb[0 .. name.length];
@@ -11363,21 +11371,9 @@ private bool aclDenies(ref Conn c, const ref RVal cmd,
     if (expect(no.kind is null, true) || always(cidx))
         return false;
     statRejected(cidx);
-    aclLogViolation(c, no.kind, no.what, lname);
-    if (no.kind == "command")
-    {
-        static ByteBuffer eb; // TLS
-        eb.clear();
-        eb.append("NOPERM User ");
-        eb.append(c.user.name);
-        eb.append(" has no permissions to run the '");
-        eb.append(no.what);
-        eb.append("' command");
-        repError(o, cast(const(char)[]) eb.data);
-    }
-    else
-        repError(o, no.kind == "key" ? "NOPERM No permissions to access a key"
-                : no.kind == "channel" ? "NOPERM No permissions to access a channel" : "NOPERM No permissions to access database");
+    if (auto reason = aclLogReason(no.kind))
+        aclLogViolation(c, reason, no.what, lname);
+    aclTellRefusal(o, c.user, no, cmd.arr);
     return true;
 }
 
@@ -13369,6 +13365,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             if (gMonitors.get(connIdKey(c.id)) !is null)
                 return true; // (once is enough: Redis says nothing the second time)
             bool first;
+            monitorHandOut(); // what ran before this is for those who were here already
             if (gMonitors.length >= 64 || !monitorAdd(first))
             {
                 repError(o, "ERR too many monitors");
@@ -17435,30 +17432,37 @@ private void monitorLoop() nothrow
 {
     import dreads.monitor : tMonitorBox;
 
-    ByteBuffer lines;
     int seen = tMonitorBox.event.emitCount;
     for (;;)
-    {
-        tMonitorBox.take(lines);
-        if (lines.length == 0)
-        {
+        if (!monitorHandOut())
             seen = tMonitorBox.event.waitUninterruptible(seen);
+}
+
+/// False: there was nothing.
+private bool monitorHandOut() nothrow
+{
+    import dreads.monitor : tMonitorBox;
+
+    static ByteBuffer lines; // TLS; nothing here yields, so it is empty again before anybody else comes
+    if (tMonitorBox is null)
+        return false;
+    tMonitorBox.take(lines);
+    if (lines.length == 0)
+        return false;
+    auto m = rcFromBytes(lines.data); // shared by them all
+    foreach (i; 0 .. gMonitors.capacity)
+    {
+        if (!gMonitors.slotLive(i))
             continue;
-        }
-        auto m = rcFromBytes(lines.data); // shared by them all
-        // (nothing here yields: the table stays as it is)
-        foreach (i; 0 .. gMonitors.capacity)
-        {
-            if (!gMonitors.slotLive(i))
-                continue;
-            auto key = gMonitors.keyAt(i);
-            auto s = connById(*cast(const(ulong)*) key.ptr);
-            if (!s.isNull)
-                connSink(cast(void*)&s.get(), m);
-        }
-        rcRelease(m);
-        lines.trim(1 << 16);
+        auto key = gMonitors.keyAt(i);
+        auto s = connById(*cast(const(ulong)*) key.ptr);
+        if (!s.isNull)
+            connSink(cast(void*)&s.get(), m);
     }
+    rcRelease(m);
+    lines.clear();
+    lines.trim(1 << 16);
+    return true;
 }
 
 /// CLIENT GETNAME/SETNAME/ID/INFO/NO-EVICT/NO-TOUCH/LIST (minimal).

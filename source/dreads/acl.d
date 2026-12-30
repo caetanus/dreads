@@ -1173,7 +1173,7 @@ bool aclCanRunCmd(const(AclUser)* u, int cmdIdx) @nogc nothrow @safe
     // its command permissions, and ACL DRYRUN ignores on/off entirely. So the
     // enablement flag must NOT gate command checks here.
     if (cmdIdx < 0)
-        return true;
+        return false; // what is not known is not allowed
     return bitGet(u.root.allowed, cast(size_t) cmdIdx);
 }
 
@@ -1922,11 +1922,176 @@ bool aclEveryChannel(const(AclUser)* u) @nogc nothrow @safe
     return u.root.allChannels && u.root.denyChanPats.length == 0;
 }
 
+/// What a command reaches, besides the names its key specs find: what has to be asked before it runs.
+/// EVERY command is in exactly one of these, or this does not compile: "it declares no key" must never be
+/// how a command nobody thought of gets through.
+private enum Reach : ubyte
+{
+    keys, /// the keys its specs (dreads.aclkeys) or its words tell; they are asked about one by one
+    server, /// the server, the connection or nothing: there is no key, the right to the command is all
+    space, /// a whole database or all of them: as documented, key patterns do not limit it, the command does
+    channels, /// Pub/Sub channels
+    asksItself, /// scripts: every call they make is asked about when it is made
+    index, /// a search index: all that its prefixes cover
+    inner, /// between shards and in the log: never for a client with limits
+}
+
+private immutable Reach[gCmdCats.length] gReach = () {
+    import dreads.aclkeys : gCmdKeyNumSpecs, gCmdKeySpecs;
+
+    Reach[gCmdCats.length] t;
+    bool[gCmdCats.length] told;
+    foreach (i, ref c; gCmdCats)
+    {
+        foreach (ref k; gCmdKeySpecs)
+            told[i] |= k.name == c.name;
+        foreach (ref k; gCmdKeyNumSpecs)
+            told[i] |= k.name == c.name;
+    }
+    void are(Reach r, string[] names)
+    {
+        foreach (n; names)
+        {
+            bool found;
+            foreach (i, ref c; gCmdCats)
+                if (c.name == n)
+                {
+                    assert(!told[i], n ~ " is told twice");
+                    t[i] = r;
+                    told[i] = found = true;
+                }
+            assert(found, n ~ " is no command");
+        }
+    }
+
+    are(Reach.keys, ["xread", "xreadgroup", "xgroup", "xinfo", "object", "memory"]); // (forEachCommandKeyIx)
+    are(Reach.server, ["acl", "asking", "auth", "bgrewriteaof", "bgsave", "client", "cluster", "command", "commandlog",
+        "config", "debug", "discard", "dreads", "echo", "exec", "failover", "function", "hello", "hotkeys", "info",
+        "lastsave", "latency", "lolwut", "module", "monitor", "multi", "pfselftest", "ping", "psync", "quit",
+        "readonly", "readwrite", "replconf", "replicaof", "reset", "role", "save", "script", "select", "sentinel",
+        "shutdown", "slaveof", "slowlog", "sync", "time", "unwatch", "wait", "waitaof",
+        // the search engine's own words and settings, of no index
+        "ft._list", "ft.dictadd", "ft.dictdel", "ft.dictdump", "ft.config"]);
+    are(Reach.space, ["dbsize", "flushall", "flushdb", "keys", "randomkey", "scan", "swapdb"]);
+    are(Reach.channels, ["psubscribe", "publish", "pubsub", "punsubscribe", "spublish", "ssubscribe", "subscribe",
+        "sunsubscribe", "unsubscribe"]);
+    are(Reach.asksItself, ["eval", "eval_ro", "evalsha", "evalsha_ro", "fcall", "fcall_ro"]);
+    are(Reach.index, ["ft.create", "ft.search", "ft.dropindex", "ft.info", "ft.explain", "ft.explaincli", "ft.aggregate",
+        "ft.hybrid", "ft.alter", "ft.aliasadd", "ft.aliasupdate", "ft.aliasdel", "ft.aliaslist", "ft.tagvals",
+        "ft.synupdate", "ft.syndump", "ft.synadd", "ft.spellcheck", "ft.drop", "ft.profile", "ft.cursor"]);
+    are(Reach.inner, ["qstats", "qbytes", "dreads.ftsearchpart", "dreads.ftinfopart", "dreads.ftstatspart",
+        "dreads.ftspellpart", "dreads.fthybpart", "dreads.ftaggpart"]);
+    foreach (i, ref c; gCmdCats)
+    {
+        assert(told[i], c.name ~ ": say in gReach what it reaches");
+        if (c.name.length > 7 && c.name[0 .. 7] == "dreads.")
+            t[i] = Reach.inner;
+    }
+    return t;
+}();
+
+/// May the user read (and `write`) every key that begins with `prefix`? Only when a single pattern of theirs has
+/// them all: the pattern without its last `*` is the beginning of the prefix, and has nothing else to match.
+private bool rootMayPrefix(const(AclUser)* u, scope const(char)[] prefix, bool write) @nogc nothrow @trusted
+{
+    if (u.root.allKeys)
+        return true;
+    foreach (i; 0 .. u.root.keyPats.length)
+    {
+        auto kp = u.root.keyPats[i];
+        if (!kp.read || write && !kp.write)
+            continue;
+        const(char)[] p = kp.pat;
+        if (p.length == 0 || p[$ - 1] != '*')
+            continue;
+        while (p.length && p[$ - 1] == '*')
+            p = p[0 .. $ - 1];
+        bool plain = p.length <= prefix.length;
+        foreach (ch; p)
+            plain &= ch != '*' && ch != '?' && ch != '[' && ch != '\\';
+        if (plain && prefix[0 .. p.length] == p)
+            return true;
+    }
+    return false;
+}
+
+/// The search index a command is about, if the user lacks a key it may have.
+private AclRefusal refusedIndex(const(AclUser)* u, int idx, scope return const(char)[] name, scope return const(RVal)[] arr) @trusted nothrow @nogc
+{
+    import dreads.aclcat : cmdIx;
+    import dreads.ftindex : ftNewPrefixes, ftPrefixes;
+
+    // where the index (or an alias of it) is said
+    immutable at = idx == cmdIx!"ft.aliasadd" || idx == cmdIx!"ft.aliasupdate" || idx == cmdIx!"ft.cursor" ? 2 : 1;
+    if (arr.length <= at)
+        return AclRefusal.init; // it will be told the number of its arguments
+    const said = arr[at].str;
+    // (the documents go too)
+    bool write = idx == cmdIx!"ft.drop";
+    if (idx == cmdIx!"ft.dropindex")
+        foreach (ref a; arr[2 .. $])
+            write |= kwLit(a.str, "dd");
+    if (idx == cmdIx!"ft.create")
+    {
+        bool all = true;
+        ftNewPrefixes(arr[1 .. $], (scope const(char)[] p) { all &= rootMayPrefix(u, p, false); });
+        return all ? AclRefusal.init : AclRefusal("index", said);
+    }
+    bool all = true;
+    if (!ftPrefixes(said, (scope const(char)[] p) { all &= rootMayPrefix(u, p, write); }))
+        return AclRefusal("no index", said); // (another shard may have it already: it must not get there)
+    return all ? AclRefusal.init : AclRefusal("index", said);
+}
+
 /// Why a user may not run a command.
 struct AclRefusal
 {
-    string kind; // command, key, channel or database; null: he may
+    // command, key, channel, database or index; null: he may.
+    // "unknown" and "no index": there is no such thing, and it is not to be run to find out.
+    string kind;
     const(char)[] what; // good until the next call
+}
+
+/// What is answered to who may not. The one place that says it, for connections and for scripts.
+void aclTellRefusal(ref ByteBuffer o, const(AclUser)* u, const AclRefusal no, scope const(RVal)[] arr) @trusted nothrow @nogc
+{
+    import dreads.commands : unknownCmd;
+    import dreads.resp : repError, repUnknownSubcommand;
+
+    static ByteBuffer eb; // TLS
+    eb.clear();
+    switch (no.kind)
+    {
+    case "unknown":
+        return unknownCmd(o, arr[0].str, arr[1 .. $]);
+    case "unknown subcommand":
+        return repUnknownSubcommand(o, arr[0].str, arr[1].str);
+    case "command":
+        eb.append("NOPERM User ");
+        eb.append(u.name);
+        eb.append(" has no permissions to run the '");
+        eb.append(no.what);
+        eb.append("' command");
+        break;
+    case "no index":
+        eb.append("SEARCH_INDEX_NOT_FOUND Index not found: ");
+        eb.append(no.what.length > 128 ? no.what[0 .. 128] : no.what);
+        break;
+    case "index":
+        eb.append("NOPERM User does not have the required permissions to query the index");
+        break;
+    default:
+        eb.append(no.kind == "database" ? "NOPERM No permissions to access " : "NOPERM No permissions to access a ");
+        eb.append(no.kind);
+        break;
+    }
+    repError(o, cast(const(char)[]) eb.data);
+}
+
+/// For the ACL LOG: null, it is no violation of a right.
+string aclLogReason(string kind) @safe nothrow @nogc
+{
+    return kind == "unknown" || kind == "unknown subcommand" || kind == "no index" ? null : kind == "index" ? "key" : kind;
 }
 
 /// All that a user's rules say of a command (`name` LOWERCASE) in database `db` (-1: any).
@@ -1977,6 +2142,10 @@ private AclRefusal rootRefusal(const(AclUser)* u, int idx, scope return const(ch
 {
     static ByteBuffer obj; // TLS
 
+    if (idx < 0 || gReach[idx] == Reach.inner)
+        return AclRefusal("unknown", name);
+    if (arr.length >= 2 && hasSubs(idx) && (sub.length == 0 || subIndex(idx, sub) < 0))
+        return AclRefusal("unknown subcommand", name);
     if (!aclCanRunCmdSub(u, idx, sub))
     {
         obj.clear();
@@ -1990,7 +2159,13 @@ private AclRefusal rootRefusal(const(AclUser)* u, int idx, scope return const(ch
     }
     if (auto k = deniedKeyIx(u, idx, name, arr))
         return AclRefusal("key", k);
-    if (idx < 0 || gCmdCats[idx].cats & AclCat.pubsub)
+    if (gReach[idx] == Reach.index && !u.root.allKeys)
+    {
+        const no = refusedIndex(u, idx, name, arr);
+        if (no.kind !is null)
+            return no;
+    }
+    if (gReach[idx] == Reach.channels)
         if (auto ch = aclCmdDeniedChannel(u, name, arr))
             return AclRefusal("channel", ch);
     if (db >= 0 && !u.root.allDbs)
@@ -2342,6 +2517,38 @@ bool aclCheckPassword(const(AclUser)* u, scope const(char)[] pass) @trusted noth
         if (verifyPassword(pass, u.passwords[i]))
             return true;
     return false;
+}
+
+// Who comes in, by whatever protocol. RESP has its own words for it (AUTH, HELLO) and the same rule: a connection
+// is of the user `default` for as long as that one asks for no password.
+
+/// Has a client to say who it is? Not while there is nobody but `default`, without a password: then any name and
+/// password will do, as the clients of the other protocols always send some.
+bool aclLoginNeeded() nothrow @nogc @trusted
+{
+    return aclUserCount() > 1 || !aclAnonymous();
+}
+
+/// May one that says nothing do what `default` may?
+bool aclAnonymous() nothrow @nogc @trusted
+{
+    auto d = aclUser("default");
+    return d is null || d.enabled && d.nopass; // (null: there are no users at all, in unit tests)
+}
+
+/// False: it does not come in. `u`: whose rights it has from now on.
+bool aclLogin(scope const(char)[] user, scope const(char)[] pass, out AclUser* u) nothrow @trusted
+{
+    if (!aclLoginNeeded())
+    {
+        u = aclUser("default");
+        return true;
+    }
+    auto x = aclUser(user.length ? user : "default");
+    if (x is null || !x.enabled || !aclCheckPassword(x, pass))
+        return false;
+    u = x;
+    return true;
 }
 
 // --- global registry ---------------------------------------------------------

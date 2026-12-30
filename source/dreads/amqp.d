@@ -4774,14 +4774,14 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 return noArgs(c, o, p);
         }
     }
-    // HANDSHAKE GATE: with an ACL configured (aclUserCount()>1), no class other
+    // HANDSHAKE GATE: where a client has to say who it is, no class other
     // than connection (10) may be dispatched until connection.open-ok has been
-    // sent. Legacy accept-any (aclUserCount()<=1) leaves the gate open (unchanged).
+    // sent. Else the gate is open.
     if (cls != 10 && !c.opened)
     {
-        import dreads.acl : aclUserCount;
+        import dreads.acl : aclLoginNeeded;
 
-        if (aclUserCount() > 1)
+        if (aclLoginNeeded())
         {
             connectionClose(c, o, 503, "COMMAND_INVALID - expected connection.open", cast(ushort) cls, 0);
             return true;
@@ -4803,7 +4803,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 // accept-any behavior; once ACL users exist, an unknown user,
                 // a disabled one, or a wrong password is a 403 ACCESS_REFUSED
                 // connection close (RabbitMQ's authentication_failure_close).
-                import dreads.acl : aclUser, aclCheckPassword, aclUserCount;
+                import dreads.acl : aclLogin, AclUser;
 
                 const(char)[] auser, apass;
                 if (saslMech == "AMQPLAIN")
@@ -4840,13 +4840,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                         apass = sr[z2 + 1 .. $];
                     }
                 }
-                auto au = aclUser(auser.length ? auser : "default");
-                // Legacy accept-any until the operator actually CONFIGURES
-                // users: a fresh dreads seeds only the nopass `default` user,
-                // and virtually every AMQP client sends guest/guest — refusing
-                // them on an unconfigured broker would break existing deploys.
-                immutable aclOff = aclUserCount() <= 1;
-                if (!aclOff && (au is null || !au.enabled || !aclCheckPassword(au, apass)))
+                AclUser* au;
+                if (!aclLogin(auser, apass, au))
                 {
                     // the polite 403-in-handshake is OPT-IN: only clients
                     // advertising the authentication_failure_close capability
@@ -5089,12 +5084,12 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 return true;
             }
             {
-                import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
+                import dreads.acl : aclCanAccessKey, AclUser;
 
-                if (aclUserCount() > 1) // per-op ACL on the exchange
+                if (c.aclAuth !is null) // per-op ACL on the exchange
                 {
                     auto au = cast(const(AclUser)*) c.aclAuth;
-                    if (au !is null && !aclCanAccessKey(au, ex, false, true))
+                    if (au !is null && !au.root.allKeys && !aclCanAccessKey(au, ex, false, true))
                     {
                         channelClose(o, chan, 403, "ACCESS_REFUSED - access to exchange refused", 40, 20);
                         c.chans.remove(chan);
@@ -5529,12 +5524,12 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 if (exclusiveDenied(c, chan, o, q, 50, 20))
                     return true;
                 {
-                    import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
+                    import dreads.acl : aclCanAccessKey, AclUser;
 
-                    if (q.length && aclUserCount() > 1) // per-op ACL on the queue
+                    if (q.length) // per-op ACL on the queue
                     {
                         auto au = cast(const(AclUser)*) c.aclAuth;
-                        if (au !is null && !aclCanAccessKey(au, q, false, true))
+                        if (au !is null && !au.root.allKeys && !aclCanAccessKey(au, q, false, true))
                         {
                             channelClose(o, chan, 403, "ACCESS_REFUSED - access to queue refused", 50, 20);
                             c.chans.remove(chan);
@@ -5585,12 +5580,12 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 if (exclusiveDenied(c, chan, o, q, 50, 50))
                     return true; // another connection's exclusive queue: 405
                 {
-                    import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
+                    import dreads.acl : aclCanAccessKey, AclUser;
 
-                    if (q.length && aclUserCount() > 1) // per-op ACL on the queue
+                    if (q.length) // per-op ACL on the queue
                     {
                         auto au = cast(const(AclUser)*) c.aclAuth;
-                        if (au !is null && !aclCanAccessKey(au, q, false, true))
+                        if (au !is null && !au.root.allKeys && !aclCanAccessKey(au, q, false, true))
                         {
                             channelClose(o, chan, 403, "ACCESS_REFUSED - access to queue refused", 50, 50);
                             c.chans.remove(chan);
@@ -5617,12 +5612,12 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 if (exclusiveDenied(c, chan, o, q, 50, 30))
                     return true; // another connection's exclusive queue: 405
                 {
-                    import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
+                    import dreads.acl : aclCanAccessKey, AclUser;
 
-                    if (q.length && aclUserCount() > 1) // per-op ACL on the queue
+                    if (q.length) // per-op ACL on the queue
                     {
                         auto au = cast(const(AclUser)*) c.aclAuth;
-                        if (au !is null && !aclCanAccessKey(au, q, false, true))
+                        if (au !is null && !au.root.allKeys && !aclCanAccessKey(au, q, false, true))
                         {
                             channelClose(o, chan, 403, "ACCESS_REFUSED - access to queue refused", 50, 30);
                             c.chans.remove(chan);
@@ -5665,12 +5660,12 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 if (exclusiveDenied(c, chan, o, q, 50, 40))
                     return true;
                 {
-                    import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
+                    import dreads.acl : aclCanAccessKey, AclUser;
 
-                    if (q.length && aclUserCount() > 1) // per-op ACL on the queue
+                    if (q.length) // per-op ACL on the queue
                     {
                         auto au = cast(const(AclUser)*) c.aclAuth;
-                        if (au !is null && !aclCanAccessKey(au, q, false, true))
+                        if (au !is null && !au.root.allKeys && !aclCanAccessKey(au, q, false, true))
                         {
                             channelClose(o, chan, 403, "ACCESS_REFUSED - access to queue refused", 50, 40);
                             c.chans.remove(chan);
@@ -5775,12 +5770,12 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 if (exclusiveDenied(c, chan, o, q, 60, 70))
                     return true; // another connection's exclusive queue: 405
                 {
-                    import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
+                    import dreads.acl : aclCanAccessKey, AclUser;
 
-                    if (aclUserCount() > 1) // per-op ACL: authorize READ on the queue
+                    if (c.aclAuth !is null) // per-op ACL: authorize READ on the queue
                     {
                         auto au = cast(const(AclUser)*) c.aclAuth;
-                        if (au !is null && !aclCanAccessKey(au, q, true, false))
+                        if (au !is null && !au.root.allKeys && !aclCanAccessKey(au, q, true, false))
                         {
                             channelClose(o, chan, 403, "ACCESS_REFUSED - read access to queue refused", 60, 70);
                             c.chans.remove(chan);
@@ -5918,15 +5913,15 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 if (noCurrent(c, o, chan, q, 60, 20))
                     return true;
                 {
-                    import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
+                    import dreads.acl : aclCanAccessKey, AclUser;
 
                     // per-op ACL: authorize READ on the queue ONCE at consume setup
                     // (never per delivery). The direct reply-to pseudo-queue is not
                     // a real queue and is exempt.
-                    if (q != DIRECT_REPLY_Q && aclUserCount() > 1)
+                    if (q != DIRECT_REPLY_Q)
                     {
                         auto au = cast(const(AclUser)*) c.aclAuth;
-                        if (au !is null && !aclCanAccessKey(au, q, true, false))
+                        if (au !is null && !au.root.allKeys && !aclCanAccessKey(au, q, true, false))
                         {
                             channelClose(o, chan, 403, "ACCESS_REFUSED - read access to queue refused", 60, 20);
                             c.chans.remove(chan);
@@ -6980,13 +6975,12 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
     // authorize the routing key (= destination queue). Checked ONCE here on the
     // channel-resident operands, never per destination queue inside routeTo.
     {
-        import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
+        import dreads.acl : aclCanAccessKey, AclUser;
 
-        if (aclUserCount() > 1)
         {
             auto au = cast(const(AclUser)*) c.aclAuth;
             auto target = ch.pub.exchange.length ? ch.pub.exchange : ch.pub.rkey;
-            if (au !is null && !aclCanAccessKey(au, target, false, true))
+            if (au !is null && !au.root.allKeys && !aclCanAccessKey(au, target, false, true))
             {
                 channelClose(o, chan, 403, "ACCESS_REFUSED - write access refused", 60, 40);
                 requeueAndDropChannel(c, chan);
@@ -7095,9 +7089,8 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
     // above; CC/BCC route through that same exchange.)
     if (nCc && ch.pub.exchange.length == 0)
     {
-        import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
+        import dreads.acl : aclCanAccessKey, AclUser;
 
-        if (aclUserCount() > 1)
         {
             auto au = cast(const(AclUser)*) c.aclAuth;
             if (au !is null)

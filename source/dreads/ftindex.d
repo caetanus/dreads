@@ -951,6 +951,41 @@ private FtIndex* findIndex(scope const(char)[] name) @nogc nothrow @trusted
     return null;
 }
 
+/// The prefixes of the keys an index (or alias) has; "" for all keys. False: there is no such index.
+bool ftPrefixes(scope const(char)[] name, scope void delegate(scope const(char)[]) @nogc nothrow each) @nogc nothrow @trusted
+{
+    auto ix = findIndex(name);
+    if (ix is null)
+        return false;
+    if (ix.prefixes.length == 0)
+        each("");
+    foreach (p; ix.prefixes)
+        each(p);
+    return true;
+}
+
+/// The same of an FT.CREATE that has not run (`args` as it gets them). Whatever it will refuse may be told anything.
+void ftNewPrefixes(scope const(RVal)[] args, scope void delegate(scope const(char)[]) @nogc nothrow each) @nogc nothrow @trusted
+{
+    // (every PREFIX before SCHEMA counts, though the last one wins: a word that is another option's value
+    // may be taken for one, and then more is asked than need be, never less)
+    bool any;
+    foreach (i; 1 .. args.length)
+    {
+        if (eqICKeyword(args[i].str, "SCHEMA"))
+            break;
+        long n;
+        if (!eqICKeyword(args[i].str, "PREFIX") || i + 1 >= args.length || !parseLong(args[i + 1].str, n) || n <= 0
+                || n > args.length - i - 2)
+            continue;
+        any = true;
+        foreach (ref a; args[i + 2 .. i + 2 + cast(size_t) n])
+            each(a.str);
+    }
+    if (!any)
+        each("");
+}
+
 /// An index by its own name only.
 private FtIndex* findIndexExact(scope const(char)[] name) @nogc nothrow @trusted
 {

@@ -27,6 +27,7 @@ module dreads.kafka;
 import vibe.core.net : TCPConnection;
 import vibe.core.sync : TaskMutex;
 
+import dreads.acl : aclAnonymous;
 import dreads.fair : letOthers;
 import dreads.mem : ByteBuffer, tByteBufferOom;
 import dreads.kafkagroup : KGOP_JOIN, KGOP_JOIN_POLL, KGOP_SYNC, KGOP_HEARTBEAT,
@@ -991,7 +992,8 @@ private void handleRequest(scope const(ubyte)[] req, ref ByteBuffer o,
     // The bare error shell is length-bounded (the librdkafka lesson: clients
     // read size-first, a short body underflows without desyncing) and the
     // connection drops right after, like a real SASL listener.
-    if (gKafkaRequireSasl && ctx !is null && !ctx.authed
+    // (also where `default`, whose rights one that says nothing has, asks for a password)
+    if (ctx !is null && !ctx.authed && (gKafkaRequireSasl || !aclAnonymous())
             && apiKey != API_API_VERSIONS && apiKey != API_SASL_HANDSHAKE
             && apiKey != API_SASL_AUTHENTICATE)
     {
@@ -1533,7 +1535,7 @@ private bool kafkaSaslStep(scope const(ubyte)[] tok, KafkaConnCtx* ctx,
 /// only the seeded default user => legacy accept-any).
 private bool kafkaPlainCheck(scope const(ubyte)[] tok, KafkaConnCtx* ctx) nothrow @trusted
 {
-    import dreads.acl : aclUser, aclCheckPassword, aclUserCount;
+    import dreads.acl : aclLogin, aclLoginNeeded, AclUser;
 
     auto sr = cast(const(char)[]) tok;
     size_t z1 = sr.length, z2 = sr.length;
@@ -1554,7 +1556,7 @@ private bool kafkaPlainCheck(scope const(ubyte)[] tok, KafkaConnCtx* ctx) nothro
         auser = sr[z1 + 1 .. z2];
         apass = sr[z2 + 1 .. $];
     }
-    if (aclUserCount() <= 1)
+    if (!aclLoginNeeded())
     {
         // legacy accept-any (no ACL users): the connection is UNAUTHENTICATED.
         // Do NOT record the client-claimed principal — otherwise an attacker
@@ -1564,15 +1566,8 @@ private bool kafkaPlainCheck(scope const(ubyte)[] tok, KafkaConnCtx* ctx) nothro
         ctx.authed = true;
         return true;
     }
-    auto au = aclUser(auser.length ? auser : "default");
-    if (au is null || !au.enabled)
-        return false;
-    bool ok;
-    try
-        ok = aclCheckPassword(au, apass);
-    catch (Exception)
-        ok = false;
-    if (!ok)
+    AclUser* au;
+    if (!aclLogin(auser, apass, au))
         return false;
     ctx.user = au;
     if (auser.length && auser.length <= ctx.principalBuf.length)

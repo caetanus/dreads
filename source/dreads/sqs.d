@@ -151,6 +151,14 @@ private void onConn(TCPConnection conn) @trusted nothrow
             head = req[0 .. hend];
 
             immutable last = ciEq(header(head, "connection"), "close") || isHttp10(head);
+            {
+                import dreads.acl : aclAnonymous;
+
+                // one that says nothing has the rights of `default`, as everywhere
+                if (!aclAnonymous())
+                    return cast(void) writeErr(conn, 403, "AccessDeniedException",
+                        "This server asks for a password, and SQS clients cannot give it.", true);
+            }
             // action from X-Amz-Target: "AmazonSQS.SendMessage" (JSON protocol)
             auto tgt = header(head, "x-amz-target");
             size_t dot = 0;
