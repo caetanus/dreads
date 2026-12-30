@@ -1,7 +1,7 @@
 /// Those of one key, the first argument, wherever it is in the server. In order.
 #[rustfmt::skip]
 pub(crate) const ONE_KEY: &[&str] = &[
-    "APPEND", "BITCOUNT", "BITFIELD", "BITFIELD_RO", "BITPOS", "DECR", "DECRBY", "DELIFEQ", "DUMP", "EXPIRE",
+    "APPEND", "BITCOUNT", "BITFIELD", "BITFIELD_RO", "BITPOS", "DECR", "DECRBY", "DELEX", "DELIFEQ", "DIGEST", "DUMP", "EXPIRE",
     "EXPIREAT", "EXPIRETIME", "GEOADD", "GEODIST", "GEOHASH", "GEOPOS", "GEORADIUSBYMEMBER_RO",
     "GEORADIUS_RO", "GEOSEARCH", "GET", "GETBIT", "GETDEL", "GETEX", "GETRANGE", "GETSET", "HDEL", "HEXISTS",
     "HEXPIRE", "HEXPIREAT", "HEXPIRETIME", "HGET", "HGETALL", "HGETDEL", "HGETEX", "HINCRBY", "HINCRBYFLOAT",

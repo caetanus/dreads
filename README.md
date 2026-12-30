@@ -347,7 +347,7 @@ for only at the boundaries where another service or shard is involved.
   Redis-exact outputs); **bitmaps** with `BITFIELD`; **HyperLogLog**;
   **per-field hash TTL** (`HEXPIRE` family); **DUMP/RESTORE/MIGRATE**;
   TTL/expiration with the full `SET` option set (including Valkey's
-  `SET ... IFEQ` / `DELIFEQ` compare-and-set) and opt-in active expiry; the
+  `SET ... IFEQ|IFNE|IFDEQ|IFDNE`, `DELEX`, `DIGEST` and `DELIFEQ` compare-and-set) and opt-in active expiry; the
   `SCAN` family;
   `SORT`, `LCS`, `OBJECT ENCODING`; **16 logical databases** (`SELECT`,
   `SWAPDB`, `MOVE`, per-connection keyspace); transactions

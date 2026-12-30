@@ -10,7 +10,7 @@ final class Commands
     /** Those of one key, the first argument, wherever it is in the server. */
     public const ONE_KEY = [
         'APPEND' => 1, 'BITCOUNT' => 1, 'BITFIELD' => 1, 'BITFIELD_RO' => 1, 'BITPOS' => 1, 'DECR' => 1, 'DECRBY'
-        => 1, 'DELIFEQ' => 1, 'DUMP' => 1, 'EXPIRE' => 1, 'EXPIREAT' => 1, 'EXPIRETIME' => 1, 'GEOADD' => 1,
+        => 1, 'DELEX' => 1, 'DELIFEQ' => 1, 'DIGEST' => 1, 'DUMP' => 1, 'EXPIRE' => 1, 'EXPIREAT' => 1, 'EXPIRETIME' => 1, 'GEOADD' => 1,
         'GEODIST' => 1, 'GEOHASH' => 1, 'GEOPOS' => 1, 'GEORADIUSBYMEMBER_RO' => 1, 'GEORADIUS_RO' => 1,
         'GEOSEARCH' => 1, 'GET' => 1, 'GETBIT' => 1, 'GETDEL' => 1, 'GETEX' => 1, 'GETRANGE' => 1, 'GETSET' => 1,
         'HDEL' => 1, 'HEXISTS' => 1, 'HEXPIRE' => 1, 'HEXPIREAT' => 1, 'HEXPIRETIME' => 1, 'HGET' => 1, 'HGETALL'
