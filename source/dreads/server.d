@@ -6284,9 +6284,12 @@ private void amqpInstallHooks() nothrow
             amqpDataExec(a[], rf);
         };
     }
-    gAmqpBytes = (scope const(char)[] key) nothrow {
+    gAmqpBytes = (scope const(char)[] key, long enough) nothrow {
+        import dreads.dict : fmtLong;
+
         static ByteBuffer rbB; // TLS
-        const(char)[][2] a = ["qbytes", key];
+        char[24] nb = void;
+        const(char)[][3] a = ["qbytes", key, fmtLong(enough, nb)];
         amqpDataExec(a[], rbB);
         auto d = rbB.data;
         if (d.length < 2 || d[0] != ':')
