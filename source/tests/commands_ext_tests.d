@@ -334,8 +334,8 @@ version (unittest)
         ks.run("TTL", "c").expect.to.not.equal(":-1\r\n");
         // errors
         ks.run("MSETEX", "0", "a", "1")
-            .expect.to.equal("-ERR invalid numkeys value or out of range\r\n");
-        ks.run("MSETEX", "3", "a", "1", "b", "2").expect.to.equal("-ERR syntax error\r\n");
+            .expect.to.equal("-ERR invalid numkeys value\r\n");
+        ks.run("MSETEX", "3", "a", "1", "b", "2").expect.to.equal("-ERR wrong number of key-value pairs\r\n");
         ks.run("MSETEX", "1", "a", "1", "NX", "XX").expect.to.equal("-ERR syntax error\r\n");
         ks.run("MSETEX", "1", "a", "1", "EX", "100", "KEEPTTL")
             .expect.to.equal("-ERR syntax error\r\n");

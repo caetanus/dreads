@@ -101,6 +101,8 @@ public void repNackEnd(ref ByteBuffer o, ulong count) @nogc nothrow
 
 public void repNumber(ref ByteBuffer o, long n) @nogc nothrow
 {
+    if (n >= 0)
+        return repBulkNum(o, n);
     char[24] b = void;
     repBulk(o, b[0 .. snprintf(b.ptr, b.length, "%lld", n)]);
 }
@@ -2005,9 +2007,7 @@ public void xpending(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nog
                 continue;
             repArrayHeader(o, 2);
             repBulk(o, g.consumers.keyAt(ci));
-            char[24] b = void;
-            auto bn = snprintf(b.ptr, b.length, "%lld", cnt);
-            repBulk(o, b[0 .. bn]);
+            repNumber(o, cnt);
         }
         return;
     }
