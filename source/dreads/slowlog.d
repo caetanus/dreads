@@ -12,6 +12,8 @@ public __gshared ulong gSlowTicks = ulong.max;
 /// So little is called slow that every command has to be timed, GET and SET too.
 public __gshared bool gSlowEvery;
 
+private __gshared ulong gLogTicks = ulong.max; // longer than this is for the log: more than gSlowTicks while HOTKEYS wants all
+
 private __gshared double gPerUs = 1; // ticks
 
 /// A clock that costs next to nothing to read. Only differences mean something.
@@ -46,15 +48,27 @@ public void slowlogStart() @trusted nothrow
     slowlogSettle();
 }
 
-/// The options have changed.
+public ulong ticksOf(long us) @trusted nothrow @nogc
+{
+    return cast(ulong)(us * gPerUs);
+}
+
+public long usOf(ulong t) @trusted nothrow @nogc
+{
+    return cast(long)(t / gPerUs);
+}
+
+/// The options have changed, or HOTKEYS has begun or ended.
 public void slowlogSettle() @trusted nothrow
 {
     import dreads.config : gConfig;
+    import dreads.hotkeys : gHotKeys;
 
     immutable us = gConfig.slowlogLogSlowerThan;
     immutable none = us < 0 || gConfig.slowlogMaxLen == 0;
     gSlowEvery = !none && us < 1000;
-    gSlowTicks = none || us > 1L << 40 ? ulong.max : cast(ulong)(us * gPerUs);
+    gLogTicks = none || us > 1L << 40 ? ulong.max : ticksOf(us);
+    gSlowTicks = gHotKeys ? 0 : gLogTicks;
     guarded(() { trim(); });
 }
 
@@ -93,16 +107,18 @@ private void trim() @trusted nothrow
     }
 }
 
-/// `cmd` took so many ticks.
+/// `cmd` took so many ticks; that may not be many.
 public void slowlogNote(scope const(RVal)[] cmd, ulong took, scope const(char)[] addr, scope const(char)[] name) @trusted nothrow
 {
     import core.stdc.time : time;
     import dreads.config : gConfig;
     import std.conv : to;
 
+    if (took <= gLogTicks)
+        return;
     Entry e;
     e.at = time(null);
-    e.us = cast(long)(took / gPerUs);
+    e.us = usOf(took);
     e.argc = cmd.length;
     immutable most = cast(size_t) gConfig.slowlogEntryMaxArgc, size = cast(size_t) gConfig.slowlogEntryMaxStringLen;
     try

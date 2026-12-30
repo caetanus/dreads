@@ -1262,7 +1262,7 @@ private int redisCallImpl(lua_State* L, bool raise) nothrow @nogc
                     "PUNSUBSCRIBE", "MULTI", "EXEC", "DISCARD", "WATCH",
                     "SCRIPT", "FUNCTION", "FCALL", "FCALL_RO", "EVAL",
                     "EVALSHA", "EVAL_RO", "EVALSHA_RO", "MONITOR", "SYNC",
-                    "PSYNC", "RESET", "AUTH", "HELLO", "ACL":
+                    "PSYNC", "RESET", "AUTH", "HELLO", "ACL", "HOTKEYS":
                 enum ns = "ERR This Redis command is not allowed from script";
                 lua_createtable(L, 0, 1);
                 lua_pushlstring(L, ns.ptr, ns.length);
@@ -1736,6 +1736,7 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
         }
 
     import dreads.commands : raftLogsByIdx;
+    import dreads.hotkeys : tPartOf;
     import dreads.replicator : gReplicator;
 
     if (!isWrite && !raftLogsByIdx(cidx)) // (GETEX: a read that may write)
@@ -1746,7 +1747,9 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
             if (gScriptEveryShard(cmd, effScratch.data, cast(ushort) ks.db, respLevel, reply, arena))
                 return 0;
         }
+        tPartOf++;
         dispatch(cmd, ks, reply, arena, clock);
+        tPartOf--;
         return 0;
     }
     import dreads.commands : propagationOverride;
@@ -1807,7 +1810,9 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
     // standalone: dispatch with the frozen clock, then log the effect
     import dreads.commands : dispatchWrite, gWriteNoOp;
 
+    tPartOf++;
     dispatchWrite(cmd, ks, reply, arena, clock, cidx);
+    tPartOf--;
     auto rd = reply.data;
     if (rd.length > 0 && rd[0] != '-' && (isWrite || !propagationOverride.empty)
             && !gWriteNoOp)

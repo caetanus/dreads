@@ -37,12 +37,60 @@ struct KeyPat
     bool full; // `[...]` / `\` syntax: globMatchFull (set once, at creation)
 }
 
-/// A per-subcommand override (`+client|id`, `-config|set`). Overrides the base
-/// command bit for that one subcommand; later rules for the same pair win.
+/// Where the subcommands of each command are in gSubCmds.
+private struct Subs
+{
+    ushort start, count;
+}
+
+private immutable Subs[NCMD] gSubsOf = () {
+    import dreads.aclsub : gSubCmds;
+
+    Subs[NCMD] t;
+    foreach (c, ref cmd; gCmdCats)
+        foreach (i, ref s; gSubCmds)
+            if (s.container == cmd.name)
+            {
+                if (t[c].count == 0)
+                    t[c].start = cast(ushort) i;
+                assert(t[c].start + t[c].count == i, "the subcommands of a command are together");
+                t[c].count++;
+            }
+    return t;
+}();
+
+private enum size_t NSW = () {
+    import dreads.aclsub : gSubCmds;
+
+    return (gSubCmds.length + 63) / 64;
+}();
+
+/// Has the command at `cmd` subcommands?
+private bool hasSubs(int cmd) @nogc nothrow @safe
+{
+    return cmd >= 0 && gSubsOf[cmd].count != 0;
+}
+
+/// The place in gSubCmds of subcommand `sub` (lowercase) of the command at `cmd`, or -1.
+private int subIndex(int cmd, scope const(char)[] sub) @nogc nothrow @safe
+{
+    import dreads.aclsub : gSubCmds;
+
+    if (cmd < 0)
+        return -1;
+    immutable r = gSubsOf[cmd];
+    foreach (i; r.start .. r.start + r.count)
+        if (gSubCmds[i].sub == sub)
+            return i;
+    return -1;
+}
+
+/// A rule about the first argument of a command that has no subcommands (`-select|0`).
+/// Overrides the command's bit; later rules for the same pair win.
 struct SubRule
 {
-    int cmd; // aclCmdIndex of the container command
-    const(char)[] sub; // malloc'd, lowercase subcommand name
+    int cmd; // aclCmdIndex of the command
+    const(char)[] sub; // malloc'd, lowercase argument
     bool allow;
 }
 
@@ -50,6 +98,9 @@ struct SubRule
 struct AclPerm
 {
     ulong[NW] allowed; // per-command allow bits (index = position in gCmdCats)
+    // The same for each subcommand, by its place in gSubCmds: CONFIG SET is of @dangerous, CONFIG is not.
+    // A command that has them is asked about by these alone; its own bit is for those that do not exist.
+    ulong[NSW] allowedSubs;
     bool allKeys;
     bool allChannels;
     Vector!KeyPat keyPats;
@@ -65,7 +116,7 @@ struct AclPerm
     // grant like "+@read" prints as "+@read", not 40 expanded "+cmd"s).
     bool cmdBaseAll; // base is "+@all" (true) or "-@all" (false, the fresh default)
     Vector!(const(char)[]) cmdRules; // malloc'd delta tokens since the last base
-    Vector!SubRule subRules; // per-subcommand overrides (+client|id, …)
+    Vector!SubRule subRules; // about first arguments (+select|0)
 
     // database permissions (Valkey `db=`/`alldbs`/`resetdbs`). dreads has NUM_DBS
     // (16) databases, so the allowed-db set is a bitmask — zero-alloc. `allDbs`
@@ -91,6 +142,7 @@ struct AclPerm
     void reset() @nogc nothrow @trusted
     {
         allowed[] = 0;
+        allowedSubs[] = 0;
         allKeys = allChannels = false;
         foreach (i; 0 .. keyPats.length)
             freeSlice(keyPats[i].pat);
@@ -113,7 +165,7 @@ struct AclPerm
     {
         cmdBaseAll = all;
         clearCmdRules();
-        clearSubRules(); // +@all/-@all wipe per-subcommand overrides too
+        clearSubRules(); // +@all/-@all wipe them too
     }
 
     void addCmdRule(scope const(char)[] tok) @nogc nothrow @trusted
@@ -223,7 +275,7 @@ struct AclPerm
         return true;
     }
 
-    // record a per-subcommand override; drop any earlier one for the same pair
+    // record a rule about a first argument; drop any earlier one for the same pair
     void setSubRule(int cmd, scope const(char)[] sub, bool allow) @nogc nothrow @trusted
     {
         foreach (i; 0 .. subRules.length)
@@ -235,7 +287,7 @@ struct AclPerm
         subRules.put(SubRule(cmd, cast(const(char)[]) mallocDup(sub), allow));
     }
 
-    // a whole-command rule (+client / -client) supersedes its subcommand rules
+    // a whole-command rule (+select / -select) supersedes those about its arguments
     void dropSubRules(int cmd) @nogc nothrow @trusted
     {
         for (size_t i = 0; i < subRules.length;)
@@ -308,7 +360,7 @@ struct AclUser
 
 // --- bitset helpers ----------------------------------------------------------
 
-private void bitSet(ref ulong[NW] bits, size_t i, bool on) @nogc nothrow @safe
+private void bitSet(size_t N)(ref ulong[N] bits, size_t i, bool on) @nogc nothrow @safe
 {
     if (on)
         bits[i >> 6] |= 1UL << (i & 63);
@@ -316,7 +368,7 @@ private void bitSet(ref ulong[NW] bits, size_t i, bool on) @nogc nothrow @safe
         bits[i >> 6] &= ~(1UL << (i & 63));
 }
 
-private bool bitGet(ref const ulong[NW] bits, size_t i) @nogc nothrow @safe
+private bool bitGet(size_t N)(ref const ulong[N] bits, size_t i) @nogc nothrow @safe
 {
     return (bits[i >> 6] & (1UL << (i & 63))) != 0;
 }
@@ -451,11 +503,17 @@ private void allowCategory(ref AclPerm p, uint catBit, bool allow) @nogc nothrow
     foreach (i, ref c; gCmdCats)
         if (c.cats & catBit)
             bitSet(p.allowed, i, allow);
+    import dreads.aclsub : gSubCmds;
+
+    foreach (i, ref s; gSubCmds)
+        if (s.cats & catBit)
+            bitSet(p.allowedSubs, i, allow);
 }
 
 private void allowAll(ref AclPerm p, bool allow) @nogc nothrow @safe
 {
     p.allowed[] = allow ? ulong.max : 0;
+    p.allowedSubs[] = p.allowed[0];
 }
 
 // --- rule parsing ------------------------------------------------------------
@@ -946,16 +1004,21 @@ private bool applyCmdRule(AclUser* u, scope const(char)[] spec, bool allow,
                 return false;
             }
         }
-        // both subcommands and first-args are enforced via the same SubRule
-        // (aclCanRunCmdSub matches arg[1]); the rule text is echoed verbatim.
+        // (the rule text is echoed verbatim)
         u.root.dropCmdRuleFor(lb[0 .. name.length], slow, false); // replace same key
-        u.root.setSubRule(idx, slow, allow);
+        immutable at = subIndex(idx, slow);
+        if (at >= 0)
+            bitSet(u.root.allowedSubs, at, allow);
+        else
+            u.root.setSubRule(idx, slow, allow);
         return true;
     }
     // a whole-command rule supersedes (engulfs) its subcommand overrides
     u.root.dropCmdRuleFor(lb[0 .. name.length], null, true);
     u.root.dropSubRules(idx);
     bitSet(u.root.allowed, idx, allow);
+    foreach (i; gSubsOf[idx].start .. gSubsOf[idx].start + gSubsOf[idx].count)
+        bitSet(u.root.allowedSubs, i, allow);
     return true;
 }
 
@@ -1114,12 +1177,16 @@ bool aclCanRunCmd(const(AclUser)* u, int cmdIdx) @nogc nothrow @safe
     return bitGet(u.root.allowed, cast(size_t) cmdIdx);
 }
 
-/// Like aclCanRunCmd but honours per-subcommand overrides (`+client|id`): a
-/// matching subrule wins over the base command bit. `sub` is the (lowercase)
-/// subcommand arg, empty for a bare command. Fast path when the user has none.
+/// Like aclCanRunCmd, of its subcommand `sub` (or first argument; lowercase, empty for none).
 bool aclCanRunCmdSub(const(AclUser)* u, int cmdIdx, scope const(char)[] sub) @nogc nothrow @safe
 {
-    if (sub.length && u.root.subRules.length)
+    if (sub.length && hasSubs(cmdIdx))
+    {
+        immutable at = subIndex(cmdIdx, sub);
+        if (at >= 0)
+            return bitGet(u.root.allowedSubs, at);
+    }
+    else if (sub.length && u.root.subRules.length)
         foreach (i; 0 .. u.root.subRules.length)
         {
             auto sr = u.root.subRules[i];
@@ -1129,8 +1196,8 @@ bool aclCanRunCmdSub(const(AclUser)* u, int cmdIdx, scope const(char)[] sub) @no
     return aclCanRunCmd(u, cmdIdx);
 }
 
-/// True if the user has any per-subcommand rule for this command — the denial
-/// message then names the `command|subcommand` (as Valkey does for containers).
+/// True if the user has any rule about a first argument of this command — the denial
+/// message then names it.
 bool aclCmdHasSubRule(const(AclUser)* u, int cmdIdx) @nogc nothrow @safe
 {
     foreach (i; 0 .. u.root.subRules.length)
@@ -1873,7 +1940,7 @@ AclRefusal aclRefusal(const(AclUser)* u, int idx, scope return const(char)[] nam
 {
     char[32] sb = void;
     const(char)[] sub;
-    if (arr.length >= 2 && arr[1].str.length <= sb.length && (u.root.subRules.length || u.selectors.length
+    if (arr.length >= 2 && arr[1].str.length <= sb.length && (hasSubs(idx) || u.root.subRules.length || u.selectors.length
             || !aclCanRunCmd(u, idx)))
     {
         foreach (i, ch; arr[1].str)
@@ -2406,6 +2473,9 @@ bool aclUnrestricted(const(AclUser)* u) @nogc nothrow @safe
     foreach (w; u.root.allowed)
         if (w != ulong.max)
             return false;
+    foreach (w; u.root.allowedSubs)
+        if (w != ulong.max)
+            return false;
     return true;
 }
 
@@ -2831,7 +2901,6 @@ unittest // per-subcommand ACL: +@all -client +client|id
     assert(aclCanRunCmdSub(u, ci, "id")); // re-allowed subcommand
     assert(aclCanRunCmdSub(u, ci, "setname"));
     assert(!aclCanRunCmdSub(u, ci, "kill")); // no subrule → base (denied)
-    assert(aclCmdHasSubRule(u, ci)); // denial message names client|<sub>
     // a bare command still works via the base bit (config allowed by +@all)
     assert(aclCanRunCmdSub(u, aclCmdIndex("config"), "get"));
 
