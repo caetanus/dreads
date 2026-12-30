@@ -198,11 +198,11 @@ version (unittest)
         // missing key answers nulls
         ks.run("HGETDEL", "ghost", "FIELDS", "1", "f").expect.to.equal("*1\r\n$-1\r\n");
         // errors
-        ks.run("HGETDEL", "h", "NOPE", "1", "f").expect.to.equal("-ERR syntax error\r\n");
+        ks.run("HGETDEL", "h", "NOPE", "1", "f").expect.to.contain("Mandatory argument FIELDS is missing");
         ks.run("HGETDEL", "h", "FIELDS", "2", "f")
-            .expect.to.contain("numfields should be greater than 0");
+            .expect.to.contain("`numfields` parameter must match");
         ks.run("HGETDEL", "h", "FIELDS", "x", "f")
-            .expect.to.equal("-ERR value is not an integer or out of range\r\n");
+            .expect.to.equal("-ERR Number of fields must be a positive integer\r\n");
     }
 
     @("blackbox.zset_range_error_parity")
@@ -599,7 +599,7 @@ version (unittest)
         ks.run("HEXPIRE", "h", "50", "LT", "FIELDS", "1", "f").expect.to.equal("*1\r\n:1\r\n");
         ks.run("HEXPIRE", "h", "999", "XX", "FIELDS", "1", "f").expect.to.equal("*1\r\n:1\r\n");
         // incompatible flags
-        ks.run("HEXPIRE", "h", "1", "NX", "GT", "FIELDS", "1", "f").expect.to.contain("not compatible");
+        ks.run("HEXPIRE", "h", "1", "NX", "GT", "FIELDS", "1", "f").expect.to.contain("Multiple condition flags");
 
         // HPERSIST: f has TTL (->1), g has none (->-1), nope missing (->-2)
         ks.run("HSET", "h", "g", "2");
@@ -1525,9 +1525,7 @@ version (unittest)
         ks.run("OBJECT", "ENCODING", "hh").should.equal("$9\r\nhashtable\r\n");
     }
 
-    // HGETEX with a trailing FIELDS (no count/fields after) reports the numfields
-    // error, matching HSETEX/HEXPIRE — not the keyword-position error. First
-    // caught by unit/hashexpire.
+    // An option twice is said before a FIELDS with nothing after it, as redis 8 does.
     @("blackbox.hgetex_trailing_fields_error")
     unittest
     {
@@ -1535,12 +1533,13 @@ version (unittest)
         scope (exit)
             ks.d.free();
 
-        immutable want = "-ERR numfields should be greater than 0 and match the provided number of fields\r\n";
-        ks.run("HGETEX", "myhash", "PERSIST", "PERSIST", "FIELDS").should.equal(want);
-        ks.run("HSETEX", "myhash", "KEEPTTL", "KEEPTTL", "KEEPTTL", "FIELDS").should.equal(want);
-        ks.run("HEXPIRE", "myhash", "10", "NX", "NX", "FIELDS").should.equal(want);
-        // FIELDS genuinely absent (not trailing) still reports the position error
+        ks.run("HGETEX", "myhash", "PERSIST", "PERSIST", "FIELDS").should.equal(
+                "-ERR Only one of EX, PX, EXAT, PXAT or PERSIST arguments can be specified\r\n");
+        ks.run("HSETEX", "myhash", "KEEPTTL", "KEEPTTL", "KEEPTTL", "FIELDS").should.equal(
+                "-ERR Only one of EX, PX, EXAT, PXAT or KEEPTTL arguments can be specified\r\n");
+        ks.run("HEXPIRE", "myhash", "10", "NX", "NX", "FIELDS").should.equal(
+                "-ERR FIELDS requires at least numfields and one field argument\r\n");
         ks.run("HGETEX", "myhash", "PERSIST", "a", "b")
-            .should.startWith("-ERR Mandatory keyword FIELDS");
+            .should.equal("-ERR unknown argument: a\r\n");
     }
 }

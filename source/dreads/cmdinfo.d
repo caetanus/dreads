@@ -304,17 +304,50 @@ public void commandList(scope const(RVal)[] args, ref ByteBuffer o) nothrow @nog
 
     bool shown(size_t i)
     {
+        if (by == 2) // (of one with subcommands it is these)
+            foreach (ref k; gContainers)
+                if (k.name == gCmdCats[i].name)
+                    return false;
         return listed(i) && (by == 0 || by == 2 && (gCmdCats[i].cats & cat)
                 || by == 3 && globMatchFull(args[2].str, gCmdCats[i].name));
+    }
+
+    // `client|kill` and the like
+    char[64] t = void;
+    const(char)[] whole(scope const(char)[] cont, scope const(char)[] sub)
+    {
+        t[0 .. cont.length] = cont;
+        t[cont.length] = '|';
+        t[cont.length + 1 .. cont.length + 1 + sub.length] = sub;
+        return t[0 .. cont.length + 1 + sub.length];
+    }
+
+    bool subShown(scope const(char)[] cont, scope const(char)[] sub)
+    {
+        if (by == 0 || by == 3)
+            return by == 0 || globMatchFull(args[2].str, whole(cont, sub));
+        foreach (ref s; gSubCmds)
+            if (s.container == cont && s.sub == sub)
+                return (s.cats & cat) != 0;
+        return false;
     }
 
     size_t n;
     foreach (i; 0 .. gCmdCats.length)
         n += shown(i);
+    if (by != 1)
+        foreach (ref k; gContainers)
+            foreach (ref s; k.subs)
+                n += subShown(k.name, s.name);
     repArrayHeader(o, n);
     foreach (i; 0 .. gCmdCats.length)
         if (shown(i))
             repBulk(o, gCmdCats[i].name);
+    if (by != 1)
+        foreach (ref k; gContainers)
+            foreach (ref s; k.subs)
+                if (subShown(k.name, s.name))
+                    repBulk(o, whole(k.name, s.name));
 }
 
 /// COMMAND GETKEYS / GETKEYSANDFLAGS command [arg ...]: the keys the command would touch.
@@ -359,7 +392,7 @@ public void commandGetKeys(bool flags)(scope const(RVal)[] cmd, ref ByteBuffer o
     }
 
     each((scope const(char)[] k, bool r, bool w) { n++; });
-    if (n == 0)
+    if (n == 0 && !isScript(name))
         return repError(o, "ERR The command has no key arguments");
     repArrayHeader(o, n);
     each((scope const(char)[] k, bool r, bool w) {

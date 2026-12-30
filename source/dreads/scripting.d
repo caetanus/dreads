@@ -3224,7 +3224,7 @@ public void evalCommand(const(RVal)[] args, ref Keyspace ks, ref ByteBuffer o,
         // reload from cached bytecode (fast) or compile the source, caching bytecode
         if (!loadUserChunk(gL, sha[], body_, "@user_script"))
         {
-            luaErrToResp(o, "ERR Error compiling script: ");
+            luaErrToResp(o, "ERR Error compiling script (new function): ");
             return;
         }
         lua_pushlstring(gL, sha.ptr, 40);
@@ -3404,7 +3404,7 @@ public void scriptCommand(const(RVal)[] args, ref ByteBuffer o) nothrow
             // compile (text only) to validate + capture the bytecode for fast reload
             if (!loadUserChunk(gL, sha[], body_, "@user_script"))
             {
-                luaErrToResp(o, "ERR Error compiling script: ");
+                luaErrToResp(o, "ERR Error compiling script (new function): ");
                 lua_settop(gL, 0);
                 return;
             }
@@ -3610,7 +3610,7 @@ private bool runLibraryBody(scope const(char)[] lib, scope const(char)[] body_,
         size_t nl = 0;
         while (nl < body_.length && body_[nl] != '\n')
             nl++;
-        body_ = nl < body_.length ? body_[nl + 1 .. $] : null;
+        body_ = body_[nl .. $]; // (its line end stays: the errors count lines)
     }
     // text only: a FUNCTION library body that is actually Lua bytecode is refused
     if (luaL_loadbufferx(gL, body_.ptr, body_.length, "@user_function", "t") != LUA_OK)
@@ -3655,6 +3655,71 @@ private bool runLibraryBody(scope const(char)[] lib, scope const(char)[] body_,
     }
     lua_settop(gL, 0);
     return true;
+}
+
+/// The library's name in the first line of `code`, "#!lua name=<lib>", its words quoted as the inline protocol's;
+/// null: said no in `o`.
+private const(char)[] libraryName(scope const(char)[] code, ref Arena arena, ref ByteBuffer o) nothrow
+{
+    import dreads.commands : appendSanitized, eqICKeyword;
+    import dreads.notify : gFtLoading;
+    import dreads.obj : gApplying;
+
+    const(char)[] no(string why, scope const(char)[] what = null, string end = null) nothrow @nogc
+    {
+        o.append("-ERR ");
+        o.append(why);
+        appendSanitized(o, what);
+        o.append(end);
+        o.append("\r\n");
+        return null;
+    }
+
+    if (gApplying || gFtLoading) // one that was taken, maybe by a version that looked less closely
+        if (auto was = parseShebang(code))
+            return was;
+    if (code.length < 2 || code[0 .. 2] != "#!")
+        return no("Missing library metadata");
+    size_t eol = 2;
+    while (eol < code.length && code[eol] != '\n')
+        eol++;
+    if (eol == code.length)
+        return no("Invalid library metadata");
+    ByteBuffer line;
+    line.append(code[2 .. eol - (code[eol - 1] == '\r')]);
+    line.append("\r\n");
+    RVal words;
+    size_t pos = 0;
+    immutable spaced = eol > 2 && (code[2] == ' ' || code[2] == '\t');
+    const(RVal)[] w;
+    immutable st = line.data[0] == '*' ? ParseStatus.protocolError : parseValue(line.data, pos, arena, words);
+    if (st != ParseStatus.ok && st != ParseStatus.quoted)
+        return no("Invalid library metadata");
+    if (words.type == RType.Array)
+        w = words.arr[0 .. $ - (st == ParseStatus.quoted)]; // (the last of a quoted line is all of it)
+    auto engine = spaced || w.length == 0 ? "" : w[0].str;
+    const(char)[] name;
+    bool named;
+    foreach (ref a; w[(spaced || w.length == 0 ? 0 : 1) .. $])
+    {
+        auto x = a.str;
+        if (x.length < 5 || !eqICKeyword(x[0 .. 5], "NAME="))
+            return no("Invalid metadata value given: ", x);
+        if (named)
+            return no("Invalid metadata value, name argument was given multiple times");
+        named = true;
+        name = x[5 .. $];
+    }
+    if (!named)
+        return no("Library name was not given");
+    bool good = name.length != 0;
+    foreach (ch; name)
+        good &= ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_';
+    if (!good)
+        return no("Library names can only contain letters, numbers, or underscores(_) and must be at least one character long");
+    if (!eqICKeyword(engine, "LUA"))
+        return no("Engine '", engine, "' not found");
+    return arena.dupString(name);
 }
 
 /// Parses "#!lua name=<lib>" and returns the library name (null = bad).
@@ -3961,7 +4026,7 @@ private void functionRestore(const(RVal)[] args, ref ByteBuffer o) nothrow
 public void functionCommand(const(RVal)[] args, ref Keyspace ks, ref ByteBuffer o,
         ref Arena arena) nothrow
 {
-    import dreads.commands : eqICKeyword;
+    import dreads.commands : appendSanitized, eqICKeyword;
 
     // (FUNCTION KILL never goes to the Lua thread, which is busy with what it is for)
     if ((args.length == 0 || !eqICKeyword(args[0].str, "KILL"))
@@ -3986,20 +4051,27 @@ public void functionCommand(const(RVal)[] args, ref Keyspace ks, ref ByteBuffer 
     }
     if (eqICKeyword(sub, "LOAD"))
     {
-        bool replace = args.length >= 2 && eqICKeyword(args[1].str, "REPLACE");
-        auto codeIdx = replace ? 2 : 1;
-        if (args.length != codeIdx + 1)
+        if (args.length < 2)
         {
             repError(o, "ERR wrong number of arguments for 'function|load' command");
             return;
         }
-        auto code = args[cast(size_t) codeIdx].str;
-        auto lib = parseShebang(code);
-        if (lib is null)
+        bool replace;
+        foreach (ref a; args[1 .. $ - 1])
         {
-            repError(o, "ERR Missing library metadata");
-            return;
+            if (!eqICKeyword(a.str, "REPLACE"))
+            {
+                o.append("-ERR Unknown option given: ");
+                appendSanitized(o, a.str);
+                o.append("\r\n");
+                return;
+            }
+            replace = true;
         }
+        auto code = args[$ - 1].str;
+        auto lib = libraryName(code, arena, o);
+        if (lib is null)
+            return;
         if (gLibCode.get(lib) !is null)
         {
             if (!replace)
@@ -4177,6 +4249,15 @@ public void fcallCommand(const(RVal)[] args, ref Keyspace ks, ref ByteBuffer o,
                 : "ERR wrong number of arguments for 'fcall' command");
         return;
     }
+    gLuaLock.lock_nothrow();
+    scope (exit)
+        gLuaLock.unlock_nothrow();
+    auto meta = gFns.get(args[0].str);
+    if (meta is null)
+    {
+        repError(o, "ERR Function not found");
+        return;
+    }
     long numkeys;
     if (!parseLong(args[1].str, numkeys))
     {
@@ -4191,15 +4272,6 @@ public void fcallCommand(const(RVal)[] args, ref Keyspace ks, ref ByteBuffer o,
     if (cast(size_t) numkeys > args.length - 2)
     {
         repError(o, "ERR Number of keys can't be greater than number of args");
-        return;
-    }
-    gLuaLock.lock_nothrow();
-    scope (exit)
-        gLuaLock.unlock_nothrow();
-    auto meta = gFns.get(args[0].str);
-    if (meta is null)
-    {
-        repError(o, "ERR Function not found");
         return;
     }
     auto raw = meta.rawView();
@@ -4409,7 +4481,7 @@ unittest // errors
     import std.algorithm : canFind;
 
     auto compile = evalRun(ks, "this is not lua");
-    assert(compile[0 .. 28] == "-ERR Error compiling script:");
+    assert(compile[0 .. 42] == "-ERR Error compiling script (new function)");
     // a runtime error surfaces as `-ERR <lua msg> script: <src>` (Valkey-style)
     auto runtime = evalRun(ks, "error('boom')");
     assert(runtime[0 .. 5] == "-ERR " && runtime.canFind("boom")

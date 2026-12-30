@@ -40,7 +40,12 @@ private void one(Report rep, ushort port)
         rep.want("FT.SEARCH " ~ x[0], brief(c("FT.SEARCH", "i", x[0], "NOCONTENT", "PARAMS", 2, "q", at, "DIALECT", 2), false), x[1]);
 }
 
-int run(Env e) { return each(e, "ft-options", PLAIN, (r, mode, port, srv) => one(r, port)); }
+int run(Env e)
+{
+    if (!e.args.length)
+        e.args = ["1,4"]; // (the threads have no Search)
+    return each(e, "ft-options", PLAIN, (r, mode, port, srv) => one(r, port));
+}
 
 private immutable string[2][] HYBRID = [
     [`@v $q KNN 4 EF_RUNTIME 5 EF_RUNTIME 6`, `SEARCH_PARAM_DUP Duplicate EF_RUNTIME argument`],
