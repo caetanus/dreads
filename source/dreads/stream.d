@@ -8,6 +8,7 @@ import core.stdc.string : memmove;
 
 import dreads.dict : Dict, Unit;
 import dreads.alloc : KeyspaceAllocator;
+import dreads.idmp : Idmp;
 import emplace.hashmap : HashMap;
 import dreads.alloc : regrow;
 import dreads.mem : memFreeSlice = freeSlice, memMallocDup = mallocDup;
@@ -472,6 +473,7 @@ public struct Stream
     ulong entriesAdded; // total ever XADDed (monotonic; XINFO entries-added)
     StreamID maxDeletedId; // greatest id ever XDELeted (XINFO max-deleted-entry-id)
     HashMap!(Group, KeyspaceAllocator) groups; // consumer groups by name
+    Idmp* idmp; // what XADD IDMP remembers; null: it was never used here
 
     /// XINFO recorded-first-entry-id: the id of the oldest live entry, or 0-0.
     @property StreamID recordedFirstId() const @nogc nothrow
@@ -496,6 +498,7 @@ public struct Stream
         entriesAdded = 0;
         maxDeletedId = StreamID(0, 0);
         groups.free();
+        Idmp.drop(idmp);
     }
 
     /// Independent deep copy — entries, id/counter metadata, and every consumer
@@ -515,6 +518,8 @@ public struct Stream
         foreach (gi; 0 .. src.groups.capacity)
             if (src.groups.slotLive(gi))
                 s.groups.set(src.groups.keyAt(gi), src.groups.valAt(gi).dup());
+        if (idmp !is null)
+            s.idmp = idmp.dup();
         return s;
     }
 

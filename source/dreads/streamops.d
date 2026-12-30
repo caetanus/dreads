@@ -30,9 +30,31 @@ private void repWrongTypeS(ref ByteBuffer o) @nogc nothrow
 
 public void repStreamId(ref ByteBuffer o, StreamID id) @nogc nothrow
 {
-    char[48] b = void;
-    auto n = snprintf(b.ptr, b.length, "%llu-%llu", id.ms, id.seq);
-    repBulk(o, b[0 .. n]);
+    char[41] b = void; // 20 digits each
+    size_t i = b.length;
+    void put(ulong v) @nogc nothrow
+    {
+        do
+        {
+            b.ptr[--i] = cast(char)('0' + v % 10);
+            v /= 10;
+        }
+        while (v);
+    }
+
+    put(id.seq);
+    b.ptr[--i] = '-';
+    put(id.ms);
+    repBulk(o, b[i .. $]);
+}
+
+unittest
+{
+    ByteBuffer o;
+    repStreamId(o, StreamID(0, 0));
+    repStreamId(o, StreamID(1_798_664_400_123, 10));
+    repStreamId(o, StreamID(ulong.max, ulong.max));
+    assert(cast(const(char)[]) o.data == "$3\r\n0-0\r\n$16\r\n1798664400123-10\r\n$41\r\n18446744073709551615-18446744073709551615\r\n");
 }
 
 /// XCLAIM key group consumer 0 <n ids>... : the ids follow, then repClaimEnd. Puts them
@@ -77,7 +99,7 @@ public void repNackEnd(ref ByteBuffer o, ulong count) @nogc nothrow
     repBulk(o, "FORCE");
 }
 
-private void repNumber(ref ByteBuffer o, long n) @nogc nothrow
+public void repNumber(ref ByteBuffer o, long n) @nogc nothrow
 {
     char[24] b = void;
     repBulk(o, b[0 .. snprintf(b.ptr, b.length, "%lld", n)]);
@@ -268,6 +290,12 @@ public void streamDumpCmds(ref ByteBuffer o, scope const(char)[] key, ref Stream
     ghosts.remove(o, key);
     repStreamEnd(o, key, make, st.lastId,
             st.entriesAdded > st.length ? st.entriesAdded : st.length, st.maxDeletedId);
+    if (st.idmp !is null)
+    {
+        import dreads.idmpops : dumpIdmp;
+
+        dumpIdmp(o, key, *st.idmp);
+    }
 }
 
 /// Those that are nobody's, in their line.
@@ -478,7 +506,7 @@ private void repEntry(ref ByteBuffer o, StreamID id, const(FieldPair)[] pairs, s
 }
 
 /// "ms" / "ms-seq" / "-" / "+" / "$" is handled by callers where relevant.
-private bool parseId(scope const(char)[] s, ulong seqDefault, out StreamID id) @nogc nothrow
+public bool parseId(scope const(char)[] s, ulong seqDefault, out StreamID id) @nogc nothrow
 {
     size_t dash = size_t.max;
     foreach (i, c; s)
@@ -731,6 +759,35 @@ public void xsetid(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
     repSimple(o, "OK");
 }
 
+/// Of XINFO: what XADD IDMP remembers.
+private void repRemembered(ref ByteBuffer o, ref Stream st) @nogc nothrow
+{
+    import dreads.idmpops : defaults;
+
+    uint seconds, most;
+    size_t ids, producers;
+    if (st.idmp is null)
+        defaults(seconds, most);
+    else
+    {
+        seconds = st.idmp.seconds;
+        most = st.idmp.most;
+        st.idmp.count(nowMs(), ids, producers);
+    }
+    repBulk(o, "idmp-duration");
+    repInt(o, seconds);
+    repBulk(o, "idmp-maxsize");
+    repInt(o, most);
+    repBulk(o, "pids-tracked");
+    repInt(o, cast(long) producers);
+    repBulk(o, "iids-tracked");
+    repInt(o, cast(long) ids);
+    repBulk(o, "iids-added");
+    repInt(o, st.idmp is null ? 0 : cast(long) st.idmp.added);
+    repBulk(o, "iids-duplicates");
+    repInt(o, st.idmp is null ? 0 : cast(long) st.idmp.duplicates);
+}
+
 /// XINFO STREAM key | XINFO GROUPS key
 public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Arena arena) @nogc nothrow
 {
@@ -782,7 +839,7 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
             long count = 10; // default; 0 = all
             if (args.length >= 5 && eqICKeyword(args[3].str, "COUNT"))
                 parseLong(args[4].str, count);
-            repMapHeader(o, 9);
+            repMapHeader(o, 15);
             repBulk(o, "length");
             repInt(o, cast(long) len);
             repBulk(o, "radix-tree-keys");
@@ -797,6 +854,7 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
             repInt(o, cast(long) obj.stream.entriesAdded);
             repBulk(o, "recorded-first-entry-id");
             repStreamId(o, obj.stream.recordedFirstId);
+            repRemembered(o, obj.stream);
             repBulk(o, "entries");
             size_t ne = 0;
             immutable lim = count <= 0 ? 0 : cast(size_t) count;
@@ -883,7 +941,7 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
             }
             return;
         }
-        repMapHeader(o, 10);
+        repMapHeader(o, 16);
         repBulk(o, "length");
         repInt(o, cast(long) len);
         repBulk(o, "radix-tree-keys");
@@ -898,6 +956,7 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
         repInt(o, cast(long) obj.stream.entriesAdded);
         repBulk(o, "recorded-first-entry-id");
         repStreamId(o, obj.stream.recordedFirstId);
+        repRemembered(o, obj.stream);
         repBulk(o, "groups");
         repInt(o, cast(long) obj.stream.groups.length);
         repBulk(o, "first-entry");
