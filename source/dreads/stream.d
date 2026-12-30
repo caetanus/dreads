@@ -79,7 +79,7 @@ public struct FieldPair
     const(char)[] value;
 }
 
-private struct SEntry
+public struct SEntry
 {
     StreamID id;
     FieldPair* pairs; // malloc'd; field/value strings are malloc'd copies
@@ -283,6 +283,17 @@ public struct Group
             memmove(&pel[i + 1], &pel[i], (plen - i) * PelEntry.sizeof);
         pel[i] = PelEntry(id, consumer, nowMillis, deliveryCount);
         plen++;
+    }
+
+    /// `e`, of `pendingFrom`, was delivered again to who has it.
+    void pelAgain(ref const PelEntry e, ulong nowMillis) @nogc nothrow
+    {
+        if (age !is null)
+            addAge(Aged(nowMillis, e.id));
+        auto own = &pel[&e - pel];
+        own.deliveryTimeMs = nowMillis;
+        if (own.deliveryCount < long.max)
+            own.deliveryCount++;
     }
 
     private void morePending() @nogc nothrow
@@ -764,6 +775,13 @@ public struct Stream
                 hi = mid;
         }
         return lo;
+    }
+
+    /// The entries from `start` on, at most `count` (0: all), good until the stream changes.
+    inout(SEntry)[] entriesFrom(StreamID start, size_t count) inout @nogc nothrow
+    {
+        immutable i = lowerBound(start);
+        return entries[i .. count && count < len - i ? i + count : len];
     }
 
     /// Iterates entries with start <= id <= end, at most count (0 = no limit).

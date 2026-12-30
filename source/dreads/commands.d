@@ -6881,23 +6881,33 @@ public bool debugKnown(scope const(char)[] sub, size_t n) @nogc nothrow
     return false;
 }
 
-/// XREAD [COUNT n] STREAMS key [key ...] id [id ...] — non-blocking only.
+/// XREAD [COUNT n] [MAXCOUNT n] [MAXSIZE bytes] STREAMS key [key ...] id [id ...] — non-blocking only.
 /// Entries strictly greater than the given id; "$" means the stream's lastId.
 private void xread(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc nothrow
 {
+    import dreads.streamops : ReadLimits;
+
     size_t i = 0;
     size_t limit = 0;
+    ReadLimits lim;
     while (i < args.length && !eqICKeyword(args[i].str, "STREAMS"))
     {
         if (eqICKeyword(args[i].str, "COUNT") && i + 1 < args.length)
         {
             long n;
-            if (!parseLong(args[i + 1].str, n) || n < 0)
+            if (!parseLong(args[i + 1].str, n))
             {
                 repError(o, "ERR value is not an integer or out of range");
                 return;
             }
-            limit = cast(size_t) n;
+            limit = n < 0 ? 0 : cast(size_t) n; // (0: all)
+            i += 2;
+        }
+        else if (eqICKeyword(args[i].str, "MAXCOUNT") || eqICKeyword(args[i].str, "MAXSIZE"))
+        {
+            if (!lim.parse(args[i .. $], o))
+                return;
+            lim.resp3 = gRespProto >= 3;
             i += 2;
         }
         else if (eqICKeyword(args[i].str, "BLOCK") && i + 1 < args.length)
@@ -6907,7 +6917,7 @@ private void xread(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
             long ms;
             if (!parseLong(args[i + 1].str, ms) || ms < 0)
             {
-                repError(o, "ERR timeout is not an integer or out of range");
+                repError(o, ms < 0 ? "ERR timeout is negative" : "ERR timeout is not an integer or out of range");
                 return;
             }
             i += 2;
@@ -6917,25 +6927,39 @@ private void xread(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
             repError(o, "ERR The CLAIM option is only supported by XREADGROUP. You called XREAD instead.");
             return;
         }
+        else if (eqICKeyword(args[i].str, "NOACK"))
+        {
+            repError(o, "ERR The NOACK option is only supported by XREADGROUP. You called XREAD instead.");
+            return;
+        }
+        else if (eqICKeyword(args[i].str, "GROUP"))
+        {
+            repError(o, "ERR The GROUP option is only supported by XREADGROUP. You called XREAD instead.");
+            return;
+        }
         else
         {
             repError(o, "ERR syntax error");
             return;
         }
     }
-    if (i >= args.length)
+    if (i + 1 >= args.length)
     {
         repError(o, "ERR syntax error");
         return;
     }
     auto rest = args[i + 1 .. $];
-    if (rest.length == 0 || rest.length % 2 != 0)
+    if (rest.length % 2 != 0)
     {
         repError(o,
-                "ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' must be specified.");
+                "ERR Unbalanced 'xread' list of streams: for each stream key an ID, '+', or '$' must be specified.");
         return;
     }
     auto half = rest.length / 2;
+    if (!lim.fits(limit, o))
+        return;
+
+    const(RObj)* only; // of one stream: it need not be looked for twice
 
     // resolve the exclusive start id per stream and count streams with data.
     // `lastOnly` (the `+` selector) asks for just the final entry.
@@ -6943,7 +6967,7 @@ private void xread(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
     {
         lastOnly = false;
         bool wrong;
-        obj = ks.lookupTyped(rest[k].str, ObjType.stream, wrong);
+        obj = half == 1 ? only : ks.lookupTyped(rest[k].str, ObjType.stream, wrong);
         if (wrong || obj is null)
             return false; // wrong type surfaces below; missing stream has no data
         auto spec = rest[half + k].str;
@@ -6971,13 +6995,18 @@ private void xread(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
     {
         auto spec = rest[half + k].str;
         StreamID ignored;
+        if (spec == ">")
+        {
+            repError(o, "ERR The > ID can be specified only when calling XREADGROUP using the GROUP <group> <consumer> option.");
+            return;
+        }
         if (spec != "$" && spec != "+" && !parseStreamId(spec, 0, ignored))
         {
             repError(o, "ERR Invalid stream ID specified as stream command argument");
             return;
         }
         bool wrong;
-        ks.lookTyped(rest[k].str, ObjType.stream, wrong);
+        only = ks.lookTyped(rest[k].str, ObjType.stream, wrong);
         if (wrong)
         {
             repWrongType(o);
@@ -6991,16 +7020,42 @@ private void xread(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         StreamID start;
         const(RObj)* obj;
         bool lastOnly;
-        if (!startFor(k, start, obj, lastOnly))
-            continue;
-        size_t n = 0;
-        obj.stream.walkRange(start, StreamID.maxId, 1, (id, pairs) { n++; return 0; });
-        if (n > 0)
+        if (startFor(k, start, obj, lastOnly) && obj.stream.entriesFrom(start, 1).length)
             withData++;
     }
     if (withData == 0)
     {
         repNullArray(o);
+        return;
+    }
+    if (lim.on)
+    {
+        ByteBuffer streams; // (how many there are is known after)
+        withData = 0;
+        foreach (k; 0 .. half)
+        {
+            if (!lim.room)
+                break;
+            StreamID start;
+            const(RObj)* obj;
+            bool lastOnly;
+            if (!startFor(k, start, obj, lastOnly))
+                continue;
+            auto es = obj.stream.entriesFrom(start, lastOnly ? 1 : limit);
+            if (es.length == 0)
+                continue;
+            size_t n;
+            lim.open(rest[k].str);
+            for (; n < es.length && lim.room; n++)
+                lim.took(es[n].id, es[n].pairs[0 .. es[n].npairs]);
+            lim.close(n);
+            withData++;
+            repStreamHead(streams, rest[k].str, n);
+            foreach (ref e; es[0 .. n])
+                repEntry(streams, e.id, e.pairs[0 .. e.npairs]);
+        }
+        repStreamsHeader(o, withData);
+        o.append(streams.data);
         return;
     }
     repStreamsHeader(o, withData);
@@ -7011,16 +7066,12 @@ private void xread(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         bool lastOnly;
         if (!startFor(k, start, obj, lastOnly))
             continue;
-        immutable effLimit = lastOnly ? 1 : limit; // `+` returns only the last entry
-        size_t n = 0;
-        obj.stream.walkRange(start, StreamID.maxId, effLimit, (id, pairs) { n++; return 0; });
-        if (n == 0)
+        auto es = obj.stream.entriesFrom(start, lastOnly ? 1 : limit); // `+`: only the last entry
+        if (es.length == 0)
             continue;
-        repStreamHead(o, rest[k].str, n);
-        obj.stream.walkRange(start, StreamID.maxId, effLimit, (id, pairs) {
-            repEntry(o, id, pairs);
-            return 0;
-        });
+        repStreamHead(o, rest[k].str, es.length);
+        foreach (ref e; es)
+            repEntry(o, e.id, e.pairs[0 .. e.npairs]);
     }
 }
 
@@ -8423,7 +8474,7 @@ unittest // streams: XREAD
     // COUNT limits per stream
     assert(run(ks, "XREAD", "COUNT", "1", "STREAMS", "s1", "0")[0 .. 4] == "*1\r\n");
     assert(run(ks, "XREAD", "STREAMS", "s1") ==
-            "-ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' must be specified.\r\n");
+            "-ERR Unbalanced 'xread' list of streams: for each stream key an ID, '+', or '$' must be specified.\r\n");
     assert(run(ks, "XREAD", "s1", "0") == "-ERR syntax error\r\n");
 }
 

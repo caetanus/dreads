@@ -348,7 +348,8 @@ for only at the boundaries where another service or shard is involved.
   **per-field hash TTL** (`HEXPIRE` family); **DUMP/RESTORE/MIGRATE**;
   TTL/expiration with the full `SET` option set (including Valkey's
   `SET ... IFEQ|IFNE|IFDEQ|IFDNE`, `DELEX`, `DIGEST` and `DELIFEQ` compare-and-set) and opt-in active expiry;
-  from Redis 8.8 and 8.10 `INCREX` (a bounded increment with a TTL: a rate limiter in one command),
+  from Redis 8.8 and 8.10 `MAXCOUNT` and `MAXSIZE` of `XREAD`/`XREADGROUP` (at most so many
+  entries, or bytes, in a whole reply; of a group the bytes are counted as in RESP2), `INCREX` (a bounded increment with a TTL: a rate limiter in one command),
   `LMOVEM`/`BLMOVEM`, `XNACK` (a consumer gives messages back at once), `SUNIONCARD`, `SDIFFCARD` and `AGGREGATE COUNT`; the
   `SCAN` family;
   `SORT`, `LCS`, `OBJECT ENCODING`; **16 logical databases** (`SELECT`,
