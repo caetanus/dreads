@@ -72,7 +72,7 @@ private void one(Env e, string mode, ushort port, Report rep)
     {
         auto c = new Client(port, 20.seconds);
         immutable was = waiting;
-        c.post(q("XREADGROUP", "GROUP", "g", format("c%02d", i), "BLOCK", 0, "STREAMS", "line", ">"));
+        c.post(q("XREADGROUP", "GROUP", "g", format("c%02d", i), "COUNT", 1, "BLOCK", 0, "STREAMS", "line", ">"));
         if (!eventually(() => a("CLIENT", "LIST").s.splitter('\n').count!(l => l.canFind(" cmd=xreadgroup ") && l.canFind(" flags=b ")) == i + 1))
             rep.fail(format("%d do not wait", i + 1));
         line ~= c;
@@ -81,13 +81,16 @@ private void one(Env e, string mode, ushort port, Report rep)
     busy.join;
     foreach (i; 0 .. MANY)
         a("XADD", "line", format("1-%d", i + 1), "f", "v");
-    string[] order;
+    // each has one, in turn (with threads each looks when its thread is told: one each, in any order)
+    string[] order, had;
     foreach (i, c; line)
     {
         auto r = c.read;
-        if (!r.toString.canFind(format("1-%d,", i + 1)))
+        had ~= r.toString;
+        if (mode[0] != 't' && !r.toString.canFind(format("1-%d,", i + 1)))
             order ~= format("place %d has %s", i, r);
     }
+    rep.want("given once each", had.sort.uniq.count, MANY);
     if (order.length)
         rep.fail(format("%d of %d not in their turn: %-(%s; %)", order.length, MANY, order[0 .. min($, 4)]));
 }
