@@ -442,6 +442,7 @@ enum : uint
     IO_MAXTEXTFIELDS = 16,
     IO_SKIPSCAN = 32,
     IO_TEMPORARY = 64,
+    IO_INDEXALL = 128, // (ours find every document the same way: it is only shown)
 }
 
 // ------------------------------------------------------------------ vectors (F1)
@@ -3578,7 +3579,7 @@ private bool knownLanguage(scope const(char)[] l) @nogc nothrow
 /// FT.CREATE index [ON HASH|JSON] [PREFIX n p...] [FILTER f] [LANGUAGE l]
 ///   [LANGUAGE_FIELD f] [SCORE s] [SCORE_FIELD f] [PAYLOAD_FIELD f]
 ///   [MAXTEXTFIELDS] [TEMPORARY secs] [NOOFFSETS] [NOHL] [NOFIELDS] [NOFREQS]
-///   [STOPWORDS n w...] [SKIPINITIALSCAN] SCHEMA field [AS a] TYPE [opts]...
+///   [STOPWORDS n w...] [SKIPINITIALSCAN] [INDEXALL ENABLE|DISABLE] SCHEMA field [AS a] TYPE [opts]...
 void ftCreate(const(RVal)[] args, ref ByteBuffer o) @nogc nothrow @trusted
 {
     ftCreateEx(args, o, false, null);
@@ -3708,6 +3709,16 @@ private void ftCreateEx(const(RVal)[] args, ref ByteBuffer o, bool alter, FtInde
         {
             opts |= IO_SKIPSCAN;
             i++;
+        }
+        else if (eqICKeyword(kw, "INDEXALL"))
+        {
+            if (!need(1))
+                return ftErr(o, "SEARCH_PARSE_ARGS", "Bad arguments for INDEXALL: Expected an argument, but none provided");
+            immutable all = eqICKeyword(args[i + 1].str, "ENABLE");
+            if (!all && !eqICKeyword(args[i + 1].str, "DISABLE"))
+                return ftErr(o, "SEARCH_ADD_ARGS", "Invalid argument for `INDEXALL`, use ENABLE/DISABLE");
+            opts = all ? opts | IO_INDEXALL : opts & ~IO_INDEXALL;
+            i += 2;
         }
         else if (eqICKeyword(kw, "STOPWORDS") && need(1))
         {
@@ -5846,7 +5857,7 @@ private void renderInfo(FtIndex* ix, ref const FtInfoSums s, ref ByteBuffer o) @
             kv(o, ix.payloadField);
         }
         kv(o, "indexes_all");
-        kv(o, "false");
+        kv(o, ix.opts & IO_INDEXALL ? "true" : "false");
     }
     kv(o, "attributes");
     repArrayHeader(o, ix.fields.length);
@@ -8512,12 +8523,18 @@ private struct QParser
         ks.blobName = pn;
         // semantics
         bool hasBatch;
+        uint given; // EF_RUNTIME, HYBRID_POLICY, BATCH_SIZE: once each
         foreach (pass; 0 .. 2)
             foreach (ref a; pass == 0 ? opts[0 .. no] : attrs[0 .. na])
             {
                 if (ix.fields[fi].vec.algo == VAlgo.flat
                         && (eqICKeyword(a.name, "EF_RUNTIME") || eqICKeyword(a.name, "EPSILON")))
                     return vecErr("SEARCH_OPTION_INVALID", "Invalid option");
+                immutable bit = eqICKeyword(a.name, "EF_RUNTIME") ? 1 : ks.star ? 0
+                    : eqICKeyword(a.name, "HYBRID_POLICY") ? 2 : eqICKeyword(a.name, "BATCH_SIZE") ? 4 : 0;
+                if (given & bit)
+                    return vecErr("SEARCH_PARAM_DUP", "Parameter was specified twice");
+                given |= bit;
                 if (eqICKeyword(a.name, "EF_RUNTIME") || eqICKeyword(a.name, "SEARCH_WINDOW_SIZE"))
                 {
                     long v;
@@ -8561,6 +8578,9 @@ private struct QParser
         if (ks.policy == 1 && hasBatch)
             return vecErr("SEARCH_ADHOC_BATCH_SIZE_IRRELEVANT",
                     "'batch size' is irrelevant for the selected policy");
+        if (ks.policy == 1 && given & 1)
+            return vecErr("SEARCH_ADHOC_EF_RUNTIME_IRRELEVANT",
+                    "'EF_RUNTIME' is irrelevant for the selected policy");
         if (ks.asName.length && ks.yieldName.length)
             return fail("SEARCH_FIELD_DUP", "Distance field was specified twice for vector query: ",
                     ks.asName, " and ", ks.yieldName);

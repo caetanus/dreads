@@ -30,7 +30,7 @@ import core.stdc.string : memcpy, memcmp;
 import core.stdc.math : fabs, floor, ceil, log, log2, exp, sqrt, pow, fmod;
 import emplace.hashmap : HashMap;
 import dreads.commands : appendSanitized;
-import dreads.mem : Arena, ByteBuffer;
+import dreads.mem : Arena, ByteBuffer, written;
 import dreads.resp;
 import dreads.commands : eqICKeyword, parseDouble, parseLong;
 import dreads.ftindex;
@@ -4965,7 +4965,8 @@ private struct Hyb
     bool range;
     long k = 10;
     const(char)[] ef, radius, eps;
-    const(char)[] vfilter;
+    const(char)[] vfilter, policy, batch; // (batch: a number, or "0" where it was none)
+    bool nosort;
     bool linear;
     double C = 60, alpha = 0.3, beta = 0.7;
     long window = 20;
@@ -5043,6 +5044,7 @@ private bool parseHybrid(const(RVal)[] a, ref Hyb h, ref Arena ar, ref ByteBuffe
         h.cosine = ix.fields[h.vfield].vec.metric == VMetric.cos;
     }
     i += 3;
+    const(char)[] ratio;
     // KNN count K k [EF_RUNTIME e] [SHARD_K_RATIO r] | RANGE count RADIUS r [EPSILON e]
     if (i < a.length && (eqICKeyword(a[i].str, "KNN") || eqICKeyword(a[i].str, "RANGE")))
     {
@@ -5058,6 +5060,11 @@ private bool parseHybrid(const(RVal)[] a, ref Hyb h, ref Arena ar, ref ByteBuffe
         foreach (j; 0 .. cast(size_t) n / 2)
         {
             auto kw = a[i + 2 + 2 * j].str, v = a[i + 3 + 2 * j].str;
+            static foreach (known; ["K", "EF_RUNTIME", "SHARD_K_RATIO", "RADIUS", "EPSILON"])
+                if (eqICKeyword(kw, known))
+                    foreach (before; 0 .. j)
+                        if (eqICKeyword(a[i + 2 + 2 * before].str, known))
+                            return hybErr(o, "SEARCH_PARAM_DUP", "Duplicate " ~ known ~ " argument");
             if (!h.range && eqICKeyword(kw, "K"))
             {
                 if (!parseLong(v, h.k) || h.k <= 0)
@@ -5071,9 +5078,8 @@ private bool parseHybrid(const(RVal)[] a, ref Hyb h, ref Arena ar, ref ByteBuffe
                     return hybErr(o, "SEARCH_SYNTAX", "Invalid EF_RUNTIME value");
                 h.ef = v;
             }
-            else if (!h.range && eqICKeyword(kw, "SHARD_K_RATIO"))
-            {
-            }
+            else if (!h.range && eqICKeyword(kw, "SHARD_K_RATIO")) // (ours give all there are)
+                ratio = v;
             else if (h.range && eqICKeyword(kw, "RADIUS"))
             {
                 double r;
@@ -5093,6 +5099,8 @@ private bool parseHybrid(const(RVal)[] a, ref Hyb h, ref Arena ar, ref ByteBuffe
                 return hybErr(o, "SEARCH_ARG_UNRECOGNIZED", "Unknown argument `", kw,
                         h.range ? "` in RANGE" : "` in KNN");
         }
+        if (ratio.length && !sawK)
+            return hybErr(o, "SEARCH_PARSE_ARGS", "Missing required argument K");
         if (h.range && !sawR)
             return hybErr(o, "SEARCH_SYNTAX", "Missing required argument RADIUS");
         i += 2 + cast(size_t) n;
@@ -5101,7 +5109,6 @@ private bool parseHybrid(const(RVal)[] a, ref Hyb h, ref Arena ar, ref ByteBuffe
     // (a FILTER after it is the tail's)
     if (i + 1 < a.length && eqICKeyword(a[i].str, "FILTER"))
     {
-        bool policy;
         long fc;
         if (parseLong(a[i + 1].str, fc) && fc >= 0 && a[i + 1].str[0] != '-')
         {
@@ -5109,25 +5116,43 @@ private bool parseHybrid(const(RVal)[] a, ref Hyb h, ref Arena ar, ref ByteBuffe
             if (fc == 0)
                 return hybErr(o, "SEARCH_PARSE_ARGS", "Missing filter-expression for FILTER");
             if (i + 2 + fc > a.length)
-                return hybErr(o, "SEARCH_PARSE_ARGS", "FILTER: Expected an argument, but none provided");
+            {
+                char[48] nb = void;
+                return hybErr(o, "SEARCH_SYNTAX", "Not enough arguments in FILTER, specified ", a[i + 1].str,
+                        written(nb[], snprintf(nb.ptr, nb.length, " but provided only %zu", a.length - i - 2)));
+            }
             h.vfilter = a[i + 2].str;
-            foreach (ref x; a[i + 3 .. i + 2 + cast(size_t) fc])
-                if (eqICKeyword(x.str, "POLICY") || eqICKeyword(x.str, "BATCH_SIZE"))
-                    policy = true;
+            auto opts = a[i + 3 .. i + 2 + cast(size_t) fc];
+            for (size_t j = 0; j < opts.length; j += 2)
+            {
+                immutable policy = eqICKeyword(opts[j].str, "POLICY");
+                auto what = policy ? "POLICY" : "BATCH_SIZE";
+                if (!policy && !eqICKeyword(opts[j].str, "BATCH_SIZE"))
+                    return hybErr(o, "SEARCH_PARSE_ARGS", opts[j].str, ": Unknown argument");
+                if (policy ? h.policy.length : h.batch.length)
+                    return hybErr(o, "SEARCH_PARSE_ARGS", what, ": Argument specified multiple times");
+                if (j + 1 == opts.length)
+                    return hybErr(o, "SEARCH_PARSE_ARGS", what, ": Expected an argument, but none provided");
+                auto v = opts[j + 1].str;
+                long size;
+                if (!policy)
+                    h.batch = parseLong(v, size) && size > 0 ? v : "0"; // (what it is not is told later)
+                else if (eqICKeyword(v, "ADHOC"))
+                    h.policy = "ADHOC_BF";
+                else if (eqICKeyword(v, "BATCHES"))
+                    h.policy = "BATCHES";
+                else
+                    return hybErr(o, "SEARCH_PARSE_ARGS", "POLICY: Invalid value for argument");
+            }
             i += 2 + cast(size_t) fc;
         }
         else
         {
             h.vfilter = a[i + 1].str;
             i += 2;
-            while (i + 1 < a.length && (eqICKeyword(a[i].str, "POLICY") || eqICKeyword(a[i].str, "BATCH_SIZE")))
-            {
-                policy = true;
-                i += 2;
-            }
         }
         // (a filter policy is a KNN's: a VECTOR_RANGE refuses it)
-        if (policy && h.range)
+        if ((h.policy.length || h.batch.length) && h.range)
             return hybErr(o, "SEARCH_HYBRID_ATTR_NON_HYBRID", "hybrid query attributes were sent for a non-hybrid query ",
                     "(Error parsing vector similarity parameters)");
     }
@@ -5212,6 +5237,7 @@ private bool parseHybrid(const(RVal)[] a, ref Hyb h, ref Arena ar, ref ByteBuffe
     // the aggregation tail: LIMIT / NOSORT / EXPLAINSCORE / FORMAT are FT.HYBRID's
     AList!RVal loads, rest;
     uint seen; // (FILTER / LOAD / SORTBY: once each)
+    bool limited;
     while (i < a.length)
     {
         auto kw = a[i].str;
@@ -5225,11 +5251,15 @@ private bool parseHybrid(const(RVal)[] a, ref Hyb h, ref Arena ar, ref ByteBuffe
 
             h.off = min(h.off, int.max); // (they are added)
             h.num = min(h.num, int.max);
+            limited = true;
             i += 3;
             continue;
         }
         if (eqICKeyword(kw, "NOSORT"))
         {
+            if (h.nosort)
+                return hybErr(o, "SEARCH_PARSE_ARGS", "NOSORT: Argument specified multiple times");
+            h.nosort = true;
             i++;
             continue;
         }
@@ -5355,6 +5385,19 @@ private bool parseHybrid(const(RVal)[] a, ref Hyb h, ref Arena ar, ref ByteBuffe
         h.tail.put(ar, x);
     foreach (ref x; rest[])
         h.tail.put(ar, x);
+    if (h.nosort && seen & 4)
+        return hybErr(o, "SEARCH_PARSE_ARGS", "NOSORT is not allowed with SORTBY");
+    if (h.nosort && !limited)
+        h.num = int.max;
+    if (ratio.length)
+    {
+        double r;
+        if (!parseDouble(ratio, r) || r != r)
+            return hybErr(o, "SEARCH_QUERY_BAD", "Invalid shard k ratio value '", ratio, "'");
+        if (!(r > 0 && r <= 1))
+            return hybErr(o, "SEARCH_QUERY_BAD", "Invalid shard k ratio value: Shard k ratio must be greater than 0 and at most 1 (got ",
+                    ratio, ")");
+    }
     if (h.explain && h.grouped)
         return hybErr(o, "SEARCH_PARSE_ARGS", "EXPLAINSCORE is not supported with GROUPBY");
     return true;
@@ -5475,6 +5518,16 @@ private const(char)[] hybVecQuery(ref const Hyb h, FtIndex* ix, ref Arena ar) @n
         {
             b.append(" EF_RUNTIME ");
             b.append(h.ef);
+        }
+        if (h.policy.length)
+        {
+            b.append(" HYBRID_POLICY ");
+            b.append(h.policy);
+        }
+        if (h.batch.length)
+        {
+            b.append(" BATCH_SIZE ");
+            b.append(h.batch);
         }
         b.append(" AS " ~ HYB_D ~ "]");
     }
