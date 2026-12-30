@@ -352,7 +352,7 @@ version (unittest)
         ks.run("GEOADD", "Sicily", "13.361389", "38.115556", "Palermo",
                 "15.087269", "37.502669", "Catania");
         ks.run("GEORADIUSBYMEMBER", "Sicily", "none_exist_member", "300", "KM")
-            .startsWith("-ERR member none_exist_member does not exist").expect.to.equal(true);
+            .startsWith("-ERR could not decode requested zset member").expect.to.equal(true);
     }
 
     @("valkey.geo.bymember_oblique_pole")
@@ -424,7 +424,7 @@ version (unittest)
         ks.run("GEOADD", "Sicily", "13.361389", "38.115556", "Palermo",
                 "15.087269", "37.502669", "Catania");
         ks.run("GEOSEARCH", "Sicily", "FROMMEMBER", "none_exist_member", "BYRADIUS", "300", "KM")
-            .startsWith("-ERR member none_exist_member does not exist").expect.to.equal(true);
+            .startsWith("-ERR could not decode requested zset member").expect.to.equal(true);
 
         // FROMLONLAT and FROMMEMBER cannot both be present
         ks.run("GEOSEARCH", "nyc", "fromlonlat", "-73.9798091", "40.7598464",

@@ -17,6 +17,7 @@ import dreads.acl : aclCmdIndex;
 import dreads.smallset : SmallSet;
 import dreads.mem : Arena, ByteBuffer, copyTo, mallocAppend, written;
 import dreads.amqpdry : listGrew;
+import dreads.hashopts : hashFields, HashForm, HashOpts, hashOpts, hashTime;
 import dreads.notify : notifyKeyspaceEvent, notifyKeyspaceEventDb, NClass, gNotifyDb;
 import dreads.obj : gKeysFound, gKeysMissed, dbNumber, Keyspace, ObjType, RObj, gDbs, NUM_DBS, RESP_DBS, gExpiredFields, gImportMode,
     gImportSourceActive;
@@ -1913,23 +1914,6 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 arityErr(o, "hgetdel");
                 break;
             }
-            if (!eqICKeyword(args[1].str, "FIELDS"))
-            {
-                repError(o, "ERR syntax error");
-                break;
-            }
-            long nf;
-            if (!parseLong(args[2].str, nf))
-            {
-                repError(o, "ERR value is not an integer or out of range");
-                break;
-            }
-            if (nf <= 0 || cast(size_t) nf != args.length - 3)
-            {
-                repError(o,
-                        "ERR numfields should be greater than 0 and match the provided number of fields");
-                break;
-            }
             bool wrong;
             auto obj = ks.lookupTyped(args[0].str, ObjType.hash, wrong);
             if (wrong)
@@ -1937,9 +1921,12 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repWrongType(o);
                 break;
             }
+            const(RVal)[] fields;
+            if (!hashFields(args[1 .. $], fields, o))
+                break;
             long deleted = 0;
-            repArrayHeader(o, cast(size_t) nf);
-            foreach (ref a; args[3 .. $])
+            repArrayHeader(o, fields.length);
+            foreach (ref a; fields)
             {
                 auto f = obj is null ? null : obj.hash.get(a.str);
                 if (f is null)
@@ -1974,80 +1961,6 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 arityErr(o, lname);
                 break;
             }
-            long ttlv;
-            if (!parseLong(args[1].str, ttlv))
-            {
-                repError(o, "ERR value is not an integer or out of range");
-                break;
-            }
-            bool fNX, fXX, fGT, fLT, badOpt;
-            size_t fi = 2;
-            for (; fi < args.length; fi++)
-            {
-                if (eqICKeyword(args[fi].str, "FIELDS"))
-                    break;
-                else if (eqICKeyword(args[fi].str, "NX"))
-                    fNX = true;
-                else if (eqICKeyword(args[fi].str, "XX"))
-                    fXX = true;
-                else if (eqICKeyword(args[fi].str, "GT"))
-                    fGT = true;
-                else if (eqICKeyword(args[fi].str, "LT"))
-                    fLT = true;
-                else
-                {
-                    o.append("-ERR Unsupported option ");
-                    appendSanitized(o, args[fi].str);
-                    o.append("\r\n");
-                    badOpt = true;
-                    break;
-                }
-            }
-            if (badOpt)
-                break;
-            if (fi >= args.length || !eqICKeyword(args[fi].str, "FIELDS"))
-            {
-                repError(o,
-                        "ERR Mandatory keyword FIELDS is missing or not at the right position");
-                break;
-            }
-            if (fNX && (fXX || fGT || fLT))
-            {
-                repError(o, "ERR NX and XX, GT or LT options at the same time are not compatible");
-                break;
-            }
-            if (fGT && fLT)
-            {
-                repError(o, "ERR GT and LT options at the same time are not compatible");
-                break;
-            }
-            long nf;
-            if (fi + 2 > args.length)
-            {
-                repError(o,
-                        "ERR numfields should be greater than 0 and match the provided number of fields");
-                break;
-            }
-            if (!parseLong(args[fi + 1].str, nf))
-            {
-                repError(o, "ERR value is not an integer or out of range");
-                break;
-            }
-            auto fields = args[fi + 2 .. $];
-            if (nf <= 0 || cast(size_t) nf != fields.length)
-            {
-                repError(o,
-                        "ERR numfields should be greater than 0 and match the provided number of fields");
-                break;
-            }
-            long absMs;
-            if (ttlv < 0 || !resolveExpireMs(ttlv, isSec, isRel, absMs))
-            {
-                o.append("-ERR invalid expire time in '");
-                o.append(lname);
-                o.append("' command\r\n");
-                break;
-            }
             bool wrong;
             auto obj = ks.lookupTyped(args[0].str, ObjType.hash, wrong);
             if (wrong)
@@ -2055,6 +1968,16 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repWrongType(o);
                 break;
             }
+            long ttlv, absMs;
+            if (!parseLong(args[1].str, ttlv))
+            {
+                repError(o, "ERR value is not an integer or out of range");
+                break;
+            }
+            HashOpts opt;
+            if (!hashTime(ttlv, isSec, isRel, lname, absMs, o) || !hashOpts(HashForm.expire, lname, args[2 .. $], opt, o))
+                break;
+            auto fields = opt.fields;
             immutable now = detNow();
             immutable bool pastTime = absMs <= cast(long) now;
             immutable ulong newAt = absMs <= 0 ? 1 : cast(ulong) absMs;
@@ -2073,9 +1996,9 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 // NX/XX/GT/LT are checked FIRST, even for a past deadline: a failed
                 // condition means "don't touch" (0), never delete. No TTL = +inf.
                 immutable ulong cur = obj.hash.getFieldTTL(a.str);
-                if ((fNX && cur != 0) || (fXX && cur == 0)
-                    || (fGT && (cur == 0 || newAt <= cur))
-                    || (fLT && cur != 0 && newAt >= cur))
+                if ((opt.nx && cur != 0) || (opt.xx && cur == 0)
+                    || (opt.gt && (cur == 0 || newAt <= cur))
+                    || (opt.lt && cur != 0 && newAt >= cur))
                 {
                     repInt(o, 0); // condition not met
                     continue;
@@ -2146,25 +2069,6 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 arityErr(o, lname);
                 break;
             }
-            long nf;
-            if (!eqICKeyword(args[1].str, "FIELDS"))
-            {
-                repError(o,
-                        "ERR Mandatory keyword FIELDS is missing or not at the right position");
-                break;
-            }
-            if (!parseLong(args[2].str, nf))
-            {
-                repError(o, "ERR value is not an integer or out of range");
-                break;
-            }
-            auto fields = args[3 .. $];
-            if (nf <= 0 || cast(size_t) nf != fields.length)
-            {
-                repError(o,
-                        "ERR numfields should be greater than 0 and match the provided number of fields");
-                break;
-            }
             bool wrong;
             auto obj = ks.lookTyped(args[0].str, ObjType.hash, wrong);
             if (wrong)
@@ -2172,6 +2076,9 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repWrongType(o);
                 break;
             }
+            const(RVal)[] fields;
+            if (!hashFields(args[1 .. $], fields, o))
+                break;
             immutable now = detNow();
             repArrayHeader(o, fields.length);
             foreach (ref a; fields)
@@ -2203,25 +2110,6 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 arityErr(o, "hpersist");
                 break;
             }
-            long nf;
-            if (!eqICKeyword(args[1].str, "FIELDS"))
-            {
-                repError(o,
-                        "ERR Mandatory keyword FIELDS is missing or not at the right position");
-                break;
-            }
-            if (!parseLong(args[2].str, nf))
-            {
-                repError(o, "ERR value is not an integer or out of range");
-                break;
-            }
-            auto fields = args[3 .. $];
-            if (nf <= 0 || cast(size_t) nf != fields.length)
-            {
-                repError(o,
-                        "ERR numfields should be greater than 0 and match the provided number of fields");
-                break;
-            }
             bool wrong;
             auto obj = ks.lookupTyped(args[0].str, ObjType.hash, wrong);
             if (wrong)
@@ -2229,6 +2117,9 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repWrongType(o);
                 break;
             }
+            const(RVal)[] fields;
+            if (!hashFields(args[1 .. $], fields, o))
+                break;
             Vector!size_t affected;
             repArrayHeader(o, fields.length);
             foreach (idx, ref a; fields)
@@ -2273,74 +2164,6 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 arityErr(o, "hgetex");
                 break;
             }
-            int op = 0; // 0=none, 1=set-ttl, 2=persist
-            bool isSec, isRel;
-            long ttlv;
-            size_t fi = 1;
-            if (!eqICKeyword(args[1].str, "FIELDS"))
-            {
-                auto opt = args[1].str;
-                if (eqICKeyword(opt, "PERSIST"))
-                {
-                    op = 2;
-                    fi = 2;
-                }
-                else if (eqICKeyword(opt, "EX") || eqICKeyword(opt, "PX")
-                    || eqICKeyword(opt, "EXAT") || eqICKeyword(opt, "PXAT"))
-                {
-                    if (args.length < 3 || !parseLong(args[2].str, ttlv))
-                    {
-                        repError(o, "ERR value is not an integer or out of range");
-                        break;
-                    }
-                    op = 1;
-                    isSec = eqICKeyword(opt, "EX") || eqICKeyword(opt, "EXAT");
-                    isRel = eqICKeyword(opt, "EX") || eqICKeyword(opt, "PX");
-                    fi = 3;
-                }
-                else
-                {
-                    repError(o, "ERR syntax error");
-                    break;
-                }
-            }
-            long nf;
-            if (fi >= args.length || !eqICKeyword(args[fi].str, "FIELDS"))
-            {
-                // a trailing FIELDS with no count/fields after it is a numfields
-                // error (more specific), not the keyword-position error
-                if (eqICKeyword(args[$ - 1].str, "FIELDS"))
-                    repError(o, "ERR numfields should be greater than 0 and"
-                            ~ " match the provided number of fields");
-                else
-                    repError(o, "ERR Mandatory keyword FIELDS is missing"
-                            ~ " or not at the right position");
-                break;
-            }
-            if (fi + 2 > args.length)
-            {
-                repError(o,
-                        "ERR numfields should be greater than 0 and match the provided number of fields");
-                break;
-            }
-            if (!parseLong(args[fi + 1].str, nf))
-            {
-                repError(o, "ERR value is not an integer or out of range");
-                break;
-            }
-            auto fields = args[fi + 2 .. $];
-            if (nf <= 0 || cast(size_t) nf != fields.length)
-            {
-                repError(o,
-                        "ERR numfields should be greater than 0 and match the provided number of fields");
-                break;
-            }
-            long absMs;
-            if (op == 1 && (ttlv < 0 || !resolveExpireMs(ttlv, isSec, isRel, absMs)))
-            {
-                o.append("-ERR invalid expire time in 'hgetex' command\r\n");
-                break;
-            }
             bool wrong;
             auto obj = ks.lookupTyped(args[0].str, ObjType.hash, wrong);
             if (wrong)
@@ -2348,6 +2171,12 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repWrongType(o);
                 break;
             }
+            HashOpts opt;
+            if (!hashOpts(HashForm.getex, "hgetex", args[1 .. $], opt, o))
+                break;
+            immutable op = opt.hasTtl ? 1 : opt.persist ? 2 : 0;
+            immutable absMs = opt.absMs;
+            auto fields = opt.fields;
             immutable now = detNow();
             // import mode pauses the delete (a past field TTL is stored, not reaped)
             immutable bool pastTime = op == 1 && absMs <= cast(long) now && !gImportMode;
@@ -2442,103 +2271,13 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 arityErr(o, "hsetex");
                 break;
             }
-            bool fNX, fXX, kNX, kXX, keepTTL, badOpt;
-            int ttlKind = 0; // 0=none 1=EX 2=PX 3=EXAT 4=PXAT
-            long ttlVal;
-            size_t fi = 1;
-            for (; fi < args.length; fi++)
-            {
-                auto a = args[fi].str;
-                if (eqICKeyword(a, "FIELDS"))
-                    break;
-                else if (eqICKeyword(a, "FNX"))
-                    fNX = true;
-                else if (eqICKeyword(a, "FXX"))
-                    fXX = true;
-                else if (eqICKeyword(a, "NX"))
-                    kNX = true; // key-level: only if the key does not exist
-                else if (eqICKeyword(a, "XX"))
-                    kXX = true; // key-level: only if the key exists
-                else if (eqICKeyword(a, "KEEPTTL"))
-                    keepTTL = true;
-                else if (eqICKeyword(a, "EX") || eqICKeyword(a, "PX")
-                    || eqICKeyword(a, "EXAT") || eqICKeyword(a, "PXAT"))
-                {
-                    if (fi + 1 >= args.length || !parseLong(args[fi + 1].str, ttlVal))
-                    {
-                        repError(o, "ERR value is not an integer or out of range");
-                        badOpt = true;
-                        break;
-                    }
-                    ttlKind = eqICKeyword(a, "EX") ? 1 : eqICKeyword(a, "PX") ? 2
-                        : eqICKeyword(a, "EXAT") ? 3 : 4;
-                    fi++;
-                }
-                else
-                {
-                    repError(o, "ERR syntax error");
-                    badOpt = true;
-                    break;
-                }
-            }
-            if (badOpt)
+            HashOpts opt;
+            if (!hashOpts(HashForm.setex, "hsetex", args[1 .. $], opt, o))
                 break;
-            if (fi >= args.length || !eqICKeyword(args[fi].str, "FIELDS"))
-            {
-                repError(o,
-                        "ERR Mandatory keyword FIELDS is missing or not at the right position");
-                break;
-            }
-            if (fNX && fXX)
-            {
-                repError(o, "ERR FNX and FXX options at the same time are not compatible");
-                break;
-            }
-            if (kNX && kXX)
-            {
-                repError(o, "ERR NX and XX options at the same time are not compatible");
-                break;
-            }
-            if (keepTTL && ttlKind)
-            {
-                repError(o, "ERR syntax error");
-                break;
-            }
-            long nf;
-            if (fi + 2 > args.length)
-            {
-                repError(o,
-                        "ERR numfields should be greater than 0 and match the provided number of fields");
-                break;
-            }
-            if (!parseLong(args[fi + 1].str, nf))
-            {
-                repError(o, "ERR value is not an integer or out of range");
-                break;
-            }
-            auto pairs = args[fi + 2 .. $];
-            if (nf <= 0 || cast(size_t)(nf * 2) != pairs.length)
-            {
-                repError(o,
-                        "ERR numfields should be greater than 0 and match the provided number of fields");
-                break;
-            }
+            auto pairs = opt.fields;
             immutable now = detNow();
-            ulong absMs = 0;
-            bool pastTime = false;
-            if (ttlKind)
-            {
-                immutable isSec = ttlKind == 1 || ttlKind == 3;
-                immutable isRel = ttlKind == 1 || ttlKind == 2;
-                long resolved;
-                if (ttlVal < 0 || !resolveExpireMs(ttlVal, isSec, isRel, resolved))
-                {
-                    o.append("-ERR invalid expire time in 'hsetex' command\r\n");
-                    break;
-                }
-                pastTime = resolved <= cast(long) now && !gImportMode;
-                absMs = resolved <= 0 ? 1 : cast(ulong) resolved;
-            }
+            immutable pastTime = opt.hasTtl && opt.absMs <= cast(long) now && !gImportMode;
+            immutable absMs = opt.absMs <= 0 ? 1 : cast(ulong) opt.absMs;
             bool wrong;
             auto obj = ks.lookupTyped(args[0].str, ObjType.hash, wrong);
             if (wrong)
@@ -2547,19 +2286,19 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             // NX (key must not exist) / XX (key must exist) — key-level condition
-            if ((kNX && obj !is null) || (kXX && obj is null))
+            if ((opt.nx && obj !is null) || (opt.xx && obj is null))
             {
                 repInt(o, 0);
                 break;
             }
             // FNX (no field may exist) / FXX (all fields must exist) — all-or-nothing
-            if (fNX || fXX)
+            if (opt.fnx || opt.fxx)
             {
                 bool condFail = false;
                 for (size_t i = 0; i < pairs.length; i += 2)
                 {
                     immutable exists = obj !is null && obj.hash.get(pairs[i].str) !is null;
-                    if ((fNX && exists) || (fXX && !exists))
+                    if ((opt.fnx && exists) || (opt.fxx && !exists))
                     {
                         condFail = true;
                         break;
@@ -2580,14 +2319,14 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             for (size_t i = 0; i < pairs.length; i += 2)
             {
                 auto f = pairs[i].str;
-                immutable ulong saved = keepTTL ? obj.hash.getFieldTTL(f) : 0;
+                immutable ulong saved = opt.keepTtl ? obj.hash.getFieldTTL(f) : 0;
                 obj.hash.set(f, StrVal.of(pairs[i + 1].str)); // set() clears any field TTL
-                if (keepTTL)
+                if (opt.keepTtl)
                 {
                     if (saved != 0)
                         obj.hash.setFieldTTL(f, saved);
                 }
-                else if (ttlKind)
+                else if (opt.hasTtl)
                 {
                     if (pastTime)
                     {
@@ -2637,7 +2376,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                     repBulk(propagationOverride, "1");
                     repBulk(propagationOverride, pairs[i].str);
                 }
-                if (ttlKind || keepTTL)
+                if (opt.hasTtl || opt.keepTtl)
                     notifyKeyspaceEvent(NClass.hash, "hexpire", args[0].str);
             }
             if (obj.hash.length == 0)
@@ -3823,7 +3562,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             real delta;
-            if (!parseReal(args[1].str, delta))
+            if (!parseReal(args[1].str, delta) || delta != delta)
             {
                 repError(o, "ERR value is not a valid float");
                 break;
@@ -4832,7 +4571,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
     case cmdIx!"auth":
         {
             repError(o,
-                    "ERR Client sent AUTH, but no password is set. Did you mean AUTH <username> <password>?");
+                    "ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?");
             break;
         }
     case cmdIx!"debug":
@@ -4926,7 +4665,10 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             // benign no-op stubs scripts/tests toggle
-            repSimple(o, "OK");
+            if (args.length && !debugKnown(args[0].str, args.length))
+                repUnknownSubcommand(o, "DEBUG", args[0].str);
+            else
+                repSimple(o, "OK");
             break;
         }
     case cmdIx!"slowlog":
@@ -4943,6 +4685,8 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repInt(o, (cast(long function() nothrow @nogc)&slowlogLen)());
             else if (args.length >= 1 && eqICKeyword(args[0].str, "HELP"))
                 repHelp!"SLOWLOG"(o);
+            else if (args.length > 2)
+                repUnknownSubcommand(o, "SLOWLOG", args[0].str);
             else if (args.length >= 2 && (!parseLong(args[1].str, most) || most < -1))
                 repError(o, "ERR count should be greater than or equal to -1");
             else
@@ -5053,6 +4797,12 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repHelp!"LATENCY"(o);
             else if (args.length >= 1 && eqICKeyword(args[0].str, "HISTOGRAM"))
                 repMapHeader(o, 0);
+            else if (args.length >= 2 && eqICKeyword(args[0].str, "GRAPH"))
+            {
+                o.append("-ERR No samples available for event '");
+                appendSanitized(o, args[1].str);
+                o.append("'\r\n");
+            }
             else
                 repArrayHeader(o, 0); // LATEST / HISTORY
             break;
@@ -5128,7 +4878,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             real delta;
-            if (!parseReal(args[2].str, delta))
+            if (!parseReal(args[2].str, delta) || delta != delta)
             {
                 repError(o, "ERR value is not a valid float");
                 break;
@@ -7075,6 +6825,33 @@ public bool eqICKeyword(scope const(char)[] s, scope const(char)[] upper) @nogc 
     return true;
 }
 
+/// The subcommands of DEBUG that redis or valkey have; most do nothing here and say OK. `n`: how many words
+/// with it.
+public bool debugKnown(scope const(char)[] sub, size_t n) @nogc nothrow
+{
+    if (eqICKeyword(sub, "SLEEP"))
+        return n == 2;
+    if (eqICKeyword(sub, "STRINGMATCH-LEN"))
+        return n == 3;
+    if (eqICKeyword(sub, "POPULATE"))
+        return n >= 2 && n <= 4;
+    if (eqICKeyword(sub, "OBJECT"))
+        return n == 2;
+    if (eqICKeyword(sub, "DIGEST"))
+        return n == 1;
+    static foreach (k; ["SET-ACTIVE-EXPIRE", "DIGEST-VALUE", "RELOAD", "LOADAOF",
+            "SET-SKIP-CHECKSUM-VALIDATION", "QUICKLIST-PACKED-THRESHOLD", "LOG", "PAUSE-CRON", "PAUSE-AFTER-FORK", "PROTOCOL",
+            "HTSTATS", "HTSTATS-KEY", "HASHTABLE", "REPLYBUFFER", "REPLYBUFFER-PEAK-RESET-TIME", "SET-DISABLE-DENY-SCRIPTS", "DICT-RESIZING",
+            "HASHTABLE-CAN-ABORT-RESIZE", "REPLICATE", "CLIENT-ENFORCE-REPLY-LIST", "CHANGE-REPL-ID", "LISTPACK", "QUICKLIST", "MALLCTL",
+            "MALLCTL-STR", "BIO-DRAIN", "BIO-THREAD-ID", "DROP-CLUSTER-PACKET-FILTER", "CLOSE-CLUSTER-LINK-ON-PACKET-DROP",
+            "DISABLE-CLUSTER-RECONNECTION", "DISABLE-CLUSTER-RANDOM-PING", "CLUSTERLINK", "CLUSTER-FAILOVER-DELAY", "CLUSTER-REPLICA-PRIORITY",
+            "SLOTMIGRATION", "DELAY-RDB-CLIENT-FREE-SECONDS", "DICT-STATS", "STRUCTSIZE", "SCRIPT", "OOM", "ASSERT", "CONFIG-REWRITE-FORCE-ALL",
+            "STRINGMATCH", "REPL-PAUSE", "DUPLICATE", "HELP"])
+        if (eqICKeyword(sub, k))
+            return true;
+    return false;
+}
+
 /// XREAD [COUNT n] STREAMS key [key ...] id [id ...] — non-blocking only.
 /// Entries strictly greater than the given id; "$" means the stream's lastId.
 private void xread(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc nothrow
@@ -7569,7 +7346,7 @@ private void objectCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @n
 // ---------------------------------------------------------------------------
 
 /// Resolves an expire argument to absolute epoch ms, checking for overflow.
-private bool resolveExpireMs(long v, bool isSec, bool isRel, ref long absMs) @nogc nothrow
+package bool resolveExpireMs(long v, bool isSec, bool isRel, ref long absMs) @nogc nothrow
 {
     import core.checkedint : adds, muls;
 

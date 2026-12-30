@@ -146,7 +146,7 @@ public void geoadd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         }
         if (!validCoords(lon, lat))
         {
-            repError(o, "ERR invalid longitude,latitude pair");
+            repBadPair(o, lon, lat);
             return;
         }
     }
@@ -217,7 +217,7 @@ public void geodist(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc
 {
     if (args.length < 3 || args.length > 4)
     {
-        repError(o, "ERR wrong number of arguments for 'geodist' command");
+        repError(o, args.length < 3 ? "ERR wrong number of arguments for 'geodist' command" : "ERR syntax error");
         return;
     }
     double factor = 1;
@@ -360,7 +360,8 @@ private struct SearchSpec
 }
 
 /// Options shared by GEOSEARCH-style commands, starting after the key(s).
-private bool parseSearchOpts(const(RVal)[] opts, ref SearchSpec sp, bool allowStore) @nogc nothrow
+/// False: said no in `o`.
+private bool parseSearchOpts(const(RVal)[] opts, ref SearchSpec sp, bool allowStore, ref ByteBuffer o) @nogc nothrow
 {
     size_t i = 0;
     while (i < opts.length)
@@ -372,28 +373,31 @@ private bool parseSearchOpts(const(RVal)[] opts, ref SearchSpec sp, bool allowSt
             sp.member = opts[i + 1].str;
             i += 2;
         }
-        else if (eqICKeyword(w, "FROMLONLAT") && i + 2 < opts.length)
+        else if (eqICKeyword(w, "FROMLONLAT") && !sp.fromMember && i + 2 < opts.length)
         {
             sp.hasFromLonLat = true;
-            if (!parseDouble(opts[i + 1].str, sp.lon) || !parseDouble(opts[i + 2].str, sp.lat))
+            if (!centre(opts[i + 1 .. i + 3], sp, o))
                 return false;
             i += 3;
         }
         else if (eqICKeyword(w, "BYRADIUS") && i + 2 < opts.length)
         {
             sp.hasByRadius = true;
-            if (!parseDouble(opts[i + 1].str, sp.radiusM) || !unitFactor(opts[i + 2].str, sp.unit))
+            if (!radius(opts[i + 1 .. i + 3], sp, o))
                 return false;
-            sp.radiusM *= sp.unit;
             i += 3;
         }
         else if (eqICKeyword(w, "BYBOX") && i + 3 < opts.length)
         {
             sp.byBox = true;
-            if (!parseDouble(opts[i + 1].str, sp.widthM)
-                    || !parseDouble(opts[i + 2].str, sp.heightM)
-                    || !unitFactor(opts[i + 3].str, sp.unit))
-                return false;
+            if (!parseDouble(opts[i + 1].str, sp.widthM))
+                return no(o, "ERR need numeric width");
+            if (!parseDouble(opts[i + 2].str, sp.heightM))
+                return no(o, "ERR need numeric height");
+            if (sp.widthM < 0 || sp.heightM < 0)
+                return no(o, "ERR height or width cannot be negative");
+            if (!unitFactor(opts[i + 3].str, sp.unit))
+                return no(o, BAD_UNIT);
             sp.widthM *= sp.unit;
             sp.heightM *= sp.unit;
             i += 4;
@@ -410,8 +414,10 @@ private bool parseSearchOpts(const(RVal)[] opts, ref SearchSpec sp, bool allowSt
         }
         else if (eqICKeyword(w, "COUNT") && i + 1 < opts.length)
         {
-            if (!parseLong(opts[i + 1].str, sp.count) || sp.count <= 0)
-                return false;
+            if (!parseLong(opts[i + 1].str, sp.count))
+                return no(o, "ERR value is not an integer or out of range");
+            if (sp.count <= 0)
+                return no(o, "ERR COUNT must be > 0");
             i += 2;
             if (i < opts.length && eqICKeyword(opts[i].str, "ANY"))
             {
@@ -442,18 +448,68 @@ private bool parseSearchOpts(const(RVal)[] opts, ref SearchSpec sp, bool allowSt
         }
         else if (allowStore && eqICKeyword(w, "STORE") && i + 1 < opts.length)
         {
-            sp.storeKey = opts[i + 1].str;
+            sp.storeKey = opts[i + 1].str; // (the last one counts)
+            sp.storeDistKey = null;
             i += 2;
         }
         else if (allowStore && eqICKeyword(w, "STOREDIST") && i + 1 < opts.length)
         {
             sp.storeDistKey = opts[i + 1].str;
+            sp.storeKey = null;
             i += 2;
         }
         else
-            return false;
+            return no(o, "ERR syntax error");
     }
     return true;
+}
+
+private enum BAD_UNIT = "ERR unsupported unit provided. please use M, KM, FT, MI";
+
+private bool no(ref ByteBuffer o, string why) @nogc nothrow
+{
+    repError(o, why);
+    return false;
+}
+
+/// Longitude and latitude, `at`.
+private bool centre(const(RVal)[] at, ref SearchSpec sp, ref ByteBuffer o) @nogc nothrow
+{
+    if (!parseDouble(at[0].str, sp.lon) || !parseDouble(at[1].str, sp.lat))
+        return no(o, "ERR value is not a valid float");
+    if (validCoords(sp.lon, sp.lat))
+        return true;
+    repBadPair(o, sp.lon, sp.lat);
+    return false;
+}
+
+private void repBadPair(ref ByteBuffer o, double lon, double lat) @nogc nothrow
+{
+    char[720] b = void; // (the longest %f is 317 characters)
+    repError(o, b[0 .. snprintf(b.ptr, b.length, "ERR invalid longitude,latitude pair %f,%f", lon, lat)]);
+}
+
+/// A radius and its unit.
+private bool radius(const(RVal)[] at, ref SearchSpec sp, ref ByteBuffer o) @nogc nothrow
+{
+    if (!parseDouble(at[0].str, sp.radiusM))
+        return no(o, "ERR need numeric radius");
+    if (sp.radiusM < 0)
+        return no(o, "ERR radius cannot be negative");
+    if (!unitFactor(at[1].str, sp.unit))
+        return no(o, BAD_UNIT);
+    sp.radiusM *= sp.unit;
+    return true;
+}
+
+/// WRONGTYPE, before any word is looked at.
+private bool notGeo(ref Keyspace ks, scope const(char)[] key, ref ByteBuffer o) @nogc nothrow
+{
+    bool wrong;
+    cast(void) ks.lookTyped(key, ObjType.zset, wrong);
+    if (wrong)
+        repWrongTypeGeo(o);
+    return wrong;
 }
 
 /// Whether the point is in the shape, and how far from its centre.
@@ -659,14 +715,9 @@ private void storeHits(ref Keyspace ks, scope const(char)[] dest, string event,
     repInt(o, cast(long) hits.length);
 }
 
-// "ERR member <m> does not exist" (GEO*BYMEMBER / GEOSEARCH FROMMEMBER miss).
-private void repNoMember(ref ByteBuffer o, scope const(char)[] m) @nogc nothrow
+private void repNoMember(ref ByteBuffer o) @nogc nothrow
 {
-    o.appendByte('-');
-    o.append("ERR member ");
-    foreach (ch; m)
-        o.appendByte(ch == '\r' || ch == '\n' ? ' ' : ch);
-    o.append(" does not exist\r\n");
+    repError(o, "ERR could not decode requested zset member");
 }
 
 // ANY without COUNT is invalid for every search form. Returns the error text, or
@@ -702,11 +753,8 @@ public void geosearch(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref
     }
     SearchSpec sp;
     sp.key = args[0].str;
-    if (!parseSearchOpts(args[1 .. $], sp, false))
-    {
-        repError(o, "ERR syntax error");
+    if (notGeo(ks, sp.key, o) || !parseSearchOpts(args[1 .. $], sp, false, o))
         return;
-    }
     if (auto e = geoSearchValidate(sp))
     {
         repError(o, e);
@@ -727,7 +775,7 @@ public void geosearch(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref
     }
     if (r < 0)
     {
-        repNoMember(o, sp.member);
+        repNoMember(o);
         return;
     }
     emitHits(o, hits, sp);
@@ -750,9 +798,11 @@ public void geosearchstore(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o
     }
     SearchSpec sp;
     sp.key = args[1].str;
-    if (!parseSearchOpts(opts, sp, false))
+    if (notGeo(ks, sp.key, o) || !parseSearchOpts(opts, sp, false, o))
+        return;
+    if (sp.withCoord || sp.withDist || sp.withHash)
     {
-        repError(o, "ERR syntax error");
+        repError(o, "ERR GEOSEARCHSTORE is not compatible with WITHDIST, WITHHASH and WITHCOORD options");
         return;
     }
     if (auto e = geoSearchValidate(sp))
@@ -775,7 +825,7 @@ public void geosearchstore(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o
     }
     if (r < 0)
     {
-        repNoMember(o, sp.member);
+        repNoMember(o);
         return;
     }
     storeHits(ks, args[0].str, "geosearchstore", hits, storeDist, sp.unit, o);
@@ -794,6 +844,8 @@ public void georadius(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
     }
     SearchSpec sp;
     sp.key = args[0].str;
+    if (notGeo(ks, sp.key, o))
+        return;
     size_t at = 1;
     if (byMember)
     {
@@ -802,25 +854,15 @@ public void georadius(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
     }
     else
     {
-        if (!parseDouble(args[at].str, sp.lon) || !parseDouble(args[at + 1].str, sp.lat))
-        {
-            repError(o, "ERR value is not a valid float");
+        if (!centre(args[at .. at + 2], sp, o))
             return;
-        }
         at += 2;
     }
-    if (!parseDouble(args[at].str, sp.radiusM) || !unitFactor(args[at + 1].str, sp.unit))
-    {
-        repError(o, "ERR value is not a valid float");
+    if (!radius(args[at .. at + 2], sp, o))
         return;
-    }
-    sp.radiusM *= sp.unit;
     at += 2;
-    if (!parseSearchOpts(args[at .. $], sp, !readOnly))
-    {
-        repError(o, "ERR syntax error");
+    if (!parseSearchOpts(args[at .. $], sp, !readOnly, o))
         return;
-    }
     if (auto e = anyNeedsCount(sp))
     {
         repError(o, e);
@@ -844,7 +886,7 @@ public void georadius(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
     }
     if (r < 0)
     {
-        repNoMember(o, sp.member);
+        repNoMember(o);
         return;
     }
     if (sp.storeKey.length)

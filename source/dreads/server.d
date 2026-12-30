@@ -1190,6 +1190,7 @@ private bool tWatchOn;
 private bool tWatchMissed; // a key ran out while nobody counted
 private ubyte tWatchIdle;
 private ulong tWatchAll; // changes to every key, or to nobody knows which
+private ulong tWatchFlush; // the times a whole database went or changed places
 private ulong tWatchOffEpoch; // gWriteEpoch when the counting stopped
 private ulong* tWatchCount; // [WATCH_BUCKETS], allocated by the first WATCH
 
@@ -1281,7 +1282,13 @@ private void watchTouch(scope const(char)[] key) @nogc nothrow @trusted
 pragma(inline, false)
 private void watchTouchCmd(scope const(RVal)[] arr) nothrow @trusted
 {
-    keysWritten!(watchTouch, () { tWatchAll++; })(arr);
+    keysWritten!(watchTouch, () {
+        auto op = arr.length ? arr[0].str : null;
+        if (eqICDebug(op, "FLUSHALL") || eqICDebug(op, "FLUSHDB") || eqICDebug(op, "SWAPDB"))
+            tWatchFlush++;
+        else
+            tWatchAll++;
+    })(arr);
 }
 
 /// Call `key` for each key the command may have changed, or `all` (FLUSHALL...).
@@ -1337,8 +1344,9 @@ private ulong watchVersion(ushort db, scope const(char)[] key) nothrow @trusted
     tWatchIdle = 0;
     refreshDetClock();
     gNotifyDb = db;
-    cast(void)(sharded() ? myKeyspace2(db) : &gDbs[db]).lookup(key);
-    return tWatchAll + tWatchCount[watchBucket(key)];
+    immutable there = (sharded() ? myKeyspace2(db) : &gDbs[db]).lookup(key) !is null;
+    // a flush is no change for a key that was not there; that it is there now, by SWAPDB, is one
+    return (tWatchAll + tWatchCount[watchBucket(key)] + (there ? tWatchFlush : 0)) << 1 | there;
 }
 
 /// Once a second on every thread.
@@ -4723,6 +4731,14 @@ private void shardDrainLoop() nothrow
                         else
                             repError(reply, "ERR AOF rewrite failed");
                         break;
+                    case cmdIx!"debug":
+                        {
+                            Conn cx; // synthetic: carries the database
+                            cx.authed = true;
+                            cx.dbp = myKeyspace(db);
+                            debugCmd(cx, cmd.arr[1 .. $], reply);
+                        }
+                        break;
                     case cmdIx!"publish":
                         repInt(reply, gPubSub.publish(cmd.arr[1].str, cmd.arr[2].str));
                         break;
@@ -7530,9 +7546,6 @@ private void keysReplaced() nothrow
 /// into them (raft snapshot install, sharded). Runs on the owning shard.
 private void snapshotApplyLocal(scope const(ubyte)[] data) nothrow
 {
-    import dreads.obj : gApplying;
-    import dreads.aof : aofIsSelect;
-
     foreach (ref k; mySlice())
         k.clear(); // a snapshot is authoritative for every db
     scope (exit)
@@ -7542,11 +7555,18 @@ private void snapshotApplyLocal(scope const(ubyte)[] data) nothrow
 
         ftDropAllLocal(); // and for the Search definitions (it carries them)
     }
-    if (data.length == 0)
-        return;
+    cast(void) applyHere(data);
+}
+
+/// Runs the commands of `data` (SELECT-framed) on this shard, unlogged. How many were refused.
+private size_t applyHere(scope const(ubyte)[] data) nothrow
+{
+    import dreads.obj : gApplying;
+    import dreads.aof : aofIsSelect;
+
     Arena ar;
     ByteBuffer sink;
-    size_t pos = 0, db = 0;
+    size_t pos = 0, db = 0, refused = 0;
     gApplying = true;
     scope (exit)
         gApplying = false;
@@ -7554,7 +7574,7 @@ private void snapshotApplyLocal(scope const(ubyte)[] data) nothrow
     {
         RVal cmd;
         if (parseValue(data, pos, ar, cmd) != ParseStatus.ok)
-            break;
+            return refused + 1;
         int sel;
         if (aofIsSelect(cmd, sel))
         {
@@ -7562,10 +7582,108 @@ private void snapshotApplyLocal(scope const(ubyte)[] data) nothrow
             continue;
         }
         sink.clear();
-        if (db < mySlice().length)
-            cast(void) dispatch(cmd, *myKeyspace(cast(uint) db), sink, ar);
+        if (db < myDbSlice().length)
+            cast(void) dispatch(cmd, myDbSlice()[db], sink, ar);
+        refused += sink.length && sink.data[0] == '-';
         ar.reset();
     }
+    return refused;
+}
+
+/// DEBUG RELOAD: this shard's keys and Search definitions through the form they have on disk and back.
+private bool debugReload() nothrow
+{
+    import core.stdc.stdio : fprintf, stderr;
+    import dreads.aof : dumpKeyspaces;
+    import dreads.ftindex : ftDumpDefs;
+
+    ByteBuffer b;
+    dumpKeyspaces(b, myDbSlice());
+    ftDumpDefs(b);
+    dropAllHere();
+    immutable refused = applyHere(b.data);
+    keysReplaced();
+    if (refused)
+        fprintf(stderr, "dreads: DEBUG RELOAD: %zu commands refused\n", refused);
+    return refused == 0;
+}
+
+/// DEBUG LOADAOF: this shard's keys and Search definitions as its log has them. False: there is no log, or it
+/// cannot be read whole; nothing changed.
+private bool debugLoadAof() nothrow
+{
+    import dreads.aof : aofLoadSharded, dumpKeyspaces, gAofDamaged;
+    import dreads.ftindex : ftDumpDefs;
+    import dreads.obj : gApplying;
+    import dreads.shard : gShardCount, tShard;
+
+    if (gReplicator !is null || !myAof().enabled || myAof().rewriting)
+        return false;
+    static if (is(typeof(gThreadsPolicy))) // (with --threads one log has the keys of all the partitions)
+        if (gThreadsPolicy)
+            return false;
+    myAof().flush();
+    ByteBuffer before;
+    dumpKeyspaces(before, myDbSlice());
+    ftDumpDefs(before);
+    dropAllHere();
+    char[512] nb = void;
+    gApplying = true;
+    gAofDamaged = false;
+    immutable n = aofLoadSharded(aofFileFor(gAofPath, tShard, nb[]), myDbSlice(), tShard, gShardCount, false);
+    gApplying = false;
+    immutable ok = n >= 0 && !gAofDamaged;
+    if (!ok)
+    {
+        dropAllHere();
+        cast(void) applyHere(before.data);
+    }
+    keysReplaced();
+    return ok;
+}
+
+private void dropAllHere() nothrow
+{
+    import dreads.ftindex : ftDropAllLocal;
+
+    foreach (ref k; myDbSlice())
+        k.clear();
+    ftDropAllLocal();
+}
+
+/// DEBUG POPULATE: those of the `count` keys that live here and are not there yet. Unlogged, as redis.
+private void debugPopulate(ref Conn c, long count, scope const(char)[] prefix, size_t size) nothrow
+{
+    import core.stdc.stdio : snprintf;
+    import dreads.debugops : populateCmd;
+    import dreads.shard : gShardCount, shardOfSlot, tShard;
+    import dreads.slots : keyToSlot;
+
+    ByteBuffer b, key;
+    char[24] num = void;
+    void run() nothrow
+    {
+        cast(void) applyHere(b.data);
+        b.clear();
+        repArrayHeader(b, 2);
+        repBulk(b, "SELECT");
+        repBulk(b, num[0 .. snprintf(num.ptr, num.length, "%u", cast(uint) c.dbp.db)]);
+    }
+
+    run();
+    foreach (i; 0 .. count)
+    {
+        key.clear();
+        key.append(prefix);
+        key.append(num[0 .. snprintf(num.ptr, num.length, ":%lld", i)]);
+        auto k = cast(const(char)[]) key.data;
+        if ((gShardCount > 1 && shardOfSlot(keyToSlot(k)) != tShard) || c.dbp.lookup(k) !is null)
+            continue;
+        populateCmd(b, k, i, size);
+        if (b.length > 1 << 20)
+            run();
+    }
+    run();
 }
 
 /// Raft snapshot, sharded (replicator.gShardedSnapshotDump): every shard dumps
@@ -7888,6 +8006,8 @@ enum BroadcastKind : ubyte
     sortedUnion, // FT.TAGVALS — the union of the bulk arrays, sorted, deduped
     ftSpell, // FT.SPELLCHECK — the shards' words and counts merged (ftindex)
     clientLines, // CLIENT LIST — the shards' lines as they are, by id
+    digests, // DEBUG DIGEST, DIGEST-VALUE — their xor (debugops)
+    whoHasIt, // DEBUG OBJECT — the first reply that is no error, else the error
 }
 
 // CTFE opcode → BroadcastKind (indexed by aclCmdIndex, like gRouteFirstKey).
@@ -8507,6 +8627,24 @@ private void mergeBroadcast(BroadcastKind kind, ShardPending*[] pend, ref ByteBu
     case BroadcastKind.firstReply:
         foreach (p; pend)
             if (p.data.length && p.data[0] == '-')
+            {
+                o.append(p.data);
+                return;
+            }
+        if (pend.length)
+            o.append(pend[0].data);
+        break;
+    case BroadcastKind.digests:
+        import dreads.debugops : joinDigests;
+
+        const(ubyte)[][64] parts;
+        foreach (i, p; pend)
+            parts[i] = p.data;
+        joinDigests(parts[0 .. pend.length], o);
+        break;
+    case BroadcastKind.whoHasIt:
+        foreach (p; pend)
+            if (p.data.length && p.data[0] != '-')
             {
                 o.append(p.data);
                 return;
@@ -11045,7 +11183,7 @@ private void aclLogCommand(scope const(RVal)[] arr, ref ByteBuffer o) nothrow
     long lim = 10; // Valkey's default entry count
     if (arr.length == 3 && !parseLong(arr[2].str, lim))
     {
-        repError(o, "ERR Got a non-integer or invalid count argument for 'ACL LOG'");
+        repError(o, "ERR value is not an integer or out of range");
         return;
     }
     immutable total = aclLogCount();
@@ -12018,8 +12156,12 @@ private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
                     import dreads.rand : nextRand;
 
                     long bits = 256;
-                    if (cmd.arr.length >= 3 && (!parseLong(cmd.arr[2].str, bits)
-                            || bits <= 0 || bits > 4096))
+                    if (cmd.arr.length >= 3 && !parseLong(cmd.arr[2].str, bits))
+                    {
+                        repError(o, "ERR value is not an integer or out of range");
+                        return true;
+                    }
+                    if (bits <= 0 || bits > 4096)
                     {
                         repError(o, "ERR ACL GENPASS argument must be the number"
                                 ~ " of bits for the output password, a positive number up to 4096");
@@ -12073,8 +12215,8 @@ private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
                 auto def = aclUser("default");
                 if (def !is null && def.nopass)
                 {
-                    repError(o, "ERR Client sent AUTH, but no password is set."
-                            ~ " Did you mean AUTH <username> <password>?");
+                    repError(o, "ERR AUTH <password> called without any password configured for the default user."
+                            ~ " Are you sure your configuration is correct?");
                     return true;
                 }
                 who = "default";
@@ -12353,7 +12495,8 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
         {
             if (!c.inMulti)
             {
-                repError(o, "ERR EXEC without MULTI");
+                repError(o, cmd.arr.length != 1 ? "EXECABORT Transaction discarded because of: wrong"
+                        ~ " number of arguments for 'exec' command" : "ERR EXEC without MULTI");
                 return true;
             }
             // a command errored while being queued -> abort the whole transaction
@@ -12704,6 +12847,15 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             if (pk != BroadcastKind.none)
             {
                 broadcastCommand(c, shardOpcode, cast(uint) c.dbp.db, cmd, rawCmd, pk, o);
+                return true;
+            }
+        }
+        if (shardOpcode == cmdIx!"debug" && cmd.arr.length >= 2)
+        {
+            immutable dk = debugKind(cmd.arr[1 .. $]);
+            if (dk != BroadcastKind.none)
+            {
+                broadcastCommand(c, shardOpcode, cast(uint) c.dbp.db, cmd, rawCmd, dk, o);
                 return true;
             }
         }
@@ -13125,6 +13277,14 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         }
     case "WAITAOF":
         {
+            import dreads.commands : parseLong;
+
+            long local;
+            if (gReplicator is null && !myAof().enabled && cmd.arr.length > 1 && parseLong(cmd.arr[1].str, local) && local > 0)
+            {
+                repError(o, "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.");
+                return true;
+            }
             myAof().flush();
             myAof().fsyncNow();
             repArrayHeader(o, 2);
@@ -13758,6 +13918,19 @@ private void repLong(ref ByteBuffer o, scope char[] buf, long v) nothrow
     repBulk(o, buf[0 .. n]);
 }
 
+/// How the shards' answers to a DEBUG that all of them run are joined; none: one shard is enough.
+private BroadcastKind debugKind(scope const(RVal)[] args) @nogc nothrow
+{
+    auto sub = args[0].str;
+    if (eqICDebug(sub, "DIGEST") || eqICDebug(sub, "DIGEST-VALUE"))
+        return BroadcastKind.digests;
+    if (eqICDebug(sub, "OBJECT"))
+        return BroadcastKind.whoHasIt;
+    if (eqICDebug(sub, "RELOAD") || eqICDebug(sub, "LOADAOF") || eqICDebug(sub, "POPULATE"))
+        return BroadcastKind.gateOk;
+    return BroadcastKind.none;
+}
+
 /// DEBUG: developer/test backdoor. Real for the semantics tests rely on
 /// (SLEEP freezes the loop, SET-ACTIVE-EXPIRE toggles the reaper,
 /// STRINGMATCH-LEN / OBJECT introspect); no-op OK for the benign internals;
@@ -13772,7 +13945,11 @@ private void debugCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
         return;
     }
     auto sub = args[0].str;
-    if (eqICDebug(sub, "SLEEP") && args.length >= 2)
+    import dreads.commands : debugKnown;
+
+    if (!debugKnown(sub, args.length))
+        repUnknownSubcommand(o, "DEBUG", sub);
+    else if (eqICDebug(sub, "SLEEP"))
     {
         // A real, blocking sleep on the event-loop thread — like Redis, the
         // whole server (every fiber) stalls, not just this connection.
@@ -13804,6 +13981,60 @@ private void debugCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
         gSweepExpired = args[1].str != "0";
         repSimple(o, "OK");
     }
+    else if (eqICDebug(sub, "DIGEST"))
+    {
+        import dreads.debugops : digestOf;
+        import dreads.det : refreshWall;
+
+        auto h = digestOf(myDbSlice(), refreshWall()).hex;
+        repSimple(o, h[]);
+    }
+    else if (eqICDebug(sub, "DIGEST-VALUE"))
+    {
+        import dreads.debugops : Digest, digestOf;
+
+        repArrayHeader(o, args.length - 1);
+        foreach (ref a; args[1 .. $])
+        {
+            auto obj = (*c.dbp).lookup(a.str);
+            auto h = (obj is null ? Digest.init : digestOf(obj)).hex;
+            repSimple(o, h[]);
+        }
+    }
+    else if (eqICDebug(sub, "RELOAD"))
+    {
+        foreach (ref a; args[1 .. $])
+            if (!eqICDebug(a.str, "MERGE") && !eqICDebug(a.str, "NOFLUSH") && !eqICDebug(a.str, "NOSAVE"))
+            {
+                repError(o, "ERR DEBUG RELOAD only supports the MERGE, NOFLUSH and NOSAVE options.");
+                return;
+            }
+        if (debugReload())
+            repSimple(o, "OK");
+        else
+            repError(o, "ERR Error trying to load the RDB dump, check server logs.");
+    }
+    else if (eqICDebug(sub, "LOADAOF"))
+    {
+        if (debugLoadAof())
+            repSimple(o, "OK");
+        else
+            repError(o, "ERR Error trying to load the AOF files, check server logs.");
+    }
+    else if (eqICDebug(sub, "POPULATE"))
+    {
+        long count, size;
+        if (!parseLong(args[1].str, count) || count < 0
+                || (args.length == 4 && (!parseLong(args[3].str, size) || size < 0 || size > 512 << 20)))
+            repError(o, "ERR value is out of range, must be positive");
+        else if (gReplicator !is null)
+            repError(o, "ERR DEBUG POPULATE writes past the log, the other nodes would not have the keys");
+        else
+        {
+            debugPopulate(c, count, args.length > 2 ? args[2].str : "key", cast(size_t) size);
+            repSimple(o, "OK");
+        }
+    }
     else if (eqICDebug(sub, "STRINGMATCH-LEN") && args.length >= 3)
         repInt(o, globMatchAny(args[1].str, args[2].str) ? 1 : 0);
     else if (eqICDebug(sub, "OBJECT") && args.length >= 2)
@@ -13825,13 +14056,7 @@ private void debugCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
     }
     else
     {
-        // DEBUG is test/dev infrastructure, never used by real clients, so we
-        // are permissive: unknown subcommands return OK rather than aborting a
-        // test file. NOTE: RELOAD/LOADAOF are stubbed no-ops here — they do NOT
-        // round-trip through the AOF, so "survives reload" tests pass without
-        // actually exercising persistence. dreads HAS an AOF (replayed on boot,
-        // covered by the storage-recovery suite); wiring an in-process AOF
-        // flush+replay into DEBUG RELOAD is a TODO (see BLACKBOX-TODO.md).
+        // (for tests: what redis has and we have not is OK, and does nothing)
         repSimple(o, "OK");
     }
 }
@@ -14118,7 +14343,7 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             case "lfu-decay-time":
                 repLong(o, b, gConfig.lfuDecayTime);
                 break;
-            case "lua-time-limit":
+            case "lua-time-limit", "busy-reply-threshold":
                 auto n = snprintf(b.ptr, b.length, "%lld", gConfig.luaTimeLimitMs);
                 repBulk(o, b[0 .. n]);
                 break;
@@ -14492,6 +14717,7 @@ private static immutable CfgMeta[] gCfgMeta = [
     {"proto-max-bulk-len", "numeric", null, true, 0, long.max},
     {"client-query-buffer-limit", "numeric", null, true, 0, long.max},
     {"lua-time-limit", "numeric", null, true, 0, long.max},
+    {"busy-reply-threshold", "numeric", null, true, 0, long.max},
     {"lua-memory-limit", "numeric", null, true, 0, long.max},
     {"hash-max-listpack-entries", "numeric", null, true, 0, long.max},
     {"hash-max-listpack-value", "numeric", null, true, 0, long.max},
@@ -17927,6 +18153,7 @@ private const(char)[] connFlags(ref Conn p, return scope char[] buf) @nogc nothr
 // Every CLIENT LIST / CLIENT KILL filter, positive and its NOT- negation.
 private struct ClientFilter
 {
+    bool kill; // of CLIENT KILL: the ids are above 0
     Vector!ulong ids, notIds;
     int type = -1, notType = -1;
     long db = -1, notDb = -1, maxage = -1, minIdle = -1;
@@ -17938,7 +18165,7 @@ private struct ClientFilter
 }
 
 // Consume one ID list into `dst` (>0 each). rc: 0 ok, 1 syntax (no int), 2 range.
-private int parseIdList(ref Vector!ulong dst, const(RVal)[] args, ref size_t i) nothrow
+private int parseIdList(ref Vector!ulong dst, const(RVal)[] args, ref size_t i, bool kill) nothrow
 {
     bool any = false;
     while (i < args.length)
@@ -17946,13 +18173,13 @@ private int parseIdList(ref Vector!ulong dst, const(RVal)[] args, ref size_t i) 
         long v;
         if (!parseLong(args[i].str, v))
             break;
-        if (v <= 0)
+        if (kill && v <= 0)
             return 2;
         dst.put(cast(ulong) v);
         any = true;
         i++;
     }
-    return any ? 0 : 1;
+    return any ? 0 : i < args.length ? 2 : 1;
 }
 
 private bool parseNonNeg(scope const(char)[] v, ref long dst, ref ByteBuffer o) nothrow
@@ -17984,7 +18211,7 @@ private bool parseClientFilter(ref ClientFilter fl, const(RVal)[] args, ref Byte
         {
             immutable neg = eqICDebug(f, "NOT-ID");
             i++;
-            immutable rc = parseIdList(neg ? fl.notIds : fl.ids, args, i);
+            immutable rc = parseIdList(neg ? fl.notIds : fl.ids, args, i, fl.kill);
             if (rc == 1)
             {
                 repError(o, "ERR syntax error");
@@ -17992,7 +18219,7 @@ private bool parseClientFilter(ref ClientFilter fl, const(RVal)[] args, ref Byte
             }
             if (rc == 2)
             {
-                repError(o, "ERR client-id should be greater than 0");
+                repError(o, fl.kill ? "ERR client-id should be greater than 0" : "ERR Invalid client ID");
                 return false;
             }
             continue;
@@ -18303,6 +18530,7 @@ private bool clientKill(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothro
     }
     ClientFilter fl;
     fl.skipme = true; // KILL default: spare the caller unless SKIPME no
+    fl.kill = true;
     if (!parseClientFilter(fl, args, o))
         return true;
     long killed = 0;
@@ -18354,6 +18582,7 @@ private bool clientEverywhere(ref Conn c, const(RVal)[] args, ref ByteBuffer o, 
         got.release();
     }
     ClientFilter fl;
+    fl.kill = !list;
     fl.skipme = !list;
     if (!byAddr)
     {
