@@ -3974,7 +3974,34 @@ private enum int TRACK_BIT = 1 << 29;
 private void wakeKeyActivity() nothrow
 {
     if (tKeyWaiters & ~(WATCH_BIT | TRACK_BIT))
-        cast(void) gKeyActivity.emit();
+        wakeStreams();
+}
+
+private int tStreamParked, tStreamWoken; // of the first, those told to look that have not yet
+
+private void wakeStreams() nothrow
+{
+    tStreamWoken = tStreamParked;
+    cast(void) gKeyActivity.emit();
+}
+
+/// Who is told goes to its place in the line again when its fiber runs. One who comes in between
+/// would be ahead of them all: it goes after them.
+private void afterTheWoken(ref Conn c) nothrow
+{
+    import vibe.core.core : yield;
+
+    if (tStreamWoken == 0)
+        return;
+    immutable parked = partPark(); // threads policy: never wait with the partition held
+    try
+        while (tStreamWoken != 0)
+            yield();
+    catch (Exception)
+    {
+    }
+    partUnpark(parked);
+    gRespProto = c.resp3 ? 3 : 2;
 }
 
 // The 16 logical databases THIS thread owns: its shard's partition under
@@ -4081,7 +4108,7 @@ private void streamWatch() nothrow
         }
         from += AT_ONCE;
         if (any)
-            cast(void) gKeyActivity.emit();
+            wakeStreams();
     }
     tStreamWatch = false;
 }
@@ -5099,7 +5126,7 @@ private void shardDrainLoop() nothrow
             // and the pop-family fibers too (spurious wakes are safe: the block
             // loops re-check and re-wait WITHOUT re-registering, so the FIFO
             // order is preserved). Cancels are rare; this is off the hot path.
-            cast(void) gKeyActivity.emit();
+            wakeStreams();
             wakeAllBlockWaiters();
             // YIELD so the woken fibers observe the cancel and finish (reply +
             // stats) before this drain processes any later message (e.g. the
@@ -5758,7 +5785,7 @@ private ShardPending* drainClientUnblock(const ref RVal cmd, ref ByteBuffer repl
             if (p.blockEvtInit)
                 p.blockEvt.emit(); // wake it; the block loop honours unblockReq
             if (p.streamWait)
-                cast(void) gKeyActivity.emit();
+                wakeStreams();
             if (!p.remoteBlock && p.remotePend !is null)
             {
                 // Parked as the REQUESTER of a remote block (shardFireBlocking,
@@ -10576,7 +10603,7 @@ private void threadMsg(scope const(ubyte)[] p, void* tag, ulong meta, TMsg k) no
             return;
         }
     case TMsg.kick:
-        cast(void) gKeyActivity.emit();
+        wakeStreams();
         wakeAllBlockWaiters();
         try
             yield(); // the woken fibers finish before any later message
@@ -17720,6 +17747,7 @@ private bool waitForActivity(Conn* c, ref int ec, ref long remainingMs, ulong ti
 
     import core.atomic : atomicOp;
 
+    propagationOverride.clear(); // what this one did is logged: the next command's is its own
     if (timeoutMs != 0 && remainingMs <= 0)
         return false;
     // a synthetic remote-block conn is already counted by its requester's router
@@ -17768,8 +17796,13 @@ private bool waitForActivity(Conn* c, ref int ec, ref long remainingMs, ulong ti
     }
     auto before = MonoTime.currTime;
     immutable parked = partPark(); // threads policy: never wait with the partition held
+    immutable told = ec, parks = gKeyActivity.emitCount == ec;
+    tStreamParked += parks;
     ec = gKeyActivity.waitUninterruptible(msecs(slice), ec);
     partUnpark(parked);
+    tStreamParked -= parks;
+    if (parks && gKeyActivity.emitCount != told) // (partUnpark may have waited too)
+        tStreamWoken--;
     if (timeoutMs != 0)
         remainingMs -= (MonoTime.currTime - before).total!"msecs";
     // (what a group gives to who is gone nobody else gets)
@@ -18201,6 +18234,8 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
     bool firstPass = true, registered = false;
     ulong seen = 0; // XREADGROUP: what was there when the log last said "nothing new"
     ByteBuffer send, rep; // per call: other fibers run while this one waits
+    if (isStream)
+        afterTheWoken(c);
     int ec = isStream ? gKeyActivity.emitCount : 0;
     // one who waits from here on, not from waitForActivity on: this fiber also yields between
     // looking and parking (the log, the flush), and what is added then must be told
@@ -18899,6 +18934,7 @@ private void xreadgroupBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
     const(RVal)[] keys;
     cast(void) xreadgroupWaits(c, args, null, &keys);
     ByteBuffer attempt;
+    afterTheWoken(c);
     auto ec = gKeyActivity.emitCount;
     long remaining = cast(long) timeoutMs;
     immutable nil = gRespProto >= 3 ? "_\r\n" : "*-1\r\n"; // XREADGROUP empty reply
@@ -19228,7 +19264,7 @@ private bool clientCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
                 if (p.blockEvtInit)
                     p.blockEvt.emit(); // wake it; the block loop honours unblockReq
                 if (p.streamWait)
-                    cast(void) gKeyActivity.emit();
+                    wakeStreams();
                 unblocked = 1;
             }
         }
