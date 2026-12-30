@@ -28,6 +28,7 @@ string[string] keyspace(Client c, int[] dbs...)
                     v.a ~= p;
                 v.type = '*';
                 break;
+            case "stream": v = c("XRANGE", k, "-", "+"); break;
             case "none": continue; // (it expired)
             default: throw new Exception("a key of type " ~ types[i].s);
             }

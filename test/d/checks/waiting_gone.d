@@ -13,6 +13,9 @@ private void one(Env e, string mode, ushort port, Report rep)
     s.start(true).up;
     auto a = new Client(port, 20.seconds);
     long waiting() { return a.info("clients", "blocked_clients").to!long; }
+    string at; // (told if an answer does not come)
+    scope (failure)
+        rep.fail(format("at %s; %d wait; clients:\n%s", at, waiting, a("CLIENT", "LIST").s));
 
     foreach (i, cmd; [q("BLPOP", "KEY", 0), q("BLMOVE", "KEY", "DST", "LEFT", "LEFT", 0), q("BLMPOP", 0, 1, "KEY", "LEFT"),
             q("BZPOPMIN", "KEY", 0), q("BZMPOP", 0, 1, "KEY", "MIN"), q("XREAD", "BLOCK", 0, "STREAMS", "KEY", "$"),
@@ -40,6 +43,7 @@ private void one(Env e, string mode, ushort port, Report rep)
             {
                 auto c = new Client(port, 5.seconds);
                 immutable id = c("CLIENT", "ID").num, was = waiting;
+                at = format("%s %d, unblock %s", cmd[0], k, how);
                 c.post(cmd.map!(w => w == "KEY" ? key : w == "DST" ? "{" ~ key ~ "}d" : w).array);
                 eventually(() => waiting == was + 1);
                 rep.want(cmd[0] ~ ": CLIENT UNBLOCK", a("CLIENT", "UNBLOCK", id, how).toString, ":1");
@@ -48,6 +52,7 @@ private void one(Env e, string mode, ushort port, Report rep)
                 c.close;
             }
             // gone: the first of the line, one in the middle, the last
+            at = format("%s %d, line", cmd[0], k);
             auto line = 6.iota.map!(n => wait(format("c%d", n))).array;
             foreach (n; [0, 2, 5])
                 line[n].close;
@@ -55,6 +60,7 @@ private void one(Env e, string mode, ushort port, Report rep)
                 rep.fail(format("%s: %d still wait, want 3", cmd[0], waiting));
             foreach (n; [1, 3, 4])
             {
+                at = format("%s %d, given to %d", cmd[0], k, n);
                 cmd[0].startsWith("BZ") ? a("ZADD", key, n, format("v%d", n)) : cmd[0][0] == 'X'
                     ? a("XADD", key, format("2-%d", n), "f", format("v%d", n)) : a("RPUSH", key, format("v%d", n));
                 if (take || n == 1)
