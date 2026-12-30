@@ -15804,10 +15804,11 @@ private const(char)[] parseTimeout(scope const(char)[] s, out ulong ms) nothrow
 // XREAD BLOCK is fan-out (all readers wake and read the same new entries — no
 // hand-off), so it stays on the global broadcast event, not the per-key FIFO.
 private bool waitForActivity(Conn* c, ref int ec, ref long remainingMs, ulong timeoutMs,
-        const(RVal)[] keys, bool group) nothrow
+        const(RVal)[] keys, bool group, ulong most = ulong.max) nothrow
 {
     import core.time : MonoTime, msecs;
 
+    import dreads.det : freezeClock, refreshWall;
     import dreads.obj : gBlockedClients;
 
     import core.atomic : atomicOp;
@@ -15838,7 +15839,9 @@ private bool waitForActivity(Conn* c, ref int ec, ref long remainingMs, ulong ti
     // shuffle the event's FIFO waiter order (fairness: the first-blocked client
     // must be first to re-dispatch on a wake). A requester-side cancel wakes us
     // through ShardMsg.blockKick (the owner's drain emits gKeyActivity).
-    auto slice = timeoutMs == 0 ? 3_600_000 : remainingMs;
+    long slice = timeoutMs == 0 ? 3_600_000 : remainingMs;
+    if (most < slice) // something to look at by then, whoever writes or not
+        slice = most == 0 ? 1 : cast(long) most;
     tKeyWaiters++; // gates the write-tail emit (see wakeKeyActivity)
     auto me = StreamWait(null, tStreamWaits, keys, c is null ? 0 : c.dbp.db, group, own ? c.id : 0);
     if (tStreamWaits !is null)
@@ -15866,6 +15869,7 @@ private bool waitForActivity(Conn* c, ref int ec, ref long remainingMs, ulong ti
     tStreamParked -= parks;
     if (parks && ec != told)
         tStreamWoken--;
+    freezeClock(refreshWall()); // no command came if it was the time that ran out: what follows looks at ages
     if (timeoutMs != 0)
         remainingMs -= (MonoTime.currTime - before).total!"msecs";
     // (what a group gives to who is gone nobody else gets)
@@ -16194,7 +16198,7 @@ private void raftServe(ref Conn c, scope const(ubyte)[] cmd, ref ByteBuffer rep)
 /// Is this XREADGROUP one that waits: BLOCK, only new messages, not in a
 /// transaction? Then also for how long, and on which streams.
 private bool xreadgroupWaits(ref Conn c, const(RVal)[] args, ulong* timeoutMs = null,
-        const(RVal)[]* streams = null) nothrow
+        const(RVal)[]* streams = null, ulong* minIdle = null) nothrow
 {
     if (c.inMulti || c.inExec)
         return false;
@@ -16217,6 +16221,10 @@ private bool xreadgroupWaits(ref Conn c, const(RVal)[] args, ulong* timeoutMs = 
         *timeoutMs = cast(ulong) ms;
     if (streams !is null)
         *streams = after[0 .. $ / 2];
+    if (minIdle !is null)
+        for (size_t i = 3; i < streamsAt; i += eqICDebug(args[i].str, "NOACK") ? 1 : 2)
+            if (eqICDebug(args[i].str, "CLAIM") && parseLong(args[i + 1].str, ms) && ms >= 0)
+                *minIdle = cast(ulong) ms;
     return true;
 }
 
@@ -16229,6 +16237,7 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
         const ref RVal cmd, ref ByteBuffer o, ref Arena arena) nothrow
 {
     import dreads.obj : ObjType;
+    import dreads.streamops : untilClaimed;
 
     auto args = cmd.arr[1 .. $];
     if (!c.remoteBlock)
@@ -16257,9 +16266,10 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
     ulong timeoutMs;
     const(RVal)[] keys; // the ones to wait for
     const(char)[] group;
+    ulong minIdle = ulong.max; // of CLAIM
     if (isStream)
     {
-        if (!xreadgroupWaits(c, args, &timeoutMs, &keys))
+        if (!xreadgroupWaits(c, args, &timeoutMs, &keys, &minIdle))
             oneShot = true; // history, or malformed: the apply says how
         group = args.length > 1 ? args[1].str : null;
     }
@@ -16352,6 +16362,8 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
             // (the entries past the cursor may have been deleted: ask once)
             if (now != 0 && now != seen)
                 take = true;
+            if (minIdle != ulong.max && !take)
+                take = untilClaimed(*c.dbp, keys, group, minIdle) == 0;
         }
         else
         {
@@ -16430,7 +16442,8 @@ private bool serveBlockingRaft(ref Conn c, scope const(char)[] uname,
         flushBeforeBlock(c, o);
         if (isStream)
         {
-            if (!waitForActivity(&c, ec, remaining, timeoutMs, keys, true))
+            if (!waitForActivity(&c, ec, remaining, timeoutMs, keys, true,
+                    minIdle == ulong.max ? minIdle : untilClaimed(*c.dbp, keys, group, minIdle)))
             {
                 unparked(c, o, gone);
                 return true;
@@ -16993,7 +17006,10 @@ private void xreadgroupBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
     }
 
     const(RVal)[] keys;
-    cast(void) xreadgroupWaits(c, args, null, &keys);
+    import dreads.streamops : untilClaimed;
+
+    ulong minIdle = ulong.max; // of CLAIM
+    cast(void) xreadgroupWaits(c, args, null, &keys, &minIdle);
     ByteBuffer attempt;
     afterTheWoken(c);
     auto ec = gKeyActivity.emitCount;
@@ -17040,7 +17056,8 @@ private void xreadgroupBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
             noteWrite(cmd2);
             return;
         }
-        if (!waitForActivity(&c, ec, remaining, timeoutMs, keys, true))
+        if (!waitForActivity(&c, ec, remaining, timeoutMs, keys, true,
+                minIdle == ulong.max ? minIdle : untilClaimed(*c.dbp, keys, args[1].str, minIdle)))
         {
             unparked(c, o, nil);
             return;

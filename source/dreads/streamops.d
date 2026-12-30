@@ -319,9 +319,9 @@ private struct ClaimLog
     }
 }
 
-private void repEntry(ref ByteBuffer o, StreamID id, const(FieldPair)[] pairs) @nogc nothrow
+private void repEntry(ref ByteBuffer o, StreamID id, const(FieldPair)[] pairs, size_t parts = 2) @nogc nothrow
 {
-    repArrayHeader(o, 2);
+    repArrayHeader(o, parts); // (the caller adds those after the fields)
     repStreamId(o, id);
     repArrayHeader(o, pairs.length * 2);
     foreach (ref p; pairs)
@@ -688,16 +688,14 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
                 }
                 // per-consumer detail (name-sorted), each with its PEL slice
                 repBulk(o, "consumers");
+                g.countPending();
                 auto order = sortedConsumers(*g, arena);
                 repArrayHeader(o, order.length);
                 foreach (ci; order)
                 {
                     auto cn = g.consumers.keyAt(ci);
                     auto info = g.consumers.valAt(ci);
-                    size_t cpel = 0;
-                    foreach (ref pe; g.pending)
-                        if (pe.consumer == cn)
-                            cpel++;
+                    size_t cpel = cast(size_t) info.pending;
                     repMapHeader(o, 5);
                     repBulk(o, "name");
                     repBulk(o, cn);
@@ -805,20 +803,17 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
         }
         auto order = sortedConsumers(*g, arena);
         immutable now = nowMs();
+        g.countPending();
         repArrayHeader(o, order.length);
         foreach (ci; order)
         {
             auto cn = g.consumers.keyAt(ci);
             auto info = g.consumers.valAt(ci);
-            size_t cpel = 0;
-            foreach (ref pe; g.pending)
-                if (pe.consumer == cn)
-                    cpel++;
             repMapHeader(o, 4); // name, pending, idle, inactive
             repBulk(o, "name");
             repBulk(o, cn);
             repBulk(o, "pending");
-            repInt(o, cast(long) cpel);
+            repInt(o, info.pending);
             repBulk(o, "idle");
             repInt(o, cast(long)(now > info.seenTime ? now - info.seenTime : 0));
             repBulk(o, "inactive");
@@ -1083,9 +1078,9 @@ public void xgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
 
 /// What the log has of a XREADGROUP: with the time at which it was, as BLOCK. Nobody waits when a log is
 /// read, so that says nothing else there, and an older server that reads it takes no notice.
-private void logReadAt(ref ByteBuffer o, const(RVal)[] args, long count, bool noack, const(RVal)[] streams, ulong now) @nogc nothrow
+private void logReadAt(ref ByteBuffer o, const(RVal)[] args, long count, bool noack, long minIdle, const(RVal)[] streams, ulong now) @nogc nothrow
 {
-    repArrayHeader(o, 4 + (count ? 2 : 0) + (noack ? 1 : 0) + 2 + 1 + streams.length);
+    repArrayHeader(o, 4 + (minIdle >= 0 ? 2 : 0) + (count ? 2 : 0) + (noack ? 1 : 0) + 2 + 1 + streams.length);
     repBulk(o, "XREADGROUP");
     repBulk(o, "GROUP");
     repBulk(o, args[1].str);
@@ -1097,6 +1092,11 @@ private void logReadAt(ref ByteBuffer o, const(RVal)[] args, long count, bool no
     }
     if (noack)
         repBulk(o, "NOACK");
+    if (minIdle >= 0)
+    {
+        repBulk(o, "CLAIM");
+        repNumber(o, minIdle);
+    }
     repBulk(o, "BLOCK");
     repNumber(o, now);
     repBulk(o, "STREAMS");
@@ -1104,9 +1104,38 @@ private void logReadAt(ref ByteBuffer o, const(RVal)[] args, long count, bool no
         repBulk(o, a.str);
 }
 
+/// Whether something pending there was delivered `minIdle` ms ago, or more.
+private bool claims(ref Group g, ref Stream st, ulong now, long minIdle) @nogc nothrow
+{
+    auto e = now >= minIdle ? g.oldest(st) : null;
+    return e !is null && e.deliveryTimeMs <= now - minIdle;
+}
+
 private enum long READ_AT_MIN = 1_000_000_000_000; // (as a time to wait: 31 years)
 
-/// XREADGROUP GROUP g c [COUNT n] [NOACK] STREAMS key [key...] id [id...]
+/// How long until something pending in one of these streams was delivered `minIdle` ms ago: 0 if it was.
+public ulong untilClaimed(ref Keyspace ks, const(RVal)[] keys, scope const(char)[] group, ulong minIdle) @nogc nothrow
+{
+    ulong least = ulong.max;
+    immutable now = nowMs();
+    foreach (ref k; keys)
+    {
+        bool wrong;
+        auto obj = ks.lookupTyped(k.str, ObjType.stream, wrong);
+        auto g = obj is null ? null : obj.stream.groups.get(group);
+        auto e = g is null ? null : g.oldest(obj.stream);
+        if (e is null)
+            continue;
+        immutable idle = now > e.deliveryTimeMs ? now - e.deliveryTimeMs : 0;
+        if (idle >= minIdle)
+            return 0;
+        if (minIdle - idle < least)
+            least = minIdle - idle;
+    }
+    return least;
+}
+
+/// XREADGROUP GROUP g c [COUNT n] [NOACK] [CLAIM min-idle] STREAMS key [key...] id [id...]
 public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Arena arena) @nogc nothrow
 {
     if (args.length < 6 || !eqICKeyword(args[0].str, "GROUP"))
@@ -1118,6 +1147,7 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
     auto cname = args[2].str;
     long count = 0;
     bool noack = false;
+    long minIdle = -1; // of CLAIM: what was delivered that long ago is given too, before the new
     ulong now = nowMs();
     size_t i = 3;
     while (i < args.length && !eqICKeyword(args[i].str, "STREAMS"))
@@ -1135,6 +1165,16 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
         {
             noack = true;
             i++;
+        }
+        else if (eqICKeyword(args[i].str, "CLAIM") && i + 1 < args.length)
+        {
+            if (!parseLong(args[i + 1].str, minIdle) || minIdle < 0)
+            {
+                repError(o, minIdle < 0 && parseLong(args[i + 1].str, minIdle) ? "ERR min-idle-time must be a positive integer"
+                        : "ERR min-idle-time is not an integer or out of range");
+                return;
+            }
+            i += 2;
         }
         else if (eqICKeyword(args[i].str, "BLOCK") && i + 1 < args.length)
         {
@@ -1215,7 +1255,7 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
             }
             bool ok;
             obj.stream.nextAfter(g.lastDelivered, ok);
-            if (ok)
+            if (ok || minIdle >= 0 && claims(*g, obj.stream, now, minIdle))
                 withData++;
         }
         else
@@ -1231,7 +1271,7 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
         return;
     }
     propagationOverride.clear();
-    logReadAt(propagationOverride, args, count, noack, rest, now);
+    logReadAt(propagationOverride, args, count, noack, minIdle, rest, now);
     repStreamsHeader(o, withData);
     foreach (k; 0 .. half)
     {
@@ -1242,7 +1282,13 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
         {
             bool ok;
             obj.stream.nextAfter(g.lastDelivered, ok);
-            if (!ok)
+            StreamID[] again;
+            if (minIdle >= 0 && claims(*g, obj.stream, now, minIdle))
+            {
+                again = arena.allocArray!StreamID(count && count < g.pending.length ? cast(size_t) count : g.pending.length);
+                again = again[0 .. g.takeOldest(obj.stream, now - minIdle, again)];
+            }
+            if (!ok && again.length == 0)
                 continue;
             auto consumer = g.ensureConsumer(cname, now);
             // count deliverable first
@@ -1252,19 +1298,32 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
             {
                 bool more;
                 auto id = obj.stream.nextAfter(cur, more);
-                if (!more || (count && n == cast(size_t) count))
+                if (!more || (count && again.length + n == cast(size_t) count))
                     break;
                 n++;
                 cur = id;
             }
-            if (n > 0)
+            if (again.length + n > 0)
                 g.markActive(cname, now); // read real data
-            repStreamHead(o, rest[k].str, n);
+            repStreamHead(o, rest[k].str, again.length + n);
+            foreach (id; again)
+            {
+                auto e = g.pending[g.pelFind(id)];
+                obj.stream.getEntry(id, (pairs) { repEntry(o, id, pairs, 4); return 0; });
+                repInt(o, cast(long)(now > e.deliveryTimeMs ? now - e.deliveryTimeMs : 0));
+                repInt(o, cast(long) e.deliveryCount);
+                g.pelSet(id, consumer, now, e.deliveryCount + 1);
+            }
             foreach (_; 0 .. n)
             {
                 bool more;
                 auto id = obj.stream.nextAfter(g.lastDelivered, more);
-                obj.stream.getEntry(id, (pairs) { repEntry(o, id, pairs); return 0; });
+                obj.stream.getEntry(id, (pairs) { repEntry(o, id, pairs, minIdle >= 0 ? 4 : 2); return 0; });
+                if (minIdle >= 0)
+                {
+                    repInt(o, 0); // new: idle for no time, never delivered
+                    repInt(o, 0);
+                }
                 g.entriesRead = obj.stream.readNext(g.lastDelivered, g.entriesRead, id);
                 g.lastDelivered = id;
                 if (!noack)
@@ -1280,7 +1339,7 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
             // deleted from the stream (XDEL/trim) still appear — with a nil field
             // list — so the client can see which pending ids are now gone (#5570).
             size_t n = 0;
-            foreach (ref pe; g.pending)
+            foreach (ref pe; g.pendingFrom(after))
             {
                 if (pe.id > after && pe.consumer == cname)
                 {
@@ -1291,7 +1350,7 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
             }
             repStreamHead(o, rest[k].str, n);
             size_t emitted = 0;
-            foreach (ref pe; g.pending)
+            foreach (ref pe; g.pendingFrom(after))
             {
                 if (emitted == n)
                     break;
@@ -1501,22 +1560,13 @@ public void xpending(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nog
             free(mem);
         auto order = sortConsumersInto(*g, mem[0 .. g.consumers.length]);
         size_t nconsumers = 0;
+        g.countPending();
         foreach (ci; order)
-            foreach (ref pe; g.pending)
-                if (pe.consumer == g.consumers.keyAt(ci))
-                {
-                    nconsumers++;
-                    break;
-                }
+            nconsumers += g.consumers.valAt(ci).pending != 0;
         repArrayHeader(o, nconsumers);
         foreach (ci; order)
         {
-            long cnt = 0;
-            foreach (ref pe; g.pending)
-            {
-                if (pe.consumer == g.consumers.keyAt(ci))
-                    cnt++;
-            }
+            immutable cnt = g.consumers.valAt(ci).pending;
             if (cnt == 0)
                 continue;
             repArrayHeader(o, 2);
@@ -1571,17 +1621,16 @@ public void xpending(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nog
     }
 
     size_t n = 0;
-    foreach (ref pe; g.pending)
+    auto from = g.pendingFrom(start);
+    foreach (ref pe; from)
     {
-        if (!passes(pe))
-            continue;
-        if (n == cast(size_t) count)
+        if (n == cast(size_t) count || pe.id > end)
             break;
-        n++;
+        n += passes(pe);
     }
     repArrayHeader(o, n);
     size_t emitted = 0;
-    foreach (ref pe; g.pending)
+    foreach (ref pe; from)
     {
         if (emitted == n)
             break;
@@ -1663,14 +1712,14 @@ public void xautoclaim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
     // scan the PEL from `start`, examining up to `count` entries. Live ones are
     // claimed; ones deleted from the stream go to the deleted-ids list and are
     // evicted from the PEL. (arena copies: pelSet/pelRemove mutate the list.)
-    auto claimable = arena.allocArray!StreamID(g.pending.length);
-    auto deleted = arena.allocArray!StreamID(g.pending.length);
+    auto left = g.pendingFrom(start);
+    immutable most = left.length < count ? left.length : cast(size_t) count;
+    auto claimable = arena.allocArray!StreamID(most);
+    auto deleted = arena.allocArray!StreamID(most);
     size_t n = 0, nd = 0, attempts = 0;
     StreamID nextCursor = StreamID(0, 0);
-    foreach (ref pe; g.pending)
+    foreach (ref pe; left)
     {
-        if (pe.id < start)
-            continue;
         if (attempts >= cast(size_t) count)
         {
             nextCursor = pe.id; // more to scan next round

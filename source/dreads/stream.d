@@ -103,11 +103,24 @@ public struct ConsumerInfo
     // What the pending entries point to. (Not to the table's key: a short one lives in the
     // slot, which moves when the table grows and is reused when a consumer goes.)
     const(char)[] name;
+    long pending; // see countPending
 
     void free() @nogc nothrow
     {
         freeSlice(name);
         name = null;
+    }
+}
+
+/// A pending entry by its age. (See Group.oldest.)
+private struct Aged
+{
+    ulong time;
+    StreamID id;
+
+    bool before(const Aged o) const @nogc nothrow
+    {
+        return time < o.time || time == o.time && id < o.id;
     }
 }
 
@@ -120,6 +133,11 @@ public struct Group
     private size_t plen; // mostly the oldest
     private size_t pskip;
     private size_t pcap; // with those
+    // The pending entries as a heap, the one delivered the longest ago on top: only for a group that has been
+    // read with CLAIM. What it has of an entry since acknowledged, delivered again or gone from the stream is
+    // thrown away on reaching the top.
+    private Aged* age;
+    private size_t alen, acap;
     HashMap!(ConsumerInfo, KeyspaceAllocator) consumers;
 
     void free() @nogc nothrow @trusted
@@ -128,6 +146,7 @@ public struct Group
             KeyspaceAllocator.instance.deallocate((cast(void*)(pel - pskip))[0 .. pcap * PelEntry.sizeof]);
         pel = null;
         plen = pcap = pskip = 0;
+        dropAges();
         consumers.free();
     }
 
@@ -209,6 +228,8 @@ public struct Group
     void pelSet(StreamID id, scope const(char)[] consumer, ulong nowMillis,
             ulong deliveryCount) @nogc nothrow
     {
+        if (age !is null)
+            addAge(Aged(nowMillis, id));
         auto i = pelLowerBound(id);
         if (i < plen && pel[i].id == id)
         {
@@ -253,6 +274,116 @@ public struct Group
         assert(ok, "out of memory");
         pel = cast(PelEntry*) blk.ptr;
         pcap = ncap;
+    }
+
+    private void dropAges() @nogc nothrow @trusted
+    {
+        if (age !is null)
+            KeyspaceAllocator.instance.deallocate((cast(void*) age)[0 .. acap * Aged.sizeof]);
+        age = null;
+        alen = acap = 0;
+    }
+
+    private void addAge(const Aged a) @nogc nothrow
+    {
+        if (alen >= 64 && alen > 2 * plen) // mostly what is no more
+        {
+            dropAges();
+            return; // (made again when asked for: this one is not in the list yet)
+        }
+        if (alen == acap)
+        {
+            immutable ncap = acap ? acap * 2 : 8;
+            void[] blk = age is null ? null : (cast(void*) age)[0 .. acap * Aged.sizeof];
+            immutable ok = regrow(KeyspaceAllocator.instance, blk, ncap * Aged.sizeof);
+            assert(ok, "out of memory");
+            age = cast(Aged*) blk.ptr;
+            acap = ncap;
+        }
+        auto h = age[0 .. alen + 1];
+        size_t i = alen++;
+        while (i > 0 && a.before(h[(i - 1) / 2]))
+        {
+            h[i] = h[(i - 1) / 2];
+            i = (i - 1) / 2;
+        }
+        h[i] = a;
+    }
+
+    /// Takes out the one on top.
+    private void nextAge() @nogc nothrow
+    {
+        immutable last = age[--alen];
+        auto h = age[0 .. alen];
+        if (alen == 0)
+            return;
+        size_t i;
+        for (;;)
+        {
+            size_t k = 2 * i + 1;
+            if (k >= h.length)
+                break;
+            if (k + 1 < h.length && h[k + 1].before(h[k]))
+                k++;
+            if (!h[k].before(last))
+                break;
+            h[i] = h[k];
+            i = k;
+        }
+        h[i] = last;
+    }
+
+    /// The pending entry, still in `st`, that was delivered the longest ago. Null if there is none.
+    const(PelEntry)* oldest(ref Stream st) @nogc nothrow
+    {
+        if (plen == 0)
+            return null;
+        if (age is null)
+            foreach (ref e; pending)
+                addAge(Aged(e.deliveryTimeMs, e.id));
+        while (alen)
+        {
+            immutable i = pelFind(age[0].id);
+            if (i >= 0 && pel[i].deliveryTimeMs == age[0].time && st.getEntry(pel[i].id, (pairs) => 0) >= 0)
+                return &pel[i];
+            nextAge(); // (an entry gone from the stream does not come back)
+        }
+        return null;
+    }
+
+    /// The ids of those delivered at `until` or before, the longest ago first, as many as there is room for.
+    /// The caller delivers them again.
+    size_t takeOldest(ref Stream st, ulong until, StreamID[] ids) @nogc nothrow
+    {
+        size_t n;
+        while (n < ids.length)
+        {
+            auto e = oldest(st);
+            if (e is null || e.deliveryTimeMs > until)
+                break;
+            ids[n++] = e.id;
+            immutable at = age[0];
+            while (alen && age[0] == at) // (there twice if delivered twice in the same ms)
+                nextAge();
+        }
+        return n;
+    }
+
+    /// The pending entries from this id on.
+    const(PelEntry)[] pendingFrom(StreamID id) const @nogc nothrow
+    {
+        return pending[pelLowerBound(id) .. $];
+    }
+
+    /// How many each consumer has pending, to its `pending`.
+    void countPending() @nogc nothrow
+    {
+        foreach (i; 0 .. consumers.capacity)
+            if (consumers.slotLive(i))
+                consumers.valAt(i).pending = 0;
+        foreach (ref e; pending)
+            if (auto c = consumers.get(e.consumer))
+                c.pending++;
     }
 
     /// Takes out all of the consumer `name`; how many there were.
