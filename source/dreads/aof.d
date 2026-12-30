@@ -1361,6 +1361,11 @@ public void logAfterDispatch(ref Aof aof, scope const(ubyte)[] rawCmd,
 private void replayCommand(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer sink,
         ref Arena arena, int knownIdx = -1) nothrow
 {
+    import dreads.commands : gReadsOldNumbers;
+
+    gReadsOldNumbers = true;
+    scope (exit)
+        gReadsOldNumbers = false;
     if (cmd.type == RType.Array && cmd.arr.length > 0 && cmd.arr[0].type == RType.BulkString)
     {
         auto name = cmd.arr[0].str;
@@ -2155,6 +2160,31 @@ unittest // roundtrip: log writes, replay into a fresh keyspace
     assert(runOne(ks, "LRANGE", "l", "0", "-1") == "*2\r\n$1\r\na\r\n$1\r\nb\r\n");
     assert(runOne(ks, "ZSCORE", "z", "m") == "$3\r\n1.5\r\n");
     assert(runOne(ks, "EXISTS", "gone") == ":0\r\n");
+}
+
+unittest // numbers that were taken when the log was written, and are not now
+{
+    enum path = "/tmp/dreads_aof_test_old_numbers.aof";
+    rmPath(path);
+    scope (exit)
+        rmPath(path);
+
+    Aof aof;
+    assert(aof.open(path));
+    aof.append(cast(const(ubyte)[]) respCmd("INCRBY", "k", "010"));
+    aof.append(cast(const(ubyte)[]) respCmd("DECRBY", "k", "+3"));
+    aof.append(cast(const(ubyte)[]) respCmd("RPUSH", "l", "a", "b", "c"));
+    aof.append(cast(const(ubyte)[]) respCmd("LTRIM", "l", "-0", "+1"));
+    aof.flush();
+    aof.close();
+
+    Keyspace ks;
+    scope (exit)
+        ks.d.free();
+    assert(aofLoad(path, ks) == 4);
+    assert(runOne(ks, "GET", "k") == "$1\r\n7\r\n");
+    assert(runOne(ks, "LLEN", "l") == ":2\r\n");
+    assert(runOne(ks, "INCRBY", "k", "010") == "-ERR value is not an integer or out of range\r\n");
 }
 
 unittest // a dump split over many records keeps every command on its db

@@ -12,7 +12,7 @@ import dreads.notify : notifyKeyspaceEvent, NClass;
 import dreads.obj : Keyspace, ObjType, RObj;
 import dreads.resp;
 import dreads.det : nowMs = now; // (the time of the log entry, in raft)
-import dreads.stream : ConsumerInfo, FieldPair, Group, PelEntry, Stream, StreamID;
+import dreads.stream : ConsumerInfo, FieldPair, Group, PelEntry, Refs, Stream, StreamID;
 
 private void repGroupLag(ref ByteBuffer o, ref const Stream st, ref const Group g) @nogc nothrow
 {
@@ -30,9 +30,31 @@ private void repWrongTypeS(ref ByteBuffer o) @nogc nothrow
 
 public void repStreamId(ref ByteBuffer o, StreamID id) @nogc nothrow
 {
-    char[48] b = void;
-    auto n = snprintf(b.ptr, b.length, "%llu-%llu", id.ms, id.seq);
-    repBulk(o, b[0 .. n]);
+    char[41] b = void; // 20 digits each
+    size_t i = b.length;
+    void put(ulong v) @nogc nothrow
+    {
+        do
+        {
+            b.ptr[--i] = cast(char)('0' + v % 10);
+            v /= 10;
+        }
+        while (v);
+    }
+
+    put(id.seq);
+    b.ptr[--i] = '-';
+    put(id.ms);
+    repBulk(o, b[i .. $]);
+}
+
+unittest
+{
+    ByteBuffer o;
+    repStreamId(o, StreamID(0, 0));
+    repStreamId(o, StreamID(1_798_664_400_123, 10));
+    repStreamId(o, StreamID(ulong.max, ulong.max));
+    assert(cast(const(char)[]) o.data == "$3\r\n0-0\r\n$16\r\n1798664400123-10\r\n$41\r\n18446744073709551615-18446744073709551615\r\n");
 }
 
 /// XCLAIM key group consumer 0 <n ids>... : the ids follow, then repClaimEnd. Puts them
@@ -77,8 +99,10 @@ public void repNackEnd(ref ByteBuffer o, ulong count) @nogc nothrow
     repBulk(o, "FORCE");
 }
 
-private void repNumber(ref ByteBuffer o, long n) @nogc nothrow
+public void repNumber(ref ByteBuffer o, long n) @nogc nothrow
 {
+    if (n >= 0)
+        return repBulkNum(o, n);
     char[24] b = void;
     repBulk(o, b[0 .. snprintf(b.ptr, b.length, "%lld", n)]);
 }
@@ -268,6 +292,12 @@ public void streamDumpCmds(ref ByteBuffer o, scope const(char)[] key, ref Stream
     ghosts.remove(o, key);
     repStreamEnd(o, key, make, st.lastId,
             st.entriesAdded > st.length ? st.entriesAdded : st.length, st.maxDeletedId);
+    if (st.idmp !is null)
+    {
+        import dreads.idmpops : dumpIdmp;
+
+        dumpIdmp(o, key, *st.idmp);
+    }
 }
 
 /// Those that are nobody's, in their line.
@@ -478,7 +508,7 @@ private void repEntry(ref ByteBuffer o, StreamID id, const(FieldPair)[] pairs, s
 }
 
 /// "ms" / "ms-seq" / "-" / "+" / "$" is handled by callers where relevant.
-private bool parseId(scope const(char)[] s, ulong seqDefault, out StreamID id) @nogc nothrow
+public bool parseId(scope const(char)[] s, ulong seqDefault, out StreamID id) @nogc nothrow
 {
     size_t dash = size_t.max;
     foreach (i, c; s)
@@ -587,60 +617,46 @@ private bool parseRangeIdExcl(scope const(char)[] s, bool isStart, out StreamID 
     return parseRangeId(s, isStart, id);
 }
 
-/// XREVRANGE key end start [COUNT n]
-public void xrevrange(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Arena arena) @nogc nothrow
+/// XRANGE key start end [COUNT n] | XREVRANGE key end start [COUNT n]
+public void xrange(ref Keyspace ks, const(RVal)[] args, bool newestFirst, ref ByteBuffer o) @nogc nothrow
 {
-    size_t limit = 0;
-    if (args.length == 5 && eqICKeyword(args[3].str, "COUNT"))
-    {
-        long n;
-        if (!parseLong(args[4].str, n) || n < 0)
-        {
-            repError(o, "ERR value is not an integer or out of range");
-            return;
-        }
-        limit = cast(size_t) n;
-    }
-    else if (args.length != 3)
-    {
-        repError(o, "ERR syntax error");
-        return;
-    }
     StreamID start, end;
-    if (!parseRangeIdExcl(args[1].str, false, end) || !parseRangeIdExcl(args[2].str, true, start))
+    foreach (i; 0 .. 2)
     {
-        repError(o, "ERR Invalid stream ID specified as stream command argument");
-        return;
+        immutable isStart = (i == 0) != newestFirst;
+        auto w = args[1 + i].str;
+        if (parseRangeIdExcl(w, isStart, isStart ? start : end))
+            continue;
+        StreamID all; // "(" and the last or the first there may be
+        immutable none = w.length > 1 && w[0] == '(' && parseId(w[1 .. $], isStart ? 0 : ulong.max, all);
+        return repError(o, !none ? "ERR Invalid stream ID specified as stream command argument"
+                : isStart ? "ERR invalid start ID for the interval" : "ERR invalid end ID for the interval");
+    }
+    long count = long.max;
+    for (size_t i = 3; i < args.length; i += 2)
+    {
+        if (i + 1 == args.length || !eqICKeyword(args[i].str, "COUNT"))
+            return repError(o, "ERR syntax error");
+        if (!parseLong(args[i + 1].str, count))
+            return repError(o, "ERR value is not an integer or out of range");
     }
     bool wrong;
     auto obj = ks.lookTyped(args[0].str, ObjType.stream, wrong);
     if (wrong)
-    {
-        repWrongTypeS(o);
-        return;
-    }
+        return repWrongTypeS(o);
     if (obj is null)
-    {
-        repArrayHeader(o, 0);
-        return;
-    }
-    // collect ascending, emit reversed with the count applied from the end
-    struct Hit
-    {
-        StreamID id;
-        const(FieldPair)[] pairs;
-    }
-
-    auto hits = arena.allocArray!Hit(obj.stream.length);
-    size_t n = 0;
-    obj.stream.walkRange(start, end, 0, (id, pairs) {
-        hits[n++] = Hit(id, pairs);
-        return 0;
-    });
-    auto take = limit && limit < n ? limit : n;
-    repArrayHeader(o, take);
-    foreach (k; 0 .. take)
-        repEntry(o, hits[n - 1 - k].id, hits[n - 1 - k].pairs);
+        return repArrayHeader(o, 0);
+    if (count <= 0)
+        return repNullArray(o);
+    auto all = obj.stream.entriesIn(start, end);
+    immutable n = count < all.length ? cast(size_t) count : all.length;
+    repArrayHeader(o, n);
+    if (newestFirst)
+        foreach_reverse (ref e; all[$ - n .. $])
+            repEntry(o, e.id, e.pairs[0 .. e.npairs]);
+    else
+        foreach (ref e; all[0 .. n])
+            repEntry(o, e.id, e.pairs[0 .. e.npairs]);
 }
 
 /// XSETID key id [ENTRIESADDED entries-added MAXDELETEDID max-deleted-id]
@@ -657,28 +673,29 @@ public void xsetid(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         repError(o, "ERR Invalid stream ID specified as stream command argument");
         return;
     }
-    // ENTRIESADDED n and MAXDELETEDID id come as a pair, or not at all
-    bool hasOpts = false;
-    long entriesAdded = 0;
+    long entriesAdded;
+    bool hasAdded, hasMaxDel;
     StreamID maxDel;
-    if (args.length == 6 && eqICKeyword(args[2].str, "ENTRIESADDED")
-            && eqICKeyword(args[4].str, "MAXDELETEDID"))
+    for (size_t i = 2; i < args.length; i += 2)
     {
-        hasOpts = true;
-        if (!parseLong(args[3].str, entriesAdded) || entriesAdded < 0)
+        immutable ofAdded = eqICKeyword(args[i].str, "ENTRIESADDED");
+        if (!ofAdded && !eqICKeyword(args[i].str, "MAXDELETEDID") || i + 1 == args.length)
         {
-            repError(o, "ERR value for ENTRIESADDED must be positive");
+            repError(o, "ERR syntax error");
             return;
         }
-        if (!parseId(args[5].str, 0, maxDel))
+        if (!ofAdded)
         {
+            hasMaxDel = true;
+            if (parseId(args[i + 1].str, 0, maxDel))
+                continue;
             repError(o, "ERR Invalid stream ID specified as stream command argument");
             return;
         }
-    }
-    else if (args.length != 2)
-    {
-        repError(o, "ERR syntax error");
+        hasAdded = parseLong(args[i + 1].str, entriesAdded);
+        if (hasAdded && entriesAdded >= 0)
+            continue;
+        repError(o, hasAdded ? "ERR entries_added must be positive" : "ERR value is not an integer or out of range");
         return;
     }
     bool wrong;
@@ -694,12 +711,7 @@ public void xsetid(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         return;
     }
     // the new last-id must not be below the current top entry
-    bool bad = false;
-    obj.stream.walkRange(StreamID.minId, StreamID.maxId, 0, (eid, pairs) {
-        if (eid > id)
-            bad = true;
-        return 0;
-    });
+    immutable bad = obj.stream.getLast((eid, pairs) => eid > id ? 1 : 0) == 1;
     if (bad)
     {
         repError(o,
@@ -708,27 +720,55 @@ public void xsetid(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
     }
     // ...nor below a tombstone: the existing max-deleted (2-arg form) or the new
     // one being set (opts form must satisfy max-deleted <= last-id)
-    immutable effMaxDel = hasOpts ? maxDel : obj.stream.maxDeletedId;
+    immutable effMaxDel = hasMaxDel ? maxDel : obj.stream.maxDeletedId;
     if (id < effMaxDel)
     {
         repError(o, "ERR The ID specified in XSETID is smaller than the provided"
                 ~ " max_deleted_entry_id");
         return;
     }
-    if (hasOpts && entriesAdded < cast(long) obj.stream.length)
+    if (hasAdded && entriesAdded < cast(long) obj.stream.length)
     {
         repError(o, "ERR The entries_added specified in XSETID is smaller than "
                 ~ "the target stream length");
         return;
     }
-    if (hasOpts)
-    {
+    if (hasAdded)
         obj.stream.entriesAdded = cast(ulong) entriesAdded;
+    if (hasMaxDel)
         obj.stream.maxDeletedId = maxDel;
-    }
     obj.stream.lastId = id;
     notifyKeyspaceEvent(NClass.stream, "xsetid", args[0].str);
     repSimple(o, "OK");
+}
+
+/// Of XINFO: what XADD IDMP remembers.
+private void repRemembered(ref ByteBuffer o, ref Stream st) @nogc nothrow
+{
+    import dreads.idmpops : defaults;
+
+    uint seconds, most;
+    size_t ids, producers;
+    if (st.idmp is null)
+        defaults(seconds, most);
+    else
+    {
+        seconds = st.idmp.seconds;
+        most = st.idmp.most;
+        st.idmp.count(nowMs(), ids, producers);
+    }
+    repBulk(o, "idmp-duration");
+    repInt(o, seconds);
+    repBulk(o, "idmp-maxsize");
+    repInt(o, most);
+    repBulk(o, "pids-tracked");
+    repInt(o, cast(long) producers);
+    repBulk(o, "iids-tracked");
+    repInt(o, cast(long) ids);
+    repBulk(o, "iids-added");
+    repInt(o, st.idmp is null ? 0 : cast(long) st.idmp.added);
+    repBulk(o, "iids-duplicates");
+    repInt(o, st.idmp is null ? 0 : cast(long) st.idmp.duplicates);
 }
 
 /// XINFO STREAM key | XINFO GROUPS key
@@ -782,7 +822,7 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
             long count = 10; // default; 0 = all
             if (args.length >= 5 && eqICKeyword(args[3].str, "COUNT"))
                 parseLong(args[4].str, count);
-            repMapHeader(o, 9);
+            repMapHeader(o, 15);
             repBulk(o, "length");
             repInt(o, cast(long) len);
             repBulk(o, "radix-tree-keys");
@@ -797,6 +837,7 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
             repInt(o, cast(long) obj.stream.entriesAdded);
             repBulk(o, "recorded-first-entry-id");
             repStreamId(o, obj.stream.recordedFirstId);
+            repRemembered(o, obj.stream);
             repBulk(o, "entries");
             size_t ne = 0;
             immutable lim = count <= 0 ? 0 : cast(size_t) count;
@@ -883,7 +924,7 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
             }
             return;
         }
-        repMapHeader(o, 10);
+        repMapHeader(o, 16);
         repBulk(o, "length");
         repInt(o, cast(long) len);
         repBulk(o, "radix-tree-keys");
@@ -898,6 +939,7 @@ public void xinfo(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Are
         repInt(o, cast(long) obj.stream.entriesAdded);
         repBulk(o, "recorded-first-entry-id");
         repStreamId(o, obj.stream.recordedFirstId);
+        repRemembered(o, obj.stream);
         repBulk(o, "groups");
         repInt(o, cast(long) obj.stream.groups.length);
         repBulk(o, "first-entry");
@@ -1791,8 +1833,6 @@ public void xdelRefs(ref Keyspace ks, const(RVal)[] args, bool acks, ref ByteBuf
 {
     import dreads.commands : gWriteNoOp;
 
-    enum Refs { keep, drop, acked }
-
     immutable size_t at = acks ? 2 : 1;
     if (args.length < at + 3)
     {
@@ -1893,6 +1933,34 @@ public void xpending(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nog
         repError(o, "ERR wrong number of arguments for 'xpending' command");
         return;
     }
+    // extended form: [IDLE min-idle-time] start end count [consumer]
+    size_t base = 2;
+    long minIdleFilter = 0, count;
+    StreamID start, end;
+    if (args.length > 2)
+    {
+        if (args.length >= 4 && eqICKeyword(args[2].str, "IDLE"))
+        {
+            if (!parseLong(args[3].str, minIdleFilter))
+            {
+                repError(o, "ERR value is not an integer or out of range");
+                return;
+            }
+            base = 4;
+        }
+        // what remains must be start end count [consumer]
+        if (args.length != base + 3 && args.length != base + 4)
+        {
+            repError(o, "ERR syntax error");
+            return;
+        }
+        if (!parseLong(args[base + 2].str, count))
+            return repError(o, "ERR value is not an integer or out of range");
+        if (count < 0)
+            count = 0;
+        if (!parseRangeIdExcl(args[base].str, true, start) || !parseRangeIdExcl(args[base + 1].str, false, end))
+            return repError(o, "ERR Invalid stream ID specified as stream command argument");
+    }
     bool wrong;
     auto obj = ks.lookTyped(args[0].str, ObjType.stream, wrong);
     if (wrong)
@@ -1939,37 +2007,8 @@ public void xpending(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nog
                 continue;
             repArrayHeader(o, 2);
             repBulk(o, g.consumers.keyAt(ci));
-            char[24] b = void;
-            auto bn = snprintf(b.ptr, b.length, "%lld", cnt);
-            repBulk(o, b[0 .. bn]);
+            repNumber(o, cnt);
         }
-        return;
-    }
-    // extended form: [IDLE min-idle-time] start end count [consumer]
-    size_t base = 2;
-    long minIdleFilter = 0;
-    if (args.length >= 4 && eqICKeyword(args[2].str, "IDLE"))
-    {
-        if (!parseLong(args[3].str, minIdleFilter) || minIdleFilter < 0)
-        {
-            repError(o, "ERR value is not an integer or out of range");
-            return;
-        }
-        base = 4;
-    }
-    // what remains must be start end count [consumer]
-    if (args.length != base + 3 && args.length != base + 4)
-    {
-        repError(o, "ERR syntax error");
-        return;
-    }
-    StreamID start, end;
-    long count;
-    if (!parseRangeIdExcl(args[base].str, true, start)
-            || !parseRangeIdExcl(args[base + 1].str, false, end)
-            || !parseLong(args[base + 2].str, count) || count < 0)
-    {
-        repError(o, "ERR syntax error");
         return;
     }
     const(char)[] onlyConsumer = args.length == base + 4 ? args[base + 3].str : null;
@@ -2023,11 +2062,10 @@ public void xautoclaim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
     }
     long minIdle, count = 100;
     StreamID start;
-    if (!parseLong(args[3].str, minIdle) || minIdle < 0)
-    {
-        repError(o, "ERR Invalid min-idle-time argument for XAUTOCLAIM");
-        return;
-    }
+    if (!parseLong(args[3].str, minIdle))
+        return repError(o, "ERR Invalid min-idle-time argument for XAUTOCLAIM");
+    if (minIdle < 0)
+        minIdle = 0;
     if (!parseRangeId(args[4].str, true, start))
     {
         repError(o, "ERR Invalid stream ID specified as stream command argument");
@@ -2152,11 +2190,10 @@ public void xclaim(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o) @nogc 
         return;
     }
     long minIdle;
-    if (!parseLong(args[3].str, minIdle) || minIdle < 0)
-    {
-        repError(o, "ERR Invalid min-idle-time argument for XCLAIM");
-        return;
-    }
+    if (!parseLong(args[3].str, minIdle))
+        return repError(o, "ERR Invalid min-idle-time argument for XCLAIM");
+    if (minIdle < 0)
+        minIdle = 0;
     // The id list runs until the first option keyword; options follow in any order:
     // [IDLE ms] [TIME unix-ms] [RETRYCOUNT n] [FORCE] [JUSTID] [LASTID id].
     size_t k = 4;

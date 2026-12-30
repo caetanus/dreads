@@ -23,7 +23,8 @@ import dreads.obj : gKeysFound, gKeysMissed, dbNumber, Keyspace, ObjType, RObj, 
     gImportSourceActive;
 import dreads.resp;
 import dreads.cmdform : flushArgsOk;
-import dreads.stream : FieldPair, Stream, StreamID;
+import dreads.stream : FieldPair, Refs, Stream, StreamID;
+import dreads.words : is_, wordOf;
 import dreads.det : detNow = now;
 import emplace.vector : Vector;
 import dreads.aof : dumpKey;
@@ -775,9 +776,10 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             long ttlMs;
-            if (!parseLong(args[1].str, ttlMs) || ttlMs < 0)
+            immutable isNumber = parseLong(args[1].str, ttlMs);
+            if (!isNumber || ttlMs < 0)
             {
-                repError(o, "ERR Invalid TTL value, must be >= 0");
+                repError(o, isNumber ? "ERR Invalid TTL value, must be >= 0" : "ERR value is not an integer or out of range");
                 break;
             }
             bool replace, absttl, badOpt;
@@ -888,7 +890,8 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             long absExpire = -1; // resolved absolute ms; -1 = leave untouched
-            bool nx, xx, wantGet, keepttl, badSyntax, badExpire;
+            bool nx, xx, wantGet, keepttl, badSyntax;
+            size_t expireAt; // where EX, PX, EXAT or PXAT is
             StrCond cond;
             const(char)[] condVal;
             size_t i = 2;
@@ -930,19 +933,12 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 else if (eqICKeyword(opt, "EX") || eqICKeyword(opt, "PX")
                         || eqICKeyword(opt, "EXAT") || eqICKeyword(opt, "PXAT"))
                 {
-                    long v;
-                    if (i + 1 >= args.length || !parseLong(args[i + 1].str, v))
+                    if (expireAt || i + 1 >= args.length)
                     {
                         badSyntax = true;
                         break;
                     }
-                    bool isRel = opt.length == 2;
-                    bool isSec = eqICKeyword(opt, "EX") || eqICKeyword(opt, "EXAT");
-                    if ((isRel && v <= 0) || !resolveExpireMs(v, isSec, isRel, absExpire))
-                    {
-                        badExpire = true;
-                        break;
-                    }
+                    expireAt = i;
                     i += 2;
                 }
                 else
@@ -951,16 +947,28 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                     break;
                 }
             }
-            if (badExpire)
-            {
-                repError(o, "ERR invalid expire time in 'set' command");
-                break;
-            }
-            if (badSyntax || (nx && xx) || (keepttl && absExpire >= 0)
+            if (badSyntax || (nx && xx) || (keepttl && expireAt)
                     || (cond != StrCond.none && (nx || xx)))
             {
                 repError(o, "ERR syntax error");
                 break;
+            }
+            if (expireAt) // (what is no number is said after what is no option)
+            {
+                auto opt = args[expireAt].str;
+                long v;
+                if (!parseLong(args[expireAt + 1].str, v))
+                {
+                    repError(o, "ERR value is not an integer or out of range");
+                    break;
+                }
+                immutable isRel = opt.length == 2;
+                immutable isSec = (opt.ptr[0] | 0x20) == 'e';
+                if ((isRel && v <= 0) || !resolveExpireMs(v, isSec, isRel, absExpire))
+                {
+                    repError(o, "ERR invalid expire time in 'set' command");
+                    break;
+                }
             }
             auto existing = ks.lookup(args[0].str);
             // GET and a condition both require the current value (if any) to be a string
@@ -1427,13 +1435,13 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             long numkeys;
             if (!parseLong(args[0].str, numkeys) || numkeys < 1 || numkeys > int.max)
             {
-                repError(o, "ERR invalid numkeys value or out of range");
+                repError(o, "ERR invalid numkeys value");
                 break;
             }
             auto pairsEnd = 1 + cast(size_t) numkeys * 2;
             if (pairsEnd > args.length)
             {
-                repError(o, "ERR syntax error");
+                repError(o, "ERR wrong number of key-value pairs");
                 break;
             }
             long absExpire = -1; // resolved absolute ms; -1 = none given
@@ -3492,9 +3500,10 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             long off;
-            if (!parseLong(args[1].str, off) || off < 0)
+            immutable isNumber = parseLong(args[1].str, off);
+            if (!isNumber || off < 0)
             {
-                repError(o, "ERR offset is out of range");
+                repError(o, isNumber ? "ERR offset is out of range" : "ERR value is not an integer or out of range");
                 break;
             }
             bool wrong;
@@ -3932,7 +3941,10 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
         // --- streams ---
     case cmdIx!"xadd":
         {
-            // XADD key [NOMKSTREAM] [MAXLEN|MINID [~|=] thr [LIMIT n]] <id|*> f v ...
+            // XADD key [NOMKSTREAM] [MAXLEN|MINID [~|=] thr [LIMIT n]] [KEEPREF|DELREF|ACKED] [IDMP producer name|IDMPAUTO producer] <id|*> f v ...
+            import dreads.idmp : nameOf;
+            import dreads.idmpops : Asked, logMore, makeDefault;
+
             if (args.length < 4)
             {
                 arityErr(o, "xadd");
@@ -3942,27 +3954,45 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             TrimSpec trim;
             size_t p = 1; // walks past leading options to the id token
             bool optErr = false;
+            Asked idmp;
             while (p < args.length)
             {
                 auto tok = args[p].str;
-                if (eqICKeyword(tok, "NOMKSTREAM"))
-                    nomkstream = true, p++;
-                else if (eqICKeyword(tok, "MAXLEN") || eqICKeyword(tok, "MINID"))
+                if (tok.length == 0 || tok[0] <= '9')
+                    break; // args[p] is the id
+                string e;
+                if (trim.parse(args, p, e))
                 {
-                    if (auto e = parseTrimSpec(args, p, trim))
+                    optErr = e !is null;
+                    if (optErr)
                     {
                         repError(o, e);
-                        optErr = true;
                         break;
                     }
                 }
+                else if (eqICKeyword(tok, "NOMKSTREAM"))
+                    nomkstream = true, p++;
+                else if (eqICKeyword(tok, "IDMP") || eqICKeyword(tok, "IDMPAUTO"))
+                {
+                    optErr = !idmp.parse(args, p, o);
+                    if (optErr)
+                        break;
+                }
                 else
-                    break; // args[p] is the id
+                    break; // no option, nor an id
             }
             if (optErr)
                 break;
+            if (auto e = trim.together)
+            {
+                repError(o, e);
+                break;
+            }
+            immutable odd = p >= args.length || (args.length - p) < 3 || (args.length - p - 1) % 2 != 0;
+            if ((odd || idmp.on) && p < args.length && args[p].str != "*" && !xaddId(args[p].str, idmp.on, o))
+                break; // (its id is what is wrong first)
             // remaining must be: id + >=1 balanced field/value pair
-            if (p >= args.length || (args.length - p) < 3 || (args.length - p - 1) % 2 != 0)
+            if (odd)
             {
                 arityErr(o, "xadd");
                 break;
@@ -4013,6 +4043,29 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repNullBulk(o); // NOMKSTREAM and the key does not exist
                 break;
             }
+            ubyte[16] hashed = void;
+            if (idmp.on)
+            {
+                if (idmp.auto_)
+                {
+                    auto all = arena.allocArray!FieldPair((args.length - p - 1) / 2);
+                    foreach (j, ref f; all)
+                        f = FieldPair(args[p + 1 + j * 2].str, args[p + 2 + j * 2].str);
+                    nameOf(all, hashed);
+                    idmp.name = cast(const(char)[]) hashed[];
+                }
+                if (auto m = obj.stream.idmp)
+                {
+                    m.forget(idmp.producer, detNow());
+                    if (m.find(idmp.producer, idmp.name, detNow(), id))
+                    {
+                        m.duplicates++;
+                        gWriteNoOp = true;
+                        repStreamId(o, id);
+                        break;
+                    }
+                }
+            }
             if (autoId)
                 id = obj.stream.nextId(detNow());
             else if (autoSeq && !obj.stream.nextSeqForMs(seqMs, id))
@@ -4034,30 +4087,59 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                         "ERR The ID specified in XADD is equal or smaller than the target stream top item");
                 break;
             }
-            immutable trimmed = applyTrim(obj.stream, trim); // optional MAXLEN/MINID after the add
+            immutable trimmed = trim(obj.stream); // optional MAXLEN/MINID after the add
             notifyKeyspaceEvent(NClass.stream, "xadd", args[0].str);
             if (trimmed != 0)
                 notifyKeyspaceEvent(NClass.stream, "xtrim", args[0].str);
+            immutable at = o.length;
             repStreamId(o, id);
+            if (idmp.on)
+            {
+                auto st = &obj.stream();
+                if (st.idmp is null)
+                    st.idmp = makeDefault();
+                st.idmp.put(idmp.producer, idmp.name, id);
+            }
             if (autoId || autoSeq)
             {
                 // the log must carry the resolved ID (never "*"/"ms-*"); keep the
                 // NOMKSTREAM / trim options verbatim (our trim is deterministic).
                 propagationOverride.clear();
-                repArrayHeader(propagationOverride, args.length + 1);
+                repArrayHeader(propagationOverride, args.length + 1 - idmp.words);
                 repBulk(propagationOverride, "XADD");
                 foreach (idx, ref a; args)
                 {
+                    if (idmp.on && idx - idmp.at < idmp.words)
+                        continue;
                     if (idx == p)
-                    {
-                        char[48] b = void;
-                        auto blen = snprintf(b.ptr, b.length, "%llu-%llu", id.ms, id.seq);
-                        repBulk(propagationOverride, b[0 .. blen]);
-                    }
+                        propagationOverride.append(o.data[at .. $]); // as it was answered
                     else
                         repBulk(propagationOverride, a.str);
                 }
+                if (idmp.on)
+                    logMore(args[0].str, *obj.stream.idmp, idmp.producer, idmp.name, id);
             }
+            break;
+        }
+    case cmdIx!"xcfgset":
+        {
+            import dreads.idmpops : xcfgset;
+
+            xcfgset(ks, args, o);
+            break;
+        }
+    case cmdIx!"xidmprecord":
+        {
+            import dreads.idmpops : xidmprecord;
+
+            xidmprecord(ks, args, o);
+            break;
+        }
+    case cmdIx!"dreads.xidmp":
+        {
+            import dreads.idmpops : restoreIdmp;
+
+            restoreIdmp(ks, args, o);
             break;
         }
     case cmdIx!"xlen":
@@ -4077,62 +4159,27 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
         }
     case cmdIx!"xrange":
         {
-            size_t limit = 0;
-            if (args.length == 5 && eqICKeyword(args[3].str, "COUNT"))
-            {
-                long n;
-                if (!parseLong(args[4].str, n) || n < 0)
-                {
-                    repError(o, "ERR value is not an integer or out of range");
-                    break;
-                }
-                limit = cast(size_t) n;
-            }
-            else if (args.length != 3)
-            {
-                if (args.length > 3)
-                    repError(o, "ERR syntax error");
-                else
-                    arityErr(o, "xrange");
-                break;
-            }
-            StreamID start, end;
-            if (!parseRangeId(args[1].str, true, start) || !parseRangeId(args[2].str, false, end))
-            {
-                repError(o, "ERR Invalid stream ID specified as stream command argument");
-                break;
-            }
-            bool wrong;
-            auto obj = ks.lookTyped(args[0].str, ObjType.stream, wrong);
-            if (wrong)
-            {
-                repWrongType(o);
-                break;
-            }
-            if (obj is null)
-            {
-                repArrayHeader(o, 0);
-                break;
-            }
-            size_t n = 0;
-            obj.stream.walkRange(start, end, limit, (id, pairs) { n++; return 0; });
-            repArrayHeader(o, n);
-            obj.stream.walkRange(start, end, limit, (id, pairs) {
-                repEntry(o, id, pairs);
-                return 0;
-            });
+            import dreads.streamops : xrange;
+
+            if (args.length < 3)
+                arityErr(o, "xrange");
+            else
+                xrange(ks, args, false, o);
+            break;
+        }
+    case cmdIx!"xrevrange":
+        {
+            import dreads.streamops : xrange;
+
+            if (args.length < 3)
+                arityErr(o, "xrevrange");
+            else
+                xrange(ks, args, true, o);
             break;
         }
     case cmdIx!"xread":
         {
             xread(ks, args, o);
-            break;
-        }
-    case cmdIx!"xrevrange":
-        {
-            import dreads.streamops : xrevrange;
-
-            xrevrange(ks, args, o, arena);
             break;
         }
     case cmdIx!"xsetid":
@@ -4255,23 +4302,24 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
         }
     case cmdIx!"xtrim":
         {
-            // XTRIM key MAXLEN|MINID [~|=] threshold [LIMIT n]
-            if (args.length < 3 || !(eqICKeyword(args[1].str, "MAXLEN")
-                    || eqICKeyword(args[1].str, "MINID")))
+            // XTRIM key MAXLEN|MINID [~|=] threshold [LIMIT n] [KEEPREF|DELREF|ACKED]
+            if (args.length < 3)
             {
-                repError(o, "ERR syntax error");
+                arityErr(o, "xtrim");
                 break;
             }
             TrimSpec trim;
-            size_t p = 1;
-            if (auto e = parseTrimSpec(args, p, trim))
+            string e;
+            for (size_t p = 1; p < args.length && e is null;)
+                if (!trim.parse(args, p, e))
+                    e = "ERR syntax error";
+            if (e is null)
+                e = trim.together;
+            if (e is null && trim.kind == TrimKind.none)
+                e = "ERR syntax error";
+            if (e !is null)
             {
                 repError(o, e);
-                break;
-            }
-            if (p != args.length) // trailing garbage after the trim clause
-            {
-                repError(o, "ERR syntax error");
                 break;
             }
             bool wrong;
@@ -4281,7 +4329,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repWrongType(o);
                 break;
             }
-            auto trimmed = obj is null ? 0 : cast(long) applyTrim(obj.stream, trim);
+            auto trimmed = obj is null ? 0 : cast(long) trim(obj.stream);
             if (trimmed > 0)
                 notifyKeyspaceEvent(NClass.stream, "xtrim", args[0].str);
             repInt(o, trimmed);
@@ -5295,18 +5343,18 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 arityErr(o, "scan");
                 break;
             }
-            long cursor;
+            ulong cursor;
             const(char)[] pat;
             long count;
             const(char)[] typeName;
-            if (!parseLong(args[0].str, cursor) || cursor < 0)
+            if (!parseUlong(args[0].str, cursor))
             {
                 repError(o, "ERR invalid cursor");
                 break;
             }
-            if (!parseScanOpts(args[1 .. $], pat, count, false, null, &typeName))
+            if (auto wrongOpt = parseScanOpts(args[1 .. $], pat, count, false, null, &typeName))
             {
-                repError(o, "ERR syntax error");
+                repError(o, wrongOpt);
                 break;
             }
             immutable gfull = globNeedsFull(pat); // the matcher, chosen once
@@ -5349,14 +5397,14 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 arityErr(o, isHash ? "hscan" : "sscan");
                 break;
             }
-            long cursor;
+            ulong cursor;
             const(char)[] pat;
             long count;
             bool noValues;
-            if (!parseLong(args[1].str, cursor) || cursor < 0
-                    || !parseScanOpts(args[2 .. $], pat, count, isHash, &noValues))
+            immutable isCursor = parseUlong(args[1].str, cursor);
+            if (auto wrongOpt = isCursor ? parseScanOpts(args[2 .. $], pat, count, isHash, &noValues) : "ERR invalid cursor")
             {
-                repError(o, "ERR syntax error");
+                repError(o, wrongOpt);
                 break;
             }
             immutable gfull = globNeedsFull(pat); // the matcher, chosen once
@@ -5393,14 +5441,14 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 arityErr(o, "zscan");
                 break;
             }
-            long cursor;
+            ulong cursor;
             const(char)[] pat;
             long count;
             bool noScores;
-            if (!parseLong(args[1].str, cursor) || cursor < 0
-                    || !parseScanOpts(args[2 .. $], pat, count, false, &noScores, null, true))
+            immutable isCursor = parseUlong(args[1].str, cursor);
+            if (auto wrongOpt = isCursor ? parseScanOpts(args[2 .. $], pat, count, false, &noScores, null, true) : "ERR invalid cursor")
             {
-                repError(o, "ERR syntax error");
+                repError(o, wrongOpt);
                 break;
             }
             immutable gfull = globNeedsFull(pat); // the matcher, chosen once
@@ -6577,66 +6625,86 @@ enum TrimKind : ubyte
     minid
 }
 
-/// A parsed `MAXLEN|MINID [~|=] threshold [LIMIT n]` trim clause, shared by XADD
-/// and XTRIM. `approx` (the ~ form) has no effect on our exact array trim beyond
-/// permitting LIMIT.
+/// MAXLEN|MINID [~|=] threshold [LIMIT n] [KEEPREF|DELREF|ACKED], of XADD and XTRIM. The ~ form only
+/// allows LIMIT: we always trim exactly.
 struct TrimSpec
 {
+@nogc nothrow:
     TrimKind kind;
+    Refs refs;
+    bool approx, hasRefs, hasLimit;
     size_t maxlen; // for MAXLEN
     StreamID minid; // for MINID
-    bool approx; // ~ vs =
     size_t limit; // LIMIT n (0 = unlimited)
-}
 
-/// Parse a trim clause beginning at args[i] (which is MAXLEN or MINID), advancing
-/// i past the tokens consumed. Returns the exact client-facing error, or null.
-private string parseTrimSpec(const(RVal)[] args, ref size_t i, out TrimSpec ts) @nogc nothrow
-{
-    immutable isMaxlen = eqICKeyword(args[i].str, "MAXLEN");
-    ts.kind = isMaxlen ? TrimKind.maxlen : TrimKind.minid;
-    i++;
-    if (i < args.length && (args[i].str == "~" || args[i].str == "="))
+    /// Whether args[i] is one of these; then i is after it, or `wrong` says what is.
+    bool parse(const(RVal)[] args, ref size_t i, out string wrong)
     {
-        ts.approx = args[i].str == "~";
+        immutable w = wordOf(args[i].str), last = i + 1 == args.length;
+        if (!hasRefs && (w.is_!"KEEPREF" || w.is_!"DELREF" || w.is_!"ACKED"))
+        {
+            hasRefs = true;
+            refs = w.is_!"KEEPREF" ? Refs.keep : w.is_!"DELREF" ? Refs.drop : Refs.acked;
+            i++;
+            return true;
+        }
+        if (last)
+            return false;
+        long n;
+        if (w.is_!"LIMIT")
+        {
+            if (!parseLong(args[i + 1].str, n))
+                wrong = "ERR value is not an integer or out of range";
+            else if (n < 0)
+                wrong = "ERR The LIMIT argument must be >= 0.";
+            hasLimit = true;
+            limit = cast(size_t) n;
+            i += 2;
+            return true;
+        }
+        immutable byLength = w.is_!"MAXLEN";
+        if (!byLength && !w.is_!"MINID")
+            return false;
+        if (kind != TrimKind.none)
+        {
+            wrong = "ERR syntax error, MAXLEN and MINID options at the same time are not compatible";
+            return true;
+        }
+        kind = byLength ? TrimKind.maxlen : TrimKind.minid;
         i++;
+        if (i + 1 < args.length && (args[i].str == "~" || args[i].str == "="))
+            approx = args[i++].str == "~";
+        if (!byLength)
+            wrong = parseStreamId(args[i].str, 0, minid) ? null : "ERR Invalid stream ID specified as stream command argument";
+        else if (!parseLong(args[i].str, n))
+            wrong = "ERR value is not an integer or out of range";
+        else if (n < 0)
+            wrong = "ERR The MAXLEN argument must be >= 0.";
+        maxlen = cast(size_t) n;
+        i++;
+        return true;
     }
-    if (i >= args.length)
-        return "ERR syntax error";
-    if (isMaxlen)
-    {
-        long ml;
-        if (!parseLong(args[i].str, ml) || ml < 0)
-            return "ERR value is not an integer or out of range";
-        ts.maxlen = cast(size_t) ml;
-    }
-    else if (!parseStreamId(args[i].str, 0, ts.minid))
-        return "ERR Invalid stream ID specified as stream command argument";
-    i++;
-    if (i + 1 < args.length && eqICKeyword(args[i].str, "LIMIT"))
-    {
-        if (!ts.approx)
-            return "ERR syntax error, LIMIT cannot be used without the special ~ option";
-        long lim;
-        if (!parseLong(args[i + 1].str, lim) || lim < 0)
-            return "ERR value is not an integer or out of range";
-        ts.limit = cast(size_t) lim;
-        i += 2;
-    }
-    return null;
-}
 
-/// Apply a parsed trim clause to a stream; returns the number of entries dropped.
-private size_t applyTrim(ref Stream st, const ref TrimSpec ts) @nogc nothrow
-{
-    final switch (ts.kind)
+    /// What is wrong with them together, or null.
+    string together() const
     {
-    case TrimKind.none:
-        return 0;
-    case TrimKind.maxlen:
-        return st.trimMaxLen(ts.maxlen, ts.limit);
-    case TrimKind.minid:
-        return st.trimMinId(ts.minid, ts.limit);
+        return !hasLimit || approx ? null : kind == TrimKind.none
+            ? "ERR syntax error, LIMIT cannot be used without specifying a trimming strategy"
+            : "ERR syntax error, LIMIT cannot be used without the special ~ option";
+    }
+
+    /// Trims; how many entries went.
+    size_t opCall(ref Stream st) const
+    {
+        final switch (kind)
+        {
+        case TrimKind.none:
+            return 0;
+        case TrimKind.maxlen:
+            return st.trimMaxLen(maxlen, limit, refs);
+        case TrimKind.minid:
+            return st.trimMinId(minid, limit, refs);
+        }
     }
 }
 
@@ -6710,12 +6778,7 @@ private bool parseRangeId(scope const(char)[] s, bool isStart, out StreamID id) 
     return parseStreamId(s, isStart ? 0 : ulong.max, id);
 }
 
-private void repStreamId(ref ByteBuffer o, StreamID id) @nogc nothrow
-{
-    char[48] buf = void;
-    auto n = snprintf(buf.ptr, buf.length, "%llu-%llu", id.ms, id.seq);
-    repBulk(o, buf[0 .. n]);
-}
+private import dreads.streamops : repStreamId;
 
 /// *2 [id][*2k f1 v1 ...]
 private void repEntry(ref ByteBuffer o, StreamID id, const(FieldPair)[] pairs) @nogc nothrow
@@ -6730,8 +6793,8 @@ private void repEntry(ref ByteBuffer o, StreamID id, const(FieldPair)[] pairs) @
     }
 }
 
-/// [MATCH pat] [COUNT n] [NOVALUES] tail options of the SCAN family.
-private bool parseScanOpts(const(RVal)[] opts, out const(char)[] pat, out long count,
+/// [MATCH pat] [COUNT n] [NOVALUES] tail options of the SCAN family: what is wrong with them, or null.
+private string parseScanOpts(const(RVal)[] opts, out const(char)[] pat, out long count,
         bool allowNoValues, bool* noValues = null, const(char)[]* typeOut = null,
         bool allowNoScores = false) @nogc nothrow
 {
@@ -6746,8 +6809,10 @@ private bool parseScanOpts(const(RVal)[] opts, out const(char)[] pat, out long c
         }
         else if (eqICKeyword(opts[i].str, "COUNT") && i + 1 < opts.length)
         {
-            if (!parseLong(opts[i + 1].str, count) || count < 1)
-                return false;
+            if (!parseLong(opts[i + 1].str, count))
+                return "ERR value is not an integer or out of range";
+            if (count < 1)
+                return "ERR syntax error";
             i += 2;
         }
         else if (allowNoValues && noValues !is null && eqICKeyword(opts[i].str, "NOVALUES"))
@@ -6766,9 +6831,9 @@ private bool parseScanOpts(const(RVal)[] opts, out const(char)[] pat, out long c
             i += 2;
         }
         else
-            return false;
+            return "ERR syntax error";
     }
-    return true;
+    return null;
 }
 
 /// The `TYPE x` filter name matching an object's type, or false for the
@@ -6878,6 +6943,21 @@ public bool debugKnown(scope const(char)[] sub, size_t n) @nogc nothrow
             "STRINGMATCH", "REPL-PAUSE", "DUPLICATE", "HELP"])
         if (eqICKeyword(sub, k))
             return true;
+    return false;
+}
+
+/// Whether this can be the id of a new entry (`*` is); else said why not. With IDMP it cannot be chosen.
+private bool xaddId(scope const(char)[] s, bool idmp, ref ByteBuffer o) @nogc nothrow
+{
+    ulong ms;
+    StreamID id;
+    immutable seqLeft = s.length >= 2 && s[$ - 2 .. $] == "-*";
+    if (seqLeft ? !parseUlong(s[0 .. $ - 2], ms) : !parseStreamId(s, 0, id))
+        repError(o, "ERR Invalid stream ID specified as stream command argument");
+    else if (idmp)
+        repError(o, "ERR syntax error, IDMP/IDMPAUTO can be used only with auto-generated IDs");
+    else
+        return true;
     return false;
 }
 
@@ -7509,43 +7589,95 @@ public void normalizeRange(ref long start, ref long stop, long len) @nogc nothro
         stop = len - 1;
 }
 
-public bool parseLong(scope const(char)[] s, out long v) @nogc nothrow
+/// What a log has been given is read as it was then: until v0.13.13 "010", "+10" and "-0" were numbers too.
+package bool gReadsOldNumbers;
+
+/// A number, written as one is: "010", "+10" and "-0" are none.
+pragma(inline, true)
+public bool parseLong(scope const(char)[] s, out long v) @nogc nothrow @trusted
 {
-    if (s.length == 0)
-        return false;
-    size_t i = 0;
-    bool neg = false;
-    if (s[0] == '-' || s[0] == '+')
+    if (s.length == 1) // the most common: an index, how many fields
     {
-        neg = s[0] == '-';
-        i = 1;
-        if (s.length == 1)
-            return false;
+        immutable digit = cast(uint) s.ptr[0] - '0';
+        v = digit;
+        return digit <= 9;
     }
+    return parseLonger(s, v);
+}
+
+pragma(inline, false)
+private bool parseLonger(scope const(char)[] s, ref long v) @nogc nothrow @trusted
+{
+    immutable n = s.length;
+    auto p = s.ptr;
+    if (n == 0)
+        return false;
+    immutable neg = p[0] == '-';
+    size_t i = neg;
+    if (i == n)
+        return false;
+    immutable first = cast(uint) p[i] - '0';
+    if (first - 1 > 8 && !oldNumber(s, i)) // not 1 to 9
+        return false;
+    if (n > 18)
+        return parseLongest(s[i .. $], neg, v);
     ulong acc = 0;
-    for (; i < s.length; i++)
+    for (; i < n; i++)
     {
-        auto c = s[i];
-        if (c < '0' || c > '9')
-            return false;
-        auto digit = cast(ulong)(c - '0');
-        if (acc > (ulong.max - digit) / 10)
+        immutable digit = cast(uint) p[i] - '0';
+        if (digit > 9)
             return false;
         acc = acc * 10 + digit;
     }
-    if (neg)
-    {
-        if (acc > cast(ulong) long.max + 1)
-            return false;
-        v = acc == cast(ulong) long.max + 1 ? long.min : -cast(long) acc;
-    }
-    else
-    {
-        if (acc > cast(ulong) long.max)
-            return false;
-        v = cast(long) acc;
-    }
+    v = neg ? -cast(long) acc : cast(long) acc;
     return true;
+}
+
+/// Of so many digits that it may be too much.
+pragma(inline, false)
+private bool parseLongest(scope const(char)[] digits, bool neg, ref long v) @nogc nothrow
+{
+    ulong acc;
+    if (!parseUlong(digits, acc) || acc > cast(ulong) long.max + neg)
+        return false;
+    v = neg ? cast(long)(0 - acc) : cast(long) acc;
+    return true;
+}
+
+/// Whether "010", "+10" or "-0" is to be taken: `from` is then where its digits start.
+/// In a raft group always: what it has in its log must be the same to every node.
+pragma(inline, false)
+private bool oldNumber(scope const(char)[] s, ref size_t from) @nogc nothrow
+{
+    import dreads.config : gConfig;
+
+    if (!gReadsOldNumbers && gConfig.raftNodeId == 0)
+        return false;
+    if (s[0] == '+')
+        from = 1;
+    return true;
+}
+
+unittest
+{
+    import std.conv : to;
+
+    long v;
+    foreach (s; ["0", "7", "10", "-10", "9223372036854775807", "-9223372036854775808"])
+        assert(parseLong(s, v) && v == s.to!long, s);
+    foreach (s; ["999999999999999999", "-99999999999999999", "-999999999999999999", "1000000000000000000", "-1000000000000000000"])
+        assert(parseLong(s, v) && v == s.to!long, s);
+    static immutable OLD = ["010", "+10", "-010", "-0", "00", "+0"];
+    foreach (s; OLD ~ ["", "-", "+", "--1", "+-1", "1x", " 1", "1 ", "/1", "9223372036854775808", "-9223372036854775809",
+            "18446744073709551616", "99999999999999999999999", "123456789012345678x", "x", "-x"])
+        assert(!parseLong(s, v), s);
+    gReadsOldNumbers = true;
+    scope (exit)
+        gReadsOldNumbers = false;
+    foreach (s; OLD)
+        assert(parseLong(s, v) && v == s.to!long, s);
+    foreach (s; ["", "-", "+", "--1", "+-1", "1x", " 1", "/1"])
+        assert(!parseLong(s, v), s);
 }
 
 /// Parse an unsigned decimal in the full [0, ulong.max] range. Stream IDs are
@@ -7636,12 +7768,35 @@ private bool eqICWithScores(scope const(char)[] s) @nogc nothrow
 /// Redis's double formatting: integers print without decimals.
 public const(char)[] fmtDouble(return ref char[40] buf, double d) @nogc nothrow
 {
-    int n;
-    if (d == cast(long) d && d > -1e17 && d < 1e17)
-        n = snprintf(buf.ptr, buf.length, "%lld", cast(long) d);
-    else
-        n = snprintf(buf.ptr, buf.length, "%.17g", d);
-    return buf[0 .. n];
+    if (d > -1e17 && d < 1e17 && d == cast(long) d)
+    {
+        immutable neg = d < 0;
+        auto v = cast(ulong)(neg ? -d : d);
+        size_t i = buf.length;
+        do
+        {
+            buf.ptr[--i] = cast(char)('0' + v % 10); // (17 digits and a sign, of 40 places)
+            v /= 10;
+        }
+        while (v);
+        if (neg)
+            buf.ptr[--i] = '-';
+        return buf[i .. $];
+    }
+    return buf[0 .. snprintf(buf.ptr, buf.length, "%.17g", d)];
+}
+
+unittest
+{
+    import std.conv : to;
+    import std.format : format;
+
+    char[40] b = void;
+    foreach (n; [0L, 1, -1, 9, 10, -10, 12_345, 1L << 53, -(1L << 53), 99_999_999_999_999_984, -99_999_999_999_999_984])
+        assert(fmtDouble(b, n) == n.to!string, n.to!string);
+    foreach (d; [0.5, -1.25, 1e17, -1e17, 1e300, double.infinity, -double.infinity, double.nan, 3.0000000000000004])
+        assert(fmtDouble(b, d) == format("%.17g", d));
+    assert(fmtDouble(b, -0.0) == "0");
 }
 
 /// Parse a full-string long double (80-bit `real`), for the INCRBYFLOAT family's
@@ -7779,6 +7934,7 @@ public bool isWriteCommand(scope const(char)[] uname) @nogc nothrow
     case "ZADD", "ZREM", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZMPOP":
     case "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZREMRANGEBYLEX", "ZRANGESTORE":
     case "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE":
+    case "XCFGSET", "XIDMPRECORD", "DREADS.XIDMP":
     case "XADD", "XDEL", "XTRIM", "XSETID", "XGROUP", "XREADGROUP", "XACK", "XNACK", "XACKDEL", "XDELEX",
         "XCLAIM", "XAUTOCLAIM":
     case "GEOADD", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER":
@@ -7817,7 +7973,7 @@ public bool isDenyOomCommand(scope const(char)[] uname) @nogc nothrow
     case "SREM", "SPOP", "SMOVE":
     case "ZREM", "ZPOPMIN", "ZPOPMAX", "ZMPOP",
         "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZREMRANGEBYLEX":
-    case "XDEL", "XTRIM", "XSETID", "XGROUP", "XREADGROUP", "XACK", "XNACK", "XACKDEL", "XDELEX",
+    case "XDEL", "XTRIM", "XSETID", "XCFGSET", "XGROUP", "XREADGROUP", "XACK", "XNACK", "XACKDEL", "XDELEX",
         "XCLAIM", "XAUTOCLAIM":
     case "DREADS.AMQPTAKE", "DREADS.AMQPDONE", "DREADS.AMQPBACK":
     case "VREM", "VSETATTR": // redis:8 flags neither denyoom (VSETATTR: Redis's call)

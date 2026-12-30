@@ -156,6 +156,13 @@ XADD k 1-1 f v ; XTRIM k MAXLEN 10 ; 0
 XADD k 1-1 f v ; XTRIM k MAXLEN 0 ; 1
 - ; XADD k NOMKSTREAM * f v ; 0
 XADD k 1-1 f v ; XADD k * f w ; 1
+XADD k 1-1 f v ; XADD k IDMP p i * f w ; 1
+XADD k IDMP p i * f v ; XADD k IDMP p i * f w ; 0
+XADD k IDMPAUTO p * f v ; XADD k IDMPAUTO p * f v ; 0
+XADD k IDMPAUTO p * f v ; XADD k IDMPAUTO p * f w ; 1
+XADD k 1-1 f v ; XCFGSET k IDMP-MAXSIZE 9 ; 1
+XADD k 1-1 f v ; XCFGSET k IDMP-DURATION 100 IDMP-MAXSIZE 100 ; 0
+XADD k 1-1 f v ; XIDMPRECORD k p i 1-1 ; 1
 XADD k 1-1 f v ; XACK k g 9-9 ; 0
 XADD k 1-1 f v ; XACKDEL k g IDS 1 1-1 ; 0
 XADD k 1-1 f v ; XDELEX k IDS 1 9-9 ; 0

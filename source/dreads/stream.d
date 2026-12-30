@@ -8,6 +8,7 @@ import core.stdc.string : memmove;
 
 import dreads.dict : Dict, Unit;
 import dreads.alloc : KeyspaceAllocator;
+import dreads.idmp : Idmp;
 import emplace.hashmap : HashMap;
 import dreads.alloc : regrow;
 import dreads.mem : memFreeSlice = freeSlice, memMallocDup = mallocDup;
@@ -462,6 +463,10 @@ public struct Group
     }
 }
 
+/// What the groups have pending of an entry that is deleted: it stays, goes too, or keeps the entry (which also stays
+/// while some group has not read it).
+public enum Refs : ubyte { keep, drop, acked }
+
 public struct Stream
 {
     private SEntry* entries; // the first there is
@@ -472,6 +477,7 @@ public struct Stream
     ulong entriesAdded; // total ever XADDed (monotonic; XINFO entries-added)
     StreamID maxDeletedId; // greatest id ever XDELeted (XINFO max-deleted-entry-id)
     HashMap!(Group, KeyspaceAllocator) groups; // consumer groups by name
+    Idmp* idmp; // what XADD IDMP remembers; null: it was never used here
 
     /// XINFO recorded-first-entry-id: the id of the oldest live entry, or 0-0.
     @property StreamID recordedFirstId() const @nogc nothrow
@@ -496,6 +502,7 @@ public struct Stream
         entriesAdded = 0;
         maxDeletedId = StreamID(0, 0);
         groups.free();
+        Idmp.drop(idmp);
     }
 
     /// Independent deep copy — entries, id/counter metadata, and every consumer
@@ -515,6 +522,8 @@ public struct Stream
         foreach (gi; 0 .. src.groups.capacity)
             if (src.groups.slotLive(gi))
                 s.groups.set(src.groups.keyAt(gi), src.groups.valAt(gi).dup());
+        if (idmp !is null)
+            s.idmp = idmp.dup();
         return s;
     }
 
@@ -715,31 +724,83 @@ public struct Stream
     /// XTRIM MAXLEN: keeps only the newest maxlen entries. `limit` (0 = unlimited)
     /// caps how many are dropped in one call (the ~ ... LIMIT form). Returns the
     /// dropped count.
-    size_t trimMaxLen(size_t maxlen, size_t limit = 0) @nogc nothrow
+    size_t trimMaxLen(size_t maxlen, size_t limit = 0, Refs refs = Refs.keep) @nogc nothrow
     {
         if (len <= maxlen)
             return 0;
         auto drop = len - maxlen;
+        if (refs == Refs.acked)
+            return dropAcked(limit && drop > limit ? limit : drop, StreamID.maxId);
         if (limit && drop > limit)
             drop = limit;
-        return dropOldest(drop);
+        return dropOldest(drop, refs);
     }
 
     /// XTRIM MINID: drops entries with id < minid (oldest first). `limit`
     /// (0 = unlimited) caps how many are dropped. Returns the dropped count.
-    size_t trimMinId(StreamID minid, size_t limit = 0) @nogc nothrow
+    size_t trimMinId(StreamID minid, size_t limit = 0, Refs refs = Refs.keep) @nogc nothrow
     {
+        if (refs == Refs.acked)
+            return dropAcked(limit ? limit : size_t.max, minid);
         auto drop = lowerBound(minid); // entries with id strictly below minid
         if (limit && drop > limit)
             drop = limit;
-        return dropOldest(drop);
+        return dropOldest(drop, refs);
     }
 
     /// Drop the `drop` oldest entries. Shared by the trims.
-    private size_t dropOldest(size_t drop) @nogc nothrow
+    private size_t dropOldest(size_t drop, Refs refs) @nogc nothrow
     {
+        if (refs == Refs.drop)
+            foreach (g; 0 .. groups.capacity)
+                if (groups.slotLive(g))
+                    foreach (i; 0 .. drop)
+                        if (!groups.valAt(g).pelRemove(entries[i].id) && groups.valAt(g).pendingFrom(entries[i].id).length == 0)
+                            break; // nor any of those after
         foreach (i; 0 .. drop)
             freeEntry(i);
+        return moveOn(drop);
+    }
+
+    /// Drop the `want` oldest, of those before `below`, that no group has pending nor has still to read.
+    private size_t dropAcked(size_t want, StreamID below) @nogc nothrow @trusted
+    {
+        import core.stdc.string : memmove;
+
+        auto read = StreamID.maxId; // by all the groups
+        foreach (g; 0 .. groups.capacity)
+            if (groups.slotLive(g) && groups.valAt(g).lastDelivered < read)
+                read = groups.valAt(g).lastDelivered;
+        size_t n, kept;
+        for (size_t i = 0; i < len && n < want && entries[i].id < below && entries[i].id <= read; i++)
+        {
+            bool held;
+            foreach (g; 0 .. groups.capacity)
+                if (groups.slotLive(g) && groups.valAt(g).pelFind(entries[i].id) >= 0)
+                {
+                    held = true;
+                    break;
+                }
+            if (!held)
+            {
+                freeEntry(i);
+                n++;
+            }
+            else
+            {
+                if (n)
+                    entries[kept] = entries[i];
+                kept++;
+            }
+        }
+        if (n && kept) // those kept go beside the others
+            memmove(entries + n, entries, kept * SEntry.sizeof);
+        return moveOn(n);
+    }
+
+    /// The first `drop` places are free.
+    private size_t moveOn(size_t drop) @nogc nothrow
+    {
         entries += drop;
         skip += drop;
         len -= drop;
@@ -782,6 +843,16 @@ public struct Stream
     {
         immutable i = lowerBound(start);
         return entries[i .. count && count < len - i ? i + count : len];
+    }
+
+    /// Those with start <= id <= end, good until the stream changes.
+    inout(SEntry)[] entriesIn(StreamID start, StreamID end) inout @nogc nothrow
+    {
+        immutable lo = lowerBound(start);
+        size_t hi = end < lastId ? lowerBound(end) : len;
+        if (hi < len && entries[hi].id == end)
+            hi++;
+        return lo < hi ? entries[lo .. hi] : null;
     }
 
     /// Iterates entries with start <= id <= end, at most count (0 = no limit).
