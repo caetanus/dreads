@@ -9408,7 +9408,7 @@ private immutable bool[gCmdCats.length] gPureDispatch = () {
                 "zincrby", "zrange", "zrevrange", "zrangebyscore",
                 "zrevrangebyscore", "zrangebylex", "zrevrangebylex", "zrank",
                 "zrevrank", "zpopmin", "zpopmax", "zmpop", "zrandmember",
-                "xadd", "xlen", "xrange", "xrevrange", "xdel", "xack", "xnack",
+                "xadd", "xcfgset", "xidmprecord", "xlen", "xrange", "xrevrange", "xdel", "xack", "xnack",
                 "setbit", "getbit", "bitcount", "bitpos", "pfadd", "pfcount",
                 "hscan", "sscan", "zscan", "ping", "echo"])
             if (c.name == name)
@@ -14392,6 +14392,12 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             case "tracking-table-max-keys":
                 repLong(o, b, gConfig.trackingTableMaxKeys);
                 break;
+            case "stream-idmp-duration":
+                repLong(o, b, gConfig.streamIdmpDuration);
+                break;
+            case "stream-idmp-maxsize":
+                repLong(o, b, gConfig.streamIdmpMaxsize);
+                break;
             case "stream-node-max-entries":
                 repLong(o, b, gConfig.streamNodeMaxEntries);
                 break;
@@ -14741,6 +14747,8 @@ private static immutable CfgMeta[] gCfgMeta = [
     {"tracking-table-max-keys", "numeric", null, true, 0, long.max},
     {"stream-node-max-entries", "numeric", null, true, 0, long.max},
     {"stream-node-max-bytes", "numeric", null, true, 0, long.max},
+    {"stream-idmp-duration", "numeric", null, true, 1, 86_400},
+    {"stream-idmp-maxsize", "numeric", null, true, 1, 10_000},
     {"dir", "string"},
     {"dbfilename", "string"},
     {"rdb-version-check", "enum", ["strict", "relaxed"]},

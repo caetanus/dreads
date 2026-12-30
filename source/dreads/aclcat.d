@@ -277,6 +277,9 @@ immutable CmdCats[] gCmdCats = [
     {"watch", AclCat.fast | AclCat.transaction},
     {"xack", AclCat.fast | AclCat.stream | AclCat.write},
     {"xackdel", AclCat.fast | AclCat.stream | AclCat.write},
+    {"xcfgset", AclCat.fast | AclCat.stream | AclCat.write},
+    {"xidmprecord", AclCat.fast | AclCat.stream | AclCat.write},
+    {"dreads.xidmp", AclCat.admin | AclCat.dangerous | AclCat.slow | AclCat.write}, // of the log and of dumps
     {"xadd", AclCat.fast | AclCat.stream | AclCat.write},
     {"xautoclaim", AclCat.fast | AclCat.stream | AclCat.write},
     {"xclaim", AclCat.fast | AclCat.stream | AclCat.write},

@@ -16,7 +16,7 @@ json.nummultby json.objkeys json.objlen json.resp json.set json.strappend json.s
 json.type lindex linsert llen lpop lpos lpush lpushx lrange lrem lset ltrim persist pexpire pexpireat
 pexpiretime pfadd psetex pttl restore rpop rpush rpushx sadd scard set setbit setex setnx setrange
 sismember smembers smismember spop srandmember srem sscan strlen substr ttl type vadd vcard vdim vemb
-vgetattr vinfo vismember vlinks vrandmember vrem vsetattr vsim xack xadd xautoclaim xclaim xdel xlen xnack
+vgetattr vinfo vismember vlinks vrandmember vrem vsetattr vsim xack xadd xautoclaim xcfgset xclaim xidmprecord xdel xlen xnack
 xpending xrange xrevrange xsetid xtrim zadd zcard zcount zincrby zlexcount zmscore zpopmax zpopmin
 zrandmember zrange zrangebylex zrangebyscore zrank zrem zremrangebylex zremrangebyrank zremrangebyscore
 zrevrange zrevrangebylex zrevrangebyscore zrevrank zscan zscore

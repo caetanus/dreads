@@ -163,6 +163,8 @@ public struct Config
     long zsetMaxListpackEntries = 128;
     long zsetMaxListpackValue = 64;
     long streamNodeMaxEntries = 100;
+    long streamIdmpDuration = 100; // seconds XADD IDMP remembers, where XCFGSET says nothing else
+    long streamIdmpMaxsize = 100; // and how many of each producer
     long trackingTableMaxKeys = 1_000_000; // CLIENT TRACKING: keys remembered (0: no limit)
     ulong streamNodeMaxBytes = 4096;
     ulong maxclients = 10_000;
@@ -834,6 +836,17 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
         return parseLongCfg(value, cfg.streamNodeMaxEntries);
     case "stream-node-max-bytes":
         return parseMemory(value, cfg.streamNodeMaxBytes);
+    case "stream-idmp-duration", "stream-idmp-maxsize":
+        {
+            import dreads.idmp : MAX_IDS, MAX_SECONDS;
+
+            immutable ofTime = lname == "stream-idmp-duration";
+            long n;
+            if (!parseLongCfg(value, n) || value != n.to!string || n < 1 || n > (ofTime ? MAX_SECONDS : MAX_IDS))
+                return false;
+            (ofTime ? cfg.streamIdmpDuration : cfg.streamIdmpMaxsize) = n;
+            return true;
+        }
     case "maxclients":
         try
         {
@@ -975,7 +988,7 @@ public bool isRuntimeSettable(string lname) nothrow
         "set-max-intset-entries", "set-max-listpack-entries", "set-max-listpack-value",
         "zset-max-listpack-entries", "zset-max-ziplist-entries",
         "zset-max-listpack-value", "zset-max-ziplist-value",
-        "tracking-table-max-keys", "stream-node-max-entries", "stream-node-max-bytes",
+        "tracking-table-max-keys", "stream-node-max-entries", "stream-node-max-bytes", "stream-idmp-duration", "stream-idmp-maxsize",
         "proto-max-bulk-len", "client-query-buffer-limit", "auto-aof-rewrite-percentage", "auto-aof-rewrite-min-size",
         "maxclients", "timeout", "tcp-keepalive", "requirepass",
         "client-output-buffer-limit",

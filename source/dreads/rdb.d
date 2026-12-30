@@ -23,6 +23,8 @@ import dreads.resp : RVal, RType, ParseStatus, parseValue, repArrayHeader, repBu
 import dreads.commands : parseLong, parseDouble, fmtDouble;
 import dreads.det : detNow = now;
 import dreads.stream : StreamID;
+import dreads.idmp : DEFAULT, MAX_IDS, MAX_SECONDS;
+import dreads.idmpops : repIdmp;
 import dreads.streamops : Ghosts, repClaim, repClaimEnd, repGroupConsumer, repGroupCreate, repNack, repNackEnd,
     repStreamEnd, repStreamId;
 import emplace.vector : Vector;
@@ -665,6 +667,11 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
     Vector!size_t stPCons; // index in stCName
     enum NOBODY = size_t.max; // (given back: these come in their line)
     bool givenBack;
+    // what XADD IDMP remembers: producer after producer
+    bool idmp;
+    ulong[4] idmpN; // seconds, most, added, duplicates
+    Vector!(const(char)[]) idOf, idName;
+    Vector!StreamID idEntry;
     Vector!size_t stPGroup;
 
     // the consumer of that name in the last group; a new one if there is none
@@ -888,6 +895,29 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
                 stPGroup.put(stGName.length - 1);
             }
         }
+        else if (verb == "DREADS.XIDMP")
+        {
+            // DREADS.XIDMP key seconds most added duplicates [producer name entry ...]
+            if (cmd.arr.length < 6 || (cmd.arr.length - 6) % 3)
+                return false;
+            idmp = true;
+            foreach (i, ref n; idmpN)
+            {
+                long v;
+                if (!parseLong(cmd.arr[2 + i].str, v))
+                    return false;
+                n = v;
+            }
+            for (size_t i = 6; i < cmd.arr.length; i += 3)
+            {
+                StreamID id;
+                if (!parseStreamId(cmd.arr[i + 2].str, id.ms, id.seq))
+                    return false;
+                idOf.put(cmd.arr[i].str);
+                idName.put(cmd.arr[i + 1].str);
+                idEntry.put(id);
+            }
+        }
         else if (verb == "FT.SUGADD")
         {
             // FT.SUGADD key term score [PAYLOAD p]
@@ -1001,7 +1031,7 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
         break;
     case Kind.stream:
         {
-            w.u8(givenBack ? RDB_TYPE_STREAM_REDIS_8 : RDB_TYPE_STREAM_LISTPACKS_3); // (the first that has them)
+            w.u8(givenBack || idmp ? RDB_TYPE_STREAM_REDIS_8 : RDB_TYPE_STREAM_LISTPACKS_3); // (the first that has them)
             size_t live = 0;
             foreach (j; 0 .. stMs.length)
                 if (!stDel[j])
@@ -1128,7 +1158,7 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
                         rawId(stPId[p]);
                     from = to;
                 }
-                if (givenBack)
+                if (givenBack || idmp)
                 {
                     w.saveLen(nobodys);
                     foreach (p; p0 .. p1)
@@ -1138,11 +1168,32 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
                 p0 = p1;
                 c0 = c1;
             }
-            if (givenBack) // XADD IDMP: how long and how many to remember, and nothing remembered
+            if (givenBack || idmp)
             {
-                static immutable ulong[5] NOTHING = [100, 100, 0, 0, 0];
-                foreach (n; NOTHING)
-                    w.saveLen(n);
+                if (!idmp)
+                    idmpN = [DEFAULT, DEFAULT, 0, 0];
+                w.saveLen(idmpN[0]);
+                w.saveLen(idmpN[1]);
+                size_t producers;
+                foreach (i; 0 .. idOf.length)
+                    producers += i == 0 || idOf[i] != idOf[i - 1];
+                w.saveLen(producers);
+                for (size_t i = 0, to; i < idOf.length; i = to)
+                {
+                    to = i + 1;
+                    while (to < idOf.length && idOf[to] == idOf[i])
+                        to++;
+                    w.saveRawString(idOf[i]);
+                    w.saveLen(to - i);
+                    foreach (j; i .. to)
+                    {
+                        w.saveRawString(idName[j]);
+                        w.saveLen(idEntry[j].ms);
+                        w.saveLen(idEntry[j].seq);
+                    }
+                }
+                w.saveLen(idmpN[2]);
+                w.saveLen(idmpN[3]);
             }
             break;
         }
@@ -1809,7 +1860,50 @@ private bool decodeStream(ref RdbReader r, scope const(char)[] key, ubyte type,
             repNackEnd(groups, pel[place].count);
         }
     }
-    // (the rest, of XADD IDMP, has no place here)
+    ByteBuffer remembered; // the commands of what XADD IDMP remembers
+    if (redis8)
+    {
+        ulong seconds, most, producers, had, dups;
+        if (!r.loadLen(seconds, enc) || !r.loadLen(most, enc) || !r.loadLen(producers, enc) || seconds < 1
+                || seconds > MAX_SECONDS || most < 1 || most > MAX_IDS)
+            return false;
+        ByteBuffer triples, who; // (a small string lives only until the next is read)
+        size_t n;
+        void flush(ulong added, ulong duplicates) @nogc nothrow
+        {
+            repIdmp(remembered, key, seconds, most, added, duplicates, n);
+            remembered.append(triples.data);
+            triples.clear();
+            n = 0;
+        }
+
+        foreach (_; 0 .. producers)
+        {
+            const(char)[] s;
+            ulong names;
+            if (!r.loadString(s) || s.length == 0)
+                return false;
+            who.clear();
+            who.append(s);
+            if (!r.loadLen(names, enc))
+                return false;
+            foreach (_2; 0 .. names)
+            {
+                StreamID id;
+                if (!r.loadString(s) || s.length == 0 || !r.loadLen(id.ms, enc) || !r.loadLen(id.seq, enc))
+                    return false;
+                repBulk(triples, cast(const(char)[]) who.data);
+                repBulk(triples, s);
+                repStreamId(triples, id);
+                if (++n == 128)
+                    flush(0, 0);
+            }
+        }
+        if (!r.loadLen(had, enc) || !r.loadLen(dups, enc) || had > long.max || dups > long.max)
+            return false;
+        if (n || had || dups || seconds != DEFAULT || most != DEFAULT || remembered.length)
+            flush(had, dups);
+    }
     ghosts.sort();
     foreach (i; 0 .. lp.length)
         if (!decodeStreamListpack(cast(const(ubyte)[]) lp[i], key, lpId[i].ms, lpId[i].seq, ghosts, sink))
@@ -1835,6 +1929,7 @@ private bool decodeStream(ref RdbReader r, scope const(char)[] key, ubyte type,
     }
     ghosts.remove(sink, key);
     repStreamEnd(sink, key, numLp == 0 && ng == 0, last, added, maxDel);
+    sink.append(remembered.data);
     return true;
 }
 

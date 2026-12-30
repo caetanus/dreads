@@ -3927,7 +3927,10 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
         // --- streams ---
     case cmdIx!"xadd":
         {
-            // XADD key [NOMKSTREAM] [MAXLEN|MINID [~|=] thr [LIMIT n]] <id|*> f v ...
+            // XADD key [NOMKSTREAM] [MAXLEN|MINID [~|=] thr [LIMIT n]] [IDMP producer name|IDMPAUTO producer] <id|*> f v ...
+            import dreads.idmp : nameOf;
+            import dreads.idmpops : Asked, logMore, makeDefault;
+
             if (args.length < 4)
             {
                 arityErr(o, "xadd");
@@ -3937,9 +3940,12 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             TrimSpec trim;
             size_t p = 1; // walks past leading options to the id token
             bool optErr = false;
+            Asked idmp;
             while (p < args.length)
             {
                 auto tok = args[p].str;
+                if (tok.length == 0 || tok[0] <= '9')
+                    break; // args[p] is the id
                 if (eqICKeyword(tok, "NOMKSTREAM"))
                     nomkstream = true, p++;
                 else if (eqICKeyword(tok, "MAXLEN") || eqICKeyword(tok, "MINID"))
@@ -3951,13 +3957,22 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                         break;
                     }
                 }
+                else if (eqICKeyword(tok, "IDMP") || eqICKeyword(tok, "IDMPAUTO"))
+                {
+                    optErr = !idmp.parse(args, p, o);
+                    if (optErr)
+                        break;
+                }
                 else
-                    break; // args[p] is the id
+                    break; // no option, nor an id
             }
             if (optErr)
                 break;
+            immutable odd = p >= args.length || (args.length - p) < 3 || (args.length - p - 1) % 2 != 0;
+            if ((odd || idmp.on) && p < args.length && args[p].str != "*" && !xaddId(args[p].str, idmp.on, o))
+                break; // (its id is what is wrong first)
             // remaining must be: id + >=1 balanced field/value pair
-            if (p >= args.length || (args.length - p) < 3 || (args.length - p - 1) % 2 != 0)
+            if (odd)
             {
                 arityErr(o, "xadd");
                 break;
@@ -4008,6 +4023,29 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repNullBulk(o); // NOMKSTREAM and the key does not exist
                 break;
             }
+            ubyte[16] hashed = void;
+            if (idmp.on)
+            {
+                if (idmp.auto_)
+                {
+                    auto all = arena.allocArray!FieldPair((args.length - p - 1) / 2);
+                    foreach (j, ref f; all)
+                        f = FieldPair(args[p + 1 + j * 2].str, args[p + 2 + j * 2].str);
+                    nameOf(all, hashed);
+                    idmp.name = cast(const(char)[]) hashed[];
+                }
+                if (auto m = obj.stream.idmp)
+                {
+                    m.forget(idmp.producer, detNow());
+                    if (m.find(idmp.producer, idmp.name, detNow(), id))
+                    {
+                        m.duplicates++;
+                        gWriteNoOp = true;
+                        repStreamId(o, id);
+                        break;
+                    }
+                }
+            }
             if (autoId)
                 id = obj.stream.nextId(detNow());
             else if (autoSeq && !obj.stream.nextSeqForMs(seqMs, id))
@@ -4033,26 +4071,55 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             notifyKeyspaceEvent(NClass.stream, "xadd", args[0].str);
             if (trimmed != 0)
                 notifyKeyspaceEvent(NClass.stream, "xtrim", args[0].str);
+            immutable at = o.length;
             repStreamId(o, id);
+            if (idmp.on)
+            {
+                auto st = &obj.stream();
+                if (st.idmp is null)
+                    st.idmp = makeDefault();
+                st.idmp.put(idmp.producer, idmp.name, id);
+            }
             if (autoId || autoSeq)
             {
                 // the log must carry the resolved ID (never "*"/"ms-*"); keep the
                 // NOMKSTREAM / trim options verbatim (our trim is deterministic).
                 propagationOverride.clear();
-                repArrayHeader(propagationOverride, args.length + 1);
+                repArrayHeader(propagationOverride, args.length + 1 - idmp.words);
                 repBulk(propagationOverride, "XADD");
                 foreach (idx, ref a; args)
                 {
+                    if (idmp.on && idx - idmp.at < idmp.words)
+                        continue;
                     if (idx == p)
-                    {
-                        char[48] b = void;
-                        auto blen = snprintf(b.ptr, b.length, "%llu-%llu", id.ms, id.seq);
-                        repBulk(propagationOverride, b[0 .. blen]);
-                    }
+                        propagationOverride.append(o.data[at .. $]); // as it was answered
                     else
                         repBulk(propagationOverride, a.str);
                 }
+                if (idmp.on)
+                    logMore(args[0].str, *obj.stream.idmp, idmp.producer, idmp.name, id);
             }
+            break;
+        }
+    case cmdIx!"xcfgset":
+        {
+            import dreads.idmpops : xcfgset;
+
+            xcfgset(ks, args, o);
+            break;
+        }
+    case cmdIx!"xidmprecord":
+        {
+            import dreads.idmpops : xidmprecord;
+
+            xidmprecord(ks, args, o);
+            break;
+        }
+    case cmdIx!"dreads.xidmp":
+        {
+            import dreads.idmpops : restoreIdmp;
+
+            restoreIdmp(ks, args, o);
             break;
         }
     case cmdIx!"xlen":
@@ -6705,12 +6772,7 @@ private bool parseRangeId(scope const(char)[] s, bool isStart, out StreamID id) 
     return parseStreamId(s, isStart ? 0 : ulong.max, id);
 }
 
-private void repStreamId(ref ByteBuffer o, StreamID id) @nogc nothrow
-{
-    char[48] buf = void;
-    auto n = snprintf(buf.ptr, buf.length, "%llu-%llu", id.ms, id.seq);
-    repBulk(o, buf[0 .. n]);
-}
+private import dreads.streamops : repStreamId;
 
 /// *2 [id][*2k f1 v1 ...]
 private void repEntry(ref ByteBuffer o, StreamID id, const(FieldPair)[] pairs) @nogc nothrow
@@ -6873,6 +6935,21 @@ public bool debugKnown(scope const(char)[] sub, size_t n) @nogc nothrow
             "STRINGMATCH", "REPL-PAUSE", "DUPLICATE", "HELP"])
         if (eqICKeyword(sub, k))
             return true;
+    return false;
+}
+
+/// Whether this can be the id of a new entry (`*` is); else said why not. With IDMP it cannot be chosen.
+private bool xaddId(scope const(char)[] s, bool idmp, ref ByteBuffer o) @nogc nothrow
+{
+    ulong ms;
+    StreamID id;
+    immutable seqLeft = s.length >= 2 && s[$ - 2 .. $] == "-*";
+    if (seqLeft ? !parseUlong(s[0 .. $ - 2], ms) : !parseStreamId(s, 0, id))
+        repError(o, "ERR Invalid stream ID specified as stream command argument");
+    else if (idmp)
+        repError(o, "ERR syntax error, IDMP/IDMPAUTO can be used only with auto-generated IDs");
+    else
+        return true;
     return false;
 }
 
@@ -7774,6 +7851,7 @@ public bool isWriteCommand(scope const(char)[] uname) @nogc nothrow
     case "ZADD", "ZREM", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZMPOP":
     case "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZREMRANGEBYLEX", "ZRANGESTORE":
     case "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE":
+    case "XCFGSET", "XIDMPRECORD", "DREADS.XIDMP":
     case "XADD", "XDEL", "XTRIM", "XSETID", "XGROUP", "XREADGROUP", "XACK", "XNACK", "XACKDEL", "XDELEX",
         "XCLAIM", "XAUTOCLAIM":
     case "GEOADD", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER":
@@ -7812,7 +7890,7 @@ public bool isDenyOomCommand(scope const(char)[] uname) @nogc nothrow
     case "SREM", "SPOP", "SMOVE":
     case "ZREM", "ZPOPMIN", "ZPOPMAX", "ZMPOP",
         "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZREMRANGEBYLEX":
-    case "XDEL", "XTRIM", "XSETID", "XGROUP", "XREADGROUP", "XACK", "XNACK", "XACKDEL", "XDELEX",
+    case "XDEL", "XTRIM", "XSETID", "XCFGSET", "XGROUP", "XREADGROUP", "XACK", "XNACK", "XACKDEL", "XDELEX",
         "XCLAIM", "XAUTOCLAIM":
     case "DREADS.AMQPTAKE", "DREADS.AMQPDONE", "DREADS.AMQPBACK":
     case "VREM", "VSETATTR": // redis:8 flags neither denyoom (VSETATTR: Redis's call)
