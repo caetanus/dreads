@@ -666,9 +666,9 @@ private double aggregate(Agg agg, double a, double b) @nogc nothrow
         auto r = a + b;
         return isNaN(r) ? 0 : r; // Redis: +inf + -inf aggregates to 0
     case Agg.min:
-        return a < b ? a : b;
+        return b < a ? b : a; // (what is no number loses)
     case Agg.max:
-        return a > b ? a : b;
+        return b > a ? b : a;
     }
 }
 

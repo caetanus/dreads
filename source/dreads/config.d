@@ -652,7 +652,7 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
         catch (Exception)
             return false;
         return true;
-    case "lua-time-limit":
+    case "lua-time-limit", "busy-reply-threshold":
         try
             cfg.luaTimeLimitMs = value.to!long;
         catch (Exception)
@@ -986,7 +986,7 @@ public bool isRuntimeSettable(string lname) nothrow
 {
     switch (lname)
     {
-    case "maxmemory", "maxmemory-policy", "maxmemory-samples", "lfu-log-factor", "lfu-decay-time", "lua-time-limit", "lua-memory-limit",
+    case "maxmemory", "maxmemory-policy", "maxmemory-samples", "lfu-log-factor", "lfu-decay-time", "lua-time-limit", "busy-reply-threshold", "lua-memory-limit",
         "active-expire", "active-eviction", "notify-keyspace-events", "lazyfree-lazy-server-del",
         "appendonly", "import-mode", "replica-read-only", "slave-read-only",
         "save", "hz", "appendfsync",
