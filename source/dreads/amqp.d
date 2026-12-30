@@ -617,6 +617,35 @@ private long queueBytes(scope const(char)[] q) nothrow @trusted
     return tot;
 }
 
+/// How much a queue may hold (each the bound + 1; 0: none), and whether it refuses what goes beyond.
+private struct Bounds
+{
+    long most, bytes;
+    bool refuses;
+
+    this(scope const(char)[] q) nothrow @trusted
+    {
+        try
+            if (auto m = cast(string) q in gQueueMeta) // reinterpret: read-only probe
+            {
+                most = m.maxLen;
+                bytes = m.maxBytes;
+                refuses = m.overflow == 1 && any;
+            }
+        catch (Exception)
+        {
+        }
+    }
+
+    bool any() const @nogc nothrow { return (most | bytes) > 0; } // (neither is below 0)
+
+    /// It has no room for a record of `takes` bytes and says no. Asking yields: `q` is the caller's own.
+    bool refusesNow(scope const(char)[] q, size_t takes) const nothrow
+    {
+        return refuses && (bytes > 0 && queueBytes(q) + takes > bytes - 1 || most > 0 && queueDepth(q) >= most - 1);
+    }
+}
+
 /// Apply `fn` to every backing list of `q` (just its own key when it is a plain
 /// FIFO queue). Used by purge and delete: a priority queue that dropped only
 /// level 0 would leak every higher-priority message it still held.
@@ -6292,28 +6321,19 @@ private bool commitTx(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuffer o)
             routed++;
             char[256] mine = void; // (a name has 255 at most)
             const(char)[] name = q;
-            long most, bytes;
-            bool refuses;
+            immutable bounds = Bounds(q);
             try
-            {
                 if (tp.copies.length)
                     had ~= q.idup;
-                if (auto m = cast(string) q in gQueueMeta) // reinterpret: read-only probe
-                {
-                    most = m.maxLen; // (each the bound + 1; 0: none)
-                    bytes = m.maxBytes;
-                    refuses = m.overflow == 1;
-                }
-            }
             catch (Exception)
             {
             }
-            if (most > 0 || bytes > 0) // (asking how long it is yields: `q` may be another's then)
+            if (bounds.any) // (asking how long it is yields: `q` may be another's then)
             {
                 copyTo(mine[], q);
                 name = mine[0 .. q.length];
             }
-            if (refuses && (bytes > 0 && queueBytes(name) + payload.length > bytes - 1 || most > 0 && queueDepth(name) >= most - 1))
+            if (bounds.refusesNow(name, payload.length))
             {
                 refused = true;
                 return;
@@ -6339,7 +6359,7 @@ private bool commitTx(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuffer o)
                 }
             }
             gAmqpPushStage(kbT.data.asChars, payload);
-            if (!refuses && (most > 0 || bytes > 0))
+            if (bounds.any)
                 enforceMaxLen(name);
         };
         const(char)[][32] cc = void;
@@ -6700,7 +6720,7 @@ private void requeueAndDropChannel(AmqpConn c, ushort chan) nothrow @trusted
 /// (reason "maxlen") when the queue has a DLX, dropped otherwise. Runs inside
 /// the publish sink: every buffer here is stack-local because both the LLEN
 /// and the pops can hop cross-shard and YIELD (the delKeyStore hazard).
-private void enforceMaxLen(scope const(char)[] q) nothrow @trusted
+private void enforceMaxLen(scope const(char)[] q, int depth = 0) nothrow @trusted
 {
     long ml = 0, mb = 0;
     bool keep;
@@ -6757,7 +6777,7 @@ private void enforceMaxLen(scope const(char)[] q) nothrow @trusted
             if (!takeOne(cast(const(char)[]) eks[0 .. ekl], keep, pay, id))
                 break;
         }
-        deadLetter(q, cast(const(ubyte)[]) pay.data, "maxlen"); // drops if no DLX
+        deadLetter(q, cast(const(ubyte)[]) pay.data, "maxlen", depth); // drops if no DLX
         doneOne(q, cast(const(ubyte)[]) pay.data, id);
     }
 }
@@ -8196,9 +8216,12 @@ private void mergeXDeath(ref ByteBuffer dst, scope const(ubyte)[] props,
     dst.append(cast(const(char)[]) props[i .. $]); // message-id onward verbatim
 }
 
+/// `depth`: how many full queues it was pushed out of on the way here. (Queues may send to each other
+/// in a circle, and this is a call within a call: beyond `MOST` the next one to come sees to the bound.)
 private void deadLetter(scope const(char)[] queue, scope const(ubyte)[] blob,
-        scope const(char)[] reason) nothrow @trusted
+        scope const(char)[] reason, int depth = 0) nothrow @trusted
 {
+    enum MOST = 16;
     QueueMeta meta;
     try
         if (auto m = queue in gQueueMeta)
@@ -8296,7 +8319,18 @@ private void deadLetter(scope const(char)[] queue, scope const(ubyte)[] blob,
     dlrec.clear();
     buildRecord(*dlrec, pm, deaths + 1, origRk, paug.data, body_, meta.dlx);
     auto blobc = dlrec.data.asChars;
-    routeTo(meta.dlx, rk, propsHeaders(paug.data), (scope const(char)[] q) nothrow {
+    // (the record's own: `paug` is the next one's as soon as a push yields)
+    splitRecord(dlrec.data, pm, deaths, origRk, props, body_);
+    routeTo(meta.dlx, rk, propsHeaders(props), (scope const(char)[] q) nothrow {
+        immutable bounds = Bounds(q);
+        char[256] mine = void; // (a name has 255 at most)
+        if (bounds.any) // asking how long it is yields: the walk's name may be another's then
+        {
+            copyTo(mine[], q);
+            q = mine[0 .. q.length];
+            if (bounds.refusesNow(q, blobc.length))
+                return; // it is gone, as in RabbitMQ
+        }
         static ByteBuffer kb5; // TLS
         {   // a dead-lettered copy can be the FIRST use of a level on the DLQ
             immutable l5 = recordPrio(q, cast(const(ubyte)[]) blobc);
@@ -8305,6 +8339,8 @@ private void deadLetter(scope const(char)[] queue, scope const(ubyte)[] blob,
         }
         if (gAmqpPush !is null)
             gAmqpPush(kb5.data.asChars, blobc);
+        if (bounds.any && depth < MOST)
+            enforceMaxLen(q, depth + 1);
     });
     if (gAmqpKeep)
         settled(); // it is done with where it was, next
@@ -8383,25 +8419,14 @@ package int a10Publish(scope const(char)[] exchange, scope const(char)[] rkey,
         }
         if (!queueExists(q))
             return;
-        long most, bytes;
-        bool refuses;
-        try
-            if (auto m = cast(string) q in gQueueMeta) // reinterpret: read-only probe
-            {
-                most = m.maxLen;
-                bytes = m.maxBytes;
-                refuses = m.overflow == 1 && (most > 0 || bytes > 0);
-            }
-        catch (Exception)
-        {
-        }
+        immutable bounds = Bounds(q);
         char[256] mine = void; // (a name has 255 at most)
         const(char)[] name = q;
-        if (refuses)
+        if (bounds.any)
         {
             copyTo(mine[], q); // (asking how long it is yields)
             name = mine[0 .. q.length];
-            if (bytes > 0 && queueBytes(name) + payload.length > bytes - 1 || most > 0 && queueDepth(name) >= most - 1)
+            if (bounds.refusesNow(name, payload.length))
             {
                 if (refused.length == 0)
                     refused.append(name);
@@ -8418,7 +8443,8 @@ package int a10Publish(scope const(char)[] exchange, scope const(char)[] rkey,
         if (gAmqpPush !is null)
             gAmqpPush(kb10.data.asChars, payload);
         routed++;
-        enforceMaxLen(name);
+        if (bounds.any)
+            enforceMaxLen(name);
     };
     routeTo(exchange, rkey, propsHeaders(props), sink);
     return routed;
