@@ -39,7 +39,7 @@ import dreads.authpw : initAuthPw;
 import dreads.aof : Aof, aofLoad, aofRewrite, aofShardFile;
 import dreads.monitor : monitored;
 import dreads.commands : ofOp, upperName, dispatch, dispatchPlain, globMatch, globMatchAny, isWriteCommand, isPausedByWrite,
-    cmdWriteByIdx, cmdDenyOomByIdx, raftLogsByIdx, gScriptWritesHook, propagationOverride, parseLong, gWriteNoOp, dispatchWrite, markNothing, plainIncr;
+    cmdWriteByIdx, cmdDenyOomByIdx, raftLogsByIdx, gScriptWritesHook, propagationOverride, parseLong, parseUlong, gWriteNoOp, dispatchWrite, markNothing, plainIncr;
 import dreads.shard : sharded, myKeyspace, ShardPending;
 import vibe.core.taskpool : TaskPool;
 import dreads.stats : gTotalErrorReplies, statErrorReply, resetErrorStats,
@@ -8071,13 +8071,12 @@ private void scanSharded(ref Conn c, int opcode, uint db, const ref RVal cmd,
         flushShardPending(c, o);
 
     // decode the composite cursor
-    long cur;
-    if (cmd.arr.length < 2 || !parseLong(cmd.arr[1].str, cur) || cur < 0)
+    ulong ucur;
+    if (cmd.arr.length < 2 || !parseUlong(cmd.arr[1].str, ucur))
     {
         repError(o, "ERR invalid cursor");
         return;
     }
-    immutable ulong ucur = cast(ulong) cur;
     uint shard = cast(uint)(ucur >> SCAN_SHARD_SHIFT);
     immutable ulong inner = ucur & SCAN_INNER_MASK;
     if (shard >= gShardCount)
@@ -12799,7 +12798,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             import dreads.commands : parseLong;
 
             long ubId;
-            immutable idOk = parseLong(cmd.arr[2].str, ubId) && ubId >= 0;
+            immutable idOk = parseLong(cmd.arr[2].str, ubId);
             immutable modeOk = cmd.arr.length == 3
                 || eqICDebug(cmd.arr[3].str, "TIMEOUT") || eqICDebug(cmd.arr[3].str, "ERROR");
             if (idOk && modeOk)
@@ -17582,7 +17581,7 @@ private bool clientCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
             return true;
         }
         long id;
-        if (!parseLong(args[1].str, id) || id < 0)
+        if (!parseLong(args[1].str, id))
         {
             repError(o, "ERR value is not an integer or out of range");
             return true;

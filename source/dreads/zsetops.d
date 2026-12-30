@@ -143,7 +143,14 @@ private enum RangeErr
     syntax,
     notFloat, // score bound didn't parse
     notLex, // lex bound didn't parse
-    notInt // index bound didn't parse
+    notInt // index bound or LIMIT didn't parse
+}
+
+private void repRangeErr(ref ByteBuffer o, RangeErr e) @nogc nothrow
+{
+    static immutable string[RangeErr.max + 1] SAID = ["ERR syntax error", "ERR syntax error", "ERR min or max is not a float",
+        "ERR min or max not valid string range item", "ERR value is not an integer or out of range"];
+    repError(o, SAID[e]);
 }
 
 /// Parses [BYSCORE|BYLEX] [REV] [LIMIT o c] [WITHSCORES] plus the bounds.
@@ -188,7 +195,10 @@ private bool parseRangeArgs(const(RVal)[] bounds, const(RVal)[] opts, bool bound
         {
             if (!parseLong(opts[i + 1].str, sp.limitOff)
                     || !parseLong(opts[i + 2].str, sp.limitCnt))
+            {
+                err = RangeErr.notInt;
                 return false;
+            }
             limitUsed = true;
             i += 3;
         }
@@ -266,22 +276,7 @@ public void zrangeGeneric(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
     if (!parseRangeArgs(args[1 .. 3], args[3 .. $], boundsRev, sp, withScores,
             limitUsed, rerr, form))
     {
-        final switch (rerr)
-        {
-        case RangeErr.none:
-        case RangeErr.syntax:
-            repError(o, "ERR syntax error");
-            break;
-        case RangeErr.notFloat:
-            repError(o, "ERR min or max is not a float");
-            break;
-        case RangeErr.notLex:
-            repError(o, "ERR min or max not valid string range item");
-            break;
-        case RangeErr.notInt:
-            repError(o, "ERR value is not an integer or out of range");
-            break;
-        }
+        repRangeErr(o, rerr);
         return;
     }
     if (limitUsed && sp.mode == RangeMode.index)
@@ -330,7 +325,7 @@ public void zrangestore(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, r
     if (!parseRangeArgs(args[2 .. 4], args[4 .. $], false, sp, withScores, limitUsed, rerr, 6)
             || withScores)
     {
-        repError(o, "ERR syntax error");
+        repRangeErr(o, withScores ? RangeErr.syntax : rerr);
         return;
     }
     if (limitUsed && sp.mode == RangeMode.index)
@@ -691,8 +686,14 @@ public void zsetCombine(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
         at = 1;
     }
     long numkeys;
-    if (args.length < at + 2 || !parseLong(args[at].str, numkeys) || numkeys < 1
-            || args.length < at + 1 + cast(size_t) numkeys)
+    if (args.length > at && !parseLong(args[at].str, numkeys))
+    {
+        repError(o, "ERR value is not an integer or out of range");
+        return;
+    }
+    if (numkeys > 0 && numkeys > args.length - at - 1)
+        return repError(o, "ERR syntax error");
+    if (args.length < at + 2 || numkeys < 1)
     {
         // Redis names the offending command in this error (canonical lowercase)
         string cmd;

@@ -30,7 +30,12 @@ public void lpos(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Aren
     {
         if (eqICKeyword(args[i].str, "RANK") && i + 1 < args.length)
         {
-            if (!parseLong(args[i + 1].str, rank) || rank == 0)
+            if (!parseLong(args[i + 1].str, rank))
+            {
+                repError(o, "ERR value is not an integer or out of range");
+                return;
+            }
+            if (rank == 0)
             {
                 repError(o,
                         "ERR RANK can't be zero: use 1 to start from the first match, "
@@ -330,10 +335,10 @@ public void sortCmd(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o,
         }
         else if (eqICKeyword(w, "LIMIT"))
         {
-            if (i + 2 >= args.length || !parseLong(args[i + 1].str, limOff)
-                    || !parseLong(args[i + 2].str, limCnt))
+            immutable there = i + 2 < args.length;
+            if (!there || !parseLong(args[i + 1].str, limOff) || !parseLong(args[i + 2].str, limCnt))
             {
-                repError(o, "ERR syntax error");
+                repError(o, there ? "ERR value is not an integer or out of range" : "ERR syntax error");
                 return;
             }
             i += 3;
@@ -554,11 +559,13 @@ public void lcs(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, ref Arena
         }
         else if (eqICKeyword(args[i].str, "MINMATCHLEN") && i + 1 < args.length)
         {
-            if (!parseLong(args[i + 1].str, minMatch) || minMatch < 0)
+            if (!parseLong(args[i + 1].str, minMatch))
             {
                 repError(o, "ERR value is not an integer or out of range");
                 return;
             }
+            if (minMatch < 0)
+                minMatch = 0;
             i += 2;
         }
         else
