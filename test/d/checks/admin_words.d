@@ -14,6 +14,13 @@ int run(Env e)
             auto a = (new Client(port, 5.seconds))(x[0].split(" "));
             r.want(x[0], a.type == '*' ? a.a.map!(y => y.toString).array.sort.join(" ") : a.toString, x[1]);
         }
+        auto c = new Client(port, 5.seconds);
+        foreach (cmd; ["CONFIG SET import-mode yes", "CLIENT IMPORT-SOURCE ON"])
+            r.want(cmd, c(cmd.split(" ")).toString, "OK");
+        r.want("its flag", c("CLIENT", "LIST", "ID", c("CLIENT", "ID").num).toString.canFind(" flags=I "), true);
+        r.want("RESET", c("RESET").toString, "RESET");
+        r.want("its flag after RESET", c("CLIENT", "LIST", "ID", c("CLIENT", "ID").num).toString.canFind(" flags=I "), false);
+        c("CONFIG", "SET", "import-mode", "no");
     });
 }
 
@@ -42,6 +49,8 @@ private immutable string[2][] SAID = [
     [`COMMAND LIST FILTERBY PATTERN object*`, `object object|encoding object|freq object|help object|idletime object|refcount`],
     [`CLIENT LIST ID -1`, ``],
     [`COMMAND LIST FILTERBY MODULE none`, ``],
+    [`SORT_RO sl STORE other`, `-ERR syntax error`],
+    [`SORT_RO sl DESC STORE other`, `-ERR syntax error`],
     [`DEBUG`, `-ERR wrong number of arguments for 'debug' command`],
     [`DEBUG STRINGMATCH-LEN 1 a b`, `-ERR unknown subcommand or wrong number of arguments for 'STRINGMATCH-LEN'. Try DEBUG HELP.`],
 ];
