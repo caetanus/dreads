@@ -18,6 +18,7 @@ private void one(Env e, string mode, ushort port, Report rep)
         rep.fail(format("at %s; %d wait; clients:\n%s", at, waiting, a("CLIENT", "LIST").s));
 
     foreach (i, cmd; [q("BLPOP", "KEY", 0), q("BLMOVE", "KEY", "DST", "LEFT", "LEFT", 0), q("BLMPOP", 0, 1, "KEY", "LEFT"),
+            q("BLMOVEM", "KEY", "DST", "LEFT", "LEFT", 0, "EXACTLY", 1, "OBO"),
             q("BZPOPMIN", "KEY", 0), q("BZMPOP", 0, 1, "KEY", "MIN"), q("XREAD", "BLOCK", 0, "STREAMS", "KEY", "$"),
             q("XREADGROUP", "GROUP", "g", "WHO", "BLOCK", 0, "STREAMS", "KEY", ">")])
         foreach (k; 0 .. 5)

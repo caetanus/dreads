@@ -347,7 +347,9 @@ for only at the boundaries where another service or shard is involved.
   Redis-exact outputs); **bitmaps** with `BITFIELD`; **HyperLogLog**;
   **per-field hash TTL** (`HEXPIRE` family); **DUMP/RESTORE/MIGRATE**;
   TTL/expiration with the full `SET` option set (including Valkey's
-  `SET ... IFEQ|IFNE|IFDEQ|IFDNE`, `DELEX`, `DIGEST` and `DELIFEQ` compare-and-set) and opt-in active expiry; the
+  `SET ... IFEQ|IFNE|IFDEQ|IFDNE`, `DELEX`, `DIGEST` and `DELIFEQ` compare-and-set) and opt-in active expiry;
+  from Redis 8.8 and 8.10 `INCREX` (a bounded increment with a TTL: a rate limiter in one command),
+  `LMOVEM`/`BLMOVEM`, `XNACK` (a consumer gives messages back at once), `SUNIONCARD`, `SDIFFCARD` and `AGGREGATE COUNT`; the
   `SCAN` family;
   `SORT`, `LCS`, `OBJECT ENCODING`; **16 logical databases** (`SELECT`,
   `SWAPDB`, `MOVE`, per-connection keyspace); transactions

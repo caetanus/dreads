@@ -6,7 +6,7 @@ import lib, raw, state;
 import std.path : buildPath;
 import vibe.core.core : runTask;
 
-private immutable WAITS = ["BLPOP K 0", "BRPOP K 0", "BLMOVE K K:d LEFT LEFT 0", "BRPOPLPUSH K K:d 0", "BLMPOP 0 1 K LEFT",
+private immutable WAITS = ["BLPOP K 0", "BRPOP K 0", "BLMOVE K K:d LEFT LEFT 0", "BLMOVEM K K:d LEFT LEFT 0 COUNT 2 OBO", "BRPOPLPUSH K K:d 0", "BLMPOP 0 1 K LEFT",
     "BZPOPMIN K 0", "BZPOPMAX K 0", "BZMPOP 0 1 K MIN", "XREAD BLOCK 0 STREAMS K $", "XREADGROUP GROUP g new BLOCK 0 STREAMS K >",
     "XREADGROUP GROUP g new NOACK BLOCK 0 STREAMS K >"];
 private immutable WRITES = ["SET W 1", "INCR W", "RPUSH W a b", "HSET W f v", "XADD W 1-1 f v", "ZADD W 1 a", "SADD W a",
