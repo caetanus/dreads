@@ -63,6 +63,7 @@ final class Raw
     private TLSStream tls;
     private Duration timeout;
     private ubyte[] buf; // what `take` gives
+    private static Raw[] held; // all of them, until the check is over
 
     this(ushort port, Duration timeout = 20.seconds)
     {
@@ -85,6 +86,9 @@ final class Raw
         sock = c;
         this.timeout = timeout;
         sock.readTimeout = timeout;
+        // One that only listens is not looked at again by the check, and would be collected: its connection
+        // closed, at any moment, and the server seen to lose a client.
+        held ~= this;
     }
 
     /// Speak TLS from here on: 12, 13 or either.

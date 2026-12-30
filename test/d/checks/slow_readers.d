@@ -3,6 +3,7 @@
 module checks.slow_readers;
 
 import lib, raw, state;
+import core.memory : GC;
 import std.path : buildPath;
 
 private enum LIMIT = "client-output-buffer-limit";
@@ -97,6 +98,7 @@ private void one(Env e, string mode, ushort port, Report rep)
 
     rep.want("CONFIG SET", c("CONFIG", "SET", LIMIT, "pubsub 0 1mb 1").s, "OK");
     r = deaf("soft");
+    GC.collect(); // (nobody looks at it again: it is there all the same, see Raw)
     foreach (_; 0 .. 100)
         c("PUBLISH", "soft", line);
     rep.want("not at once", c("PUBLISH", "soft", "x").toString, ":1");

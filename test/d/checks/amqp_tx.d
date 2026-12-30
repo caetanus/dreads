@@ -129,8 +129,138 @@ private void check(ushort port, Report rep)
     c.cut();
 }
 
+/// The same rules for a message as without a transaction. (As RabbitMQ 3.13 and 4 have it.)
+private void rules(ushort port, Report rep)
+{
+    auto see = new Amqp(port);
+    scope (exit) see.cut();
+    string bodies(string queue) { return see.drain(queue).map!(m => m.body_).join(" "); }
+
+    Decl prio = {args: ["x-max-priority": Val(5)]};
+    Decl full = {args: ["x-max-length": Val(3), "x-overflow": Val("reject-publish")]};
+    Decl newest = {args: ["x-max-length": Val(3)]};
+    see.queue("prio", prio);
+    see.queue("full", full);
+    see.queue("newest", newest);
+    foreach (q; ["other", "copied"])
+        see.queue(q);
+
+    auto c = new Amqp(port);
+    c.select();
+    foreach (i, p; [0, 5, 1, 5, -1])
+        c.post("", "prio", "abcde"[i .. i + 1], Props(p));
+    foreach (i; 0 .. 6)
+        c.post("", "newest", i.to!string);
+    Props copies = {headers: ["CC": Val.of("copied", "other"), "BCC": Val.of("copied", "prio")]};
+    c.post("", "other", "x", copies);
+    c.commit();
+    rep.want("by priority", bodies("prio"), "b d c a e x");
+    rep.want("the newest", bodies("newest"), "3 4 5");
+    rep.want("where it was sent, once", bodies("other"), "x");
+    rep.want("a copy, once", bodies("copied"), "x");
+
+    see.post("", "full", "old");
+    see.post("", "other", "to be acked");
+    see.sync();
+    Msg m;
+    c.get("other", m);
+    c.ack(m.tag);
+    foreach (i; 0 .. 4)
+    {
+        c.post("", "full", i.to!string);
+        c.post("", "other", i.to!string);
+    }
+    rep.want("some refused", code({ c.commit(); }), 406);
+    c.cut();
+    sleep(50.msecs);
+    rep.want("those that found room", bodies("full"), "old 0 1");
+    rep.want("the rest of that transaction", bodies("other"), "0 1 2 3");
+
+    // Refused by a full queue is not "nowhere to go".
+    see.exchange("else", "fanout");
+    see.bind("other", "else");
+    Decl ae = {args: ["alternate-exchange": Val("else")]};
+    see.exchange("first", "direct", ae);
+    see.bind("full", "first", "k");
+    c = new Amqp(port);
+    c.confirms();
+    foreach (i; 0 .. 3)
+        rep.want("there is room", c.publish("first", "k", "x"), "ok");
+    rep.want("there is none", c.publish("first", "k", "x"), "nack");
+    rep.want("nor is it given back", c.wasReturned, false);
+    rep.want("nor sent elsewhere", bodies("other"), "");
+    c.cut();
+}
+
+/// What a queue that refuses when it is full has confirmed stays in it, however its room is counted.
+private void bounds(ushort port, Report rep)
+{
+    auto see = new Amqp(port);
+    scope (exit) see.cut();
+    Decl d = {args: ["x-max-length-bytes": Val(800_000), "x-overflow": Val("reject-publish")]};
+    see.queue("bytes", d);
+    auto c = new Amqp(port);
+    scope (exit) c.cut();
+    c.confirms();
+    immutable big = "x".replicate(120_000);
+    string said;
+    foreach (i; 0 .. 12)
+        said ~= c.publish("", "bytes", big)[0];
+    rep.want("confirmed or refused", said, "oooooonnnnnn");
+    rep.want("there", see.drain("bytes").length, 6);
+    foreach (i; 0 .. 6)
+        c.publish("", "bytes", big);
+    Msg m;
+    see.get("bytes", m);
+    see.nack(m.tag, true);
+    see.sync();
+    rep.want("one given back", see.drain("bytes").length, 6);
+
+    // AMQP 1.0
+    import amqp10 : Sender;
+
+    d.args = ["x-max-length": Val(2), "x-overflow": Val("reject-publish")];
+    see.queue("ten", d);
+    auto s = new Sender(port, "/queues/ten");
+    string[] states;
+    foreach (i; 0 .. 4)
+        states ~= s.outcome(i.to!string);
+    rep.want("AMQP 1.0", states.map!(x => x[0] == '\x24' ? "accepted" : x[0] == '\x25' ? "rejected" : "else").join(" "),
+            "accepted accepted rejected rejected");
+    rep.want("why", states[3].canFind("amqp:resource-limit-exceeded") && states[3].canFind("queue 'ten' exceeded maximum length"), true);
+    rep.want("those that were accepted", see.drain("ten").map!(m => m.body_).join(" "), "0 1");
+    Decl newest = {args: ["x-max-length": Val(2)]};
+    see.queue("ten newest", newest);
+    s = new Sender(port, "/queues/ten%20newest");
+    foreach (i; 0 .. 4)
+        rep.want("one that lets the oldest go", s.outcome(i.to!string)[0], '\x24');
+    rep.want("the newest", see.drain("ten newest").map!(m => m.body_).join(" "), "2 3");
+    see.exchange("tenth", "fanout");
+    see.bind("ten", "tenth");
+    see.queue("beside");
+    see.bind("beside", "tenth");
+    s = new Sender(port, "/exchanges/tenth");
+    states = null;
+    foreach (i; 0 .. 4)
+        states ~= s.outcome(i.to!string);
+    rep.want("by an exchange", states.map!(x => x[0] == '\x24' ? "accepted" : x[0] == '\x25' ? "rejected" : "else").join(" "),
+            "accepted accepted rejected rejected");
+    rep.want("why", states[3].canFind("amqp:resource-limit-exceeded") && states[3].canFind("queue 'ten' exceeded maximum length"), true);
+    rep.want("in the full one", see.drain("ten").map!(m => m.body_).join(" "), "0 1");
+    rep.want("in the other", see.drain("beside").map!(m => m.body_).join(" "), "0 1 2 3");
+}
+
+/// at:PORT asks a server that is there already.
 int run(Env e)
 {
+    if (e.args.length && e.args[0].startsWith("at:"))
+    {
+        auto rep = new Report;
+        immutable port = e.args[0][3 .. $].to!ushort;
+        rules(port, rep);
+        bounds(port, rep);
+        return rep.end(e.args[0]);
+    }
     bool ok = true;
     foreach (i, shards; e.args.length ? e.args[0].split(",") : ["1", "4"])
     {
@@ -142,6 +272,8 @@ int run(Env e)
         {
             s.start(true).up;
             check(at, rep);
+            rules(at, rep);
+            bounds(at, rep);
         }
         catch (Exception x)
             rep.fail(x.msg);

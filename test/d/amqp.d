@@ -37,9 +37,11 @@ struct Val
     string s;
     long n;
     bool isInt, isBool, isWide;
+    string[] list; /// an array of strings
 
     this(string s) { this.s = s; }
     this(long n) { this.n = n; isInt = true; }
+    static Val of(string[] list...) { Val v; v.list = list.dup; return v; }
     static Val wide(long n) { auto v = Val(n); v.isWide = true; return v; }
     this(T : bool)(T b) if (is(T == bool)) { n = b; isBool = true; } // (a 1 is no bool)
 }
@@ -74,7 +76,7 @@ private string encode(Table t)
 {
     string r;
     foreach (k, v; t)
-        r ~= str(k) ~ (v.isBool ? "t" ~ cast(char) v.n : v.isWide ? "l" ~ be(v.n, 8) : v.isInt ? "I" ~ be(cast(uint) v.n, 4) : "S" ~ be(v.s.length, 4) ~ v.s);
+        r ~= str(k) ~ (v.list ? "A" ~ be(v.list.map!(x => x.length + 5).sum, 4) ~ v.list.map!(x => "S" ~ be(x.length, 4) ~ x).join : v.isBool ? "t" ~ cast(char) v.n : v.isWide ? "l" ~ be(v.n, 8) : v.isInt ? "I" ~ be(cast(uint) v.n, 4) : "S" ~ be(v.s.length, 4) ~ v.s);
     return be(r.length, 4) ~ r;
 }
 
@@ -291,6 +293,8 @@ final class Amqp
         return ok;
     }
 
+
+    bool wasReturned() const { return returned; } /// the last one of `publish`
 
     /// Publish and wait: "ok", "returned" (nobody has it) or "nack".
     string publish(string exchange, string key, string body_, Props p = Props.init)

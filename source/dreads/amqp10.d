@@ -2090,6 +2090,7 @@ private void a10HandleTransfer(A10Conn c, ushort fchan, ref A10Dec fields,
     plk.taken++;
     // decode sections -> 0-9-1 props + body
     int transferRouted = plk.isMgmt ? 1 : 0; // mgmt "routes" by definition
+    ByteBuffer full; // the queue that refused it
     if (plk.isMgmt)
     {
         // copy the body out of a10ReadFrame's shared TLS `buf`: a10HandleMgmt
@@ -2104,22 +2105,11 @@ private void a10HandleTransfer(A10Conn c, ushort fchan, ref A10Dec fields,
     {
         if (plk.v2Queue)
         {
-            import dreads.amqp : a10QueueExists, a10QueueFull;
+            import dreads.amqp : a10QueueExists;
 
             if (!a10QueueExists(plk.rkey))
             {
                 return refuse("amqp:resource-deleted", noQueue(said, plk.rkey));
-            }
-            if (a10QueueFull(plk.rkey))
-            {
-                // x-max-length reached: REJECT the publish (1.0 semantics —
-                // the classic head-drop stays for the 0-9-1 path)
-                if (!settled)
-                    a10Settle(c, fchan, true, deliveryId, deliveryId, 0x25, "amqp:resource-limit-exceeded",
-                            say(said, "queue '", plk.rkey, "' in vhost '/' exceeded maximum length"));
-                else if (plk.taken >= 500)
-                    a10SendFlow(c, fchan, ps, plk);
-                return;
             }
         }
         else if (plk.exchange.length)
@@ -2173,7 +2163,7 @@ private void a10HandleTransfer(A10Conn c, ushort fchan, ref A10Dec fields,
             }
         }
         transferRouted = a10Publish(exch, rkey,
-                cast(const(ubyte)[]) props.data, cast(const(ubyte)[]) bodyBuf.data);
+                cast(const(ubyte)[]) props.data, cast(const(ubyte)[]) bodyBuf.data, full);
     }
     debug (a10wire)
     {
@@ -2182,9 +2172,16 @@ private void a10HandleTransfer(A10Conn c, ushort fchan, ref A10Dec fields,
                 cast(uint) fchan, handle, settled ? 1 : 0, transferRouted);
     }
     // settle back (rcv-settle-mode first): ACCEPTED when routed, RELEASED
-    // when the message matched no queue (RabbitMQ's unroutable signal)
+    // when the message matched no queue (RabbitMQ's unroutable signal), REJECTED when
+    // one that it matched is full and refuses more
     if (!settled)
-        a10Settle(c, fchan, true, deliveryId, deliveryId, transferRouted > 0 ? STATE_ACCEPTED : 0x26);
+    {
+        if (full.length)
+            a10Settle(c, fchan, true, deliveryId, deliveryId, 0x25, "amqp:resource-limit-exceeded",
+                    say(said, "queue '", cast(const(char)[]) full.data, "' exceeded maximum length"));
+        else
+            a10Settle(c, fchan, true, deliveryId, deliveryId, transferRouted > 0 ? STATE_ACCEPTED : 0x26);
+    }
     // replenish credit when half-consumed (the hops above yield: it may be gone)
     if (auto ps2 = fchan in c.sessions)
         if (auto l2 = handle in ps2.links)
