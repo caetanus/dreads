@@ -2783,6 +2783,7 @@ bool replyOff, replySkipNext, replyCmdExempt;
     size_t pendingCount;
     bool inExec;
     bool timing; // handleTimed is at it
+    bool inner; // the server's own (InnerConn): MONITOR does not show it
 
     bool multiHasScript; // the queued transaction calls scripts
     bool scriptCaller; // synthetic conn of a broadcast redis.call (HOP_SCRIPT)
@@ -15278,6 +15279,12 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         return unameCache;
     }
 
+    if (expect(opcode == cmdIx!"migrate", false))
+    {
+        if (!clusterMoved(opcode, lname, cmd, o))
+            migrateCommand(c, cmd.arr, o); // (it sees to the keys' shards, and the log, itself)
+        return true;
+    }
     // Sharding: resolve the owning shard of this command's first key up front.
     // owner >= 0 => a keyed data command we DEFER to that shard (fired async below,
     // reaped in order at a flush point). owner < 0 => keyless / runs inline HERE, so
@@ -16090,11 +16097,6 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             if (!functionChanges(args))
                 break;
             return functionChange(c, cmd, rawCmd, o, arena);
-        }
-    case "MIGRATE":
-        {
-            migrateCommand(c, cmd.arr, o);
-            return true;
         }
     default:
         break;
@@ -18361,21 +18363,46 @@ private void runEvictionCycle() nothrow
 }
 
 // ---------------------------------------------------------------------------
-// MIGRATE — option 2: DUMP the key(s) here, RESTORE them onto the target over a
-// cached outbound socket, then DEL locally (unless COPY). The socket is cached
-// per host:port and released after idle (INFO migrate_cached_sockets), matching
-// Redis. This is server-layer (owns an outbound TCPConnection), not data-plane.
+// MIGRATE: each key is dumped here, restored on the target over a connection that is kept for the next
+// call (INFO migrate_cached_sockets), and deleted here once it has arrived. The other clients go on
+// meanwhile: a key is WATCHed from before its dump until its DEL, and sent again if somebody wrote it.
+// Everything about the keys goes the way of a client's commands, whatever shard or log that is.
 // ---------------------------------------------------------------------------
 private struct MigrateSock
 {
     TCPConnection conn;
-    char[128] hp = void; // "host:port" cache key (inline, no allocation)
+    char[128] hp = void; // "host:port"
     size_t hplen;
+    ulong auth; // whom it came in as (hash; 0: nobody)
+    long db = -1; // SELECTed there
     ulong lastUsed; // nowMs of last use — for idle release
-    bool alive;
+    bool alive, busy;
+    size_t at, have; // of `buf`: read and not looked at
+    char[2048] buf = void;
+
+    /// Has it been closed there since, or did something come that nobody asked for?
+    bool stale() nothrow
+    {
+        import core.stdc.errno : EAGAIN, errno, EWOULDBLOCK;
+        import core.sys.posix.sys.socket : MSG_PEEK, recv;
+
+        ubyte[1] b;
+        immutable n = recv(cast(int) __traits(getMember, conn, "m_socket").value, b.ptr, 1, MSG_PEEK); // (it never blocks: the event loop's)
+        return n >= 0 || errno != EAGAIN && errno != EWOULDBLOCK;
+    }
+
+    void drop() nothrow
+    {
+        if (alive)
+            closeQuiet(conn);
+        alive = false;
+        hplen = at = have = 0;
+        db = -1;
+    }
 }
 
 private MigrateSock[8] gMigrateCache; // TLS: a socket may only be used by its opening thread
+
 private enum ulong MIGRATE_IDLE_MS = 10_000; // release a cached socket after 10s idle
 
 public size_t migrateCachedCount() @nogc nothrow
@@ -18392,275 +18419,450 @@ private void releaseIdleMigrateConns() nothrow
 {
     immutable now = nowMs();
     foreach (ref m; gMigrateCache)
-        if (m.alive && now - m.lastUsed >= MIGRATE_IDLE_MS)
-        {
-            try
-                m.conn.close();
-            catch (Exception)
-            {
-            }
-            m.alive = false;
-            m.hplen = 0;
-        }
+        if (m.alive && !m.busy && now - m.lastUsed >= MIGRATE_IDLE_MS)
+            m.drop();
 }
 
-// Read one RESP simple-status/error line ("+OK", "-ERR ...") into `line`.
-private bool migrateReadLine(ref TCPConnection conn, ref char[512] line, out size_t n) nothrow
+/// Commands of the server itself, sent as a client sends them.
+private struct InnerConn
 {
-    import vibe.core.stream : IOMode;
+    Conn c;
+    private Arena arena;
+    private ByteBuffer raw, reply;
 
-    n = 0;
-    try
-        while (n < line.length)
-        {
-            ubyte[1] ch;
-            if (conn.read(ch[], IOMode.all) != 1)
-                return false;
-            if (ch[0] == '\n')
-            {
-                if (n > 0 && line[n - 1] == '\r')
-                    n--; // strip CRLF
-                return true;
-            }
-            line[n++] = cast(char) ch[0];
-        }
-    catch (Exception)
-        return false;
-    return false;
-}
-
-// Send one command as a RESP array of bulk strings.
-private bool migrateSend(ref TCPConnection conn, scope const(const(char)[])[] parts) nothrow
-{
-    static ByteBuffer wb; // TLS
-    wb.clear();
-    repArrayHeader(wb, cast(uint) parts.length);
-    foreach (p; parts)
-        repBulk(wb, p);
-    try
+    /// What `parts` is answered; it stays until the next one. Empty: held back by CLIENT PAUSE.
+    const(char)[] ask(scope const(char)[][] parts...) nothrow
     {
-        conn.write(cast(const(ubyte)[]) wb.data);
+        afterWait(c); // (whoever ran since had another connection)
+        raw.clear();
+        reply.clear();
+        arena.reset();
+        repArrayHeader(raw, parts.length);
+        foreach (p; parts)
+            repBulk(raw, p);
+        RVal cmd;
+        size_t pos = 0;
+        if (parseCommand(raw.data, pos, arena, cmd) != ParseStatus.ok)
+            return "-ERR out of memory";
+        cast(void) handleCommandFull(c, cmd, raw.data, reply, arena);
+        if (c.pendingCount > 0)
+            flushPending(c, reply);
+        if (c.shardPendCount > 0)
+            flushShardPending(c, reply);
+        if (gNotifyGate)
+            flushPendingNotify();
+        return cast(const(char)[]) reply.data;
+    }
+}
+
+private struct Migration
+{
+    import core.time : Duration;
+    import dreads.dict : fmtLong;
+
+    MigrateSock* to;
+    bool copy, replace;
+    Duration limit;
+    const(char)[] trouble; // of the connection
+    ByteBuffer refused; // what the target said, the first time it refused something
+    ByteBuffer out_;
+
+    private static struct Key
+    {
+        const(char)[] name;
+        InnerConn own; // it watches this key
+        bool sent;
+    }
+
+    private Key[8] keys;
+
+    void send(scope const(char)[][] parts...) nothrow
+    {
+        repArrayHeader(out_, parts.length);
+        foreach (p; parts)
+            repBulk(out_, p);
+    }
+
+    /// Send what is staged. A target that takes nothing is given up after the limit.
+    bool flush() nothrow
+    {
+        import core.sys.posix.sys.socket : SHUT_RDWR, shutdown;
+        import vibe.core.core : createTimer;
+
+        scope (exit)
+            if (out_.length > 1 << 20)
+                out_.release();
+            else
+                out_.clear();
+        try
+        {
+            immutable fd = cast(int) __traits(getMember, to.conn, "m_socket").value;
+            auto t = createTimer(() nothrow { cast(void) shutdown(fd, SHUT_RDWR); });
+            scope (exit)
+                t.stop();
+            for (auto d = cast(const(ubyte)[]) out_.data; d.length;)
+            {
+                immutable n = d.length < 1 << 18 ? d.length : 1 << 18;
+                t.rearm(limit);
+                to.conn.write(d[0 .. n]);
+                d = d[n .. $];
+            }
+            return true;
+        }
+        catch (Exception)
+        {
+            trouble = "IOERR error or timeout writing to target instance";
+            return false;
+        }
+    }
+
+    /// The next answer: a line of one of the kinds that OK, an error and DEL's number are.
+    bool answer(ref ByteBuffer line) nothrow
+    {
+        line.clear();
+        try
+            for (;;)
+            {
+                while (to.at < to.have)
+                {
+                    immutable ch = to.buf[to.at++];
+                    if (ch == '\n')
+                        return line.length > 0;
+                    if (ch != '\r' && line.length < 1024)
+                        line.appendByte(ch);
+                }
+                if (!to.conn.waitForData(limit))
+                    break;
+                to.at = to.have = 0;
+                to.have = to.conn.read(cast(ubyte[]) to.buf[], IOMode.once);
+                if (to.have == 0)
+                    break;
+            }
+        catch (Exception)
+        {
+        }
+        trouble = "IOERR error or timeout reading to target instance";
+        return false;
+    }
+
+    /// Did it accept? `ok`: the connection is as it was.
+    bool accepted(out bool ok) nothrow
+    {
+        ByteBuffer line;
+        ok = answer(line);
+        if (!ok)
+            return false;
+        if (line.data[0] != '-')
+            return true;
+        if (refused.length == 0)
+            refused.append(line.data[1 .. $]);
+        return false;
+    }
+
+    /// Stage the key as it is now. False: there is none.
+    bool stage(ref Key k, bool over) nothrow
+    {
+        if (k.own.c.inMulti)
+            cast(void) k.own.ask("DISCARD"); // (what a try before this one left)
+        cast(void) k.own.ask("UNWATCH");
+        if (!copy)
+            cast(void) k.own.ask("WATCH", k.name);
+        ByteBuffer ttl;
+        auto r = k.own.ask("PTTL", k.name);
+        if (r.length < 4 || r[0] != ':' || r == ":-2\r\n")
+            return false;
+        ttl.append(r[1] == '-' ? "0" : r[1 .. $ - 2]);
+        r = k.own.ask("DUMP", k.name);
+        if (r.length == 0 || r[0] == '-')
+            trouble = r.length ? "ERR DUMP is not supported for this value type" : "ERR CLIENT PAUSE is in effect";
+        size_t at = 1;
+        while (at < r.length && r[at] != '\n')
+            at++;
+        if (r.length < at + 3 || r[0] != '$' || r[1] == '-')
+            return false;
+        auto value = r[at + 1 .. $ - 2], left = cast(const(char)[]) ttl.data;
+        if (over)
+            send("RESTORE", k.name, left, value, "REPLACE");
+        else
+            send("RESTORE", k.name, left, value);
         return true;
     }
-    catch (Exception)
+
+    /// The key has arrived: delete it here, if it is still what was sent.
+    enum Gone
+    {
+        yes,
+        changed,
+        no,
+    }
+
+    Gone remove(ref Key k) nothrow
+    {
+        cast(void) k.own.ask("MULTI");
+        cast(void) k.own.ask("DEL", k.name);
+        auto r = k.own.ask("EXEC");
+        if (r.length > 3 && r[0 .. 2] == "*1")
+            return Gone.yes;
+        if (r.length > 1 && (r[0] == '*' || r[0] == '_' || r[0] == '$'))
+            return Gone.changed;
+        trouble = r.length ? "ERR the key was copied and is still here: it could not be deleted"
+            : "ERR the key was copied and is still here: writes are paused";
+        return Gone.no;
+    }
+
+    /// Somebody wrote it meanwhile: once more, and after some times with the writes of all held back.
+    bool again(ref Key k) nothrow
+    {
+        InnerConn holds;
+        bool held;
+        ulong until;
+        scope (exit)
+            if (held && gPauseUntilMs == until && gPauseIssuer == holds.c.id) // (not somebody's own)
+                cast(void) holds.ask("CLIENT", "UNPAUSE");
+        foreach (round; 0 .. 8)
+        {
+            if (round == 3 && gPauseUntilMs <= nowMs())
+            {
+                char[24] b = void;
+                holds.c.dbp = k.own.c.dbp;
+                holds.c.id = k.own.c.id;
+                holds.c.authed = holds.c.inner = true;
+                held = holds.ask("CLIENT", "PAUSE", fmtLong(limit.total!"msecs" * 2, b), "WRITE") == "+OK\r\n";
+                until = gPauseUntilMs;
+            }
+            immutable there = stage(k, true);
+            if (trouble !is null)
+                return false;
+            if (!there) // it is gone here, so it goes there too
+                send("DEL", k.name);
+            bool ok;
+            if (!flush())
+                return false;
+            immutable took = accepted(ok);
+            if (!ok)
+                return false;
+            if (!there || !took)
+                return true;
+            final switch (remove(k))
+            {
+            case Gone.yes:
+                return true;
+            case Gone.no:
+                return false;
+            case Gone.changed:
+            }
+        }
+        trouble = "ERR the key was copied and is still here: it is written all the time";
         return false;
+    }
+
+    /// These, together. False: the connection is of no use any more (or nothing more can be done).
+    bool move(ref Conn c, scope const(char)[] delegate(size_t) nothrow @nogc nameOf, ref size_t next, size_t count, ref size_t found) nothrow
+    {
+        size_t n = 0;
+        while (n < keys.length && next < count && out_.length < 4 << 20)
+        {
+            auto k = &keys[n];
+            k.name = nameOf(next++);
+            k.own.c.dbp = c.dbp;
+            k.own.c.id = c.id;
+            k.own.c.authed = k.own.c.inner = true;
+            if (stage(*k, replace))
+                n++;
+            if (trouble !is null)
+                return false;
+        }
+        if (n == 0)
+            return true;
+        found += n;
+        if (!flush())
+            return false;
+        foreach (ref k; keys[0 .. n]) // all the answers first: a connection with one left is of no use
+        {
+            bool ok;
+            k.sent = accepted(ok);
+            if (!ok)
+            {
+                foreach (ref j; keys[0 .. n]) // those that did arrive
+                {
+                    if (&j is &k)
+                        break;
+                    if (j.sent && !copy)
+                        cast(void) remove(j);
+                }
+                trouble = "IOERR error or timeout reading to target instance";
+                return false;
+            }
+        }
+        if (!copy)
+            foreach (ref k; keys[0 .. n])
+                if (k.sent)
+                    final switch (remove(k))
+                    {
+                    case Gone.yes:
+                        break;
+                    case Gone.no:
+                        return false;
+                    case Gone.changed:
+                        if (!again(k))
+                            return false;
+                    }
+        return true;
+    }
 }
 
+/// MIGRATE host port key destdb timeout [COPY] [REPLACE] [AUTH pw|AUTH2 u p] [KEYS k...]
+pragma(inline, false)
 private void migrateCommand(ref Conn c, const(RVal)[] arr, ref ByteBuffer o) nothrow
 {
-    import dreads.commands : dumpKeyPayload, MigrateArgs, parseMigrateArgs;
-    import dreads.mem : ByteBuffer, Arena;
+    import dreads.commands : MigrateArgs, parseMigrateArgs;
+    import dreads.dict : fmtLong;
 
-    // MIGRATE host port key destdb timeout [COPY] [REPLACE] [AUTH pw|AUTH2 u p] [KEYS k...]
     MigrateArgs ma;
     if (!parseMigrateArgs(arr, ma))
+        return repError(o, ma.err);
+    if (gReplicator !is null && !gReplicator.isLeader && !ma.copy)
+        return repError(o, "READONLY You can't write against a read only replica.");
+    if (c.pendingCount > 0)
+        flushPending(c, o);
+    if (c.shardPendCount > 0)
+        flushShardPending(c, o);
+    immutable inExec = tExecRunning;
+    scope (exit)
     {
-        repError(o, ma.err);
-        return;
-    }
-    auto host = ma.host;
-    immutable port = ma.port, destdb = ma.destdb;
-    immutable copy = ma.copy, replace = ma.replace, hasAuth = ma.hasAuth;
-    auto authUser = ma.authUser, authPw = ma.authPw;
-    auto keyList = ma.keyList;
-    const(char)[] singleKey = ma.singleKey;
-
-    // collect the keys that actually exist locally (Redis skips missing ones)
-    static const(char)[][256] keybuf;
-    size_t nk = 0;
-    void consider(scope const(char)[] k) @nogc nothrow
-    {
-        if (nk < keybuf.length && c.dbp.lookup(k, false) !is null)
-            keybuf[nk++] = k;
+        tExecRunning = inExec;
+        afterWait(c);
     }
 
-    if (keyList.length)
-        foreach (ref k; keyList)
-            consider(k.str);
-    else
-        consider(singleKey);
+    const(char)[] nameOf(size_t i) nothrow @nogc { return ma.keyList.length ? ma.keyList[i].str : ma.singleKey; }
+    immutable count = ma.keyList.length ? ma.keyList.length : 1;
 
-    if (nk == 0)
+    Migration m;
+    m.copy = ma.copy;
+    m.replace = ma.replace;
+    m.limit = (ma.timeout <= 0 ? 1000 : ma.timeout > 1 << 30 ? 1 << 30 : ma.timeout).msecs;
+
+    size_t found = 0;
     {
-        repSimple(o, "NOKEY");
-        return;
+        // none of them is here: the target need not even be there
+        InnerConn look;
+        look.c.dbp = c.dbp;
+        look.c.id = c.id;
+        look.c.authed = look.c.inner = true;
+        bool any = false;
+        for (size_t i = 0; i < count && !any; i++)
+            any = look.ask("EXISTS", nameOf(i)) == ":1\r\n";
+        if (!any)
+            return repSimple(o, "NOKEY");
     }
 
-    // get / open the cached outbound socket for host:port
-    static ByteBuffer hpbuf; // TLS
-    hpbuf.clear();
-    hpbuf.append(host);
-    hpbuf.appendByte(':');
-    {
-        char[8] pb = void;
-        import core.stdc.stdio : snprintf;
+    ByteBuffer hp;
+    char[24] nb = void;
+    hp.append(ma.host);
+    hp.appendByte(':');
+    hp.append(fmtLong(ma.port, nb));
+    auto where = cast(const(char)[]) hp.data;
+    immutable auth = ma.hasAuth ? (plainHash(ma.authUser) * 31 ^ plainHash(ma.authPw)) | 1 : 0;
 
-        auto pl = snprintf(pb.ptr, pb.length, "%lld", port);
-        hpbuf.append(pb[0 .. pl]);
-    }
-    auto hpkey = cast(const(char)[]) hpbuf.data;
-    MigrateSock* slot;
-    foreach (ref m; gMigrateCache)
-        if (m.alive && m.hp[0 .. m.hplen] == hpkey)
+    MigrateSock alone;
+    MigrateSock* s;
+    foreach (ref x; gMigrateCache)
+        if (x.alive && !x.busy && x.auth == auth && x.hp[0 .. x.hplen] == where)
         {
-            slot = &m;
-            break;
-        }
-    if (slot is null)
-    {
-        // find a free slot (or fail gracefully if the small cache is full)
-        foreach (ref m; gMigrateCache)
-            if (!m.alive)
-            {
-                slot = &m;
+            s = &x;
+            if (!s.stale())
                 break;
-            }
-        if (slot is null)
-            slot = &gMigrateCache[0]; // reuse slot 0 (close the old one below)
-        if (slot.alive)
+            s.drop();
+            s = null;
+        }
+    if (s is null)
+    {
+        foreach (ref x; gMigrateCache) // a free one, or the one unused for longest
+            if (!x.busy && (s is null || !x.alive && s.alive || x.alive == s.alive && x.lastUsed < s.lastUsed))
+                s = &x;
+        if (s is null || where.length > s.hp.length)
+            s = &alone;
+        s.drop();
+    }
+    s.busy = true;
+    m.to = s;
+    scope (exit)
+    {
+        s.busy = false;
+        s.lastUsed = nowMs();
+        if (m.trouble !is null || s is &alone)
+            s.drop();
+    }
+
+    // connected, known there, and in the right database before the first key is sent
+    bool ready() nothrow
+    {
+        if (!s.alive)
         {
             try
-                slot.conn.close();
+            {
+                s.conn = connectTCP(ma.host.idup, cast(ushort) ma.port, null, 0, m.limit);
+                s.alive = true;
+                s.conn.tcpNoDelay = true;
+            }
             catch (Exception)
             {
+                m.trouble = "IOERR error or timeout connecting to the client";
+                return false;
             }
-        }
-        try
-        {
-            slot.conn = connectTCP(host.idup, cast(ushort) port);
-            slot.conn.tcpNoDelay = true;
-        }
-        catch (Exception)
-        {
-            slot.alive = false;
-            repError(o, "IOERR error or timeout connecting to the client");
-            return;
-        }
-        slot.hplen = hpkey.length <= slot.hp.length ? hpkey.length : slot.hp.length;
-        slot.hp[0 .. slot.hplen] = hpkey[0 .. slot.hplen];
-        slot.alive = true;
-    }
-    slot.lastUsed = nowMs();
-
-    char[512] line = void;
-    size_t ln;
-    bool fail(string msg) nothrow
-    {
-        // a broken socket must not be reused
-        try
-            slot.conn.close();
-        catch (Exception)
-        {
-        }
-        slot.alive = false;
-        slot.hplen = 0;
-        repError(o, msg);
-        return false;
-    }
-
-    // AUTH (optional), then SELECT the destination db
-    if (hasAuth)
-    {
-        immutable okAuth = authUser.length
-            ? migrateSend(slot.conn, ["AUTH", authUser, authPw])
-            : migrateSend(slot.conn, ["AUTH", authPw]);
-        if (!okAuth || !migrateReadLine(slot.conn, line, ln))
-        {
-            fail("IOERR error or timeout writing to target instance");
-            return;
-        }
-        if (ln == 0 || line[0] != '+')
-        {
-            fail(cast(string)("ERR Target instance replied with error: " ~ (ln > 1
-                    ? line[1 .. ln].idup : "auth failed")));
-            return;
-        }
-    }
-    {
-        char[24] db = void;
-        import core.stdc.stdio : snprintf;
-
-        auto dl = snprintf(db.ptr, db.length, "%lld", destdb);
-        if (!migrateSend(slot.conn, ["SELECT", db[0 .. dl]])
-            || !migrateReadLine(slot.conn, line, ln) || ln == 0 || line[0] != '+')
-        {
-            fail("IOERR error or timeout reading from target instance");
-            return;
-        }
-    }
-
-    // DUMP + RESTORE each key (pipeline the RESTOREs, then read replies)
-    Arena arena;
-    static ByteBuffer payload; // TLS: the DUMP payload for one key
-    foreach (ki; 0 .. nk)
-    {
-        auto k = keybuf[ki];
-        if (!dumpKeyPayload(*c.dbp, k, arena, payload))
-        {
-            fail("ERR DUMP is not supported for this value type");
-            return;
-        }
-        // remaining TTL in ms (0 = no expiry) — RESTORE re-arms it
-        auto obj = c.dbp.lookup(k, false);
-        long ttl = 0;
-        if (obj !is null && obj.expireAtMs != 0)
-        {
-            immutable now = nowMs();
-            ttl = obj.expireAtMs > now ? cast(long)(obj.expireAtMs - now) : 1;
-        }
-        char[24] tb = void;
-        import core.stdc.stdio : snprintf;
-
-        auto tl = snprintf(tb.ptr, tb.length, "%lld", ttl);
-        immutable ok = replace
-            ? migrateSend(slot.conn, ["RESTORE", k, tb[0 .. tl],
-                    cast(const(char)[]) payload.data, "REPLACE"])
-            : migrateSend(slot.conn, ["RESTORE", k, tb[0 .. tl],
-                    cast(const(char)[]) payload.data]);
-        if (!ok)
-        {
-            fail("IOERR error or timeout writing to target instance");
-            return;
-        }
-        arena.reset();
-    }
-    // read the RESTORE replies in order; any error aborts (nothing deleted)
-    foreach (ki; 0 .. nk)
-    {
-        if (!migrateReadLine(slot.conn, line, ln))
-        {
-            fail("IOERR error or timeout reading from target instance");
-            return;
-        }
-        if (ln == 0 || line[0] != '+')
-        {
-            // surface the target's error (e.g. BUSYKEY without REPLACE)
-            repError(o, ln > 1 ? cast(string) line[1 .. ln].idup
-                    : "ERR Target instance replied with error");
-            return;
-        }
-    }
-
-    // success: delete the migrated keys locally unless COPY, and log the DELs
-    if (!copy)
-    {
-        static ByteBuffer delCmd; // TLS
-        foreach (ki; 0 .. nk)
-        {
-            auto k = keybuf[ki];
-            c.dbp.del(k);
-            noteWriteKey(k);
-            if (myAof().enabled)
+            if (where.length <= s.hp.length)
             {
-                delCmd.clear();
-                repArrayHeader(delCmd, 2);
-                repBulk(delCmd, "DEL");
-                repBulk(delCmd, k);
-                myAof().append(delCmd.data);
+                s.hplen = where.length;
+                s.hp[0 .. where.length] = where;
             }
+            s.auth = auth;
+            if (ma.hasAuth && ma.authUser.length)
+                m.send("AUTH", ma.authUser, ma.authPw);
+            else if (ma.hasAuth)
+                m.send("AUTH", ma.authPw);
         }
+        immutable asked = m.out_.length != 0, select = s.db != ma.destdb;
+        if (select)
+            m.send("SELECT", fmtLong(ma.destdb, nb));
+        if (m.out_.length == 0)
+            return true;
+        if (!m.flush())
+            return false;
+        bool ok = true, yes = true;
+        if (asked)
+            yes = m.accepted(ok);
+        if (ok && select)
+            yes = m.accepted(ok) && yes;
+        if (!ok)
+            return false;
+        if (!yes)
+        {
+            m.trouble = "ERR"; // (the target said why)
+            return false;
+        }
+        s.db = ma.destdb;
+        return true;
     }
-    repSimple(o, "OK");
+
+    size_t next = 0;
+    if (ready())
+        while (next < count && m.move(c, &nameOf, next, count, found))
+        {
+        }
+
+    if (m.refused.length)
+    {
+        ByteBuffer e;
+        e.append("ERR Target instance replied with error: ");
+        e.append(m.refused.data);
+        repError(o, cast(const(char)[]) e.data);
+    }
+    else if (m.trouble !is null)
+        repError(o, m.trouble);
+    else if (found == 0)
+        repSimple(o, "NOKEY");
+    else
+        repSimple(o, "OK");
 }
 
 // ---------------------------------------------------------------------------
@@ -19995,6 +20197,8 @@ private void feedMonitors(ref Conn c, scope const(RVal)[] cmd) nothrow
 {
     import dreads.monitor : monitorFeed;
 
+    if (c.inner)
+        return;
     uint db = c.dbp.db;
     long n;
     if (cmd.length == 2 && c.lastOpcode == cmdIx!"select" && parseLong(cmd[1].str, n) && n >= 0 && n < RESP_DBS)
@@ -20306,32 +20510,7 @@ private bool clientCmd(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothrow
                 repError(o, "ERR CLIENT PAUSE mode must be WRITE or ALL");
             else
             {
-                immutable now = nowMs();
-                immutable newEnd = now + cast(ulong) ms;
-                if (gReplaying)
-                {
-                    // A drain is in progress on some connection's fiber (we got here
-                    // via its IO yield). Defer: stacking against whatever is already
-                    // pending, applied when the drain finishes (see replayPaused).
-                    gPausePendingAll = all || (gPausePending && gPausePendingAll);
-                    if (!gPausePending || newEnd > gPausePendingEnd)
-                        gPausePendingEnd = newEnd;
-                    gPausePendingIssuer = c.id;
-                    gPausePending = true;
-                }
-                else
-                {
-                    // Stacking (Valkey pauseClientsByClient): keep the HIGHER end-time
-                    // and the MOST RESTRICTIVE action. A new WRITE pause can't
-                    // downgrade an ALL pause still in force, and a shorter timeout
-                    // can't cut a longer one — the two overlap as the strictest.
-                    immutable active = gPauseUntilMs > now;
-                    gPauseAll = all || (active && gPauseAll); // ALL wins while it lasts
-                    if (!active || newEnd > gPauseUntilMs)
-                        setPauseUntil(newEnd); // never shorten a running window
-                    gPauseIssuer = c.id; // the pauser's own connection is exempt
-                    cast(void) gPauseEvt.emit(); // re-arm any fiber parked on a prior window
-                }
+                pauseHere(cast(ulong) ms, all, c.id);
                 repSimple(o, "OK");
             }
         }
@@ -21244,7 +21423,38 @@ private bool clientKill(ref Conn c, const(RVal)[] args, ref ByteBuffer o) nothro
     return true;
 }
 
-/// CLIENT LIST and CLIENT KILL with shards: each looks through its own connections, and the one that asks is
+/// CLIENT PAUSE for the clients of this shard (or thread).
+private void pauseHere(ulong ms, bool all, ulong issuer) nothrow
+{
+    immutable now = nowMs();
+    immutable newEnd = now + ms;
+    if (gReplaying)
+    {
+        // A drain is in progress on some connection's fiber (we got here
+        // via its IO yield). Defer: stacking against whatever is already
+        // pending, applied when the drain finishes (see replayPaused).
+        gPausePendingAll = all || (gPausePending && gPausePendingAll);
+        if (!gPausePending || newEnd > gPausePendingEnd)
+            gPausePendingEnd = newEnd;
+        gPausePendingIssuer = issuer;
+        gPausePending = true;
+    }
+    else
+    {
+        // Stacking (Valkey pauseClientsByClient): keep the HIGHER end-time
+        // and the MOST RESTRICTIVE action. A new WRITE pause can't
+        // downgrade an ALL pause still in force, and a shorter timeout
+        // can't cut a longer one — the two overlap as the strictest.
+        immutable active = gPauseUntilMs > now;
+        gPauseAll = all || (active && gPauseAll); // ALL wins while it lasts
+        if (!active || newEnd > gPauseUntilMs)
+            setPauseUntil(newEnd); // never shorten a running window
+        gPauseIssuer = issuer; // the pauser's own connection is exempt
+        cast(void) gPauseEvt.emit(); // re-arm any fiber parked on a prior window
+    }
+}
+
+/// CLIENT LIST, KILL, PAUSE and UNPAUSE with shards: each sees to its own connections, and the one that asks is
 /// dealt with here. False: neither, or in error, which clientCmd says.
 private bool clientEverywhere(ref Conn c, const(RVal)[] args, ref ByteBuffer o, out bool closing) nothrow
 {
@@ -21254,9 +21464,14 @@ private bool clientEverywhere(ref Conn c, const(RVal)[] args, ref ByteBuffer o, 
     import dreads.stream : nowMs;
 
     immutable list = eqICDebug(args[0].str, "LIST");
-    if (!list && (!eqICDebug(args[0].str, "KILL") || args.length == 1))
+    long ms;
+    immutable lifts = args.length == 1 && eqICDebug(args[0].str, "UNPAUSE");
+    immutable pause = lifts || (args.length == 2 || args.length == 3) && eqICDebug(args[0].str, "PAUSE")
+        && parseLong(args[1].str, ms) && ms >= 0
+        && (args.length == 2 || eqICDebug(args[2].str, "WRITE") || eqICDebug(args[2].str, "ALL"));
+    if (!list && !pause && (!eqICDebug(args[0].str, "KILL") || args.length == 1))
         return false;
-    immutable byAddr = !list && args.length == 2;
+    immutable byAddr = !list && !pause && args.length == 2;
     ByteBuffer raw, got;
     scope (exit)
     {
@@ -21266,7 +21481,7 @@ private bool clientEverywhere(ref Conn c, const(RVal)[] args, ref ByteBuffer o, 
     ClientFilter fl;
     fl.kill = !list;
     fl.skipme = !list;
-    if (!byAddr)
+    if (!byAddr && !pause)
     {
         if (!parseClientFilter(fl, args[1 .. $], got))
             return false;
@@ -21286,6 +21501,11 @@ private bool clientEverywhere(ref Conn c, const(RVal)[] args, ref ByteBuffer o, 
         return closing = false;
     if (c.shardPendCount > 0)
         flushShardPending(c, o); // what was asked before is answered before
+    if (pause)
+    {
+        broadcastCommand(c, cmdIx!"client", cast(uint) c.dbp.db, part, raw.data, BroadcastKind.gateOk, o);
+        return true;
+    }
     broadcastCommand(c, cmdIx!"client", cast(uint) c.dbp.db, part, raw.data,
             list ? BroadcastKind.clientLines : BroadcastKind.sumInt, got);
     if (list)
@@ -21314,6 +21534,19 @@ private bool clientPart(const(RVal)[] args, ref ByteBuffer reply) nothrow
     long asker;
     cast(void) parseLong(args[1].str, asker);
     immutable list = eqICDebug(args[2].str, "LIST");
+    if (eqICDebug(args[2].str, "UNPAUSE") || eqICDebug(args[2].str, "PAUSE"))
+    {
+        long ms;
+        if (args.length > 3 && parseLong(args[3].str, ms))
+            pauseHere(cast(ulong) ms, args.length == 4 || eqICDebug(args[4].str, "ALL"), cast(ulong) asker);
+        else
+        {
+            setPauseUntil(0);
+            cast(void) gPauseEvt.emit();
+        }
+        repSimple(reply, "OK");
+        return true;
+    }
     args = args[3 .. $];
     immutable byAddr = !list && args.length == 1;
     ClientFilter fl;
