@@ -190,6 +190,14 @@ private void cases(ushort port, string mode, Report rep)
         write(7);
         foreach (r; readers)
             rep.want("read by a script", r.told(b), keys);
+        if (!mode.endsWith("4") || mode.endsWith("T4")) // (between shards: CROSSSLOT)
+        {
+            foreach (r; readers)
+                rep.want("a script's MGET", r("EVAL", "return #redis.call('MGET',unpack(KEYS))", N, keys).toString, format(":%d", N));
+            write(8);
+            foreach (r; readers)
+                rep.want("read by a script's MGET", r.told(b), keys);
+        }
         foreach (r; readers[0 .. $ - 1])
             r.c.close();
         a("CLIENT", "TRACKING", "ON", "NOLOOP");
