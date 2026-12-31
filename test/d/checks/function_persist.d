@@ -2,7 +2,7 @@
 /// connection they came through. [SHARDS,...]
 module checks.function_persist;
 
-import lib;
+import lib, threads;
 import std.file : dirEntries, exists, read, rmdirRecurse, SpanMode;
 
 private string code(string name, int n)
@@ -44,7 +44,7 @@ private void logged(Server s)
 private bool one(Env e, string sh, ushort port)
 {
     auto rep = new Report;
-    auto s = new Server(e.bin, format("%s/fnaof-%s", e.dir, sh), port, "--shards", sh, "--appendonly", "yes");
+    auto s = new Server(e.bin, format("%s/fnaof-%s", e.dir, sh), port, sh.options ~ ["--appendonly", "yes"]);
     scope (exit)
     {
         s.stop();
@@ -103,7 +103,7 @@ private bool one(Env e, string sh, ushort port)
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    foreach (i, s; e.args.length ? e.args[0].split(",") : e.withThreads("1", "4"))
         ok &= one(e, s, cast(ushort)(e.port + i));
     return !ok;
 }

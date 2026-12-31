@@ -6,7 +6,7 @@
 /// there after a kill -9 right behind the last answer. Raft with 1 and 4 shards: on every node.
 module checks.script_sharded;
 
-import lib, state;
+import lib, state, threads;
 
 private enum N = 40; // keys, spread over every shard
 private enum SET = "return redis.call('SET',KEYS[1],ARGV[1])", GET = "return redis.call('GET',KEYS[1])";
@@ -26,9 +26,9 @@ private string[] each(string delegate(int) f, int n = N) { return iota(n).map!f.
 
 private string[] getAll(Client c) { return texts(c.many(iota(N).map!(i => q("GET", key(i))).array)); }
 
-private void battery(Env e, int shards, ushort port, Report rep)
+private void battery(Env e, string mode, ushort port, Report rep)
 {
-    auto s = new Server(e.bin, format("%s/scrsh%d", e.dir, shards), port, "--shards", shards.to!string, "--appendonly", "yes");
+    auto s = new Server(e.bin, format("%s/scrsh%s", e.dir, mode), port, mode.options ~ ["--appendonly", "yes"]);
     scope (exit) s.stop();
     s.start(true).up;
     auto c = new Client(port), c2 = new Client(port);
@@ -57,7 +57,7 @@ private void battery(Env e, int shards, ushort port, Report rep)
     // one script, keys of several shards
     rep.want("many keys", ev("local n=0 for i=0,39 do if redis.call('GET','k'..i)=='fk'..i then n=n+1 end end return n", []).toString, ":40");
     auto r = ev("return redis.pcall('MSET','k1','a','k2','b')", []);
-    if (shards > 1)
+    if (mode == "3" || mode == "4")
         fails("MSET over two shards", r, "CROSSSLOT");
     else
         rep.want("MSET", r.toString, "OK");
@@ -211,7 +211,7 @@ private void raft(Env e, string shards, ushort port, Report rep)
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, name; e.args.length ? e.args[0].split(",") : ["1", "3", "4", "raft1", "raft4"])
+    foreach (i, name; e.args.length ? e.args[0].split(",") : ["1", "3", "4", "raft1", "raft4"] ~ (e.bin.hasThreads ? ["T4"] : null))
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 5 * i);
@@ -220,7 +220,7 @@ int run(Env e)
             if (name.startsWith("raft"))
                 raft(e, name[4 .. $], port, rep);
             else
-                battery(e, name.to!int, port, rep);
+                battery(e, name, port, rep);
         }
         catch (Exception x)
             rep.fail(x.msg);

@@ -939,6 +939,8 @@ private bool setupAofThreads(const(char)[] path) nothrow
         printf("dreads: AOF rewrite failed\n");
         return false;
     }
+    foreach (ref st; gScriptStages)
+        st.a.openStage();
     foreach (ref st; gAofStages)
         st.a.openStage();
     gAofGroup = true;
@@ -2052,7 +2054,9 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             };
             // scripts run on a dedicated thread (off the event loop): SCRIPT
             // KILL can reach a busy one, which holds its shards, not the loop
-            if (sharded())
+            if (gThreadsPolicy)
+                installScriptPartHooks();
+            else if (sharded())
                 installScriptShardHooks();
             installScriptHoldHooks();
             startLuaScriptPool();
@@ -3677,7 +3681,7 @@ private void flushTracking(ulong writer) nothrow
 pragma(inline, true)
 private void trackAfterPart() nothrow
 {
-    if (expect(tTrackPend, false) && !tTrackHold)
+    if (expect(tTrackPend, false) && !tTrackHold && tOuter == 0)
         flushTrackingSlow(tTrackWriter);
 }
 
@@ -6996,6 +7000,7 @@ private void remoteBlockServe(ubyte[] cmdBytes, uint reqShard, ShardPending* pen
         // under the partition's lock; its waits let go of it (partPark). The
         // count goes up before the first look at the key, so a writer that
         // comes after that look always sees a waiter to report.
+        cast(void) partsWaitScript(1UL << part);
         partBegin(cast(uint) part);
         gPartLocks[part].waiters++;
     }
@@ -9610,6 +9615,8 @@ private void flushShardPending(ref Conn c, ref ByteBuffer o,
     // The push must come first (a wake with an empty ring is a lost signal for
     // commands still sitting in staging), and the whole batch travels in one
     // cross-core cache-line handoff instead of one per command.
+    if (gThreadsPolicy && !c.inExec && partsWaitScript(c.shardTouch))
+        afterWait(c);
     auto t = c.shardTouch;
     c.shardTouch = 0;
     while (t)
@@ -9773,6 +9780,8 @@ private void shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena, int 
         }
     }
     immutable watched = gThreadsPolicy && c.watching;
+    if (gThreadsPolicy)
+        cast(void) partsWaitScript(c.watchParts | (1UL << owner));
     if (watched)
     {
         // the WATCH verdict and the transaction are ONE step: hold every
@@ -10185,6 +10194,7 @@ private struct AofStage
 }
 
 private __gshared AofStage[T_PARTS] gAofStages;
+private __gshared AofStage[T_PARTS] gScriptStages; // what the running script did, until it ends
 private __gshared Aof gAofLog; // the file; under gAofBusy
 private __gshared bool gAofGroup; // threads policy with appendonly (set at boot)
 private align(64) shared ulong gAofDirty; // partitions with records to collect
@@ -10246,13 +10256,16 @@ private void aofCollect(ulong mask) nothrow @nogc @trusted
     for (auto m = atomicExchange(&gAofDirty, 0UL) | mask; m != 0; m &= m - 1)
     {
         immutable p = cast(uint) bsf(m);
-        partLock(p);
+        // (a script lets its partitions go with the gate open only, and does not touch
+        // their stages before: what it holds is as good as ours)
+        immutable ours = partLockUnlessScript(p);
         if (gAofStages[p].a.hasPending)
         {
             gAofLog.take(gAofStages[p].a);
             gPartLocks[p].aofSeq = n;
         }
-        partUnlock(p);
+        if (ours)
+            partUnlock(p);
     }
     cast(void) atomicOp!"-="(gAofGate, AOF_GATE_SHUT);
 }
@@ -10362,11 +10375,30 @@ private void aofExclusive(scope void delegate() nothrow fn) nothrow @trusted
 {
     import core.atomic : atomicOp;
 
-    assert(!tInPart && tOuter == 0);
-    aofLockInt(gAofBusy);
-    aofShutGate();
-    foreach (uint p; 0 .. T_PARTS)
-        partLock(p);
+    assert(!tInPart && (tOuter == 0 || tScriptIn));
+    if (tScriptIn) // (whoever has the log does not wait for a script)
+    {
+        foreach (uint p; 0 .. T_PARTS)
+            partTake(p);
+        aofLockInt(gAofBusy);
+        aofShutGate();
+    }
+    else
+        for (;;)
+        {
+            partsWaitScript(ulong.max);
+            aofLockInt(gAofBusy);
+            aofShutGate();
+            uint got;
+            while (got < T_PARTS && partLockUnlessScript(got))
+                got++;
+            if (got == T_PARTS)
+                break;
+            while (got > 0) // the script needs the gate to end
+                partUnlock(--got);
+            cast(void) atomicOp!"-="(gAofGate, AOF_GATE_SHUT);
+            atomicStore!(MemoryOrder.rel)(gAofBusy, 0);
+        }
     immutable n = atomicLoad!(MemoryOrder.raw)(gAofStarted) + 1;
     atomicStore(gAofStarted, n);
     foreach (uint p; 0 .. T_PARTS)
@@ -10375,15 +10407,24 @@ private void aofExclusive(scope void delegate() nothrow fn) nothrow @trusted
             gAofLog.take(gAofStages[p].a);
             gPartLocks[p].aofSeq = n;
         }
+    if (tScriptIn)
+        foreach (ref st; gScriptStages)
+            if (st.a.hasPending)
+                gAofLog.take(st.a);
     tOuter = ulong.max; // (partBegin finds its partition held)
     fn();
-    tOuter = 0;
-    foreach (uint p; 0 .. T_PARTS)
-        partUnlock(p);
+    if (!tScriptIn)
+    {
+        tOuter = 0;
+        foreach (uint p; 0 .. T_PARTS)
+            partUnlock(p);
+    }
     cast(void) atomicOp!"-="(gAofGate, AOF_GATE_SHUT);
     gAofLog.flush();
     atomicStore!(MemoryOrder.rel)(gAofDone, n);
     atomicStore!(MemoryOrder.rel)(gAofBusy, 0);
+    if (tScriptIn)
+        return;
     trackAfterPart();
     if (tKickMask != 0 || tPubStage.length != 0)
         partDeferred();
@@ -10450,13 +10491,306 @@ private void partLock(uint p) @trusted nothrow @nogc
     auto w = &gPartLocks[p].w;
     for (uint spins = 0;; ++spins)
     {
-        if (atomicLoad!(MemoryOrder.raw)(*w) == 0 && cas(w, 0, 1))
+        immutable v = atomicLoad!(MemoryOrder.raw)(*w);
+        if (v == 0 && cas(w, 0, 1))
             return;
+        if (v == PART_SCRIPT)
+            partHelpScript();
         if ((spins & 0xFFF) == 0xFFF)
             Thread.yield(); // more threads than cores: let the holder run
         else
             pause();
     }
+}
+
+// --- scripts under the threads policy ---------------------------------------
+// The Lua thread has each call of a script served by the thread of the client that sent it
+// (see dreads.scripting), which takes the partition of the call's key and keeps it until the
+// script ends: nobody sees half of what a script does. One script runs at a time.
+//
+// The order in which a script takes partitions is its own, so whoever holds others lets them
+// go before waiting for one of a script (partOuterLock, aofExclusive), and the collection of
+// the log does not wait for it at all. Who waits without the event loop serves the script
+// meanwhile (partHelpScript); a client's fiber sleeps (partsWaitScript), or SCRIPT KILL
+// would never be read.
+private enum int PART_SCRIPT = 2; // PartLock.w: a script has it, for as long as it runs
+
+private align(64) shared ulong gScriptHolds; // the partitions it has
+private ulong tScriptParts; // TLS: ditto, on the script's thread, between two of its calls
+private bool tScriptIn; // TLS: a call of it is being served
+
+/// False: a script has it.
+private bool partLockUnlessScript(uint p) @trusted nothrow @nogc
+{
+    import core.atomic : cas, pause;
+    import core.thread : Thread;
+
+    auto w = &gPartLocks[p].w;
+    for (uint spins = 0;; ++spins)
+    {
+        immutable v = atomicLoad!(MemoryOrder.raw)(*w);
+        if (v == PART_SCRIPT)
+            return false;
+        if (v == 0 && cas(w, 0, 1))
+            return true;
+        if ((spins & 0xFFF) == 0xFFF)
+            Thread.yield();
+        else
+            pause();
+    }
+}
+
+/// For the script being served: its own from now on.
+private void partTake(uint p) @trusted nothrow @nogc
+{
+    import core.atomic : cas, pause;
+    import core.thread : Thread;
+
+    if (tOuter & (1UL << p))
+        return;
+    auto w = &gPartLocks[p].w;
+    for (uint spins = 0; atomicLoad!(MemoryOrder.raw)(*w) != 0 || !cas(w, 0, PART_SCRIPT); ++spins)
+        if ((spins & 0xFFF) == 0xFFF)
+            Thread.yield();
+        else
+            pause();
+    tOuter |= 1UL << p;
+    atomicStore!(MemoryOrder.raw)(gScriptHolds, tOuter);
+}
+
+/// This thread needs a partition that a script has, and cannot go back to its event loop.
+/// The script may need this thread.
+pragma(inline, false) private void partHelpScript() @trusted nothrow @nogc
+{
+    import dreads.alloc : gDataSlot;
+    import dreads.commands : propagationOverride;
+    import dreads.det : gClock;
+    import dreads.notify : gNotifyDb;
+    import dreads.scripting : scriptServeWaiting;
+    import dreads.shard : tShard;
+
+    assert(tOuter == 0 && !tScriptIn, "a partition is held: the script may be waiting for it");
+    immutable shard = tShard, slot = gDataSlot, proto = gRespProto, ndb = gNotifyDb, nothing = gWriteNoOp;
+    immutable inPart = tInPart, hold = tTrackHold, clock = gClock;
+    auto aof = tAof;
+    auto conn = gCmdConn, sending = tSending;
+    tSending = null;
+    tShard = tThread;
+    alias Serve = bool function(uint) nothrow @nogc;
+    immutable served = (cast(Serve)&scriptServeWaiting)(tThread);
+    tShard = shard;
+    tSending = sending;
+    if (!served)
+        return;
+    gDataSlot = slot;
+    gRespProto = proto;
+    gNotifyDb = ndb;
+    gWriteNoOp = nothing;
+    tInPart = inPart;
+    tTrackHold = hold;
+    gClock = clock;
+    tAof = aof;
+    gCmdConn = conn;
+    propagationOverride.clear();
+}
+
+/// A client's fiber, with nothing held, is about to need the partitions of `mask`: wait until no
+/// script has them. True: it waited, other fibers may have run.
+pragma(inline, true) private bool partsWaitScript(ulong mask) nothrow
+{
+    if (expect((atomicLoad!(MemoryOrder.raw)(gScriptHolds) & mask) == 0, true) || tScriptIn)
+        return false;
+    return partsWaitSlow(mask);
+}
+
+pragma(inline, false) private bool partsWaitSlow(ulong mask) nothrow
+{
+    import core.atomic : pause;
+    import core.time : MonoTime, msecs, usecs;
+    import vibe.core.core : sleep;
+
+    assert(tOuter == 0 && !tInPart);
+    bool slept;
+    for (;;)
+    {
+        // most scripts end sooner than a fiber could sleep
+        immutable until = MonoTime.currTime + 100.usecs;
+        do
+            foreach (_; 0 .. 32)
+            {
+                if ((atomicLoad!(MemoryOrder.raw)(gScriptHolds) & mask) == 0)
+                {
+                    if (slept)
+                        refreshDetClock();
+                    return slept;
+                }
+                partHelpScript();
+                pause();
+            }
+        while (MonoTime.currTime < until);
+        try
+            sleep(1.msecs);
+        catch (Exception)
+        {
+        }
+        slept = true;
+    }
+}
+
+/// One call of a script (see gScriptInParts).
+private int scriptCallInParts(const ref RVal cmd, bool isWrite, ushort db, ulong clock, ulong userId, int resp,
+        ref Arena arena, ref ByteBuffer reply, ref ByteBuffer eff) nothrow @trusted
+{
+    import dreads.notify : gNotifyDb;
+    import dreads.scripting : executeScriptCommand, scriptCallerTrack, scriptCallWrote, tScriptInPart;
+    import dreads.shard : partKeyspace;
+
+    immutable op = opcodeOf(cmd);
+    immutable owner = op < 0 ? -1 : shardOwnerOf(cmd, op, gCmdCats[op].name);
+    immutable track = scriptCallerTrack();
+    tOuter = tScriptParts;
+    tScriptIn = true;
+    tTrackWriter = track & TRACK_ID;
+    scope (exit)
+    {
+        tScriptParts = tOuter;
+        tOuter = 0;
+        tScriptIn = false;
+    }
+    gNotifyDb = db;
+    if (owner < 0) // (gScriptEveryShard sees to those of many partitions)
+        return executeScriptCommand(*partKeyspace(tThread, db), cmd, cmd.arr, isWrite, clock, userId, resp,
+                arena, reply, eff);
+    partBegin(cast(uint) owner);
+    tScriptInPart = true;
+    auto ks = partKeyspace(cast(uint) owner, db);
+    immutable st = executeScriptCommand(*ks, cmd, cmd.arr, isWrite, clock, userId, resp, arena, reply, eff);
+    if (scriptCallWrote())
+    {
+        noteWrite(cmd);
+        signalWritten(db, *ks, cmd);
+    }
+    else if ((track & TRACK_READS) && !isWrite && reply.length && reply.data[0] != '-')
+        trackRead(track & ~TRACK_READS, cmd.arr);
+    tScriptInPart = false;
+    partEnd(cast(uint) owner);
+    return st;
+}
+
+/// The script ended.
+private void scriptPartsDone() nothrow @trusted
+{
+    import core.bitop : bsf;
+
+    if (tScriptParts == 0)
+        return;
+    tOuter = tScriptParts;
+    tScriptIn = true;
+    if (gNotifyGate)
+        flushPendingNotify();
+    if (gAofGroup)
+    {
+        aofGateEnter();
+        for (auto m = tOuter; m != 0; m &= m - 1)
+        {
+            immutable p = cast(uint) bsf(m);
+            if (gScriptStages[p].a.hasPending)
+                gAofStages[p].a.take(gScriptStages[p].a);
+            aofNote(p);
+        }
+    }
+    auto m = tOuter;
+    tScriptIn = false;
+    tOuter = tScriptParts = 0;
+    atomicStore!(MemoryOrder.raw)(gScriptHolds, 0UL);
+    for (; m != 0; m &= m - 1)
+        partUnlock(cast(uint) bsf(m));
+    if (gAofGroup)
+        aofGateLeave();
+}
+
+/// Scripts under the threads policy: what dreads.scripting asks of the server.
+private void installScriptPartHooks() nothrow
+{
+    import dreads.aclcat : cmdIx;
+    import dreads.scripting;
+
+    // how the threads' answers to `cmd` are put together; none: this thread's own is the answer
+    static BroadcastKind asked(int op, const ref RVal cmd) nothrow
+    {
+        auto args = cmd.arr[1 .. $];
+        if (op == cmdIx!"info")
+            return BroadcastKind.infoMerge;
+        if ((op == cmdIx!"publish" || op == cmdIx!"spublish") && args.length == 2)
+            return BroadcastKind.sumInt;
+        if (op == cmdIx!"config" && args.length == 1 && eqICDebug(args[0].str, "RESETSTAT"))
+            return BroadcastKind.gateOk;
+        if (op == cmdIx!"pubsub")
+            return pubsubKind(args);
+        return BroadcastKind.none;
+    }
+
+    gScriptInParts = &scriptCallInParts;
+    gScriptPartsDone = &scriptPartsDone;
+    gScriptPartsAfter = () nothrow {
+        trackAfterPart();
+        if (tKickMask != 0 || tPubStage.length != 0)
+            partDeferred();
+    };
+    gScriptAskAll = (int op, const ref RVal cmd) nothrow {
+        import dreads.pubsub : gPubMessages, gSubTotal;
+
+        if (asked(op, cmd) == BroadcastKind.none)
+            return false;
+        if (op == cmdIx!"publish" || op == cmdIx!"spublish")
+        {
+            if (atomicLoad!(MemoryOrder.raw)(gSubTotal) == 0)
+                return false;
+            gPubMessages++;
+        }
+        return true;
+    };
+    gScriptShare = (const ref RVal cmd, ushort db, ref ByteBuffer reply, ref Arena arena) nothrow {
+        cast(void) threadServe(cmd, opcodeOf(cmd), db, tThread, null, reply, arena);
+    };
+    gScriptJoin = (const ref RVal cmd, scope ByteBuffer[] shares, ref ByteBuffer reply) nothrow {
+        import dreads.shard : acquireShardPending, releaseShardPending, ShardPending;
+
+        ShardPending*[64] pend;
+        foreach (i, ref b; shares)
+        {
+            pend[i] = acquireShardPending();
+            pend[i].fill(b.data);
+        }
+        mergeBroadcast(asked(opcodeOf(cmd), cmd), pend[0 .. shares.length], reply);
+        foreach (p; pend[0 .. shares.length])
+            releaseShardPending(p);
+    };
+    gScriptEveryShard = (const ref RVal cmd, scope const(ubyte)[] raw, ushort db,
+            int respLevel, ref ByteBuffer reply, ref Arena arena) nothrow {
+        import dreads.shard : partKeyspace;
+
+        immutable op = opcodeOf(cmd);
+        if (op < 0)
+            return false;
+        immutable many = shardOwnerOf(cmd, op, gCmdCats[op].name) == SHARD_CROSSSLOT;
+        if (!many && broadcastKindOf(op) == BroadcastKind.none && op != cmdIx!"scan"
+                && op != cmdIx!"publish" && op != cmdIx!"spublish")
+            return false;
+        Conn cx; // synthetic: carries the database and the RESP level
+        cx.authed = true;
+        cx.scriptCaller = true;
+        cx.dbp = partKeyspace(tThread, db);
+        cx.resp3 = respLevel >= 3;
+        // the arguments must live in `raw`, see scatter
+        RVal rc;
+        size_t pos = 0;
+        if (parseCommand(raw, pos, arena, rc) != ParseStatus.ok)
+            return false;
+        cast(void) executeCommand(cx, rc, raw, reply, arena, op, gCmdCats[op].name);
+        gRespProto = respLevel;
+        return true;
+    };
 }
 
 @hotText
@@ -10486,13 +10820,18 @@ private void partBegin(uint p) @trusted nothrow @nogc
     import dreads.alloc : gDataSlot;
 
     if (!(tOuter & (1UL << p)))
-        partLock(p);
+    {
+        if (expect(tScriptIn, false))
+            partTake(p);
+        else
+            partLock(p);
+    }
     tShard = p;
     gDataSlot = p;
     tInPart = true;
     tPartEpoch0 = gWriteEpoch;
     if (gAofGroup)
-        tAof = &gAofStages[p].a;
+        tAof = expect(tScriptIn, false) ? &gScriptStages[p].a : &gAofStages[p].a;
 }
 
 // Set by the first WATCH and never cleared. Dirtying the epoch costs every
@@ -10553,7 +10892,8 @@ pragma(inline, true) private void partClose(uint p) @trusted nothrow
     }
     if (gAofGroup)
     {
-        aofNote(p);
+        if (!tScriptIn) // (else when it ends)
+            aofNote(p);
         tAof = &gAofFallback;
     }
     tShard = tThread;
@@ -10567,10 +10907,29 @@ private void partOuterLock(ulong mask) @trusted nothrow @nogc
 {
     import core.bitop : bsf;
 
-    if (gAofGroup)
-        aofGateEnter();
-    for (auto m = mask; m != 0; m &= m - 1)
-        partLock(cast(uint) bsf(m));
+    if (expect(tScriptIn, false)) // it keeps them until it ends
+    {
+        for (auto m = mask; m != 0; m &= m - 1)
+            partTake(cast(uint) bsf(m));
+        return;
+    }
+    for (;;)
+    {
+        if (gAofGroup)
+            aofGateEnter();
+        auto m = mask;
+        while (m != 0 && partLockUnlessScript(cast(uint) bsf(m)))
+            m &= m - 1;
+        if (m == 0)
+            break;
+        // a script has that one, and may want those that are held here
+        for (auto got = mask & ((1UL << bsf(m)) - 1); got != 0; got &= got - 1)
+            partUnlock(cast(uint) bsf(got));
+        if (gAofGroup)
+            aofGateLeave();
+        while (atomicLoad!(MemoryOrder.raw)(gPartLocks[bsf(m)].w) == PART_SCRIPT)
+            partHelpScript();
+    }
     tOuter = mask;
 }
 
@@ -10578,6 +10937,8 @@ private void partOuterUnlock() @trusted nothrow
 {
     import core.bitop : bsf;
 
+    if (expect(tScriptIn, false))
+        return;
     auto m = tOuter;
     tOuter = 0;
     for (; m != 0; m &= m - 1)
@@ -10606,7 +10967,10 @@ private int partPark() @trusted nothrow
 private void partUnpark(int p) @trusted nothrow
 {
     if (p >= 0)
+    {
+        cast(void) partsWaitScript(1UL << p);
         partBegin(cast(uint) p);
+    }
 }
 
 // --- thread-to-thread messages: one SPSC ring per pair of threads -----------
@@ -10766,12 +11130,26 @@ private void threadMsg(scope const(ubyte)[] p, void* tag, ulong meta, TMsg k) no
         return;
     case TMsg.ready:
         {
+            static void ready(uint part) nothrow
+            {
+                partBegin(part);
+                wakeKeyActivity();
+                foreach (uint db; 0 .. NUM_DBS)
+                    signalReadyKeys(cast(int) db, *partKeyspace(part, db));
+                partEnd(part);
+            }
+
             immutable uint part = p[0];
-            partBegin(part);
-            wakeKeyActivity();
-            foreach (uint db; 0 .. NUM_DBS)
-                signalReadyKeys(cast(int) db, *partKeyspace(part, db));
-            partEnd(part);
+            if (atomicLoad!(MemoryOrder.raw)(gScriptHolds) & (1UL << part)) // not here: this fiber serves them all
+                try
+                {
+                    cast(void) runTask((uint q) nothrow { cast(void) partsWaitScript(1UL << q); ready(q); }, part);
+                    return;
+                }
+                catch (Exception)
+                {
+                }
+            ready(part);
             return;
         }
     case TMsg.pub:
@@ -10911,12 +11289,14 @@ private void threadInfoKeyspace(ref ByteBuffer ib) @trusted @nogc nothrow
         size_t live, vol, volItems;
         for (uint p = tThread; p < T_PARTS; p += gConfig.threads)
         {
-            partLock(p);
+            // (what a script has is only looked at: these are three numbers)
+            immutable ours = partLockUnlessScript(p);
             auto ks = partKeyspace(p, db);
             live += ks.length;
             vol += ks.withTime;
             volItems += ks.withFieldTime;
-            partUnlock(p);
+            if (ours)
+                partUnlock(p);
         }
         if (live == 0)
             continue;
@@ -10944,6 +11324,7 @@ private void partReap(uint p, ushort db, scope const(char)[] key) nothrow
     import dreads.notify : gNotifyDb;
     import dreads.shard : partKeyspace;
 
+    cast(void) partsWaitScript(1UL << p);
     refreshDetClock();
     partBegin(p);
     gNotifyDb = db;
@@ -11000,6 +11381,8 @@ private bool partMultiKey(ref Conn c, const ref RVal cmd, int op, ref ByteBuffer
     RVal[3] sa;
     sub.type = RType.Array;
     sa[0] = cast(RVal) cmd.arr[0];
+    if (partsWaitScript(mask))
+        afterWait(c);
     partOuterLock(mask);
     for (size_t i = 0; i < args.length; i += step)
     {
@@ -11074,12 +11457,29 @@ private bool threadsRefused(int op, scope const(char)[] lname) @nogc nothrow
 {
     switch (lname)
     {
-    case "eval", "evalsha", "eval_ro", "evalsha_ro", "fcall", "fcall_ro",
-         "function", "migrate":
+    case "migrate":
         return true;
     default:
         return lname.length > 3 && lname[0 .. 3] == "ft.";
     }
+}
+
+// Somebody has `p`: returns with it locked. (If it is a script that takes its time, the fiber
+// sleeps, and what partExec set for the command has to be set again.)
+pragma(inline, false) private void partExecWait(uint p, ref Conn c) nothrow
+{
+    import dreads.alloc : gDataSlot;
+    import dreads.shard : tShard;
+
+    if (atomicLoad!(MemoryOrder.raw)(gPartLocks[p].w) == PART_SCRIPT && !c.inExec)
+    {
+        tShard = tThread;
+        if (partsWaitScript(1UL << p))
+            afterWait(c);
+        tShard = p;
+        gDataSlot = p;
+    }
+    partLock(p);
 }
 
 // Run one pure data command on partition `p`, from whatever thread this is.
@@ -11102,12 +11502,13 @@ pragma(inline, true) private bool partExec(uint p, ref Conn c, const ref RVal cm
     c.dbp = partKeyspace(p, cast(uint) homeDb.db);
     tShard = p;
     gDataSlot = p;
-    immutable epoch0 = gWriteEpoch;
     bool kick = false;
 
+    if (expect(!partTryLock(p), false))
+        partExecWait(p, c);
     if (gAofGroup)
         tAof = &gAofStages[p].a;
-    partLock(p);
+    immutable epoch0 = gWriteEpoch;
     immutable keep = runDataCommand(c, cmd, rawCmd, o, arena, opcode);
     if (gAofGroup)
     {
@@ -11171,6 +11572,9 @@ private void forEachPartition(scope void delegate() nothrow fn) nothrow
 {
     foreach (uint p; 0 .. T_PARTS)
     {
+        // (one that a script has waits for the next round)
+        if (atomicLoad!(MemoryOrder.raw)(gScriptHolds) & (1UL << p))
+            continue;
         partBegin(p);
         fn();
         partEnd(p);
@@ -11246,6 +11650,11 @@ private void policyThreadEntry(uint i, ushort port) nothrow
         gPauseEvt = createManualEvent();
         aclBootLoad(); // before the first client and the first message
         runTask(() nothrow { threadMsgLoop(); });
+        runTask(() nothrow {
+            import dreads.scripting : scriptCmdDrain;
+
+            scriptCmdDrain(tThread);
+        });
         if (gUnixAdopt.length > i)
             runTask(() nothrow { unixAdoptLoop(); }); // unix-socket clients dealt to this thread
         if (port != 0)
@@ -14636,6 +15045,21 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
     return executeCommand(c, cmd, rawCmd, o, arena, opcode, lname);
 }
 
+/// How the shards' answers to PUBSUB `args` make one.
+private BroadcastKind pubsubKind(scope const(RVal)[] args) @nogc nothrow
+{
+    if (args.length == 0)
+        return BroadcastKind.none;
+    auto sub = args[0].str;
+    if ((eqICDebug(sub, "CHANNELS") || eqICDebug(sub, "SHARDCHANNELS")) && args.length <= 2)
+        return BroadcastKind.unionArr;
+    if ((eqICDebug(sub, "NUMSUB") || eqICDebug(sub, "SHARDNUMSUB")) && args.length > 1)
+        return BroadcastKind.sumPairs;
+    if (eqICDebug(sub, "NUMPAT") && args.length == 1)
+        return BroadcastKind.unionCount;
+    return BroadcastKind.none;
+}
+
 /// Executes one non-transactional command: pub/sub and connection commands
 /// (which need the connection identity), scripting, persistence hooks, and
 /// the @nogc dispatch for everything else.
@@ -14730,6 +15154,8 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             return true;
         }
         immutable bk = broadcastKindOf(shardOpcode);
+        if (gThreadsPolicy && bk != BroadcastKind.none && !c.inExec && partsWaitScript(ulong.max))
+            afterWait(c);
         if (gAofGroup && (shardOpcode == cmdIx!"flushall" || shardOpcode == cmdIx!"flushdb"))
         {
             if (c.shardPendCount > 0)
@@ -14804,15 +15230,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         // is subscribed on two routers — acceptable for an introspection probe).
         if (shardOpcode == cmdIx!"pubsub" && cmd.arr.length >= 2)
         {
-            auto psub = cmd.arr[1].str;
-            BroadcastKind pk = BroadcastKind.none;
-            if ((eqICDebug(psub, "CHANNELS") || eqICDebug(psub, "SHARDCHANNELS")) && cmd.arr.length <= 3)
-                pk = BroadcastKind.unionArr;
-            else if ((eqICDebug(psub, "NUMSUB") || eqICDebug(psub, "SHARDNUMSUB"))
-                    && cmd.arr.length > 2)
-                pk = BroadcastKind.sumPairs;
-            else if (eqICDebug(psub, "NUMPAT") && cmd.arr.length == 2)
-                pk = BroadcastKind.unionCount;
+            immutable pk = pubsubKind(cmd.arr[1 .. $]);
             if (pk != BroadcastKind.none)
             {
                 broadcastCommand(c, shardOpcode, cast(uint) c.dbp.db, cmd, rawCmd, pk, o);

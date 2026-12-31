@@ -131,14 +131,11 @@ int run(Env e)
         other("RPUSH", "wq", "v");
         cast(void) c.read;
         r.want("BLPOP and RPUSH", get(other).keys.startsWith("wq "), true);
-        if (mode != "T4") // (no scripts there)
-        {
-            fresh(c, "METRICS 2 CPU NET");
-            c("EVAL", `redis.call("SET",KEYS[1],1) redis.call("GET",KEYS[1]) return 1`, 1, "sk");
-            // (with raft what it wrote is a command of its own in the log)
-            r.want("a script", get(other).keys, mode.startsWith("raft") ? "sk 135" : "sk 102");
-            r.want("not from a script", c("EVAL", `return redis.call("HOTKEYS","GET")`, 0).err, true);
-        }
+        fresh(c, "METRICS 2 CPU NET");
+        c("EVAL", `redis.call("SET",KEYS[1],1) redis.call("GET",KEYS[1]) return 1`, 1, "sk");
+        // (with raft what it wrote is a command of its own in the log)
+        r.want("a script", get(other).keys, mode.startsWith("raft") ? "sk 135" : "sk 102");
+        r.want("not from a script", c("EVAL", `return redis.call("HOTKEYS","GET")`, 0).err, true);
 
         // it stops by itself
         fresh(c, "METRICS 1 NET DURATION 1");

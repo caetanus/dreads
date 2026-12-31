@@ -253,8 +253,12 @@ private void atOnce(Report rep, ushort am, ushort ma)
                         format(`{"properties":{},"routing_key":"%s","payload":"%s","payload_encoding":"string"}`, name, name)).body_ == `{"routed":true}`;
                 auto q = http(ma, "GET", path).json;
                 auto m = http(ma, "POST", path ~ "/get", `{"count":9,"ackmode":"ack_requeue_false","encoding":"auto"}`).json;
-                right += made && sent && q["name"].str == name && q["messages"].integer == 1 && m.array.length == 1 && m.array[0]["payload"].str == name
-                    && http(ma, "DELETE", path).code == 204;
+                auto gone = http(ma, "DELETE", path);
+                if (made && sent && q["name"].str == name && q["messages_ready"].integer == 1 && m.array.length == 1
+                        && m.array[0]["payload"].str == name && gone.code == 204)
+                    right++;
+                else
+                    rep.fail(format("at once: made %s, sent %s, then %s, taken %s, deleted %d %s", made, sent, q, m, gone.code, gone.body_));
             }
         });
     }

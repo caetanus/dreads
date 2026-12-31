@@ -175,10 +175,10 @@ private immutable ubyte[gCmdCats.length] gNothing = () {
     return t;
 }();
 
-/// True while a script is running. Script effects replicate by replay, so
+/// True while this thread runs a command of a script. Script effects replicate by replay, so
 /// commands whose output order is only incidentally stable (SORT BY nosort
 /// on a set) must pick the deterministic path when they see this.
-public __gshared bool gInScript;
+public bool gInScript;
 
 // Redis Functions live in dreads.scripting (the Lua engine), which imports
 // this module — dispatch reaches them through hooks scripting installs at

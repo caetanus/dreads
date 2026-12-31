@@ -80,7 +80,7 @@ int run(Env e)
                 if (r.startsWith("-"))
                     rep.fail(x ~ ": " ~ r);
             }
-            foreach (x; CASES ~ (mode == "T4" ? [] : SCRIPTS)) // (no scripts there)
+            foreach (x; CASES ~ SCRIPTS)
             {
                 auto r = c.raw(x.cmds), want = proto == 3 ? x.three : x.two;
                 if (!want.any!(w => r.startsWith(w)))

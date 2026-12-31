@@ -4,7 +4,7 @@
 /// Ours differ on purpose where a whole number has more than 14 digits: `tostring` gives all of them.
 module checks.script_answers;
 
-import lib, raw, state;
+import lib, raw, state, threads;
 
 import std.path : buildPath;
 
@@ -365,4 +365,4 @@ private void one(Env e, string mode, ushort port, Report rep)
     rep.want("still there", c("PING").toString, "PONG");
 }
 
-int run(Env e) { return eachMode(e, ["1", "4"], 1, &one); }
+int run(Env e) { return eachMode(e, e.withThreads("1", "4"), 1, &one); }

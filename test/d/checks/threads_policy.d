@@ -271,7 +271,7 @@ private final class Policy
         while (cur != "0");
         rep.want("SCAN", seen.length, 100);
         rep.want("KEYS", a("KEYS", "*").a.length, 100);
-        rep.want("EVAL is refused", a("EVAL", "return 1", 0).s.canFind("not supported"), true);
+        rep.want("EVAL", a("EVAL", "return 1", 0).num, 1);
         rep.want("maxmemory is refused", a("CONFIG", "SET", "maxmemory", "1mb").s.canFind("not supported"), true);
         rep.want("appendonly is refused", a("CONFIG", "SET", "appendonly", "yes").s.canFind("only at the start"), true);
         rep.want("appendonly", a("CONFIG", "GET", "appendonly").a[1].s, "no");

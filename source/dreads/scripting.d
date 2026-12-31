@@ -358,6 +358,29 @@ private __gshared BridgeCtx gCtx;
 // leader's state only ever changes through the log. Random-reply commands
 // need no write guard under this model: replicas replay what happened.
 
+/// Threads policy (one keyspace in partitions, any thread runs a command where its key lives).
+/// Every call is served by the thread of the client that sent the script, which keeps the
+/// partitions it touches until the script ends.
+/// Runs one call: the arguments are those of executeScriptCommand.
+public __gshared int function(const ref RVal cmd, bool isWrite, ushort db, ulong clock, ulong userId, int resp,
+        ref Arena arena, ref ByteBuffer reply, ref ByteBuffer eff) nothrow gScriptInParts;
+/// The script ended: log what it did, let its partitions go.
+public __gshared void function() nothrow gScriptPartsDone;
+/// Nothing is held and the fiber may wait: send what was put aside meanwhile.
+public __gshared void function() nothrow gScriptPartsAfter;
+/// This thread's share of a command that every thread answers (PUBLISH, INFO...).
+public __gshared void function(const ref RVal cmd, ushort db, ref ByteBuffer reply, ref Arena arena) nothrow gScriptShare;
+/// All their shares, in order, made into one answer.
+public __gshared void function(const ref RVal cmd, scope ByteBuffer[] shares, ref ByteBuffer reply) nothrow gScriptJoin;
+/// Must every thread answer it?
+public __gshared bool function(int op, const ref RVal cmd) nothrow gScriptAskAll;
+/// This thread is inside the partition of the call's key.
+public bool tScriptInPart;
+/// Did the last call change something? (this thread)
+public bool scriptCallWrote() nothrow @nogc => tCallWrote;
+/// executeScriptCommand's status: the call is to be asked of every thread.
+package enum int SCRIPT_ASK_ALL = 3;
+
 /// Set by the server at boot: receives one RESP-encoded effect to log.
 public __gshared void function(scope const(ubyte)[]) @nogc nothrow gScriptEffectSink;
 
@@ -1721,20 +1744,24 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
             statCall(cidx, errored);
         }
 
-    import dreads.commands : raftLogsByIdx;
+    import dreads.commands : gInScript, raftLogsByIdx;
     import dreads.hotkeys : tPartOf;
     import dreads.replicator : gReplicator;
 
     if (!isWrite && !raftLogsByIdx(cidx)) // (GETEX: a read that may write)
     {
-        if (gScriptEveryShard !is null)
+        if (gScriptEveryShard !is null && !tScriptInPart)
         {
             encodeCmd(effScratch, arr);
+            if (gScriptAskAll !is null && gScriptAskAll(cidx, cmd))
+                return SCRIPT_ASK_ALL;
             if (gScriptEveryShard(cmd, effScratch.data, cast(ushort) ks.db, respLevel, reply, arena))
                 return 0;
         }
         tPartOf++;
+        gInScript = true;
         dispatch(cmd, ks, reply, arena, clock);
+        gInScript = false;
         tPartOf--;
         return 0;
     }
@@ -1758,7 +1785,9 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
         {
             if (!gReplicator.isLeader || !tScriptHold) // (the hold was given up)
                 return 1;
+            gInScript = true;
             gScriptRunAhead(cmd, cast(ushort) dbIdx, clock, arena, reply);
+            gInScript = false;
             gCmdSlot.logs = true;
             gScriptWrote = true;
             return 0;
@@ -1783,7 +1812,7 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
         return 0;
     }
     // a write on every shard (FLUSHALL...): each one runs it and logs it itself
-    if (gScriptEveryShard !is null)
+    if (gScriptEveryShard !is null && !tScriptInPart)
     {
         encodeCmd(effScratch, arr);
         if (gScriptEveryShard(cmd, effScratch.data, cast(ushort) ks.db, respLevel, reply, arena))
@@ -1797,7 +1826,9 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
     import dreads.commands : dispatchWrite, gWriteNoOp;
 
     tPartOf++;
+    gInScript = true;
     dispatchWrite(cmd, ks, reply, arena, clock, cidx);
+    gInScript = false;
     tPartOf--;
     auto rd = reply.data;
     if (rd.length > 0 && rd[0] != '-' && (isWrite || !propagationOverride.empty)
@@ -1839,7 +1870,7 @@ import vibe.core.core : runTask, sleep, yield;
 import vibe.core.sync : createManualEvent, createSharedManualEvent, LocalManualEvent, ManualEvent;
 import vibe.core.taskpool : TaskPool;
 
-import dreads.alloc : MAX_SHARDS;
+import dreads.alloc : gThreadsPolicy, MAX_SHARDS;
 import dreads.config : gConfig;
 import dreads.hold : scriptHoldBegin, scriptHoldEnd, scriptHoldEndOf, scriptHoldTurn,
     tExecRunning, tScriptHold;
@@ -1880,6 +1911,8 @@ private enum CmdOp : ubyte
     call, // one redis.call
     release, // the script ended: finish its writes here, let the clients back in
     aclCheck, // redis.acl_check_cmd: only the shards know the users
+    share, // threads policy: this thread's part of a call to all of them
+    join, // ditto: the parts made one, by the script's own thread
     fence, // sharded raft: hold the node's other proposals...
     unfence, // ...and let them go
     commit // raft: the script's writes so far, for the log (main thread)
@@ -2053,6 +2086,8 @@ private int poolRoundTrip(scope const(RVal)[] arr, bool isWrite, ref ByteBuffer 
         gPoolWrote[shard] |= 1UL << gCtx.db;
     reply.append(gCmdSlot.reply);
     immutable status = gCmdSlot.status; // gScriptWrote is set by the shard that ran it
+    if (status == SCRIPT_ASK_ALL)
+        return askAllThreads(shard, reply);
     if (gCmdSlot.logs)
     {
         if (gUnitCount == 0)
@@ -2075,6 +2110,27 @@ private int poolRoundTrip(scope const(RVal)[] arr, bool isWrite, ref ByteBuffer 
             return 2;
     }
     return status;
+}
+
+private __gshared ByteBuffer[] gShares; // the Lua thread's, read by whoever joins them
+
+/// The command in gCmdSlot, asked of each thread in turn.
+private int askAllThreads(uint mine, ref ByteBuffer reply) nothrow
+{
+    if (gShares.length == 0)
+        gShares = new ByteBuffer[](gCmdQs.length);
+    gCmdSlot.op = CmdOp.share;
+    foreach (uint t, ref b; gShares)
+    {
+        b.clear();
+        if (cmdSlotRun(t))
+            b.append(gCmdSlot.reply);
+    }
+    gCmdSlot.op = CmdOp.join;
+    reply.clear();
+    if (cmdSlotRun(mine))
+        reply.append(gCmdSlot.reply);
+    return 0;
 }
 
 /// The script's writes so far go into the log as one entry. False: they are lost.
@@ -2315,7 +2371,7 @@ public void startLuaScriptPool() nothrow
     {
         gReqLock = new Mutex;
         gReqQ = new CrossQueue(1024);
-        gCmdQs = new CrossQueue[](sharded() ? gShardCount : 1);
+        gCmdQs = new CrossQueue[](gThreadsPolicy ? gConfig.threads : sharded() ? gShardCount : 1);
         foreach (ref q; gCmdQs)
             q = new CrossQueue(8); // one call in flight, ever
         gCmdSlot.done = createSharedManualEvent();
@@ -2694,6 +2750,8 @@ public void scriptCmdDrain(uint shard) nothrow
                 gCmdSlot.done.emit();
                 if (stay)
                     attendMail(shard, until);
+                if (gScriptPartsAfter !is null)
+                    gScriptPartsAfter();
                 if (tMailBusy)
                     yield(); // the next call may be here already: the loop first
             }
@@ -2702,6 +2760,26 @@ public void scriptCmdDrain(uint shard) nothrow
         {
         }
     }
+}
+
+/// Threads policy: this thread waits, without its event loop, for a partition that a script
+/// holds. The script may be waiting for this very thread: serve it. False: it asked nothing.
+public bool scriptServeWaiting(uint thread) nothrow
+{
+    if (gCmdQs.length <= thread || gCmdQs[thread].length == 0)
+        return false;
+    static ByteBuffer none;
+    void* tag;
+    ulong meta;
+    uint kind;
+    if (!gCmdQs[thread].take(none, tag, meta, kind))
+        return false;
+    if (tag is null)
+        return true;
+    serveCmdSlot();
+    atomicStore(*cast(shared(bool)*)&gCmdSlot.ready, true);
+    gCmdSlot.done.emit();
+    return true;
 }
 
 /// Run what gCmdSlot asks for on this shard. The caller publishes `ready`.
@@ -2720,6 +2798,8 @@ private void serveCmdSlot() nothrow
     final switch (slot.op)
     {
     case CmdOp.release:
+        if (gScriptPartsDone !is null)
+            return gScriptPartsDone();
         if (slot.doneDbs != 0 && gScriptShardDone !is null)
             gScriptShardDone(slot.doneDbs);
         scriptHoldEnd();
@@ -2742,6 +2822,25 @@ private void serveCmdSlot() nothrow
     case CmdOp.commit:
         slot.status = gScriptCommit(slot.entry, slot.db, slot.clock) ? 0 : 2;
         return;
+    case CmdOp.share:
+    case CmdOp.join:
+        {
+            arena.reset();
+            reply.clear();
+            RVal c;
+            size_t at = 0;
+            immutable was = gRespProto;
+            gRespProto = slot.resp;
+            if (parseValue(slot.bytes.data, at, arena, c) != ParseStatus.ok)
+                repError(reply, "ERR internal script command error");
+            else if (slot.op == CmdOp.share)
+                gScriptShare(c, slot.db, reply, arena);
+            else
+                gScriptJoin(c, gShares, reply);
+            gRespProto = was;
+            slot.reply = reply.data;
+            return;
+        }
     case CmdOp.call:
         break;
     }
@@ -2752,7 +2851,7 @@ private void serveCmdSlot() nothrow
     slot.status = 0;
     slot.needDone = tCallWrote = false;
     tServedCall = true;
-    if (slot.begin || (gReplicator is null && !tScriptHold))
+    if (gScriptInParts is null && (slot.begin || (gReplicator is null && !tScriptHold)))
     {
         immutable lim = gConfig.luaTimeLimitMs > 0 ? gConfig.luaTimeLimitMs : 5000;
         scriptHoldBegin(gReplicator is null ? 0 : lim + 1000, slot.gen);
@@ -2776,15 +2875,24 @@ private void serveCmdSlot() nothrow
             gRunAhead = false;
         if (monitored())
             monitorFeed(dbi, "lua", cmd.arr);
-        slot.status = executeScriptCommand(*siblingDb(dbi), cmd, cmd.arr,
-                slot.isWrite, slot.clock, slot.userId, slot.resp, arena, reply, eff);
+        if (gScriptInParts !is null)
+        {
+            slot.status = gScriptInParts(cmd, slot.isWrite, cast(ushort) dbi, slot.clock, slot.userId, slot.resp, arena, reply, eff);
+            slot.needDone = true; // it may hold a partition now
+            if (slot.status == SCRIPT_ASK_ALL)
+                return;
+        }
+        else
+            slot.status = executeScriptCommand(*siblingDb(dbi), cmd, cmd.arr,
+                    slot.isWrite, slot.clock, slot.userId, slot.resp, arena, reply, eff);
     }
     else
         repError(reply, "ERR internal script command error");
-    if (slot.callerTrack && !slot.isWrite && slot.status == 0 && reply.length && reply.data[0] != '-'
+    if (gScriptInParts is null && slot.callerTrack && !slot.isWrite && slot.status == 0 && reply.length && reply.data[0] != '-'
             && gScriptShardRead !is null)
         gScriptShardRead(slot.callerTrack, cmd);
-    slot.needDone = slot.logs || tCallWrote && gScriptShardWrote !is null && gScriptShardWrote(cmd);
+    if (gScriptInParts is null)
+        slot.needDone = slot.logs || tCallWrote && gScriptShardWrote !is null && gScriptShardWrote(cmd);
 }
 
 /// Lua return value -> RESP reply conversion rules.
@@ -3234,11 +3342,6 @@ public void evalCommand(const(RVal)[] args, ref Keyspace ks, ref ByteBuffer o,
     lua_setmetatable(gL, -2);
     lua_setupvalue(gL, -2, 1);
     {
-        import dreads.commands : gInScript;
-
-        gInScript = true;
-        scope (exit)
-            gInScript = false;
         if (lua_pcall(gL, 0, 1, 0) != LUA_OK)
         {
             luaErrToResp(o, "ERR ", true); // client-facing: tag with ` script: <src>`
@@ -4354,11 +4457,6 @@ public void fcallCommand(const(RVal)[] args, ref Keyspace ks, ref ByteBuffer o,
         lua_rawseti(gL, -2, cast(long) i + 1);
     }
     {
-        import dreads.commands : gInScript;
-
-        gInScript = true;
-        scope (exit)
-            gInScript = false;
         if (lua_pcall(gL, 2, 1, 0) != LUA_OK)
         {
             luaErrToResp(o, "ERR Error running function: ");
