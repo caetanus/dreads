@@ -1053,45 +1053,66 @@ private QueueMeta[string] gQueueMeta; // TLS, broadcast-replicated
 
 private ExType[string] gExchanges; // TLS
 
-/// Management API hook (M4): serialize this thread's replicated exchange set as
-/// `name\ttype\n` lines (skips the default amq.* names the API adds itself).
-/// Runs ON an AMQP shard thread (gExchanges is TLS) — installed at boot.
-public void amqpExchangeSnapshot(ref ByteBuffer o) nothrow @trusted
+/// For the management API: what there is, as every AMQP thread knows it. Nothing here waits, and the
+/// one who is told may not either.
+package void amqpEachQueue(scope void delegate(string name, ubyte flags, scope const(ubyte)[] args) dg) @trusted
 {
-    static immutable string[4] tn = ["direct", "fanout", "topic", "headers"];
-    foreach (name, t; gExchanges)
-    {
-        if (name.length == 0)
-            continue;
-        if (name.length >= 4 && name[0 .. 4] == "amq.")
-            continue; // defaults are emitted by the API
-        o.append(name);
-        o.appendByte('\t');
-        o.append(tn[cast(ubyte) t]);
-        o.appendByte('\n');
-    }
+    foreach (q, there; gQueues)
+        if (there)
+        {
+            const(ubyte)[] args;
+            cast(void) queueArgs(q, args);
+            dg(q, q in gQueueFlags ? gQueueFlags[q] : 0, args);
+        }
 }
 
-/// Management API hook (M4): serialize the replicated binding set as
-/// `source\tdestination\tdest_kind\trouting_key\n` lines (dest_kind = q|e),
-/// skipping tombstones (unbound elements kept for seq-gating). Runs ON an AMQP
-/// shard thread (gBindings is TLS+replicated) — installed at boot.
-public void amqpBindingsSnapshot(ref ByteBuffer o) nothrow @trusted
+/// ditto; `other`: where goes what it cannot route
+package void amqpEachExchange(scope void delegate(string name, string type, ubyte flags, string other) dg) @trusted
 {
-    foreach (exch, ref lst; gBindings)
-        foreach (ref b; lst)
-        {
-            if (!b.alive)
-                continue; // tombstone
-            o.append(exch);
-            o.appendByte('\t');
-            o.append(b.queue);
-            o.appendByte('\t');
-            o.appendByte(b.toExchange ? 'e' : 'q');
-            o.appendByte('\t');
-            o.append(b.key);
-            o.appendByte('\n');
-        }
+    static immutable string[4] KINDS = ["direct", "fanout", "topic", "headers"];
+    foreach (x, t; gExchanges)
+        dg(x, KINDS[t], x in gExchFlags ? gExchFlags[x] : 2, x in gExchangeAE ? gExchangeAE[x] : null);
+}
+
+/// ditto
+package void amqpEachBinding(scope void delegate(string from, string to, bool toExchange, string key,
+        scope const(ubyte)[] args) dg) @trusted
+{
+    foreach (x, ref all; gBindings)
+        foreach (ref b; all)
+            if (b.alive)
+                dg(x, b.queue, b.toExchange, b.key, b.args);
+}
+
+/// Those who consume, over all threads and both protocols, each queue's in the order they came.
+/// `active`: it may take now (one that is not waits behind the single active one).
+package void amqpEachConsumer(scope void delegate(string queue, int priority, bool active) dg) @trusted
+{
+    static struct One
+    {
+        string queue;
+        int priority;
+        bool active;
+    }
+
+    One[] all;
+    amqpRegEnsure();
+    synchronized (gAmqpRegMutex)
+        foreach (q, ref u; gConsumersOf)
+            foreach (ref x; u.all)
+                all ~= One(q, x.prio, u.line is null || u.line.mine(x.id, int.max));
+    foreach (ref x; all)
+        dg(x.queue, x.priority, x.active);
+}
+
+/// The arguments of `argForm`, one after the other.
+package void eachArg(scope const(ubyte)[] form, scope void delegate(string name, char type, scope const(char)[] value) dg)
+{
+    while (form.length >= 3 && form.length >= 3 + form[2] && form[0] < QUEUE_ARGS.length)
+    {
+        dg(QUEUE_ARGS[form[0]], cast(char) form[1], cast(const(char)[]) form[3 .. 3 + form[2]]);
+        form = form[3 + form[2] .. $];
+    }
 }
 
 version (DreadsDashboard)
@@ -1100,7 +1121,7 @@ version (DreadsDashboard)
     package void amqpLive(ref ByteBuffer o) nothrow @trusted
     {
         import dreads.amqp10 : a10Live;
-        import dreads.skinview : jsonField, jsonName, jsonNext, jsonNumber, jsonText, MOST;
+        import dreads.skinview : jsonField, jsonFlag, jsonName, jsonNext, jsonNumber, jsonText, MOST;
 
         long[string] held; // queue -> delivered and not settled
         size_t n;
@@ -1123,6 +1144,25 @@ version (DreadsDashboard)
                 jsonField(o, "channels", c.chans.length);
                 jsonField(o, "consumers", c.consumerCount);
                 jsonField(o, "unacked", c.unacked.length);
+                if (gConfig.mgmtPort)
+                {
+                    jsonName(o, "chans");
+                    o.append("[");
+                    foreach (no, ref ch; c.chans)
+                    {
+                        jsonNext(o);
+                        o.append("{");
+                        jsonField(o, "number", no);
+                        auto takes = (cast(ulong) no << 32 | ch.openGen) in c.chanConsumers;
+                        jsonField(o, "consumers", takes ? *takes : 0);
+                        jsonField(o, "unacked", ch.unackedN);
+                        jsonField(o, "prefetch", ch.prefetch);
+                        jsonFlag(o, "confirm", ch.confirmMode);
+                        jsonFlag(o, "transactional", ch.txMode);
+                        o.append("}");
+                    }
+                    o.append("]");
+                }
                 o.append("}");
             }
             a10Live(o, held, n);
@@ -5848,12 +5888,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 try
                     if (auto pfx = (cast(string) ex) in gExchFlags)
                         if (*pfx & 8) // internal: only e2e routing may reach it
-                        {
-                            channelClose(o, chan, 403,
-                                    "ACCESS_REFUSED - cannot publish to internal exchange", 60, 40);
-                            dropChan(c, chan);
-                            return true;
-                        }
+                            return refuse(c, o, chan, 403, 60, 40, "ACCESS_REFUSED - cannot publish to internal exchange '", ex, "' in vhost '/'");
                 catch (Exception)
                 {
                 }
@@ -5973,7 +6008,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     // unacked record. recCopy is per-call (stack).
                     ByteBuffer recCopy;
                     recCopy.append(cast(const(char)[]) pay.data);
-                    immutable remaining = gAmqpLen !is null ? gAmqpLen(getKey) : 0;
+                    immutable remaining = queueDepth(q); // every priority level
                     immutable gtag = c.nextTag++;
                     if (auto flow = tFlows.of(q))
                         flow.went++;
@@ -7984,36 +8019,17 @@ private void amqpRegRemove(ulong connId) nothrow @trusted
     }
 }
 
-/// Management API: serialize the live AMQP connections as JSON. Runs on the
-/// mgmt thread — reads the shared registry under the mutex (a pure copy, no
-/// conn touched). name = "host:port", the RabbitMQ connection identifier.
-public void amqpConnectionsJson(ref ByteBuffer o) nothrow @trusted
+/// Management API: the connections there are. Runs on the main thread, and reads the shared
+/// registry under its mutex. name = "host:port".
+package void amqpEachConnection(scope void delegate(string name, string user, long since) dg) @trusted
 {
-    o.append("[");
-    if (gAmqpRegMutex !is null)
-    {
-        try
-        {
-            gAmqpRegMutex.lock();
-            scope (exit)
-                gAmqpRegMutex.unlock();
-            foreach (i, ref e; gAmqpReg)
-            {
-                if (i)
-                    o.append(",");
-                o.append(`{"name":"`);
-                amqpJsonStr(o, e.name[0 .. e.nameLen]);
-                o.append(`","user":"`);
-                amqpJsonStr(o, e.userLen ? e.user[0 .. e.userLen] : cast(char[]) "guest");
-                o.append(`","vhost":"/","protocol":"AMQP 0-9-1","state":"running",`);
-                o.append(`"channels":0,"node":"dreads@localhost"}`);
-            }
-        }
-        catch (Exception)
-        {
-        }
-    }
-    o.append("]");
+    if (gAmqpRegMutex is null)
+        return;
+    AmqpConnEntry[] all;
+    synchronized (gAmqpRegMutex)
+        all = gAmqpReg.dup;
+    foreach (ref e; all)
+        dg(e.name[0 .. e.nameLen].idup, e.userLen ? e.user[0 .. e.userLen].idup : "guest", e.connectedMs);
 }
 
 /// Management API: request-close every connection whose name == `name` (or ALL
@@ -8046,19 +8062,6 @@ public size_t amqpKillConnection(scope const(char)[] name) nothrow @trusted
     return n;
 }
 
-private void amqpJsonStr(ref ByteBuffer o, scope const(char)[] s) nothrow @trusted
-{
-    foreach (ch; s)
-    {
-        if (ch == '"' || ch == '\\')
-        {
-            o.appendByte('\\');
-            o.appendByte(ch);
-        }
-        else if (cast(ubyte) ch >= 0x20)
-            o.appendByte(ch);
-    }
-}
 private __gshared ulong gDrSecret; // keyed into the reply token (anti-forgery)
 
 /// Weak keyed hash for the reply token (anti-tamper, not crypto: the java

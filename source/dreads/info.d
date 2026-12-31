@@ -25,6 +25,12 @@ public Role myRole() @nogc nothrow
 private __gshared long gStartMs;
 private __gshared char[40] gRunId = '0';
 
+/// Since when it runs.
+public long infoStarted() @nogc nothrow @trusted
+{
+    return gStartMs;
+}
+
 /// The server starts now.
 public void infoStart(long nowMs) nothrow @trusted
 {

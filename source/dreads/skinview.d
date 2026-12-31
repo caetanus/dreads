@@ -40,7 +40,8 @@ private shared uint gThreads = 1; // how many there are to tell
 /// Before anybody can ask. (Not a module constructor: they would go in a circle.)
 package void skinsStart()
 {
-    gToldLock = new Mutex;
+    if (gToldLock is null)
+        gToldLock = new Mutex;
 }
 
 private ulong now() @nogc nothrow
@@ -270,7 +271,7 @@ unittest
 // ---------------------------------------------------------------------------- questions
 
 /// One command's answer.
-private struct Answer
+package struct Answer
 {
     ByteBuffer raw;
     Arena arena;
@@ -348,7 +349,7 @@ private const(char)[] digits(return ref char[20] b, ulong v) nothrow @nogc @safe
 
 /// Questions that only read, each about one key: asked together, answered in their order.
 /// (One by one, each is a trip to the main thread and to the key's shard.)
-private struct Reads
+package struct Reads
 {
     ByteBuffer asked;
     ByteBuffer raw;
@@ -465,7 +466,8 @@ package void skinAnswer(scope const(char)[] what, ref ByteBuffer o) @trusted
     o.append("}");
 }
 
-private void tellThreads(ref ByteBuffer o)
+/// What each thread knows alone: `"known":{…},"threads":[…]`.
+package void tellThreads(ref ByteBuffer o)
 {
     awaitTold();
     synchronized (gToldLock)
