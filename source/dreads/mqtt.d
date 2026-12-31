@@ -46,7 +46,7 @@ import vibe.core.sync : LocalManualEvent, TaskMutex, createManualEvent;
 
 import dreads.mem : ByteBuffer;
 import dreads.acl : AclUser, aclUser, aclCheckPassword, aclMayDo, Does;
-import dreads.shard : tShard, ShardMsg, gShardCount;
+import dreads.shard : tShard, ShardMsg;
 import dreads.alloc : MAX_SHARDS;
 
 // ---------------------------------------------------------------------------
@@ -605,11 +605,10 @@ private void shareRelease(ShareSlot s) @trusted nothrow
 /// A shard for message `msgId`, by the number of members of `s` on each, but for `not`. -1: none.
 private int sharePick(ShareSlot s, ulong msgId, int not = -1) @trusted nothrow @nogc
 {
-    import dreads.shard : gShardCount;
 
     ulong total = 0;
     uint[MAX_SHARDS] snap = void;
-    foreach (i; 0 .. gShardCount)
+    foreach (i; 0 .. serving)
     {
         snap[i] = i == not ? 0 : atomicLoad!(MemoryOrder.acq)(s.n[i]);
         total += snap[i];
@@ -617,7 +616,7 @@ private int sharePick(ShareSlot s, ulong msgId, int not = -1) @trusted nothrow @
     if (total == 0)
         return -1;
     ulong pick = mix64(msgId ^ s.h) % total;
-    foreach (i; 0 .. gShardCount)
+    foreach (i; 0 .. serving)
     {
         if (pick < snap[i])
             return i;
@@ -657,9 +656,8 @@ private enum PICK = 5; // slot id u32, shard u8
 /// Who delivers message `msgId` to each shared subscription that `topic` matches.
 private void sharePicks(scope const(char)[] topic, ulong msgId, ref ByteBuffer picks) @trusted nothrow
 {
-    import dreads.shard : gShardCount;
 
-    if (msgId == 0 || gShardCount <= 1 || atomicLoad!(MemoryOrder.acq)(gShareGen) == 0)
+    if (msgId == 0 || serving <= 1 || atomicLoad!(MemoryOrder.acq)(gShareGen) == 0)
         return;
     if (atomicLoad!(MemoryOrder.acq)(gShareGen) != tShareGen)
         shareCopy();
@@ -699,9 +697,9 @@ private uint pickId(scope const(ubyte)[] p) @safe pure nothrow @nogc
 /// shard: yes.)
 private bool shareOwnsDelivery(ShareSlot s, ulong msgId, scope const(ubyte)[] picks) @trusted nothrow @nogc
 {
-    import dreads.shard : tShard, gShardCount;
+    import dreads.shard : tShard;
 
-    if (s is null || s.local || msgId == 0 || gShardCount <= 1)
+    if (s is null || s.local || msgId == 0 || serving <= 1)
         return true;
     for (; picks.length >= PICK; picks = picks[PICK .. $])
         if (pickId(picks) == s.id)
@@ -944,7 +942,7 @@ private ulong[] movedHad(MqttConn c) nothrow
 {
     try
     {
-        auto r = tLastPub[0 .. gShardCount].dup;
+        auto r = tLastPub[0 .. serving].dup;
         if (c.apart == 2 && MonoTime.currTime <= c.moving.until)
             foreach (i, ref x; r)
                 if (i >= c.moving.had.length || c.moving.at[i] > c.moving.had[i])
@@ -2148,7 +2146,7 @@ pragma(inline, true)
 private void mqttDeliver(scope const(char)[] topic, scope const(char)[] payload, bool retain, ulong seq,
         ubyte pubQos, MqttConn publisher, scope const(char)[] props) nothrow @trusted
 {
-    immutable alone = gShardCount <= 1;
+    immutable alone = serving <= 1;
     if (!alone && atomicLoad!(MemoryOrder.acq)(gShareGen) != 0)
         return deliverPicked(topic, payload, retain, seq, pubQos, publisher, props);
     mqttDeliverLocal(topic, payload, retain, seq, pubQos, publisher, props);
@@ -3168,6 +3166,8 @@ private void mqttRedeliver(MqttConn c) nothrow @trusted
 
 /// `mqtt-durable-queue`
 public __gshared bool gMqttDurable;
+/// How many threads serve clients (shards, or those of --threads).
+public __gshared uint serving = 1;
 
 private enum JOURNAL_EVERY = 100.msecs;
 private MqttConn[] tJournal; // sessions with something to write
@@ -3626,7 +3626,7 @@ private void fireWill(MqttConn c) nothrow @trusted
         return;
     }
     immutable rseq = c.willRetain ? atomicOp!"+="(gMqttRetainSeq, 1)
-        : (gShardCount > 1 ? nextPubId() : 0);
+        : (serving > 1 ? nextPubId() : 0);
     mqttDeliver(c.willTopic, cast(const(char)[]) c.willPayload, c.willRetain,
             rseq, 0, null, c.willProps);
     if (c.willRetain)
@@ -3982,7 +3982,7 @@ private bool mqttResumeXShard(MqttConn newc) nothrow @trusted
     mv.had = parked.had;
     mv.turned = MonoTime.currTime;
     try
-        mv.at = tLastPub[0 .. gShardCount].dup;
+        mv.at = tLastPub[0 .. serving].dup;
     catch (Exception)
     {
     }
@@ -5675,7 +5675,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                     {
                         atomicOp!"+="(gMqttMessages, 1);
                         immutable rseq = retain ? atomicOp!"+="(gMqttRetainSeq, 1)
-                    : (gShardCount > 1 ? nextPubId() : 0); // id only matters with a fan-out
+                    : (serving > 1 ? nextPubId() : 0); // id only matters with a fan-out
                         mqttDeliver(topic, payload, retain, rseq, qos, c, props);
                         if (retain)
                             retainedKeep(topic);
@@ -5692,7 +5692,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             {
                 atomicOp!"+="(gMqttMessages, 1);
                 immutable rseq = retain ? atomicOp!"+="(gMqttRetainSeq, 1)
-                    : (gShardCount > 1 ? nextPubId() : 0); // id only matters with a fan-out
+                    : (serving > 1 ? nextPubId() : 0); // id only matters with a fan-out
                 mqttDeliver(topic, payload, retain, rseq, qos, c, props);
                 if (retain)
                     retainedKeep(topic);

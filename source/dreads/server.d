@@ -2146,6 +2146,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             {
                 forEachPartition(() nothrow { maintEvictionTick(); });
                 runEvictionCycle();
+                mqttSecond();
                 aofWriteAll();
             }
             else
@@ -2239,11 +2240,14 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
 
             gMqttSysBytes = gConfig.mqttSysBytes; // opt-in $SYS/broker/bytes/*
         }
-        import dreads.mqtt : gMqttSubTotal, gMqttConnBcast, gMqttDurable, gMqttExec, gMqttFlush, gMqttResume;
+        import dreads.mqtt : gMqttSubTotal, gMqttConnBcast, gMqttDurable, gMqttExec, gMqttFlush, gMqttResume, serving;
 
         gMqttDurable = gConfig.mqttDurableQueue;
+        serving = sharded() ? servingThreads() : 1;
         gMqttFlush = () nothrow {
-            if (gReplicator is null)
+            if (gThreadsPolicy)
+                aofBeforeReply();
+            else if (gReplicator is null)
                 myAof().flush();
         };
         gMqttExec = (scope const(char)[][] args, ref ByteBuffer reply) nothrow {
@@ -2370,8 +2374,8 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             import dreads.kafka : gKafkaShardPorts;
             import dreads.shard : gShardCount;
 
-            gKafkaShardPorts = gConfig.kafkaShardPorts;
-            if (gKafkaShardPorts && gShardCount > 1)
+            gKafkaShardPorts = gConfig.kafkaShardPorts && !gThreadsPolicy; // (each thread reaches every partition)
+            if (gKafkaShardPorts && gShardCount > 1 && !gThreadsPolicy)
             {
                 immutable ushort p0 = cast(ushort)(gConfig.kafkaPort + 1);
                 listenTCP(p0, delegate(TCPConnection conn) @trusted nothrow {
@@ -5493,58 +5497,9 @@ private void shardDrainLoop() nothrow
             amqpApplyCtl(p);
             ctlDone(cast(size_t) meta, tShard);
         }
-        else if (cast(ShardMsg) kind == ShardMsg.mqttConnect)
-        {
-            // MQTT client-id takeover fan-in: close our older session for the id
-            import dreads.mqtt : mqttTakeover;
-
-            if (p.length >= 8)
-            {
-                ulong gen = 0;
-                foreach (k; 0 .. 8)
-                    gen = (gen << 8) | p[k];
-                mqttTakeover(cast(const(char)[]) p[8 .. $], gen);
-            }
-        }
-        else if (cast(ShardMsg) kind == ShardMsg.mqttResume)
-        {
-            // cross-shard reconnect handshake: freeze our parked session for this id
-            import dreads.mqtt : mqttResumeSignal;
-
-            if (p.length)
-                mqttResumeSignal(cast(const(char)[]) p[1 .. $], p[0]);
-        }
-        else if (cast(ShardMsg) kind == ShardMsg.mqttPub)
-        {
-            // MQTT skin fan-in: deliver to THIS thread's topic trie / retained map
-            import dreads.mqtt : mqttDeliverLocal;
-
-            if (p.length >= 12)
-            {
-                immutable ubyte pubQos = p[1];
-                ulong seq = 0;
-                foreach (k; 0 .. 8)
-                    seq = (seq << 8) | p[2 + k];
-                immutable size_t tl = (cast(size_t) p[10] << 8) | p[11];
-                // [topic][propsLen u32][props][picksLen u16][picks][payload]
-                if (12 + tl + 4 <= p.length)
-                {
-                    size_t po = 12 + tl;
-                    immutable size_t pl = (cast(size_t) p[po] << 24) | (cast(size_t) p[po + 1] << 16)
-                        | (cast(size_t) p[po + 2] << 8) | p[po + 3];
-                    po += 4;
-                    immutable size_t ks = po + pl + 2; // the picks
-                    if (ks <= p.length)
-                    {
-                        immutable size_t kl = (cast(size_t) p[ks - 2] << 8) | p[ks - 1];
-                        if (ks + kl <= p.length)
-                            mqttDeliverLocal(cast(const(char)[]) p[12 .. 12 + tl],
-                                    cast(const(char)[]) p[ks + kl .. $], (p[0] & 1) != 0, seq,
-                                    pubQos, null, cast(const(char)[]) p[po .. po + pl], p[ks .. ks + kl], p[0] >> 1);
-                    }
-                }
-            }
-        }
+        else if (cast(ShardMsg) kind == ShardMsg.mqttPub || cast(ShardMsg) kind == ShardMsg.mqttConnect
+                || cast(ShardMsg) kind == ShardMsg.mqttResume)
+            skinMsg(cast(ShardMsg) kind, p, meta);
         else if (cast(ShardMsg) kind == ShardMsg.pub)
         {
             // cross-shard keyspace notification / script publish (phase 2.5c):
@@ -6426,13 +6381,13 @@ private void kafkaGroupHopImpl(scope const(char)[] routingKey,
         scope const(ubyte)[] req, ref ByteBuffer reply) nothrow @trusted
 {
     import dreads.kafkagroup : kgroupApply;
-    import dreads.shard : tShard, acquireShardPending, releaseShardPending,
-        shardEnqueue, shardWake, ShardMsg, shardOfSlot;
+    import dreads.shard : tShard, acquireShardPending, releaseShardPending, ShardMsg, shardOfSlot;
     import dreads.slots : keyToSlot;
 
     immutable owner = sharded() ? cast(int) shardOfSlot(keyToSlot(routingKey))
         : cast(int) tShard;
-    if (!sharded() || cast(uint) owner == tShard)
+    immutable at = gThreadsPolicy ? partHome(owner) : cast(uint) owner; // (which thread has the group)
+    if (!sharded() || at == tShard)
     {
         kgroupApply(req, reply);
         return;
@@ -6451,8 +6406,7 @@ private void kafkaGroupHopImpl(scope const(char)[] routingKey,
     *cast(ulong*) space.ptr = cast(ulong) cast(void*) pnd;
     space[8 .. 8 + req.length] = req[];
     hb.grow(8 + req.length);
-    shardEnqueue(cast(uint) owner, hb.data, null, tShard, ShardMsg.kafkaGroup);
-    shardWake(cast(uint) owner);
+    skinSend(at, hb.data, tShard, ShardMsg.kafkaGroup);
     while (!pnd.ready)
     {
         immutable ec = pnd.done.emitCount;
@@ -6484,8 +6438,14 @@ private int kafkaFetchDirect(scope const(char)[] key, long from, int maxN,
     import dreads.obj : ObjType;
     import dreads.list : ListSeekHint;
 
-    if (sharded() && cast(uint) shardOfSlot(keyToSlot(key)) != tShard)
+    immutable owner = sharded() ? cast(uint) shardOfSlot(keyToSlot(key)) : tShard;
+    if (owner != tShard && !gThreadsPolicy)
         return -1; // not the owner: caller takes the data-plane hop
+    if (gThreadsPolicy) // (every partition is here)
+        partBegin(owner);
+    scope (exit)
+        if (gThreadsPolicy)
+            partEnd(owner);
     bool wrong;
     auto ks = sharded() ? myKeyspace2(gConfig.kafkaDb) : &gDbs[gConfig.kafkaDb];
     auto obj = ks.lookupTyped(key, ObjType.list, wrong);
@@ -6532,8 +6492,14 @@ private long kafkaLenDirect(scope const(char)[] key) nothrow @trusted
     import dreads.slots : keyToSlot;
     import dreads.obj : ObjType;
 
-    if (sharded() && cast(uint) shardOfSlot(keyToSlot(key)) != tShard)
+    immutable owner = sharded() ? cast(uint) shardOfSlot(keyToSlot(key)) : tShard;
+    if (owner != tShard && !gThreadsPolicy)
         return -1;
+    if (gThreadsPolicy)
+        partBegin(owner);
+    scope (exit)
+        if (gThreadsPolicy)
+            partEnd(owner);
     bool wrong;
     auto ks = sharded() ? myKeyspace2(gConfig.kafkaDb) : &gDbs[gConfig.kafkaDb];
     auto obj = ks.lookupTyped(key, ObjType.list, wrong);
@@ -6834,6 +6800,106 @@ private void amqpInstallHooks() nothrow
     gAmqpMayWait = () nothrow => Task.getThis() != tDrainer;
 }
 
+/// What the threads that serve a skin's clients tell each other, on any of them (shards or threads).
+private void skinMsg(ShardMsg kind, scope const(ubyte)[] p, ulong meta) nothrow @trusted
+{
+    switch (kind)
+    {
+    case ShardMsg.mqttConnect:
+        {
+            // MQTT client-id takeover fan-in: close our older session for the id
+            import dreads.mqtt : mqttTakeover;
+
+            if (p.length >= 8)
+            {
+                ulong gen = 0;
+                foreach (k; 0 .. 8)
+                    gen = (gen << 8) | p[k];
+                mqttTakeover(cast(const(char)[]) p[8 .. $], gen);
+            }
+            return;
+        }
+    case ShardMsg.mqttResume:
+        {
+            // cross-shard reconnect handshake: freeze our parked session for this id
+            import dreads.mqtt : mqttResumeSignal;
+
+            if (p.length)
+                mqttResumeSignal(cast(const(char)[]) p[1 .. $], p[0]);
+            return;
+        }
+    case ShardMsg.mqttPub:
+        {
+            // MQTT skin fan-in: deliver to THIS thread's topic trie / retained map
+            import dreads.mqtt : mqttDeliverLocal;
+
+            if (p.length >= 12)
+            {
+                immutable ubyte pubQos = p[1];
+                ulong seq = 0;
+                foreach (k; 0 .. 8)
+                    seq = (seq << 8) | p[2 + k];
+                immutable size_t tl = (cast(size_t) p[10] << 8) | p[11];
+                // [topic][propsLen u32][props][picksLen u16][picks][payload]
+                if (12 + tl + 4 <= p.length)
+                {
+                    size_t po = 12 + tl;
+                    immutable size_t pl = (cast(size_t) p[po] << 24) | (cast(size_t) p[po + 1] << 16)
+                        | (cast(size_t) p[po + 2] << 8) | p[po + 3];
+                    po += 4;
+                    immutable size_t ks = po + pl + 2; // the picks
+                    if (ks <= p.length)
+                    {
+                        immutable size_t kl = (cast(size_t) p[ks - 2] << 8) | p[ks - 1];
+                        if (ks + kl <= p.length)
+                            mqttDeliverLocal(cast(const(char)[]) p[12 .. 12 + tl],
+                                    cast(const(char)[]) p[ks + kl .. $], (p[0] & 1) != 0, seq,
+                                    pubQos, null, cast(const(char)[]) p[po .. po + pl], p[ks .. ks + kl], p[0] >> 1);
+                    }
+                }
+            }
+            return;
+        }
+    default:
+    }
+}
+
+/// How many threads serve clients; between commands `tShard` is this one's number.
+private uint servingThreads() nothrow @nogc
+{
+    import dreads.shard : gShardCount;
+
+    return gThreadsPolicy ? gConfig.threads : gShardCount;
+}
+
+/// To another of them. May wait for room, but for a message sent while messages are handled.
+private void skinSend(uint to, scope const(ubyte)[] p, ulong meta, ShardMsg k) nothrow
+{
+    import dreads.shard : shardEnqueue, shardWake;
+
+    if (!gThreadsPolicy)
+    {
+        if (tInDrain)
+            return sendNoWait(to, p, k, null, meta);
+        shardEnqueue(to, p, null, meta, k);
+        shardWake(to);
+        return;
+    }
+    switch (k)
+    {
+    case ShardMsg.mqttPub:
+        return threadSend(to, p, null, meta, TMsg.mqttPub);
+    case ShardMsg.mqttConnect:
+        return threadSend(to, p, null, meta, TMsg.mqttConnect);
+    case ShardMsg.mqttResume:
+        return threadSend(to, p, null, meta, TMsg.mqttResume);
+    case ShardMsg.kafkaGroup:
+        return threadSend(to, p, null, meta, TMsg.kafkaGroup);
+    default:
+        assert(false);
+    }
+}
+
 // Fan an MQTT publish out to every OTHER shard's local topic trie (the MQTT
 // skin — same fabric and gating pattern as shardPubFanout). Wire:
 // [u8 retain][u16 topicLen][topic][payload]. Retained messages fan out even
@@ -6842,7 +6908,7 @@ private void amqpInstallHooks() nothrow
 // Wire: [u64 gen BE][clientId]. Each shard closes its own older session for id.
 private void shardMqttConnBcast(scope const(char)[] clientId, ulong gen) nothrow
 {
-    import dreads.shard : gShardCount, tShard, shardEnqueue, shardWake, ShardMsg, sharded;
+    import dreads.shard : sharded, tShard;
 
     if (!sharded())
         return;
@@ -6856,12 +6922,9 @@ private void shardMqttConnBcast(scope const(char)[] clientId, ulong gen) nothrow
         space[k] = cast(ubyte)(gen >> ((7 - k) * 8));
     space[8 .. $] = cast(const(ubyte)[]) clientId[];
     mb.grow(len);
-    foreach (uint s2; 0 .. gShardCount)
+    foreach (uint s2; 0 .. servingThreads())
         if (s2 != tShard)
-        {
-            shardEnqueue(s2, mb.data, null, tShard, ShardMsg.mqttConnect);
-            shardWake(s2);
-        }
+            skinSend(s2, mb.data, tShard, ShardMsg.mqttConnect);
 }
 
 /// Cross-shard reconnect handshake (dreads.mqtt): ask `dstShard` to freeze the
@@ -6870,15 +6933,14 @@ private void shardMqttConnBcast(scope const(char)[] clientId, ulong gen) nothrow
 /// waits on the session's `frozen` flag).
 private void shardMqttResume(uint dstShard, scope const(char)[] clientId) nothrow
 {
-    import dreads.shard : tShard, shardEnqueue, shardWake, ShardMsg, sharded;
+    import dreads.shard : sharded, tShard;
 
     if (!sharded())
         return;
     ByteBuffer mb;
     mb.appendByte(cast(char) tShard); // where it goes
     mb.append(clientId);
-    shardEnqueue(dstShard, mb.data, null, tShard, ShardMsg.mqttResume);
-    shardWake(dstShard);
+    skinSend(dstShard, mb.data, tShard, ShardMsg.mqttResume);
 }
 
 private void shardMqttFanout(scope const(char)[] topic, scope const(char)[] msg,
@@ -6888,7 +6950,7 @@ private void shardMqttFanout(scope const(char)[] topic, scope const(char)[] msg,
     import core.atomic : atomicLoad, MemoryOrder;
 
     import dreads.mqtt : gMqttSubTotal;
-    import dreads.shard : gShardCount, tShard, shardEnqueue, shardWake, ShardMsg, sharded;
+    import dreads.shard : sharded, tShard;
 
     if (!sharded())
         return;
@@ -6949,17 +7011,9 @@ private void shardMqttFanout(scope const(char)[] topic, scope const(char)[] msg,
     w += picks.length;
     space[w .. $] = cast(const(ubyte)[]) msg[];
     buf.grow(len);
-    foreach (uint s2; 0 .. gShardCount)
-        if (s2 != tShard && (only < 0 || only == s2))
-        {
-            if (tInDrain) // (a session or a shared subscription that moved: see mqtt.d, sendOn)
-            {
-                sendNoWait(s2, buf.data, ShardMsg.mqttPub, null, tShard);
-                continue;
-            }
-            shardEnqueue(s2, buf.data, null, tShard, ShardMsg.mqttPub);
-            shardWake(s2);
-        }
+    foreach (uint s2; 0 .. servingThreads())
+        if (s2 != tShard && (only < 0 || only == s2)) // (from the drain: a session or a shared subscription that moved)
+            skinSend(s2, buf.data, tShard, ShardMsg.mqttPub);
 }
 
 // Copy a hopped BLOCKING command out of the transient ring slice and park a
@@ -10082,62 +10136,7 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
     catch (Exception)
     {
     }
-    if (gConfig.mqttPort != 0)
-    {
-        import dreads.mqtt : serveMqttClient;
-
-        try
-        {
-            listenTCP(gConfig.mqttPort, delegate(TCPConnection conn) @trusted nothrow {
-                skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn); });
-            }, sopts);
-            if (gConfig.mqttTlsPort != 0)
-                listenTCP(gConfig.mqttTlsPort, delegate(TCPConnection conn) @trusted nothrow {
-                    skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, true); });
-                }, sopts);
-            if (gConfig.mqttWsPort != 0)
-                listenTCP(gConfig.mqttWsPort, delegate(TCPConnection conn) @trusted nothrow {
-                    skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, false, true); });
-                }, sopts);
-            if (gConfig.mqttWssPort != 0)
-                listenTCP(gConfig.mqttWssPort, delegate(TCPConnection conn) @trusted nothrow {
-                    skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, true, true); });
-                }, sopts);
-        }
-        catch (Exception)
-        {
-        }
-    }
-    amqpListenHere(sopts);
-    if (gConfig.kafkaPort != 0)
-    {
-        import dreads.kafka : serveKafkaClient;
-
-        try
-        {
-            listenTCP(gConfig.kafkaPort, delegate(TCPConnection conn) @trusted nothrow {
-                skinServe(conn, () nothrow { serveKafkaClient(conn); }, true);
-            }, sopts);
-            if (gConfig.kafkaTlsPort != 0)
-                listenTCP(gConfig.kafkaTlsPort, delegate(TCPConnection conn) @trusted nothrow {
-                    skinServe(conn, () nothrow { serveKafkaClient(conn, true); }, true);
-                }, sopts);
-            // THIS shard's dedicated port, advertised as node `sid`. The shared
-            // base port above still round-robins for clients that cannot route;
-            // a partition-aware client comes straight here for the partitions
-            // this shard owns, and never makes us hop.
-            if (gConfig.kafkaShardPorts)
-            {
-                immutable ushort ps = cast(ushort)(gConfig.kafkaPort + 1 + sid);
-                listenTCP(ps, delegate(TCPConnection conn) @trusted nothrow {
-                    skinServe(conn, () nothrow { serveKafkaClient(conn); }, true);
-                }, TCPListenOptions.reuseAddress);
-            }
-        }
-        catch (Exception)
-        {
-        }
-    }
+    skinsListenHere(sopts, sid);
     version (DreadsDashboard)
         dashShardTimer();
     // per-shard maintenance (phase 2.5c): each shard reaps its OWN expired keys
@@ -11015,7 +11014,11 @@ private enum TMsg : uint
     aclSet,
     aclLog,
     amqpCtl, // ditto
-    amqpDry // a queue has something again (amqpdry.d)
+    amqpDry, // a queue has something again (amqpdry.d)
+    mqttPub, // as in ShardMsg, these four
+    mqttConnect,
+    mqttResume,
+    kafkaGroup
 }
 
 private __gshared ShardInboundT[] gThreadIn;
@@ -11125,6 +11128,11 @@ private void threadMsgLoop() nothrow
                 lane.pop();
             }
         }
+        {
+            import dreads.mqtt : mqttFlushDirty;
+
+            mqttFlushDirty(); // what was delivered in this pass goes out
+        }
     }
 }
 
@@ -11213,6 +11221,20 @@ private void threadMsg(scope const(ubyte)[] p, void* tag, ulong meta, TMsg k) no
             import dreads.amqpdry : dryMsg;
 
             return dryMsg(p, meta);
+        }
+    case TMsg.mqttPub:
+        return skinMsg(ShardMsg.mqttPub, p, meta);
+    case TMsg.mqttConnect:
+        return skinMsg(ShardMsg.mqttConnect, p, meta);
+    case TMsg.mqttResume:
+        return skinMsg(ShardMsg.mqttResume, p, meta);
+    case TMsg.kafkaGroup:
+        {
+            import dreads.kafkagroup : kgroupApply;
+
+            ByteBuffer said; // (on the stack: the send may wait)
+            kgroupApply(p[8 .. $], said); // (one step of the group: nothing in it waits)
+            return threadSend(cast(uint) meta, said.data, cast(void*)*cast(const(ulong)*) p.ptr, 0, TMsg.reply);
         }
     case TMsg.block:
     case TMsg.cmd:
@@ -11479,9 +11501,7 @@ private bool partMultiKey(ref Conn c, const ref RVal cmd, int op, ref ByteBuffer
 private string notWithThreads() nothrow @nogc
 {
     with (gConfig)
-        return shards > 1 ? "shards > 1 (one or the other)" : raftNodeId != 0 ? "raft"
-            : mqttPort || mqttWsPort || mqttWssPort || mqttTlsPort ? "a port for MQTT"
-            : kafkaPort || kafkaTlsPort ? "a port for Kafka" : sqsPort ? "a port for SQS" : null;
+        return shards > 1 ? "shards > 1 (one or the other)" : raftNodeId != 0 ? "raft" : null;
 }
 
 private bool threadsRefused(int op, scope const(char)[] lname) @nogc nothrow
@@ -11780,6 +11800,67 @@ private void amqpListenHere(TCPListenOptions sopts) nothrow
     }
 }
 
+/// The ports of the skins on one more thread, `sid`.
+private void skinsListenHere(TCPListenOptions sopts, uint sid) nothrow @trusted
+{
+    if (gConfig.mqttPort != 0)
+    {
+        import dreads.mqtt : serveMqttClient;
+
+        try
+        {
+            listenTCP(gConfig.mqttPort, delegate(TCPConnection conn) @trusted nothrow {
+                skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn); });
+            }, sopts);
+            if (gConfig.mqttTlsPort != 0)
+                listenTCP(gConfig.mqttTlsPort, delegate(TCPConnection conn) @trusted nothrow {
+                    skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, true); });
+                }, sopts);
+            if (gConfig.mqttWsPort != 0)
+                listenTCP(gConfig.mqttWsPort, delegate(TCPConnection conn) @trusted nothrow {
+                    skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, false, true); });
+                }, sopts);
+            if (gConfig.mqttWssPort != 0)
+                listenTCP(gConfig.mqttWssPort, delegate(TCPConnection conn) @trusted nothrow {
+                    skinServe(conn, () nothrow { if (mqttLoadWait()) serveMqttClient(conn, true, true); });
+                }, sopts);
+        }
+        catch (Exception)
+        {
+        }
+    }
+    amqpListenHere(sopts);
+    if (gConfig.kafkaPort != 0)
+    {
+        import dreads.kafka : serveKafkaClient;
+
+        try
+        {
+            listenTCP(gConfig.kafkaPort, delegate(TCPConnection conn) @trusted nothrow {
+                skinServe(conn, () nothrow { serveKafkaClient(conn); }, true);
+            }, sopts);
+            if (gConfig.kafkaTlsPort != 0)
+                listenTCP(gConfig.kafkaTlsPort, delegate(TCPConnection conn) @trusted nothrow {
+                    skinServe(conn, () nothrow { serveKafkaClient(conn, true); }, true);
+                }, sopts);
+            // THIS shard's dedicated port, advertised as node `sid`. The shared
+            // base port above still round-robins for clients that cannot route;
+            // a partition-aware client comes straight here for the partitions
+            // this shard owns, and never makes us hop.
+            if (gConfig.kafkaShardPorts && !gThreadsPolicy)
+            {
+                immutable ushort ps = cast(ushort)(gConfig.kafkaPort + 1 + sid);
+                listenTCP(ps, delegate(TCPConnection conn) @trusted nothrow {
+                    skinServe(conn, () nothrow { serveKafkaClient(conn); }, true);
+                }, TCPListenOptions.reuseAddress);
+            }
+        }
+        catch (Exception)
+        {
+        }
+    }
+}
+
 private void policyThreadEntry(uint i, ushort port) nothrow
 {
     import dreads.alloc : gAllocShard, setAllocShard;
@@ -11821,10 +11902,18 @@ private void policyThreadEntry(uint i, ushort port) nothrow
             listenTCP(gConfig.tlsPort, delegate(TCPConnection conn) @trusted nothrow {
                 serveClient(conn, true);
             }, TCPListenOptions.reuseAddress | TCPListenOptions.reusePort);
-        amqpListenHere(TCPListenOptions.reuseAddress | TCPListenOptions.reusePort);
+        skinsListenHere(TCPListenOptions.reuseAddress | TCPListenOptions.reusePort, i);
         if (gConfig.amqpPort != 0)
             cast(void) setTimer(50.msecs, () @trusted nothrow { amqpTtlTick(); }, true);
-        cast(void) setTimer(1.seconds, () nothrow { pubsubTapExpire(nowMs()); idleTick(); }, true);
+        if (gConfig.mqttPort != 0)
+            cast(void) setTimer(50.msecs, () @trusted nothrow { mqttLoadTick(); }, true);
+        if (gConfig.kafkaPort != 0)
+            cast(void) setTimer(50.msecs, () @trusted nothrow {
+                import dreads.kafkagroup : kgroupSweep;
+
+                kgroupSweep(); // group barriers/evictions on THIS shard
+            }, true);
+        cast(void) setTimer(1.seconds, () nothrow { pubsubTapExpire(nowMs()); idleTick(); mqttSecond(); }, true);
         version (DreadsDashboard)
             dashShardTimer();
     }
@@ -18196,7 +18285,7 @@ private bool mqttLoadMine(ulong load) nothrow @trusted
 {
     import dreads.mqtt : MQTT_RETAINED_PREFIX, MQTT_SESSION_PREFIX, mqttLoadBegin, mqttLoadEnd,
         mqttReplyFields, mqttRetainedLoad, mqttSessionRestore;
-    import dreads.shard : myKeyspace;
+    import dreads.shard : myKeyspace, tShard;
 
     if (!raftCaughtUp())
         return false;
@@ -18210,13 +18299,26 @@ private bool mqttLoadMine(ulong load) nothrow @trusted
     try
     {
         ByteBuffer names, got; // names: each after its length
-        foreach (k, ref v; *(sharded() ? myKeyspace(db) : &gDbs[db]))
-            if (begins(k, MQTT_RETAINED_PREFIX) || begins(k, MQTT_SESSION_PREFIX))
+        void look(ref Keyspace ks) nothrow
+        {
+            foreach (k, ref v; ks)
+                if (begins(k, MQTT_RETAINED_PREFIX) || begins(k, MQTT_SESSION_PREFIX))
+                {
+                    uint n = cast(uint) k.length;
+                    names.append((cast(const(char)*)&n)[0 .. 4]);
+                    names.append(k);
+                }
+        }
+
+        if (gThreadsPolicy)
+            for (uint p = tShard; p < T_PARTS; p += gConfig.threads) // (see partHome)
             {
-                uint n = cast(uint) k.length;
-                names.append((cast(const(char)*)&n)[0 .. 4]);
-                names.append(k);
+                partBegin(p);
+                look(*myKeyspace(db));
+                partEnd(p);
             }
+        else
+            look(*(sharded() ? myKeyspace(db) : &gDbs[db]));
         for (size_t at = 0; at < names.length;)
         {
             immutable n = *cast(const(uint)*) names.data[at .. at + 4].ptr;
@@ -18253,14 +18355,13 @@ private bool mqttLoadMine(ulong load) nothrow @trusted
 private bool mqttLoadWait() nothrow
 {
     import dreads.mqtt : mqttLoaded;
-    import dreads.shard : gShardCount;
     import vibe.core.core : sleep;
 
     foreach (_; 0 .. 5000)
     {
         if (atomicLoad!(MemoryOrder.raw)(gAmqpStop))
             return false;
-        if (mqttLoaded(atomicLoad(gMqttLoad), sharded() ? gShardCount : 1))
+        if (mqttLoaded(atomicLoad(gMqttLoad), sharded() ? servingThreads() : 1))
             return true;
         try
             sleep(2.msecs);
@@ -18284,6 +18385,28 @@ private void amqpTtlTick() @trusted nothrow
     flushTracking(0);
 }
 
+/// Each second, on every thread that serves clients.
+private void mqttSecond() @trusted nothrow
+{
+    // $SYS/broker/* stats every ~10 ticks (10s), per shard, to its subscribers
+    if (gConfig.mqttPort != 0)
+    {
+        import dreads.mqtt : mqttPublishSys, mqttExpireRetained, mqttReapOfflineConns;
+
+        // reap v5-message-expired retained messages every tick so dead data
+        // can't pin the retained caps between SUBSCRIBEs (cheap: no-op when
+        // nothing is expired)
+        mqttExpireRetained();
+        mqttReapOfflineConns(); // reap persistent sessions past their expiry
+        static uint sysTick;
+        if (++sysTick >= 10)
+        {
+            sysTick = 0;
+            mqttPublishSys();
+        }
+    }
+}
+
 // Eviction tick for the databases THIS thread owns (see maintExpireTick).
 private void maintEvictionTick() @trusted nothrow
 {
@@ -18304,23 +18427,8 @@ private void maintEvictionTick() @trusted nothrow
     flushTracking(0);
     // (the AMQP x-message-ttl reaper runs on its own fast 50ms timer —
     // amqpTtlTick — so a 1ms-TTL queue expires promptly, RabbitMQ-style)
-    // $SYS/broker/* stats every ~10 ticks (10s), per shard, to its subscribers
-    if (gConfig.mqttPort != 0)
-    {
-        import dreads.mqtt : mqttPublishSys, mqttExpireRetained, mqttReapOfflineConns;
-
-        // reap v5-message-expired retained messages every tick so dead data
-        // can't pin the retained caps between SUBSCRIBEs (cheap: no-op when
-        // nothing is expired)
-        mqttExpireRetained();
-        mqttReapOfflineConns(); // reap persistent sessions past their expiry
-        static uint sysTick;
-        if (++sysTick >= 10)
-        {
-            sysTick = 0;
-            mqttPublishSys();
-        }
-    }
+    if (!gThreadsPolicy) // (which comes here for every partition)
+        mqttSecond();
     // records nobody replied for (an expired key's DEL); the syncer does the rest
     myAof().flush();
 }
