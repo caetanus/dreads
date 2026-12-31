@@ -36,7 +36,7 @@ import dreads.kafkagroup : KGOP_JOIN, KGOP_JOIN_POLL, KGOP_SYNC, KGOP_HEARTBEAT,
     KG_REBALANCE_IN_PROGRESS, KG_MEMBER_ID_REQUIRED, KGOP_DROP, KGOP_SUBSCRIBED,
     KGOP_TXN_INIT, KGOP_TXN_ADD, KGOP_TXN_END, KGOP_TXN_OFFSETS;
 import core.atomic : atomicLoad, atomicOp;
-import std.digest.crc : crc32Of;
+import dreads.crc : crc32, crc32c;
 
 /// Data-plane hook installed by server.d: execute a synthesized RESP command
 /// (args[1] is the routing key) on the owner shard, reply RESP bytes.
@@ -6089,9 +6089,7 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
                 {
                     auto want = (cast(uint) msg[0] << 24) | (cast(uint) msg[1] << 16)
                         | (cast(uint) msg[2] << 8) | msg[3];
-                    auto dg = crc32Of(msg[4 .. $]); // ubyte[4], little-endian digest
-                    immutable uint got = (cast(uint) dg[3] << 24) | (cast(uint) dg[2] << 16)
-                        | (cast(uint) dg[1] << 8) | dg[0];
+                    immutable uint got = crc32(msg[4 .. $]);
                     if (got != want)
                     {
                         err = E_CORRUPT;
@@ -6613,32 +6611,10 @@ unittest // wire helpers round-trip
 }
 
 // ---------------------------------------------------------------------------
-// RecordBatch v2 (magic 2) primitives: CRC-32C, LEB128 varints, zigzag.
+// RecordBatch v2 (magic 2) primitives (CRC-32C is in dreads.crc): LEB128 varints, zigzag.
 // These underpin record-headers support (Produce v3+/Fetch v4+). They ONLY add
 // new code — the v1 MessageSet path is untouched. See the produce/fetch v2
 // integration that consumes them.
-
-/// CRC-32C (Castagnoli, reflected poly 0x82F63B78) — the checksum a v2
-/// RecordBatch carries (distinct from the v1 message's CRC-32/IEEE `crc32Of`).
-private immutable uint[256] CRC32C_TABLE = () {
-    uint[256] t;
-    foreach (i; 0 .. 256)
-    {
-        uint c = cast(uint) i;
-        foreach (_; 0 .. 8)
-            c = (c & 1) ? (0x82F63B78U ^ (c >> 1)) : (c >> 1);
-        t[i] = c;
-    }
-    return t;
-}();
-
-private uint crc32c(scope const(ubyte)[] data) @nogc nothrow pure @safe
-{
-    uint crc = 0xFFFFFFFFU;
-    foreach (b; data)
-        crc = CRC32C_TABLE[(crc ^ b) & 0xFF] ^ (crc >> 8);
-    return crc ^ 0xFFFFFFFFU;
-}
 
 /// LEB128 unsigned varint append.
 private void putUVarint(ref ByteBuffer o, ulong v) @nogc nothrow
@@ -7613,9 +7589,7 @@ private void emitV1Record(ref ByteBuffer o, long offset, scope const(ubyte)[] bl
         putI64(m, rr.ok ? rr.ts : -1);
         putBytesI32(m, rr.key, rr.keyNull || !rr.ok);
         putBytesI32(m, rr.val, rr.valNull || !rr.ok);
-        auto dg = crc32Of(cast(const(ubyte)[]) m.data); // little-endian digest
-        immutable uint crc = (cast(uint) dg[3] << 24) | (cast(uint) dg[2] << 16) | (
-                cast(uint) dg[1] << 8) | dg[0];
+        immutable uint crc = crc32(cast(const(ubyte)[]) m.data);
         putI64(o, offset);
         putI32(o, cast(int)(4 + m.length)); // message size = crc(4) + body
         putI32(o, cast(int) crc); // crc (big-endian on the wire)
