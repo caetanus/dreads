@@ -1,5 +1,7 @@
 module dreads.amqp;
 
+import dreads.stats : Flows;
+
 import dreads.acl : aclMayDo, aclMayDoToAll, AclUser, Does;
 import dreads.fair : letOthers;
 import dreads.tls : TlsLeg, legPump, legTake, legDrainInto, legSend;
@@ -448,7 +450,7 @@ public void queueKey(scope const(char)[] q, ref ByteBuffer o) @nogc nothrow
 /// The backing list for one priority LEVEL of a queue. Level 0 IS the queue's
 /// own key, so a queue without x-max-priority is byte-identical to what it was
 /// and no other call site has to know about levels.
-private void queueKeyPrio(scope const(char)[] q, uint lvl, ref ByteBuffer o) @nogc nothrow
+package void queueKeyPrio(scope const(char)[] q, uint lvl, ref ByteBuffer o) @nogc nothrow
 {
     queueKey(q, o);
     if (lvl == 0)
@@ -1091,6 +1093,144 @@ public void amqpBindingsSnapshot(ref ByteBuffer o) nothrow @trusted
             o.appendByte('\n');
         }
 }
+
+version (DreadsDashboard)
+{
+    /// For the dashboard: this thread's connections of both protocols, and what each queue has at them.
+    package void amqpLive(ref ByteBuffer o) nothrow @trusted
+    {
+        import dreads.amqp10 : a10Live;
+        import dreads.skinview : jsonField, jsonName, jsonNext, jsonNumber, jsonText, MOST;
+
+        long[string] held; // queue -> delivered and not settled
+        size_t n;
+        o.append(`{"conns":[`);
+        try
+        {
+            foreach (c; gConnsById)
+            {
+                if (!c.opened)
+                    continue; // (it is one of AMQP 1.0, or on its way)
+                foreach (t, ref u; c.unacked)
+                    held[u.queue]++;
+                if (++n > MOST)
+                    continue;
+                jsonNext(o);
+                o.append("{");
+                jsonField(o, "name", c.peerName[0 .. c.peerNameLen]);
+                jsonField(o, "user", c.loginUser[0 .. c.loginUserLen]);
+                jsonField(o, "proto", "0-9-1");
+                jsonField(o, "channels", c.chans.length);
+                jsonField(o, "consumers", c.consumerCount);
+                jsonField(o, "unacked", c.unacked.length);
+                o.append("}");
+            }
+            a10Live(o, held, n);
+            o.append("]");
+            jsonField(o, "count", n);
+            jsonName(o, "flows");
+            tFlows.tell(o);
+            jsonName(o, "unacked");
+            o.append("{");
+            bool more;
+            foreach (q, k; held)
+            {
+                if (more)
+                    o.append(",");
+                more = true;
+                jsonText(o, q);
+                o.append(":");
+                jsonNumber(o, k);
+            }
+        }
+        catch (Exception)
+        {
+        }
+        o.append("}}");
+    }
+
+    /// ditto, what every thread knows: the queues, the exchanges and the bindings. `names`: a byte for the
+    /// priorities of each queue told, four for the length of its name, the name.
+    package void amqpKnown(ref ByteBuffer o, ref ByteBuffer names) nothrow @trusted
+    {
+        import dreads.skinview : jsonField, jsonFlag, jsonNext, MOST;
+
+        static immutable string[4] KINDS = ["direct", "fanout", "topic", "headers"];
+        size_t n;
+        o.append(`{"queues":[`);
+        foreach (q, there; gQueues)
+        {
+            if (!there || ++n > MOST)
+                continue;
+            jsonNext(o);
+            o.append("{");
+            jsonField(o, "name", q);
+            immutable f = q in gQueueFlags ? gQueueFlags[q] : 0;
+            jsonFlag(o, "durable", (f & 2) != 0);
+            jsonFlag(o, "exclusive", (f & 4) != 0);
+            jsonFlag(o, "autoDelete", (f & 8) != 0);
+            jsonField(o, "consumers", consumersOf(q));
+            uint levels;
+            if (auto m = q in gQueueMeta)
+            {
+                levels = m.maxPrio;
+                if (m.maxPrio)
+                    jsonField(o, "priorities", m.maxPrio);
+                if (m.ttlSet)
+                    jsonField(o, "ttl", m.ttlMs);
+                if (m.expSet)
+                    jsonField(o, "expires", m.expMs);
+                if (m.maxLen)
+                    jsonField(o, "maxLength", m.maxLen - 1);
+                if (m.maxBytes)
+                    jsonField(o, "maxBytes", m.maxBytes - 1);
+                if (m.dlxSet)
+                    jsonField(o, "deadTo", m.dlx);
+                if (m.delLimit)
+                    jsonField(o, "deliveryLimit", m.delLimit - 1);
+                if (m.single)
+                    jsonFlag(o, "single", true);
+            }
+            o.append("}");
+            names.appendByte(cast(char) levels);
+            putU32(names, cast(uint) q.length);
+            names.append(q);
+        }
+        o.append("]");
+        jsonField(o, "queueCount", n);
+        n = 0;
+        o.append(`,"exchanges":[`);
+        foreach (x, t; gExchanges)
+        {
+            if (x.length == 0 || ++n > MOST)
+                continue;
+            jsonNext(o);
+            o.append("{");
+            jsonField(o, "name", x);
+            jsonField(o, "type", KINDS[t]);
+            o.append("}");
+        }
+        o.append(`],"bindings":[`);
+        n = 0;
+        foreach (x, ref all; gBindings)
+            foreach (ref b; all)
+            {
+                if (!b.alive || ++n > MOST)
+                    continue;
+                jsonNext(o);
+                o.append("{");
+                jsonField(o, "from", x);
+                jsonField(o, "to", b.queue);
+                jsonFlag(o, "exchange", b.toExchange);
+                jsonField(o, "key", b.key);
+                o.append("}");
+            }
+        o.append("]");
+        jsonField(o, "bindingCount", n);
+        o.append("}");
+    }
+}
+
 private string[string] gExchangeAE; // TLS: exchange -> alternate-exchange (replicated via op-1)
 /// Last op seq per exchange NAME. A deleted exchange is removed from gExchanges
 /// but keeps its seq here (tombstone) so a stale lower-seq declare is rejected.
@@ -1768,6 +1908,7 @@ public void amqpApplyCtl(scope const(ubyte)[] p) nothrow @trusted
             }
             gQueueOwner.remove(cast(string) ex); // exclusivity dies with the queue
             gQueueMeta.remove(cast(string) ex); // dlx/ttl die with the queue too
+            tFlows.forget(ex);
             gQueueOldArgs.remove(cast(string) ex);
             gQueueFlags.remove(cast(string) ex);
             gQueueLease.remove(cast(string) ex); // x-expires state dies too
@@ -1869,6 +2010,8 @@ private long tPubMemoMaxLen; // gQueueMeta.maxLen (bound+1 encoding; 0 = unset)
 private ubyte tPubMemoOverflow; // gQueueMeta.overflow, memoised with maxLen
 private long tPubMemoMaxBytes; // gQueueMeta.maxBytes (bound+1; 0 = unset)
 private ulong tPubMemoEpoch = ulong.max;
+private Flows.Flow* tPubMemoFlow;
+package Flows tFlows;
 
 /// True iff `q` names a queue that is currently declared (op 8, not yet op 9)
 /// on this shard. The registry is broadcast-replicated with LWW seq ordering,
@@ -5832,6 +5975,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     recCopy.append(cast(const(char)[]) pay.data);
                     immutable remaining = gAmqpLen !is null ? gAmqpLen(getKey) : 0;
                     immutable gtag = c.nextTag++;
+                    if (auto flow = tFlows.of(q))
+                        flow.went++;
                     try
                         if (auto gch = chan in c.chans)
                             gch.lastTag = gtag; // multiple-settle window bound
@@ -7180,6 +7325,7 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
         long mlP1;
         long mbP1;
         ubyte ovf;
+        Flows.Flow* flow;
         {
             import core.atomic : MemoryOrder, atomicLoad;
 
@@ -7191,6 +7337,7 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
                 mlP1 = tPubMemoMaxLen;
                 mbP1 = tPubMemoMaxBytes;
                 ovf = tPubMemoOverflow;
+                flow = tPubMemoFlow;
             }
             else
             {
@@ -7209,8 +7356,10 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
                     catch (Exception)
                     {
                     }
+                flow = exists ? tFlows.of(q) : null;
                 if (q.length <= tPubMemoQBuf.length)
                 {
+                    tPubMemoFlow = flow;
                     copyTo(tPubMemoQBuf[], q);
                     tPubMemoQLen = q.length;
                     tPubMemoExists = exists;
@@ -7223,6 +7372,8 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
         }
         if (!exists)
             return;
+        if (flow !is null)
+            flow.came++;
         static ByteBuffer kb3; // TLS
         queueKey(q, kb3);
         uint lvlP, mpP;
@@ -9350,6 +9501,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                 // blocks, never per batch — and it turns a deep backlog into a
                 // few large writes instead of one write per 64 messages.
                 int burst = 0;
+                auto flow = tFlows.of(q);
                 bool late; // what came is no longer for this one
                 while (burst < 64)
                 {
@@ -9469,6 +9621,8 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                         break;
                     }
                     immutable tg = cc.nextTag++;
+                    if (flow !is null)
+                        flow.went++;
                     try
                         if (auto tch2 = chn in cc.chans)
                             tch2.lastTag = tg; // multiple-settle window bound

@@ -9980,12 +9980,14 @@ version (DreadsDashboard)
     private void dashShardTimer() nothrow
     {
         import dreads.dashboard : snapshotShard;
+        import dreads.skinview : skinsTell;
 
         if (!gConfig.dashboard)
             return;
         try
             cast(void) setTimer(gConfig.dashboardIntervalMs.msecs, () nothrow {
                 snapshotShard(gPubSub.channelCount(), gPubSub.patternCount());
+                skinsTell();
             }, true);
         catch (Exception)
         {

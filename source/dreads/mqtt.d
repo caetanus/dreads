@@ -2873,6 +2873,69 @@ public void mqttRightsChanged() nothrow
             closeTcp(c);
 }
 
+version (DreadsDashboard)
+{
+    /// For the dashboard: this thread's sessions, with their client or waiting for it.
+    package void mqttLive(ref ByteBuffer o) nothrow @trusted
+    {
+        import dreads.skinview : jsonField, jsonFlag, jsonName, jsonNext, jsonText, MOST;
+
+        size_t n;
+        o.append(`{"sessions":[`);
+        try
+            foreach (c; gLocalClients)
+            {
+                if (atomicLoad(c.redirect) || c.taken || ++n > MOST)
+                    continue;
+                jsonNext(o);
+                o.append("{");
+                jsonField(o, "name", c.clientId);
+                jsonField(o, "user", c.aclUser is null ? "" : c.aclUser.name);
+                jsonField(o, "version", c.protoVer);
+                jsonFlag(o, "away", c.offline);
+                jsonField(o, "waiting", c.obox.length + c.wbox.length + c.heldBytes);
+                jsonField(o, "filterCount", c.filters.length);
+                jsonName(o, "filters");
+                o.append("[");
+                foreach (f; c.filters[0 .. $ > 20 ? 20 : $])
+                {
+                    jsonNext(o);
+                    jsonText(o, f);
+                }
+                o.append("]}");
+            }
+        catch (Exception)
+        {
+        }
+        o.append("]");
+        jsonField(o, "count", n);
+        o.append("}");
+    }
+
+    /// ditto, what every thread knows: what is retained.
+    package void mqttKnown(ref ByteBuffer o) nothrow @trusted
+    {
+        import dreads.skinview : jsonBody, jsonField, jsonNext, MOST;
+
+        size_t n;
+        o.append(`{"retained":[`);
+        foreach (t, ref r; gRetained)
+        {
+            if (r.payload.length == 0 || r.hasExpiry && r.deadline <= MonoTime.currTime || ++n > MOST)
+                continue;
+            jsonNext(o);
+            o.append("{");
+            jsonField(o, "topic", t);
+            jsonField(o, "qos", r.qos);
+            jsonBody(o, r.payload, 200);
+            o.append("}");
+        }
+        o.append("]");
+        jsonField(o, "count", n);
+        o.append("}");
+    }
+}
+
 private void closeTcp(MqttConn c) nothrow
 {
     try

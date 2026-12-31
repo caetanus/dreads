@@ -2151,12 +2151,12 @@ private immutable Reach[gCmdCats.length] gReach = () {
     are(Reach.index, ["ft.create", "ft.search", "ft.dropindex", "ft.info", "ft.explain", "ft.explaincli", "ft.aggregate",
         "ft.hybrid", "ft.alter", "ft.aliasadd", "ft.aliasupdate", "ft.aliasdel", "ft.aliaslist", "ft.tagvals",
         "ft.synupdate", "ft.syndump", "ft.synadd", "ft.spellcheck", "ft.drop", "ft.profile", "ft.cursor"]);
-    are(Reach.inner, ["qstats", "qbytes", "dreads.ftsearchpart", "dreads.ftinfopart", "dreads.ftstatspart",
+    are(Reach.inner, ["dreads.ftsearchpart", "dreads.ftinfopart", "dreads.ftstatspart",
         "dreads.ftspellpart", "dreads.fthybpart", "dreads.ftaggpart"]);
     foreach (i, ref c; gCmdCats)
     {
         assert(told[i], c.name ~ ": say in gReach what it reaches");
-        if (c.name.length > 7 && c.name[0 .. 7] == "dreads.")
+        if (c.name.length > 7 && c.name[0 .. 7] == "dreads." || c.name == "qstats" || c.name == "qbytes") // (these have a key, to find its shard)
             t[i] = Reach.inner;
     }
     return t;
