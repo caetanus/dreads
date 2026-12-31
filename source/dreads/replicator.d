@@ -1429,7 +1429,9 @@ private final class RaftWorker
                     ulong meta;
                     uint kind;
                     ulong n = 0;
-                    while (rep.propQ.take(buf, tag, meta, kind))
+                    // (no more than so many: who fills the queue as fast as this empties it would keep
+                    // the batch from its end, and the leader from being heard)
+                    while (n < PROP_CAP / 4 && rep.propQ.take(buf, tag, meta, kind))
                     {
                         n++;
                         // (meta: a script's writes, good for that term only)
