@@ -48,7 +48,7 @@ int run(Env e)
         auto sub = e;
         immutable base = cast(ushort)(e.port + 10 * i);
         sub.port = base;
-        sub.args = null;
+        sub.args = [mode_];
         string at(int n) { return (base + n).to!string; }
 
         bad |= each(sub, "skin_rights", [mode_], (Report rep, string mode, ushort port, Server srv) {
@@ -179,70 +179,75 @@ int run(Env e)
             rep.want("operations of amqp", format("%d, %d refused", done, refused), "630, 554 refused");
             done = refused = 0;
 
-            step = "kafka";
-            auto bk = new Kafka(ka);
-            rep.want("kafka: root", bk.login("root", "p"), true);
-            foreach (w; WHO)
-            {
-                step = "kafka: " ~ w.name;
-                auto k = new Kafka(ka);
-                scope (exit)
-                    k.close;
-                rep.want("kafka: " ~ w.name, k.login(w.name, "p"), true);
-                bool tried(scope void delegate() dg)
-                {
-                    try
-                    {
-                        dg();
-                        return true;
-                    }
-                    catch (Exception x)
-                    {
-                        if (!x.msg.endsWith("error 29") && !x.msg.endsWith("error 31"))
-                            rep.fail(format("%s: %s", w.name, x.msg));
-                        return false;
-                    }
-                }
-
-                foreach (n; ["mine", "other"])
-                {
-                    const t = n ~ ".t", g = n ~ ".gone";
-                    bk.create(t);
-                    bk.create(g);
-                    bk.produce(t, 0, "one");
-                    judge(w, "kafka produce", tried({ k.produce(t, 0, "v"); }), Need("put", t));
-                    judge(w, "kafka fetch", tried({ const f = k.fetch(t, [0: 0L])[0]; enforce(f.error == 0, format("error %d", f.error)); }), Need("read", t));
-                    judge(w, "kafka offsets", tried({ k.end(t); }), Need("look", t));
-                    judge(w, "kafka metadata", tried({ const m = k.metadata(t); enforce(m.error == 0, format("error %d", m.error)); }), Need("look", t));
-                    judge(w, "kafka create", tried({ const x = k.create(n ~ ".new" ~ w.name); enforce(x == 0, format("error %d", x)); }), Need("make", n));
-                    judge(w, "kafka delete", tried({ const x = k.remove(g); enforce(x == 0, format("error %d", x)); }), Need("drop", n));
-                }
-            }
-            rep.want("operations of kafka", done == WHO.length * 12 && refused > 60 && done - refused > 15, true);
-
-            // MQTT: by the channels, and by the right to PUBLISH and to SUBSCRIBE
-            root("ACL", "SETUSER", "pub", "on", ">p", "+publish", "&mine*");
-            root("ACL", "SETUSER", "sub", "on", ">p", "+subscribe", "&mine*");
-            step = "mqtt";
+            immutable others = mode[0] != 'T'; // (AMQP is all there is with threads)
             How as(string u) { How h = {user: u, pass: "p"}; return h; }
-            auto all = new Mqtt(mq, "all", as("root")).sub("#", 1);
-            foreach (i, u; ["pub", "sub", "owner"])
+
+            if (others)
             {
-                auto c = new Mqtt(mq, "c" ~ u, as(u)).sub("mine/" ~ u, 1).sub("other/" ~ u, 1);
-                foreach (n; ["mine", "other"])
+                step = "kafka";
+                auto bk = new Kafka(ka);
+                rep.want("kafka: root", bk.login("root", "p"), true);
+                foreach (w; WHO)
                 {
-                    all.got = null;
-                    c.got = null;
-                    c.pub(n ~ "/by", u);
-                    all.pub(n ~ "/" ~ u, "to");
-                    all.waitFor(() => all.got.length >= 1 + (u == "pub" && n == "mine"), 5.seconds);
-                    c.waitFor(() => c.got.length > 0, u == "sub" && n == "mine" ? 5.seconds : 200.msecs);
-                    rep.want(format("mqtt: %s publishes to %s", u, n), all.got.any!(m => m.topic == n ~ "/by"), u == "pub" && n == "mine");
-                    rep.want(format("mqtt: %s subscribes to %s", u, n), c.got.length > 0, u == "sub" && n == "mine");
+                    step = "kafka: " ~ w.name;
+                    auto k = new Kafka(ka);
+                    scope (exit)
+                        k.close;
+                    rep.want("kafka: " ~ w.name, k.login(w.name, "p"), true);
+                    bool tried(scope void delegate() dg)
+                    {
+                        try
+                        {
+                            dg();
+                            return true;
+                        }
+                        catch (Exception x)
+                        {
+                            if (!x.msg.endsWith("error 29") && !x.msg.endsWith("error 31"))
+                                rep.fail(format("%s: %s", w.name, x.msg));
+                            return false;
+                        }
+                    }
+
+                    foreach (n; ["mine", "other"])
+                    {
+                        const t = n ~ ".t", g = n ~ ".gone";
+                        bk.create(t);
+                        bk.create(g);
+                        bk.produce(t, 0, "one");
+                        judge(w, "kafka produce", tried({ k.produce(t, 0, "v"); }), Need("put", t));
+                        judge(w, "kafka fetch", tried({ const f = k.fetch(t, [0: 0L])[0]; enforce(f.error == 0, format("error %d", f.error)); }), Need("read", t));
+                        judge(w, "kafka offsets", tried({ k.end(t); }), Need("look", t));
+                        judge(w, "kafka metadata", tried({ const m = k.metadata(t); enforce(m.error == 0, format("error %d", m.error)); }), Need("look", t));
+                        judge(w, "kafka create", tried({ const x = k.create(n ~ ".new" ~ w.name); enforce(x == 0, format("error %d", x)); }), Need("make", n));
+                        judge(w, "kafka delete", tried({ const x = k.remove(g); enforce(x == 0, format("error %d", x)); }), Need("drop", n));
+                    }
                 }
-                c.cut;
+                rep.want("operations of kafka", done == WHO.length * 12 && refused > 60 && done - refused > 15, true);
+
+                // MQTT: by the channels, and by the right to PUBLISH and to SUBSCRIBE
+                root("ACL", "SETUSER", "pub", "on", ">p", "+publish", "&mine*");
+                root("ACL", "SETUSER", "sub", "on", ">p", "+subscribe", "&mine*");
+                step = "mqtt";
+                auto all = new Mqtt(mq, "all", as("root")).sub("#", 1);
+                foreach (i, u; ["pub", "sub", "owner"])
+                {
+                    auto c = new Mqtt(mq, "c" ~ u, as(u)).sub("mine/" ~ u, 1).sub("other/" ~ u, 1);
+                    foreach (n; ["mine", "other"])
+                    {
+                        all.got = null;
+                        c.got = null;
+                        c.pub(n ~ "/by", u);
+                        all.pub(n ~ "/" ~ u, "to");
+                        all.waitFor(() => all.got.length >= 1 + (u == "pub" && n == "mine"), 5.seconds);
+                        c.waitFor(() => c.got.length > 0, u == "sub" && n == "mine" ? 5.seconds : 200.msecs);
+                        rep.want(format("mqtt: %s publishes to %s", u, n), all.got.any!(m => m.topic == n ~ "/by"), u == "pub" && n == "mine");
+                        rep.want(format("mqtt: %s subscribes to %s", u, n), c.got.length > 0, u == "sub" && n == "mine");
+                    }
+                    c.cut;
+                }
+                all.cut;
             }
-            all.cut;
 
             // what was given can be taken away, while they are at it
         root("ACL", "SETUSER", "gone", "on", ">p", "+lpop", "+subscribe", "+publish", "~mine*", "&mine*");
@@ -253,7 +258,7 @@ int run(Env e)
             auto one = new Receiver(am, "minelive1", 10, 0, "root", "p"); // (makes it)
             one.cut;
             auto live1 = new Receiver(am, "minelive1", 10, 0, "gone", "p");
-            auto mqtt = new Mqtt(mq, "live", as("gone")).sub("mine/live", 1);
+            auto mqtt = others ? new Mqtt(mq, "live", as("gone")).sub("mine/live", 1) : null;
             live.consume("minelive", 10);
             boss.publish("", "minelive", "before");
             rep.want("it consumes", live.expect(1), true);
@@ -264,38 +269,42 @@ int run(Env e)
             sleep(300.msecs);
             boss.publish("", "minelive", "after");
             boss.publish("", "minelive1", "after");
-            auto say = new Mqtt(mq, "say", as("root")).pub("mine/live", "after");
-            say.cut;
+            if (others)
+                new Mqtt(mq, "say", as("root")).pub("mine/live", "after").cut;
             sleep(300.msecs);
             rep.want("after " ~ how[0] ~ ": what it got", live.got.length, 1);
             rep.want("... what is left", boss.queue("minelive", Decl(passive: true)) + boss.queue("minelive1", Decl(passive: true)), 2);
-            rep.want("... by mqtt", mqtt.got.length, 0);
+            rep.want("... by mqtt", others ? mqtt.got.length : 0, 0);
             foreach (x; ["minelive", "minelive1"])
                 boss.deleteQueue(x);
             live.cut;
             live1.cut;
-            mqtt.cut;
+            if (others)
+                mqtt.cut;
 
             root("ACL", "SETUSER", "gone", "on", ">p", "+lpop", "+subscribe", "+publish", "~mine*", "&mine*");
         }
 
-        // a session is not to be had by whoever knows its name
-        How kept = {user: "root", pass: "p", keep: 3600};
-        auto hers = new Mqtt(mq, "hers", kept).sub("secret/#", 1);
-        hers.cut;
-        auto post = new Mqtt(mq, "post", as("root")).pub("secret/x", "for her");
-        post.cut;
-        How thief = {user: "sub", pass: "p", keep: 3600};
-        bool inside = true;
-        Mqtt he;
-        try
-            he = new Mqtt(mq, "hers", thief, 1.msecs);
-        catch (Exception)
-            inside = false;
-        rep.want("another one takes the session up", inside, false);
-        he = new Mqtt(mq, "hers", thief);
-        rep.want("it begins with nothing", he.present || he.waitFor(() => he.got.length > 0, 300.msecs), false);
-        he.cut;
+        if (others)
+        {
+            // a session is not to be had by whoever knows its name
+            How kept = {user: "root", pass: "p", keep: 3600};
+            auto hers = new Mqtt(mq, "hers", kept).sub("secret/#", 1);
+            hers.cut;
+            auto post = new Mqtt(mq, "post", as("root")).pub("secret/x", "for her");
+            post.cut;
+            How thief = {user: "sub", pass: "p", keep: 3600};
+            bool inside = true;
+            Mqtt he;
+            try
+                he = new Mqtt(mq, "hers", thief, 1.msecs);
+            catch (Exception)
+                inside = false;
+            rep.want("another one takes the session up", inside, false);
+            he = new Mqtt(mq, "hers", thief);
+            rep.want("it begins with nothing", he.present || he.waitFor(() => he.got.length > 0, 300.msecs), false);
+            he.cut;
+        }
             auto c = new Amqp(am, 15.seconds, "owner", "p");
             step = "owner";
             c.confirms;
@@ -308,7 +317,8 @@ int run(Env e)
                         return x.code == 403;
                     return false;
                 }, 5.seconds), true);
-        }, "--appendonly", "yes", "--amqp-port", at(1), "--mqtt-port", at(2), "--kafka-port", at(3), "--kafka-host", "127.0.0.1") != 0;
+        }, ["--appendonly", "yes", "--amqp-port", at(1)] ~ (mode_[0] == 'T' ? []
+            : ["--mqtt-port", at(2), "--kafka-port", at(3), "--kafka-host", "127.0.0.1"])) != 0;
     }
     return bad;
 }
