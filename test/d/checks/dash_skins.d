@@ -119,6 +119,18 @@ private void check(Report rep, ushort port, ushort am, ushort mq, ushort ka, ush
     look;
     rep.want("nothing was taken", line("jobs"), "durable=true consumers=1 ttl=3600000 priorities=- ready=4 flow=[6, 2]");
 
+    // one connection consumes and sends: what is counted is of the queue, whatever came in after its name
+    auto both = new Amqp(am);
+    both.confirms;
+    both.queue("both");
+    both.consume("both", 100);
+    foreach (i; 0 .. 20)
+        both.publish("", "both", "Z".replicate(1 + i * 7));
+    rep.want("twenty are delivered", both.expect(20), true);
+    eventually({ look; return flow.get("both", [0, 0]) == [20, 20]; }, 3.seconds);
+    rep.want("counted for", flow.keys.sort.map!(n => format("%(%s%)=%s", [n], flow[n])).join(" "), `"both"=[20, 20] "jobs"=[6, 2] "rank"=[2, 1]`);
+    both.cut;
+
     link.cut; // (kept until here, or its connection would be closed)
     taker.cut;
 

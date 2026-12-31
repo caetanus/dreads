@@ -9287,7 +9287,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
     {
     }
     try
-        cast(void) runTask((AmqpConn cc, ushort chn, string qq, string tt, bool na, uint mg, int myPrio,
+        cast(void) runTask(function (AmqpConn cc, ushort chn, string qq, string tt, bool na, uint mg, int myPrio,
                 ulong number, Line line, ulong flushed) nothrow {
             immutable tk = tagOn(chn, tt);
             tAmqpLive++;
@@ -9503,7 +9503,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                 // blocks, never per batch — and it turns a deep backlog into a
                 // few large writes instead of one write per 64 messages.
                 int burst = 0;
-                auto flow = tFlows.of(q);
+                auto flow = tFlows.of(qq);
                 bool late; // what came is no longer for this one
                 while (burst < 64)
                 {
@@ -9764,7 +9764,7 @@ private void startKillWatcher(AmqpConn c) nothrow
     import core.atomic : atomicLoad;
 
     try
-        cast(void) runTask((AmqpConn cc) nothrow {
+        cast(void) runTask(function (AmqpConn cc) nothrow {
             while (!cc.closing)
             {
                 try
@@ -9795,7 +9795,7 @@ private void startHeartbeat(AmqpConn c) nothrow
         return;
     c.hbStarted = true;
     try
-        cast(void) runTask((AmqpConn cc) nothrow {
+        cast(void) runTask(function (AmqpConn cc) nothrow {
             static immutable ubyte[8] hb = [8, 0, 0, 0, 0, 0, 0, 0xCE];
             immutable dur = cc.hbSendMs;
             while (!cc.closing)
