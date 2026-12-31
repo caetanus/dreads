@@ -7,6 +7,7 @@ module checks.raft_snapdel;
 
 import lib;
 import core.sys.posix.signal : SIGCONT, SIGSTOP;
+import std.file : exists, mkdirRecurse, rmdirRecurse;
 import std.typecons : tuple;
 
 private enum LOAD = 2.0; // seconds of scripts amid uploads
@@ -119,7 +120,8 @@ private string uploads(Raft r, Report rep)
     foreach (x; [tuple(0, 0), tuple(0, 1), tuple(0, 2), tuple(0, 3), tuple(1, 0), tuple(1, 1), tuple(2, 0), tuple(2, 1)])
         (int kind, int k) { jobs ~= () => work(kind, k); }(x[0], x[1]);
     together(rep, jobs);
-    if (worst[].maxElement >= 2 || n[].minElement <= 25)
+    // How many get done in all is the pace of the storage; that uploads keep up with the scripts is ours.
+    if (worst[].maxElement >= 2 || n[].minElement <= 25 || n[1 .. $].minElement * 10 < n[0])
         rep.fail(format("somebody waits long: %s done, at most %(%.2f %) s", n, worst[]));
     r.level;
     foreach (i, node; r.nodes)
@@ -146,6 +148,14 @@ private bool one(Env e, string sh, ushort port)
 
 int run(Env e)
 {
+    // In memory: every write waits for the storage of two nodes, and a disk that is busy tidying itself up
+    // is up to seven times slower than the same disk a minute later.
+    if ("/dev/shm".exists)
+        e.dir = format("/dev/shm/dreads-snapdel-%d", e.port);
+    scope (exit)
+        if (e.dir.startsWith("/dev/shm/") && e.dir.exists)
+            e.dir.rmdirRecurse;
+    e.dir.mkdirRecurse;
     bool ok = true;
     foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"])
         ok &= one(e, s, cast(ushort)(e.port + 10 * i));
