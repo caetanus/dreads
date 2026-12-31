@@ -31,7 +31,7 @@ import dreads.acl : AclUser, aclUser, aclInit, aclCheckPassword, aclGetOrCreate,
     aclEncodeCanonicalSetuser, aclApplyCanonical, aclCanAccessChannel, aclDbToken, aclSubExists, aclCmdDeniedChannel, aclEveryChannel,
     aclDeniedKey, aclCanRunCmdSub, aclCmdHasSubRule, aclIsContainer, aclLogAdd,
     aclLogReset, gAclLogSend, aclNewUser, aclFreeUser, aclLogCount, aclLogAt, gAclLogMaxLen, gAclActive, aclDeniedDb,
-    aclCanAccessDb, aclCanAccessKey, forEachCommandKey;
+    aclCanAccessDb, aclCanAccessKey, forEachCommandKey, streamsWord;
 import dreads.aclcat : CMD_NAME_MAX, cmdIx, gCmdCats;
 import dreads.cluster : isForeign;
 import dreads.cmdform : gFormChecked, isWord, refusedForm;
@@ -16377,15 +16377,8 @@ private bool serveBlockingSwitch(ref Conn c, scope const(char)[] uname,
     case "XREAD":
         {
             // only the BLOCK form is handled here; plain XREAD dispatches
-            ptrdiff_t blockAt = -1;
-            foreach (i, ref a; args)
-            {
-                if (eqICDebug(a.str, "BLOCK"))
-                {
-                    blockAt = cast(ptrdiff_t) i;
-                    break;
-                }
-            }
+            ptrdiff_t blockAt;
+            cast(void) streamsWord(args, blockAt);
             if (blockAt < 0)
                 return false;
             import dreads.commands : parseLong;
@@ -16407,14 +16400,8 @@ private bool serveBlockingSwitch(ref Conn c, scope const(char)[] uname,
             // fall through to the normal dispatch/raft path (a single attempt).
             import dreads.commands : parseLong;
 
-            ptrdiff_t blockAt = -1, streamsAt = -1;
-            foreach (i, ref a; args)
-            {
-                if (blockAt < 0 && eqICDebug(a.str, "BLOCK"))
-                    blockAt = cast(ptrdiff_t) i;
-                else if (streamsAt < 0 && eqICDebug(a.str, "STREAMS"))
-                    streamsAt = cast(ptrdiff_t) i;
-            }
+            ptrdiff_t blockAt;
+            immutable streamsAt = streamsWord(args, blockAt);
             // no BLOCK option (blockAt must precede STREAMS to be the keyword),
             // malformed, or inside a transaction ⇒ normal one-shot dispatch
             if (blockAt < 0 || streamsAt < 0 || blockAt > streamsAt
@@ -16516,12 +16503,8 @@ private bool xreadgroupWaits(ref Conn c, const(RVal)[] args, ulong* timeoutMs = 
 {
     if (c.inMulti || c.inExec)
         return false;
-    ptrdiff_t blockAt = -1, streamsAt = -1;
-    foreach (i, ref a; args)
-        if (blockAt < 0 && eqICDebug(a.str, "BLOCK"))
-            blockAt = cast(ptrdiff_t) i;
-        else if (streamsAt < 0 && eqICDebug(a.str, "STREAMS"))
-            streamsAt = cast(ptrdiff_t) i;
+    ptrdiff_t blockAt;
+    immutable streamsAt = streamsWord(args, blockAt);
     if (blockAt < 0 || streamsAt < 0 || blockAt > streamsAt)
         return false;
     auto after = args[streamsAt + 1 .. $];
@@ -17180,15 +17163,8 @@ private void xreadBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
     ByteBuffer synth;
     synth.clear();
     // locate STREAMS to know where ids start
-    ptrdiff_t streamsAt = -1;
-    foreach (i, ref a; args)
-    {
-        if (eqICDebug(a.str, "STREAMS"))
-        {
-            streamsAt = cast(ptrdiff_t) i;
-            break;
-        }
-    }
+    ptrdiff_t same;
+    immutable streamsAt = streamsWord(args, same);
     if (streamsAt < 0 || (args.length - streamsAt - 1) % 2 != 0)
     {
         repError(o, "ERR syntax error");

@@ -141,7 +141,7 @@ private short maxApiVer(short apiKey) @nogc nothrow pure
     case API_CREATE_ACLS: return 1; // v2+ flexible
     case API_DELETE_ACLS: return 1; // v2+ flexible
     case API_DELETE_RECORDS: return 1; // v2+ flexible
-    case API_LIST_GROUPS: return 0; // v3+ flexible
+    case API_LIST_GROUPS: return 4; // v3+ flexible (v4: the states)
     case API_DELETE_GROUPS: return 1; // v2+ flexible
     case API_OFFSET_DELETE: return 0; // v0 only (KIP-496)
     case API_DESCRIBE_GROUPS: return 4; // v5+ flexible
@@ -172,6 +172,7 @@ private short flexibleSince(short apiKey) @nogc nothrow pure
     case API_LEAVE_GROUP: return 4;
     case API_SYNC_GROUP: return 4;
     case API_DESCRIBE_GROUPS: return 5;
+    case API_LIST_GROUPS: return 3;
     case API_API_VERSIONS: return 3;
     case API_CREATE_TOPICS: return 5;
     case API_INIT_PRODUCER_ID: return 2;
@@ -1101,7 +1102,7 @@ private void handleRequest(scope const(ubyte)[] req, ref ByteBuffer o,
         row(o, API_CREATE_ACLS, 0, 1);
         row(o, API_DELETE_ACLS, 0, 1);
         row(o, API_DELETE_RECORDS, 0, 1);
-        row(o, API_LIST_GROUPS, 0, 0);
+        row(o, API_LIST_GROUPS, 0, 4);
         row(o, API_DELETE_GROUPS, 0, 1);
         row(o, API_OFFSET_DELETE, 0, 0);
         row(o, API_DESCRIBE_GROUPS, 0, 4);
@@ -1657,69 +1658,122 @@ private void registerSimpleGroup(scope const(char)[] group) nothrow @trusted
     known[g] = drops;
 }
 
-/// ListGroups (v0): every registered group. No filters at v0 — clients
-/// filter client-side.
+/// What a group is doing, as the coordinator numbers it.
+private string groupState(int st) nothrow @nogc @safe
+{
+    return st == 1 ? "PreparingRebalance" : st == 2 ? "CompletingRebalance" : st == 3 ? "Stable" : "Empty";
+}
+
+private bool sameWord(scope const(char)[] a, scope const(char)[] b) @nogc nothrow pure @safe
+{
+    if (a.length != b.length)
+        return false;
+    foreach (i, ch; a)
+        if (((ch ^ b[i]) & ~0x20) || (ch != b[i] && (ch | 0x20) - 'a' > 25u))
+            return false;
+    return true;
+}
+
+/// ListGroups (v0-v4; v4: only those in the given states, and the state of each). Who may not see the cluster is told
+/// of the groups they may see.
 private void handleListGroups(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
 {
     auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
-    if (!authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_DESCRIBE))
-    {
-        if (ver >= 1)
-            putI32(o, 0); // throttle_time_ms (v1+)
-        putI16(o, E_CLUSTER_AUTH_FAILED); // error_code
-        putI32(o, 0); // zero groups
-        return;
-    }
-    static ByteBuffer rb;
-    if (ver >= 1)
-        putI32(o, 0); // throttle_time_ms (v1+)
-    putI16(o, E_NONE); // error_code
-    immutable gOff = o.length;
-    putI32(o, 0);
+    immutable flex = isFlexible(API_LIST_GROUPS, ver);
+    uint states = 0; // a bit for each; those of names nobody has: bit 31
+    if (ver >= 4)
+        foreach (_; 0 .. r.carrlen())
+        {
+            if (!r.ok)
+                break;
+            const want = r.cstr();
+            uint bit = 1u << 31;
+            foreach (st; 0 .. 4)
+                if (sameWord(want, groupState(st)))
+                    bit = 1u << st;
+            states |= bit;
+        }
+    immutable all = authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_DESCRIBE);
+    // (of this call alone: to ask for a state waits, and others run)
+    ByteBuffer known, req, rep, list;
     int ng = 0;
     if (gKafkaExec !is null)
     {
         const(char)[][2] a = ["hgetall", "kafka.groups"];
-        gKafkaExec(a[], rb);
-        auto d = cast(const(char)[]) rb.data;
-        if (d.length >= 4 && d[0] == '*')
+        gKafkaExec(a[], known);
+        size_t i = 0;
+        const d = cast(const(char)[]) known.data;
+        // the number after a `*` or `$`, and what follows the line
+        long number(char kind)
         {
-            size_t i2 = 1;
-            long cnt = 0;
-            while (i2 < d.length && d[i2] != '\r')
-                cnt = cnt * 10 + (d[i2++] - '0');
-            i2 += 2;
-            for (long e = 0; e + 1 < cnt && ng < 512; e += 2)
+            if (i >= d.length || d[i] != kind)
+                return -1;
+            long n = 0;
+            for (i++; i < d.length && d[i] >= '0' && d[i] <= '9'; i++)
+                n = n * 10 + (d[i] - '0');
+            i += 2;
+            return n;
+        }
+
+        const(char)[] text()
+        {
+            immutable n = number('$');
+            if (n < 0 || i + n + 2 > d.length)
             {
-                if (i2 >= d.length || d[i2] != '$')
-                    break;
-                i2++;
-                long fl = 0;
-                while (i2 < d.length && d[i2] != '\r')
-                    fl = fl * 10 + (d[i2++] - '0');
-                i2 += 2;
-                if (i2 + fl + 2 > d.length)
-                    break;
-                auto g = d[i2 .. i2 + cast(size_t) fl];
-                i2 += cast(size_t) fl + 2;
-                if (i2 >= d.length || d[i2] != '$')
-                    break;
-                i2++;
-                long vl = 0;
-                while (i2 < d.length && d[i2] != '\r')
-                    vl = vl * 10 + (d[i2++] - '0');
-                i2 += 2;
-                if (i2 + vl + 2 > d.length)
-                    break;
-                auto pt = d[i2 .. i2 + cast(size_t) vl];
-                i2 += cast(size_t) vl + 2;
-                putStr(o, g); // group_id
-                putStr(o, pt); // protocol_type
-                ng++;
+                i = d.length;
+                return null;
             }
+            i += n + 2;
+            return d[i - n - 2 .. i - 2];
+        }
+
+        immutable cnt = number('*');
+        for (long e = 0; e + 1 < cnt && i < d.length; e += 2)
+        {
+            const g = text(), type = text();
+            if (g.length == 0 || !all && !authorize(ctx, KRES_GROUP, g, KOP_DESCRIBE))
+                continue;
+            int st = 0;
+            if (ver >= 4)
+            {
+                req.clear();
+                req.appendByte(cast(char) KGOP_DESCRIBE);
+                putStr(req, g);
+                if (kgOp(g, cast(const(ubyte)[]) req.data, rep))
+                {
+                    auto rr = Rd(cast(const(ubyte)[]) rep.data);
+                    cast(void) rr.i16(); // (always NONE)
+                    st = rr.i8();
+                }
+                if (states && !(states & 1u << (st & 3)))
+                    continue;
+            }
+            if (flex)
+            {
+                putCStr(list, g);
+                putCStr(list, type);
+                if (ver >= 4)
+                    putCStr(list, groupState(st));
+                putUvarint(list, 0); // tags
+            }
+            else
+            {
+                putStr(list, g);
+                putStr(list, type);
+            }
+            ng++;
         }
     }
-    patchI32(o, gOff, ng);
+    if (ver >= 1)
+        putI32(o, 0); // throttle_time_ms
+    putI16(o, E_NONE); // error_code
+    if (flex)
+        putUvarint(o, ng + 1);
+    else
+        putI32(o, ng);
+    o.append(list.data);
+    if (flex)
+        putUvarint(o, 0); // tags
 }
 
 /// DeleteGroups (v0-v1): drop empty groups' coordinator state + registry
@@ -2764,6 +2818,8 @@ private void handleEndTxn(ref Rd r, short ver, ref ByteBuffer o) nothrow @truste
                 if (committed && ogrp.length <= 249)
                     offs ~= Offset(Part(t2.idup, p2), o2, m2.idup, hasM);
             }
+            if (offs.length)
+                registerSimpleGroup(ogrp);
             foreach (ref x; offs)
             {
                 storeGroupOffset(ogrp, x.of.topic, x.of.part, x.at);
@@ -3937,8 +3993,6 @@ private void handleDescribeGroups(ref Rd r, short ver, ref ByteBuffer o) nothrow
     if (ver >= 1)
         putI32(o, 0); // throttle_time_ms
     putI32(o, cast(int) ng); // groups count
-    static immutable string[4] stateNames = ["Empty", "PreparingRebalance",
-        "CompletingRebalance", "Stable"];
     foreach (i; 0 .. ng)
     {
         if (!authorize(ctx, KRES_GROUP, groups[i], KOP_DESCRIBE))
@@ -3973,7 +4027,7 @@ private void handleDescribeGroups(ref Rd r, short ver, ref ByteBuffer o) nothrow
         immutable dead = nmemb == 0 && st == 0 && !groupExists(groups[i]);
         putI16(o, E_NONE); // error_code
         putStr(o, groups[i]); // group_id
-        putStr(o, dead ? "Dead" : stateNames[st < 4 ? st : 0]); // group_state
+        putStr(o, dead ? "Dead" : groupState(st)); // group_state
         putStr(o, nmemb ? ptype : (dead ? "" : "consumer")); // protocol_type
         putStr(o, nmemb ? proto : ""); // protocol_data
         putI32(o, nmemb); // members

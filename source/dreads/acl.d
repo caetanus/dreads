@@ -1146,12 +1146,12 @@ private bool applyKeyPatWithFlags(AclUser* u, scope const(char)[] spec,
             return false;
         }
     }
-    if (i >= spec.length || spec[i] != '~' || (!r && !w))
+    if (!r && !w)
     {
         err = "Syntax error";
         return false;
     }
-    return addKeyPat(u, spec[i + 1 .. $], r, w, err, logged);
+    return addKeyPat(u, i < spec.length ? spec[i + 1 .. $] : "", r, w, err, logged); // (`%RW` alone: the key with no name)
 }
 
 private void clearPasswords(AclUser* u) @nogc nothrow @trusted
@@ -1424,6 +1424,23 @@ package bool forEachCommandKey(alias fn)(scope const(char)[] name, scope const(R
     return forEachCommandKeyIx!fn(aclCmdIndex(name), name, arr); // -1 for keyword-only/unknown
 }
 
+/// Where STREAMS and BLOCK are among the arguments of XREAD or XREADGROUP (-1: not there). They are read in order, as
+/// the commands do: a group or a consumer may have either word for its name.
+package ptrdiff_t streamsWord(scope const(RVal)[] args, out ptrdiff_t blockAt) @trusted nothrow @nogc
+{
+    blockAt = -1;
+    for (size_t i = args.length && kwLit(args[0].str, "group") ? 3 : 0; i < args.length;)
+    {
+        const w = args[i].str;
+        if (kwLit(w, "streams"))
+            return i;
+        if (kwLit(w, "block") && blockAt < 0)
+            blockAt = i;
+        i += kwLit(w, "block") || kwLit(w, "count") || kwLit(w, "claim") || kwLit(w, "maxcount") || kwLit(w, "maxsize") ? 2 : 1;
+    }
+    return -1;
+}
+
 /// Has the command keys that its words tell (the switch below)?
 private immutable bool[gCmdCats.length] gKeysByWord = () {
     bool[gCmdCats.length] t;
@@ -1481,21 +1498,33 @@ private bool forEachCommandKeyIx(alias fn)(int ci, scope const(char)[] name, sco
     case "georadius", "georadiusbymember", "sort":
         // STORE and STOREDIST are distinct destinations, each LAST-wins (SORT/
         // GEORADIUS only write the last of each) — so a `STORE a STORE b` writes
-        // only b, and ACL/GETKEYS must report exactly the written key(s).
+        // only b, and ACL/GETKEYS must report exactly the written key(s). The words
+        // are read in order, as the command does: in `STORE store ALPHA` the key is
+        // "store", in `BY store ALPHA` there is none.
         const(char)[] store, storedist;
         bool hasStore, hasDist;
-        for (int i = 1; i + 1 < argc; i++)
+        immutable sorts = name == "sort";
+        for (int i = sorts ? 2 : name == "georadius" ? 6 : 5; i + 1 < argc;)
         {
-            if (kwLit(arr[i].str, "store"))
+            const w = arr[i].str;
+            if (kwLit(w, "store"))
             {
                 store = arr[i + 1].str;
                 hasStore = true;
+                i += 2;
             }
-            else if (kwLit(arr[i].str, "storedist"))
+            else if (!sorts && kwLit(w, "storedist"))
             {
                 storedist = arr[i + 1].str;
                 hasDist = true;
+                i += 2;
             }
+            else if (sorts ? kwLit(w, "by") || kwLit(w, "get") : kwLit(w, "count"))
+                i += 2;
+            else if (sorts && kwLit(w, "limit"))
+                i += 3;
+            else
+                i++;
         }
         if (hasStore && !fn(store, false, true))
             return false;
@@ -1503,18 +1532,20 @@ private bool forEachCommandKeyIx(alias fn)(int ci, scope const(char)[] name, sco
             return false;
         return true;
     case "xread", "xreadgroup":
-        for (int i = 1; i < argc; i++)
-            if (kwLit(arr[i].str, "streams"))
-            {
-                immutable nkeys = (argc - (i + 1)) / 2;
-                foreach (j; 0 .. nkeys)
-                    if (!fn(arr[i + 1 + j].str, true, false))
-                        return false;
-                break;
-            }
+        ptrdiff_t blockAt;
+        immutable at = streamsWord(arr[1 .. $], blockAt);
+        if (at >= 0)
+        {
+            auto after = arr[at + 2 .. $];
+            foreach (ref k; after[0 .. $ / 2])
+                if (!fn(k.str, true, false))
+                    return false;
+        }
         return true;
-    case "migrate":
-        for (int i = 1; i < argc; i++)
+    case "migrate": // host port key database timeout ... KEYS key...: with KEYS the first is empty, and none
+        if (argc > 3 && arr[3].str.length && !fn(arr[3].str, true, true))
+            return false;
+        for (int i = 6; i < argc; i += kwLit(arr[i].str, "auth2") ? 3 : kwLit(arr[i].str, "auth") ? 2 : 1)
             if (kwLit(arr[i].str, "keys"))
             {
                 foreach (j; i + 1 .. argc)
@@ -2136,7 +2167,7 @@ private immutable Reach[gCmdCats.length] gReach = () {
         }
     }
 
-    are(Reach.keys, ["xread", "xreadgroup", "xgroup", "xinfo", "object", "memory"]); // (forEachCommandKeyIx)
+    are(Reach.keys, ["migrate", "xread", "xreadgroup", "xgroup", "xinfo", "object", "memory"]); // (forEachCommandKeyIx)
     are(Reach.server, ["acl", "asking", "auth", "bgrewriteaof", "bgsave", "client", "cluster", "command", "commandlog",
         "config", "debug", "discard", "dreads", "echo", "exec", "failover", "function", "hello", "hotkeys", "info",
         "lastsave", "latency", "lolwut", "module", "monitor", "multi", "pfselftest", "ping", "psync", "quit",
