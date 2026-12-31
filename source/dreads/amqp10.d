@@ -4605,7 +4605,7 @@ private bool a10ExprMatch(scope const(ubyte)[] msg, A10Link* lk) nothrow @truste
 private void a10StartDelivery(A10Conn c, ushort fchan, uint handle, string rkey, int prio, ulong number, Line line) nothrow
 {
     try
-        cast(void) runTask((A10Conn cc, ushort ch5, uint h5, string queue, int prio, ulong number, Line line) nothrow {
+        cast(void) runTask(function (A10Conn cc, ushort ch5, uint h5, string queue, int prio, ulong number, Line line) nothrow {
             import dreads.amqp : a10Pop, tAmqpLive;
 
             tAmqpLive++;
@@ -5020,7 +5020,7 @@ private void a10StartHeartbeat(A10Conn c) nothrow
         return;
     c.hbStarted = true;
     try
-        cast(void) runTask((A10Conn cc) nothrow {
+        cast(void) runTask(function (A10Conn cc) nothrow {
             static immutable ubyte[8] empty = [0, 0, 0, 8, 2, 0, 0, 0];
             immutable dur = cc.peerIdleMs / 2 < 100 ? 100 : cc.peerIdleMs / 2;
             while (!cc.closing)
