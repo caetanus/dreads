@@ -125,6 +125,9 @@ The architectural exceptions — the things that will *stay* different:
   range, its 16 DBs, its allocators and its AOF file; cross-shard work is
   explicit message passing over per-pair SPSC rings (Redis Cluster slot
   semantics on ONE process — hashtags, `CROSSSLOT`, same-slot transactions).
+  `--threads N` is the other way to use several cores: one keyspace that all
+  threads serve, each part of it under a lock of its own (see
+  [Threads](#threads-one-keyspace-n-cores)).
 - **Replication is Raft consensus**, not the legacy async wire. `SYNC`/`PSYNC`/
   `REPLICAOF`/`min-replicas-*` are therefore no-ops or unsupported by design;
   durability comes from the committed log instead.
@@ -264,6 +267,24 @@ Full ladders, methodology and the measurement-gotcha notes live in
 [bench/valkey-comparison.md](bench/valkey-comparison.md). Correctness under
 sharding is held to the same yardstick as everything else: the live Valkey
 suite battery runs green at shards=1, 4 and 8 with identical test counts.
+
+### Threads: one keyspace, N cores
+
+`--threads N` (or `threads N` in the file, or `DREADS_THREADS`) keeps one keyspace
+in 64 parts, each under a lock of its own, and every thread serves any key. Which
+one to take:
+
+- **`--shards N`** when the clients know the shards (`DREADS SHARDS`, see
+  [clients/](clients)) or there are many cores: nothing is shared, so nothing waits.
+- **`--threads N`** when any client may ask for any key, up to a handful of cores
+  that share a cache: no command goes from thread to thread. `MGET`, `MSET`, `DEL`,
+  `UNLINK`, `EXISTS` and `TOUCH` take keys of any slot, and there is one append only
+  file and one `maxmemory` for all.
+
+Everything else is the same in both: scripts, transactions, search, the other
+protocols, and raft. The two do not go together, and neither can change while the
+server runs. An append only file written in one is read by the other. With raft the
+writes go through one log on the main thread, so more threads speed up reads only.
 
 ### Pub/Sub: publish cost is independent of pattern count
 
