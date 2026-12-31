@@ -44,19 +44,19 @@ int run(Env e)
         auto sub = e;
         immutable base = cast(ushort)(e.port + 10 * i); // the dashboard is on the next one
         sub.port = base;
-        sub.args = null;
+        sub.args = [mode_];
         string at(int n) { return (base + n).to!string; }
         ushort on(int n) { return cast(ushort)(base + n); }
 
         bad |= each(sub, "dash_skins", [mode_], (Report rep, string mode, ushort port, Server srv) {
-            check(rep, port, on(2), on(3), on(4), on(5));
-        }, "--dashboard", "yes", "--dashboard-interval", "100", "--amqp-port", at(2), "--mqtt-port", at(3), "--kafka-port", at(4),
-            "--kafka-host", "127.0.0.1", "--sqs-port", at(5)) != 0;
+            check(rep, port, on(2), on(3), on(4), on(5), mode[0] != 'T');
+        }, ["--dashboard", "yes", "--dashboard-interval", "100", "--amqp-port", at(2)] ~ (mode_[0] == 'T' ? [] // (AMQP is all there is)
+            : ["--mqtt-port", at(3), "--kafka-port", at(4), "--kafka-host", "127.0.0.1", "--sqs-port", at(5)])) != 0;
     }
     return bad;
 }
 
-private void check(Report rep, ushort port, ushort am, ushort mq, ushort ka, ushort sq)
+private void check(Report rep, ushort port, ushort am, ushort mq, ushort ka, ushort sq, bool others)
 {
     // AMQP
     auto c = new Amqp(am);
@@ -122,6 +122,8 @@ private void check(Report rep, ushort port, ushort am, ushort mq, ushort ka, ush
     link.cut; // (kept until here, or its connection would be closed)
     taker.cut;
 
+    if (!others)
+        return;
     // MQTT
     auto here = new Mqtt(mq, "here").sub("t/#", 1).sub("u/+", 0);
     How kept = {keep: 3600};

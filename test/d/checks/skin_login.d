@@ -134,7 +134,7 @@ private bool enters(string skin, ushort port, string u, string p)
 int run(Env e)
 {
     bool bad;
-    foreach (i, mode; e.args.length ? e.args[0].split(",") : PLAIN)
+    foreach (i, mode; e.args.length ? e.args[0].split(",") : PLAIN ~ (e.bin.threaded ? ["T4"] : []))
     {
         immutable base = cast(ushort)(e.port + 10 * i);
         string at(int n) { return (base + n).to!string; }
@@ -144,13 +144,14 @@ int run(Env e)
         one.args = [mode];
         bad |= each(one, "skin-login", PLAIN, (Report rep, string mode, ushort port, Server srv) {
         auto c = new Client(port);
+        immutable others = mode[0] != 'T'; // (AMQP is all there is with threads)
         void all(string when, string u, string p, string who)
         {
             string got;
-            foreach (s; SKINS)
+            foreach (s; others ? SKINS : SKINS[0 .. 2])
                 if (enters(s, port, u, p))
                     got ~= s ~ " ";
-            rep.want(format("%s, as %s/%s", when, u, p), got.strip, who);
+            rep.want(format("%s, as %s/%s", when, u, p), got.strip, others ? who : who.split(" ").filter!(s => s.startsWith("amqp")).join(" "));
         }
 
         enum EVERY = "amqp amqp1 mqtt kafka sqs manage", LOGIN = EVERY;
@@ -189,25 +190,28 @@ int run(Env e)
         string url(string n) { return format(`{"QueueUrl":"http://x/0/%s"}`, n); }
 
         enum DENIED = "403 AccessDeniedException", BAD = "403 InvalidSignatureException";
-        foreach (x; [["boss", "CreateQueue", `{"QueueName":"other"}`, "200"], ["bob", "CreateQueue", `{"QueueName":"mine1"}`, "200"],
-                ["bob", "CreateQueue", `{"QueueName":"other2"}`, DENIED], ["bob", "GetQueueUrl", `{"QueueName":"other"}`, DENIED],
-                ["bob", "SendMessage", `{"QueueUrl":"http://x/0/mine1","MessageBody":"m"}`, "200"],
-                ["bob", "SendMessage", `{"QueueUrl":"http://x/0/other","MessageBody":"m"}`, DENIED], ["bob", "ReceiveMessage", url("mine1"), "200"],
-                ["bob", "ReceiveMessage", url("other"), DENIED], ["bob", "GetQueueAttributes", url("other"), DENIED],
-                ["bob", "PurgeQueue", url("other"), DENIED], ["bob", "DeleteQueue", url("other"), DENIED],
-                ["bob", "DeleteMessage", url("other"), DENIED], ["bob", "ChangeMessageVisibility", url("other"), DENIED],
-                ["bob", "SendMessageBatch", url("other"), DENIED], ["bob", "DeleteMessageBatch", url("other"), DENIED], ["bob", "Nothing", url("mine1"), DENIED],
-                ["bob", "SetQueueAttributes", `{"QueueUrl":"http://x/0/mine1","Attributes":{"RedrivePolicy":"{\"deadLetterTargetArn\":\"arn:aws:sqs:x:0:other\",\"maxReceiveCount\":2}"}}`,
-                    "400 AccessDeniedException"]])
-            rep.want(x[0 .. 3].join(" "), ask(x[0], "b", x[1], x[2]), x[3]);
-        rep.want("the list of bob", sqs(q, "bob", "b", "ListQueues", "{}").canFind("mine1") && !sqs(q, "bob", "b", "ListQueues", "{}").canFind("other"), true);
-        rep.want("another signature", ask("bob", "b", "ListQueues", "{}", "signature"), BAD);
-        rep.want("another action", ask("bob", "b", "ListQueues", `{"QueueName":"mine2"}`, "action"), BAD);
-        rep.want("another content", ask("bob", "b", "CreateQueue", `{"QueueName":"mine2"}`, "content"), BAD);
-        rep.want("the action not signed", ask("bob", "b", "ListQueues", "{}", "headers"), "403 IncompleteSignatureException");
-        rep.want("of yesterday", ask("bob", "b", "ListQueues", "{}", "", 86_400), "403 RequestExpired");
-        rep.want("of half an hour ago", ask("bob", "b", "ListQueues", "{}", "", 1800), "403 RequestExpired");
-        rep.want("of a minute ago", ask("bob", "b", "ListQueues", "{}", "", 60), "200");
+        if (others)
+        {
+            foreach (x; [["boss", "CreateQueue", `{"QueueName":"other"}`, "200"], ["bob", "CreateQueue", `{"QueueName":"mine1"}`, "200"],
+                    ["bob", "CreateQueue", `{"QueueName":"other2"}`, DENIED], ["bob", "GetQueueUrl", `{"QueueName":"other"}`, DENIED],
+                    ["bob", "SendMessage", `{"QueueUrl":"http://x/0/mine1","MessageBody":"m"}`, "200"],
+                    ["bob", "SendMessage", `{"QueueUrl":"http://x/0/other","MessageBody":"m"}`, DENIED], ["bob", "ReceiveMessage", url("mine1"), "200"],
+                    ["bob", "ReceiveMessage", url("other"), DENIED], ["bob", "GetQueueAttributes", url("other"), DENIED],
+                    ["bob", "PurgeQueue", url("other"), DENIED], ["bob", "DeleteQueue", url("other"), DENIED],
+                    ["bob", "DeleteMessage", url("other"), DENIED], ["bob", "ChangeMessageVisibility", url("other"), DENIED],
+                    ["bob", "SendMessageBatch", url("other"), DENIED], ["bob", "DeleteMessageBatch", url("other"), DENIED], ["bob", "Nothing", url("mine1"), DENIED],
+                    ["bob", "SetQueueAttributes", `{"QueueUrl":"http://x/0/mine1","Attributes":{"RedrivePolicy":"{\"deadLetterTargetArn\":\"arn:aws:sqs:x:0:other\",\"maxReceiveCount\":2}"}}`,
+                        "400 AccessDeniedException"]])
+                rep.want(x[0 .. 3].join(" "), ask(x[0], "b", x[1], x[2]), x[3]);
+            rep.want("the list of bob", sqs(q, "bob", "b", "ListQueues", "{}").canFind("mine1") && !sqs(q, "bob", "b", "ListQueues", "{}").canFind("other"), true);
+            rep.want("another signature", ask("bob", "b", "ListQueues", "{}", "signature"), BAD);
+            rep.want("another action", ask("bob", "b", "ListQueues", `{"QueueName":"mine2"}`, "action"), BAD);
+            rep.want("another content", ask("bob", "b", "CreateQueue", `{"QueueName":"mine2"}`, "content"), BAD);
+            rep.want("the action not signed", ask("bob", "b", "ListQueues", "{}", "headers"), "403 IncompleteSignatureException");
+            rep.want("of yesterday", ask("bob", "b", "ListQueues", "{}", "", 86_400), "403 RequestExpired");
+            rep.want("of half an hour ago", ask("bob", "b", "ListQueues", "{}", "", 1800), "403 RequestExpired");
+            rep.want("of a minute ago", ask("bob", "b", "ListQueues", "{}", "", 60), "200");
+        }
 
         // a password that was taken away opens nothing, whatever it is checked with
         c("ACL", "SETUSER", "turn", "on", ">first", "~*", "&*", "+@all");
@@ -240,7 +244,8 @@ int run(Env e)
         c("ACL", "SETUSER", "default", "off");
         all("default is off", "", "", "");
         all("default is off", "guest", "guest", "");
-    }, "--appendonly", "yes", "--appendfsync", "always", "--amqp-port", at(1), "--mqtt-port", at(3), "--kafka-port", at(4), "--sqs-port", at(5), "--management-port", at(6)) != 0;
+    }, ["--appendonly", "yes", "--appendfsync", "always", "--amqp-port", at(1)] ~ (mode[0] == 'T' ? []
+        : ["--mqtt-port", at(3), "--kafka-port", at(4), "--sqs-port", at(5), "--management-port", at(6)])) != 0;
     }
     return bad;
 }
