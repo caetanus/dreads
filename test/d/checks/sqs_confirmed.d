@@ -14,7 +14,7 @@ private enum ROUNDS = 3;
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, mode; e.args.length ? e.args[0].split(",") : ["1", "4", "raft1", "raft4"] ~ (e.bin.hasThreads ? ["T4"] : null))
+    foreach (i, mode; e.args.length ? e.args[0].split(",") : ["1", "4", "raft1", "raft4"] ~ (e.bin.hasThreads ? ["T4", "raftT4"] : null))
     {
         auto rep = new Report;
         if (mode.startsWith("raft"))

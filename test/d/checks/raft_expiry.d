@@ -6,6 +6,7 @@
 /// uploaded through any shard are on all of them.
 module checks.raft_expiry;
 
+import threads : hasThreads;
 import lib, state;
 import std.exception : enforce;
 import std.stdio : writefln;
@@ -168,7 +169,7 @@ private bool one(Env e, string sh, ushort port)
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"] ~ (e.bin.hasThreads ? ["T4"] : null))
         ok &= one(e, s, cast(ushort)(e.port + 10 * i));
     return !ok;
 }

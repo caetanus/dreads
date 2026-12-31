@@ -211,7 +211,7 @@ private void raft(Env e, string shards, ushort port, Report rep)
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, name; e.args.length ? e.args[0].split(",") : ["1", "3", "4", "raft1", "raft4"] ~ (e.bin.hasThreads ? ["T4"] : null))
+    foreach (i, name; e.args.length ? e.args[0].split(",") : ["1", "3", "4", "raft1", "raft4"] ~ (e.bin.hasThreads ? ["T4", "raftT4"] : null))
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 5 * i);

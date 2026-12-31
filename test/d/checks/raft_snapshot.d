@@ -5,6 +5,7 @@
 /// lost its disk is brought up by the leader's snapshot (it was put where no shard reads).
 module checks.raft_snapshot;
 
+import threads : hasThreads;
 import lib;
 import std.file : rmdirRecurse;
 import std.range : enumerate;
@@ -61,7 +62,7 @@ private bool one(Env e, string sh, ushort port)
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"] ~ (e.bin.hasThreads ? ["T4"] : null))
         ok &= one(e, s, cast(ushort)(e.port + 10 * i));
     return !ok;
 }

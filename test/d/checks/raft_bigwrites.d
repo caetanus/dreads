@@ -2,6 +2,7 @@
 /// an error; the leader stays and the next write goes on. [SHARDS,...]
 module checks.raft_bigwrites;
 
+import threads : hasThreads;
 import lib;
 import std.file : exists, rmdirRecurse;
 
@@ -62,7 +63,7 @@ int run(Env e)
         if (e.dir.startsWith("/dev/shm/") && e.dir.exists)
             e.dir.rmdirRecurse;
     bool ok = true;
-    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"] ~ (e.bin.hasThreads ? ["T4"] : null))
         ok &= one(e, s, cast(ushort)(e.port + 10 * i));
     return !ok;
 }

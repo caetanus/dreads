@@ -5,6 +5,7 @@
 /// would depose it, and begin again): one leader, that answers, with all of the data.
 module checks.raft_replay;
 
+import threads : hasThreads;
 import lib;
 import core.sys.posix.signal : SIGSTOP;
 
@@ -85,7 +86,7 @@ private bool one(Env e, string sh, ushort port)
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"] ~ (e.bin.hasThreads ? ["T4"] : null))
         ok &= one(e, s, cast(ushort)(e.port + 10 * i));
     return !ok;
 }

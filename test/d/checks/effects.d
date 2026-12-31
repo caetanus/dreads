@@ -369,7 +369,7 @@ private void one(Env e, string mode, ushort port, bool external, Report rep)
 
 int run(Env e)
 {
-    auto known = withThreads(e, MODES);
+    auto known = withThreads(e, MODES) ~ (e.bin.hasThreads ? ["raftT4"] : null);
     bool ok = true;
     foreach (i, mode; e.args.length ? e.args[0].split(",") : known)
     {

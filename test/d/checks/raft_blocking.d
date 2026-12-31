@@ -6,6 +6,7 @@
 /// once; the leader is killed and no item comes back.
 module checks.raft_blocking;
 
+import threads : hasThreads;
 import lib;
 
 private enum N = 5; // keys per case, so that several shards own some
@@ -262,7 +263,7 @@ return rep.end(format("%s shard(s), %d items through the crowd", sh, items)) == 
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"] ~ (e.bin.hasThreads ? ["T4"] : null))
         ok &= one(e, s, cast(ushort)(e.port + 10 * i));
     return !ok;
 }

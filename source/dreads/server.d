@@ -18221,9 +18221,9 @@ private bool expireReap(scope const(char)[] key, ubyte db) @nogc nothrow
         repBulk(look, "EXISTS");
         repBulk(look, key);
         if (raftServerWrite(look.data, db))
-            tReapsOut++;
+            reapsOut(1);
         else
-            tReapAsked[tReapLast] = 0; // no room: the next access asks again
+            *tReapLast = 0; // no room: the next access asks again
     }
     return false; // reads as nil meanwhile; a follower waits for the leader
 }
@@ -18232,28 +18232,49 @@ private bool expireReap(scope const(char)[] key, ubyte db) @nogc nothrow
 // once it has answered: a key made anew may run out within that second too, and who
 // watches it must be told.
 private ulong[256] tReapAsked; // TLS: [hash and db : 44][second : 20]
-private uint tReapLast;
+private __gshared ulong[64][T_PARTS] gReapAsked; // the same with threads: of the partition that is held
+private ulong* tReapLast;
 private uint tReapsOut; // asked and not yet answered (or never, if another leads now)
+private shared int gReapsOut; // the same with threads: whoever asks, the main thread hears the answer
+
+private void reapsOut(int by) @nogc nothrow
+{
+    import core.atomic : atomicOp;
+
+    if (gThreadsPolicy)
+        gReapsOut.atomicOp!"+="(by);
+    else if (by > 0 || tReapsOut)
+        tReapsOut += by;
+}
+
+private ulong* reapSlot(ulong hash) @nogc nothrow @trusted
+{
+    import dreads.shard : tShard;
+
+    if (!gThreadsPolicy)
+        return &tReapAsked[cast(uint)(hash >> 20) & 255];
+    assert(tInPart, "whose key is it?");
+    return &gReapAsked[tShard][cast(uint)(hash >> 20) & 63];
+}
 
 private bool reapAsked(scope const(char)[] key, ubyte db) @nogc nothrow
 {
     immutable h = reapHash(key, db);
     immutable mark = (h & ~0xF_FFFFUL) | ((nowMs() >> 10) & 0xF_FFFF);
-    tReapLast = cast(uint)(h >> 20) & 255;
-    if (tReapAsked[tReapLast] == mark)
+    tReapLast = reapSlot(h);
+    if (*tReapLast == mark)
         return true;
-    tReapAsked[tReapLast] = mark;
+    *tReapLast = mark;
     return false;
 }
 
 private void reapAnswered(scope const(char)[] key, ubyte db) @nogc nothrow
 {
-    if (tReapsOut)
-        tReapsOut--;
+    reapsOut(-1);
     immutable h = reapHash(key, db);
-    immutable at = cast(uint)(h >> 20) & 255;
-    if (((tReapAsked[at] ^ h) & ~0xF_FFFFUL) == 0)
-        tReapAsked[at] = 0;
+    auto at = reapSlot(h);
+    if (((*at ^ h) & ~0xF_FFFFUL) == 0)
+        *at = 0;
 }
 
 private ulong reapHash(scope const(char)[] key, ubyte db) @nogc nothrow
@@ -18616,12 +18637,13 @@ private bool maintExpireTick() @trusted nothrow
     static bool more; // TLS
     static MonoTime last;
     immutable begin = MonoTime.currTime, until = begin + (gThreadsPolicy ? 500 / T_PARTS : 500).usecs;
-    immutable sweeps = gSweepExpired && (gReplicator is null || tReapsOut < AT_ONCE / 2 || begin - last > 3.seconds);
+    immutable sweeps = gSweepExpired && (gReplicator is null || (gThreadsPolicy ? atomicLoad!(MemoryOrder.raw)(gReapsOut) : cast(int) tReapsOut) < AT_ONCE / 2 || begin - last > 3.seconds);
     if (sweeps)
     {
         more = false;
         last = begin;
         tReapsOut = 0;
+        atomicStore(gReapsOut, 0);
     }
     foreach (ref d; myDbSlice()) // drop-soon sweep across every database WE own
     {

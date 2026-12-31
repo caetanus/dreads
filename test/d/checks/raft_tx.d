@@ -7,6 +7,7 @@
 /// lost; then the leader is killed and the new one is asked. 10 ports for each shard count.
 module checks.raft_tx;
 
+import threads : hasThreads;
 import lib;
 import core.atomic;
 
@@ -266,7 +267,7 @@ private int one(Env e, string sh, ushort port)
 
 int run(Env e)
 {
-    auto counts = e.args.length ? e.args[0].split(",") : ["1", "4"];
+    auto counts = e.args.length ? e.args[0].split(",") : ["1", "4"] ~ (e.bin.hasThreads ? ["T4"] : null);
     auto rc = new int[counts.length];
     auto rep = new Report;
     void delegate()[] jobs;

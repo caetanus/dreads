@@ -5,6 +5,7 @@
 /// Ports: PORT..+2, +100 raft, +10 AMQP, +20 MQTT, +30 Kafka, +40 SQS; 200 apart for each count.
 module checks.raft_skins;
 
+import threads : hasThreads;
 import lib, amqp, kafkav2, sqs;
 import core.sys.posix.signal : SIGCONT, SIGSTOP;
 import std.file : exists, mkdirRecurse, rmdirRecurse;
@@ -222,7 +223,7 @@ int run(Env e)
             e.dir.rmdirRecurse;
     e.dir.mkdirRecurse;
     bool ok = true;
-    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"] ~ (e.bin.hasThreads ? ["T4"] : null))
         ok &= one(e, s, cast(ushort)(e.port + 200 * i));
     return !ok;
 }
