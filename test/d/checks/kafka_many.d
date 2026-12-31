@@ -2,7 +2,7 @@
 /// many partitions ends in all of them, a rule of access counts though there are many. [MODE,...]
 module checks.kafka_many;
 
-import lib, kafka, wire;
+import lib, kafka, raw, threads, wire;
 import std.exception : enforce;
 
 private enum N = 300;
@@ -179,11 +179,11 @@ private void check(Report rep, ushort port, ushort kport)
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, shards; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    foreach (i, shards; e.args.length ? e.args[0].split(",") : e.withThreads("1", "4"))
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * i), kport = cast(ushort)(port + 10);
-        auto s = new Server(e.bin, format("%s/kafka_many%s", e.dir, shards), port, "--shards", shards, "--kafka-port", kport.to!string, "--test-skins-in-reach", "yes", "--kafka-db", "5");
+        auto s = new Server(e.bin, format("%s/kafka_many%s", e.dir, shards), port, shards.spread ~ ["--kafka-port", kport.to!string, "--test-skins-in-reach", "yes", "--kafka-db", "5"]);
         scope (exit) s.stop();
         try
         {

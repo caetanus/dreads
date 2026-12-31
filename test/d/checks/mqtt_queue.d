@@ -8,7 +8,7 @@
 /// was killed.
 module checks.mqtt_queue;
 
-import lib, mqtt;
+import lib, mqtt, raw, threads;
 import std.typecons : tuple;
 
 private enum MANY = 2500; // (the window is 1024)
@@ -147,7 +147,7 @@ private void end(Server s, bool kills, Duration written, Report rep)
 private void alone(Env e, string mode, ushort port, Report rep)
 {
     immutable kills = mode.endsWith("kill"), stops = mode.endsWith("stop");
-    auto s = new Server(e.bin, format("%s/mqq%s", e.dir, mode), port, ["--appendonly", "yes", "--shards", mode[0 .. 1], "--mqtt-port",
+    auto s = new Server(e.bin, format("%s/mqq%s", e.dir, mode), port, mode[0 .. mode[0] == 'T' ? 2 : 1].spread ~ ["--appendonly", "yes", "--mqtt-port",
             (port + 10).to!string] ~ (kills ? ["--mqtt-durable-queue", "yes"] : null));
     scope (exit) s.stop();
     s.start(true).up;
@@ -183,7 +183,8 @@ private void raft(Env e, string mode, ushort port, Report rep)
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, mode; e.args.length ? e.args[0].split(",") : ["1", "4", "1stop", "4stop", "1kill", "4kill", "raft", "raftkill"])
+    foreach (i, mode; e.args.length ? e.args[0].split(",") : ["1", "4", "1stop", "4stop", "1kill", "4kill", "raft", "raftkill"]
+            ~ (e.bin.hasThreads ? ["T4", "T4stop", "T4kill"] : null))
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * i);

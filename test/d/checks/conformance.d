@@ -1,6 +1,7 @@
 /// The checks of what our protocols promise, side by side on the same two servers (1 and 4 shards, the
 /// second with every protocol), each in a database of its own. ARGS: "redis" for those that compare us
-/// with a Redis 8 as well (docker image redis:8), or the names of some.
+/// with a Redis 8 as well (docker image redis:8), "threads" for one with 4 threads instead of the 4 shards
+/// (not the search then), or the names of some.
 module checks.conformance;
 
 import lib, refdiff;
@@ -20,14 +21,14 @@ private enum OTHERS = ["resp_diff", "glob_diff", "vfilter_diff", "vector_conform
 
 int run(Env e)
 {
-    immutable redis = e.args.canFind("redis");
-    auto named = e.args.filter!(a => a != "redis").array;
-    bool wanted(string n) { return named.length ? named.canFind(n) : redis || SKINS.canFind(n); }
+    immutable redis = e.args.canFind("redis"), threads = e.args.canFind("threads");
+    auto named = e.args.filter!(a => a != "redis" && a != "threads").array;
+    bool wanted(string n) { return named.length ? named.canFind(n) : redis && !(threads && SEARCH.canFind(n)) || SKINS.canFind(n); }
 
     Shared.four = e.port;
     Shared.one = cast(ushort)(e.port + 1);
     Shared.skins = cast(ushort)(e.port + 10);
-    string[] opts = ["--shards", "4", "--appendonly", "yes"];
+    string[] opts = [threads ? "--threads" : "--shards", "4", "--appendonly", "yes"];
     foreach (p; Shared.PROTOCOLS)
         opts ~= ["--" ~ p ~ "-port", Shared.skin(p).to!string];
     auto servers = [new Server(e.bin, e.dir ~ "/conf-4", Shared.four, opts), new Server(e.bin, e.dir ~ "/conf-1", Shared.one, "--shards", "1")];

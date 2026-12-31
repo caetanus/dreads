@@ -3,7 +3,7 @@
 /// is received again, no group of a FIFO queue stays taken. [MODE,...]
 module checks.sqs_confirmed;
 
-import lib;
+import lib, raw, threads;
 import checks.sqs_conformance : Sqs;
 import raw : spread;
 import std.json;
@@ -14,7 +14,7 @@ private enum ROUNDS = 3;
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, mode; e.args.length ? e.args[0].split(",") : ["1", "4", "raft1", "raft4"])
+    foreach (i, mode; e.args.length ? e.args[0].split(",") : ["1", "4", "raft1", "raft4"] ~ (e.bin.hasThreads ? ["T4"] : null))
     {
         auto rep = new Report;
         if (mode.startsWith("raft"))

@@ -3,18 +3,26 @@
 /// a repetition. ARGS: how many returns (100).
 module checks.mqtt_moves;
 
-import lib, mqtt;
+import lib, raw, threads, mqtt;
 import std.range : enumerate, stride, take;
 import vibe.core.core : runTask;
 
 private enum PUBLISHERS = 3;
 
+/// Arguments: how often they come back, and the modes.
 int run(Env e)
 {
-    immutable returns = e.args.length ? e.args[0].to!int : 100;
+    bool ok = true;
+    foreach (mode; e.args.length > 1 ? e.args[1].split(",") : e.withThreads("4"))
+        ok &= one(e, mode, e.args.length ? e.args[0].to!int : 100) == 0;
+    return !ok;
+}
+
+private int one(Env e, string mode, int returns)
+{
     auto rep = new Report;
     immutable port = cast(ushort)(e.port + 10);
-    auto s = new Server(e.bin, e.dir ~ "/mqtt_moves", e.port, "--shards", "4", "--mqtt-port", port.to!string);
+    auto s = new Server(e.bin, e.dir ~ "/mqtt_moves" ~ mode, e.port, mode.spread ~ ["--mqtt-port", port.to!string]);
     scope (exit) s.stop();
     s.start(true).up;
 
