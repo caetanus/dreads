@@ -180,6 +180,12 @@ unittest
 // ample margin over any legitimate use.
 private enum MAX_DEPTH = 16;
 
+/// Is `.str` what it has? (A client may send an argument as `+text`: it is taken, and logged as it came.)
+private bool isText(const ref RVal v) @nogc nothrow pure @safe
+{
+    return v.type == RType.BulkString || v.type == RType.SimpleString || v.type == RType.Error;
+}
+
 /// A command, as a log, a snapshot or another shard brings it: a list of strings, at least one. `RVal` is a
 /// union: who takes `.str` of what is a number or a list has an address that whoever wrote it chose.
 @hotText
@@ -187,7 +193,11 @@ public ParseStatus parseCommand(scope const(ubyte)[] buf, ref size_t pos, ref Ar
 {
     if (pos >= buf.length)
         return ParseStatus.incomplete;
-    return buf[pos] == '*' ? parseArray!true(buf, pos, arena, cmd, 0) : ParseStatus.protocolError;
+    if (buf[pos] == '*')
+        return parseArray!true(buf, pos, arena, cmd, 0);
+    // a command in a line, as somebody types it: logs have it as it came
+    immutable st = parseValue(buf, pos, arena, cmd);
+    return st == ParseStatus.ok && (cmd.type != RType.Array || cmd.arr.length == 0) ? ParseStatus.protocolError : st;
 }
 
 @("resp.a_command_is_a_list_of_strings")
@@ -203,6 +213,10 @@ unittest
     RVal c;
     size_t pos;
     assert(parseCommand(cast(const(ubyte)[]) "*2\r\n$1\r\na\r\n$0\r\n\r\n", pos, a, c) == ParseStatus.ok);
+    pos = 0;
+    assert(parseCommand(cast(const(ubyte)[]) "*3\r\n+SET\r\n-a\r\n+b\r\n", pos, a, c) == ParseStatus.ok && c.arr[2].str == "b");
+    pos = 0;
+    assert(parseCommand(cast(const(ubyte)[]) "SET a b\r\n", pos, a, c) == ParseStatus.ok && c.arr.length == 3 && c.arr[2].str == "b");
 }
 
 @hotText
@@ -314,7 +328,7 @@ private ParseStatus parseArray(bool command)(scope const(ubyte)[] buf, ref size_
         if (st != ParseStatus.ok)
             return st;
         static if (command)
-            if (item.type != RType.BulkString)
+            if (!item.isText)
                 return ParseStatus.protocolError;
     }
     val.type = RType.Array;
