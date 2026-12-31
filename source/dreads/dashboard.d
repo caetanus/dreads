@@ -219,6 +219,7 @@ private struct DashCmdSlot
     shared(ManualEvent) done;
     shared bool ready;
     bool adminTrusted; // management API (own auth): bypass the dashboard write gate
+    bool many; // several commands of our own that only read: an answer to each
 }
 
 private __gshared void* gDashCmdQ; // dreads.raftq.CrossQueue (opaque here to avoid a cycle)
@@ -389,15 +390,15 @@ private bool dashApplyConfig(scope const(RVal)[] arr, ref ByteBuffer reply) @nog
 private void dashCmdDrainLoop() nothrow
 {
     import dreads.raftq : CrossQueue;
-    import dreads.resp : RVal, RType, parseValue, ParseStatus, repError, gRespProto;
-    import dreads.server : dashShardCommand;
+    import dreads.resp : RVal, RType, parseCommand, parseValue, ParseStatus, repError, gRespProto;
+    import dreads.server : dashShardCommand, dashShardMany;
     import dreads.shard : siblingDb;
     import dreads.scripting : executeScriptCommand, appendScriptsResp, scriptRemove, scriptCommand;
 
     auto q = cast(CrossQueue) gDashCmdQ;
     static ByteBuffer payload;
     static Arena arena;
-    static ByteBuffer eff;
+    static ByteBuffer eff, one;
     while (true)
     {
         try
@@ -416,7 +417,17 @@ private void dashCmdDrainLoop() nothrow
                 RVal cmd;
                 size_t pos = 0;
                 immutable ushort dbi = slot.db < NUM_DBS ? slot.db : 0;
-                if (parseValue(slot.bytes.data, pos, arena, cmd) == ParseStatus.ok
+                if (slot.many)
+                {
+                    if (!dashShardMany(slot.bytes.data, dbi, slot.reply, arena))
+                        while (pos < slot.bytes.length && parseCommand(slot.bytes.data, pos, arena, cmd) == ParseStatus.ok)
+                        {
+                            cast(void) executeScriptCommand(*siblingDb(dbi), cmd, cmd.arr, true,
+                                cast(ulong) nowMs(), 0, gRespProto, arena, one, eff);
+                            slot.reply.append(one.data); // (it begins the buffer anew at each)
+                        }
+                }
+                else if (parseValue(slot.bytes.data, pos, arena, cmd) == ParseStatus.ok
                         && cmd.type == RType.Array && cmd.arr.length > 0)
                 {
                     if (cmd.arr.length >= 2 && ciEq(cmd.arr[0].str, "script")
@@ -505,6 +516,13 @@ package bool runCommand(scope const(ubyte)[] respCmd, ushort db, ref ByteBuffer 
     return runCommandImpl(respCmd, db, reply, false);
 }
 
+/// Several commands in one trip, which only read, each about one key: their answers in the same order.
+/// (For questions of our own: nothing a client wrote may come here as a command.)
+package bool runReads(scope const(ubyte)[] respCmds, ushort db, ref ByteBuffer replies) nothrow
+{
+    return runCommandImpl(respCmds, db, replies, false, true);
+}
+
 /// Management-API variant: the caller (dreads.mgmt) authenticated the request
 /// with HTTP basic auth against the ACL, so its writes bypass the dashboard's
 /// read-only default gate (dashDeny). Reads are identical.
@@ -514,7 +532,7 @@ public bool runCommandAdmin(scope const(ubyte)[] respCmd, ushort db, ref ByteBuf
 }
 
 private bool runCommandImpl(scope const(ubyte)[] respCmd, ushort db,
-        ref ByteBuffer reply, bool trusted) nothrow
+        ref ByteBuffer reply, bool trusted, bool many = false) nothrow
 {
     import dreads.raftq : CrossQueue;
 
@@ -529,6 +547,7 @@ private bool runCommandImpl(scope const(ubyte)[] respCmd, ushort db,
         gDashSlot.bytes.append(respCmd);
         gDashSlot.db = db;
         gDashSlot.adminTrusted = trusted;
+        gDashSlot.many = many;
         atomicStore(gDashSlot.ready, false);
         (cast(CrossQueue) gDashCmdQ).put(gDashSlot.bytes.data, cast(void*)&gDashSlot, 0);
         for (;;) // (the count before the look: an answer between the look and the wait is not slept over)
