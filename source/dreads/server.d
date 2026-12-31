@@ -2614,6 +2614,8 @@ private void gracefulDrain() nothrow @trusted
 /// "2@host:port,3@host:port". Standalone (id 0) leaves gReplicator null.
 private void initReplication()
 {
+    import core.stdc.stdio : fprintf, stderr;
+    import std.algorithm : any;
     import std.array : split;
     import std.conv : to;
 
@@ -2675,6 +2677,9 @@ private void initReplication()
             cannotStart("raft-secret: libsodium does not start, so messages cannot be signed");
         }
     }
+    else if (peers.any!(p => p.id != gConfig.raftNodeId))
+        fprintf(stderr, "dreads: raft without raft-secret: whoever reaches port %u can write to this server, whatever passwords there are\n",
+                cast(uint) raftPort);
     gReplicator.start();
     printf("dreads: raft node %u active on port %u (%zu peers)\n",
             cast(uint) gConfig.raftNodeId, cast(uint) raftPort, peers.length);
@@ -5384,7 +5389,7 @@ private void shardDrainLoop() nothrow
                 size_t apos = 0;
                 arena.reset();
                 ByteBuffer arReply;
-                if (parseValue(p[10 .. $], apos, arena, acmd) == ParseStatus.ok)
+                if (parseCommand(p[10 .. $], apos, arena, acmd) == ParseStatus.ok)
                 {
                     gRespProto = p[8] & HOP_DB_RESP3 ? 3 : 2;
                     gApplyWriter = meta >> 8;
@@ -7018,7 +7023,7 @@ private void remoteBlockServe(ubyte[] cmdBytes, uint reqShard, ShardPending* pen
     RVal cmd;
     size_t pos = 0;
     bool served = false;
-    if (parseValue(cmdBytes, pos, arena, cmd) == ParseStatus.ok
+    if (parseCommand(cmdBytes, pos, arena, cmd) == ParseStatus.ok
             && cmd.type == RType.Array && cmd.arr.length > 0)
     {
         auto name = cmd.arr[0].str;
@@ -7205,7 +7210,7 @@ private void raftDispatch(const ref RVal cmd, uint db, ref ByteBuffer reply, ref
     {
         RVal q;
         size_t pos = 0;
-        if (parseValue(cast(const(ubyte)[]) raw.str, pos, arena, q) != ParseStatus.ok)
+        if (parseCommand(cast(const(ubyte)[]) raw.str, pos, arena, q) != ParseStatus.ok)
             break; // impossible: parsed by the leader, and by logOrder
         immutable at = reply.length;
         if (unitSelects(q, db)) // (nobody waits for the replies of such a one)
@@ -7294,7 +7299,7 @@ private void raftApplyParts(const ref RVal unit, ushort db, ulong clock, uint re
             RVal q;
             size_t pos = 0;
             int so = -1;
-            if (parseValue(cast(const(ubyte)[]) raw.str, pos, a, q) == ParseStatus.ok)
+            if (parseCommand(cast(const(ubyte)[]) raw.str, pos, a, q) == ParseStatus.ok)
             {
                 uint sel;
                 if (unitSelects(q, sel))
@@ -7345,7 +7350,7 @@ private void raftApplyParts(const ref RVal unit, ushort db, ulong clock, uint re
         Arena a;
         RVal part;
         size_t pos = 0;
-        cast(void) parseValue(b.data, pos, a, part);
+        cast(void) parseCommand(b.data, pos, a, part);
         gRespProto = proto;
         gApplyWriter = writer;
         raftDispatch(part, db, mine, a, clock);
@@ -7404,7 +7409,7 @@ private int raftUnitOwner(const ref RVal unit) nothrow
     {
         RVal q;
         size_t pos = 0;
-        if (parseValue(cast(const(ubyte)[]) raw.str, pos, a, q) != ParseStatus.ok)
+        if (parseCommand(cast(const(ubyte)[]) raw.str, pos, a, q) != ParseStatus.ok)
             return -1;
         immutable op = opcodeOf(q);
         if (op < 0)
@@ -7451,7 +7456,7 @@ private bool logOrder(const ref RVal cmd, ulong idx) nothrow @trusted
     {
         RVal q;
         size_t pos = 0;
-        if (parseValue(cast(const(ubyte)[]) raw.str, pos, a, q) == ParseStatus.ok && raftLogsByIdx(opcodeOf(q)))
+        if (parseCommand(cast(const(ubyte)[]) raw.str, pos, a, q) == ParseStatus.ok && raftLogsByIdx(opcodeOf(q)))
             touch(q.arr);
     }
     return true;
@@ -7488,7 +7493,7 @@ private bool unitMayRun(scope const(ubyte)[] raw) nothrow @trusted
     Arena a;
     RVal u;
     size_t pos = 0;
-    if (parseValue(raw, pos, a, u) != ParseStatus.ok || !isRaftUnit(u) || u.arr.length < 2)
+    if (parseCommand(raw, pos, a, u) != ParseStatus.ok || !isRaftUnit(u) || u.arr.length < 2)
         return true;
     logOrderInit();
     immutable settled = gReplicator.proposed - gReplicator.unapplied;
@@ -7504,7 +7509,7 @@ private bool unitMayRun(scope const(ubyte)[] raw) nothrow @trusted
     {
         RVal q;
         pos = 0;
-        if (parseValue(cast(const(ubyte)[]) r.str, pos, a, q) == ParseStatus.ok && raftLogsByIdx(opcodeOf(q)))
+        if (parseCommand(cast(const(ubyte)[]) r.str, pos, a, q) == ParseStatus.ok && raftLogsByIdx(opcodeOf(q)))
             keysWritten!((scope const(char)[] k) @nogc nothrow @trusted {
                 tUnitWrites[watchBucket(k)] = gReplicator.proposed + 1;
             }, () {})(q.arr);
@@ -7833,7 +7838,7 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
     aarena.reset();
     RVal cmd;
     size_t pos = 0;
-    if (parseValue(raw, pos, aarena, cmd) != ParseStatus.ok
+    if (parseCommand(raw, pos, aarena, cmd) != ParseStatus.ok
             || cmd.type != RType.Array || cmd.arr.length == 0)
         return 0; // malformed → let the fallback try gDbs
 
@@ -7973,7 +7978,7 @@ private size_t applyHere(scope const(ubyte)[] data) nothrow
     while (pos < data.length)
     {
         RVal cmd;
-        if (parseValue(data, pos, ar, cmd) != ParseStatus.ok)
+        if (parseCommand(data, pos, ar, cmd) != ParseStatus.ok)
             return refused + 1;
         int sel;
         if (aofIsSelect(cmd, sel))
@@ -8170,7 +8175,7 @@ private void shardedSnapshotLoad(scope const(ubyte)[] data) nothrow
     {
         immutable st = pos;
         RVal cmd;
-        if (parseValue(data, pos, ar, cmd) != ParseStatus.ok || cmd.type != RType.Array
+        if (parseCommand(data, pos, ar, cmd) != ParseStatus.ok || cmd.type != RType.Array
                 || cmd.arr.length == 0)
             break;
         int sel;
@@ -8249,7 +8254,7 @@ private void shardedSnapshotLoad(scope const(ubyte)[] data) nothrow
     {
         immutable at = pos;
         RVal cmd;
-        if (parseValue(globals.data, pos, ar, cmd) != ParseStatus.ok)
+        if (parseCommand(globals.data, pos, ar, cmd) != ParseStatus.ok)
             break;
         sink.clear();
         if (gReplicator.forLua(cmd))
@@ -11655,7 +11660,7 @@ private void installScriptShardHooks() nothrow
         // the hop ships argument offsets into `raw`: the arguments must live there
         RVal rc;
         size_t pos = 0;
-        if (parseValue(raw, pos, arena, rc) != ParseStatus.ok)
+        if (parseCommand(raw, pos, arena, rc) != ParseStatus.ok)
             return false;
         cast(void) executeCommand(cx, rc, raw, reply, arena, op, lname);
         gRespProto = respLevel; // the wait let other fibers run
@@ -12139,7 +12144,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
             {
                 RVal cmd;
                 immutable start = p;
-                if (parseValue(buf, p, arena, cmd) != ParseStatus.ok)
+                if (parseCommand(buf, p, arena, cmd) != ParseStatus.ok)
                     break;
                 if (cmd.type == RType.Array && cmd.arr.length == 0)
                     continue;

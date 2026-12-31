@@ -1127,7 +1127,7 @@ private bool writeRawRecords(FILE* f, scope const(ubyte)[] d, size_t limit, int 
     while (pos < d.length)
     {
         RVal cmd;
-        if (parseValue(d, pos, arena, cmd) != ParseStatus.ok)
+        if (parseCommand(d, pos, arena, cmd) != ParseStatus.ok)
             return false; // not a stream this process wrote
         int sel;
         if (aofIsSelect(cmd, sel)) // (clears its `out` argument on a miss)
@@ -1676,7 +1676,7 @@ public long aofLoad(scope const(char)[] path, ref Keyspace ks) nothrow
                 for (;;)
                 {
                     RVal cmd;
-                    auto st = parseValue(payload, pp, arena, cmd);
+                    auto st = parseCommand(payload, pp, arena, cmd);
                     if (st == ParseStatus.incomplete)
                     {
                         if (pp != payload.length)
@@ -1733,7 +1733,7 @@ public long aofLoad(scope const(char)[] path, ref Keyspace ks) nothrow
         for (;;)
         {
             RVal cmd;
-            auto st = parseValue(inb.data, pos, arena, cmd);
+            auto st = parseCommand(inb.data, pos, arena, cmd);
             if (st == ParseStatus.incomplete)
                 break;
             if (st == ParseStatus.protocolError)
@@ -1966,7 +1966,7 @@ public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
                 for (;;)
                 {
                     RVal cmd;
-                    auto st = parseValue(payload, pp, arena, cmd);
+                    auto st = parseCommand(payload, pp, arena, cmd);
                     if (st == ParseStatus.incomplete)
                     {
                         if (pp != payload.length)
@@ -2036,7 +2036,7 @@ public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
         for (;;)
         {
             RVal cmd;
-            auto st = parseValue(inb.data, pos, arena, cmd);
+            auto st = parseCommand(inb.data, pos, arena, cmd);
             if (st == ParseStatus.incomplete)
                 break;
             if (st == ParseStatus.protocolError)

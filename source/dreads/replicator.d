@@ -849,7 +849,7 @@ final class Replicator
             immutable at = pos;
             RVal cmd;
             arena.reset();
-            if (parseValue(data, pos, arena, cmd) != ParseStatus.ok)
+            if (parseCommand(data, pos, arena, cmd) != ParseStatus.ok)
                 break;
             if (!notKeys(cmd))
                 kept.append(data[at .. pos]);
@@ -1038,7 +1038,7 @@ final class Replicator
         reply.clear();
         RVal cmd;
         size_t pos = 0;
-        if (parseValue(raw, pos, arena, cmd) != ParseStatus.ok)
+        if (parseCommand(raw, pos, arena, cmd) != ParseStatus.ok)
         {
             if (tag !is null)
                 wakeSlot(cast(Pending*) tag, false, false);
@@ -1048,7 +1048,7 @@ final class Replicator
         {
             raw = VOID_UNIT;
             pos = 0;
-            cast(void) parseValue(raw, pos, arena, cmd);
+            cast(void) parseCommand(raw, pos, arena, cmd);
         }
         if (tag !is null && (cast(Pending*) tag).here) // done already
         {
@@ -1170,7 +1170,7 @@ final class Replicator
             arena.reset();
             reply.clear();
             gRespProto = w.slot !is null && w.slot.resp3 ? 3 : 2;
-            if (parseValue(w.raw, pos, arena, cmd) == ParseStatus.ok)
+            if (parseCommand(w.raw, pos, arena, cmd) == ParseStatus.ok)
                 dispatch(cmd, gDbs[0], reply, arena, 0);
             free(w.raw.ptr);
             if (w.slot is null)
@@ -1230,7 +1230,7 @@ final class Replicator
             {
                 immutable at = pos;
                 RVal cmd;
-                if (parseValue(data, pos, arena, cmd) != ParseStatus.ok)
+                if (parseCommand(data, pos, arena, cmd) != ParseStatus.ok)
                     break;
                 if (forLua(cmd))
                 {

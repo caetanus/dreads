@@ -19,7 +19,7 @@ module dreads.rdb;
 
 import dreads.mem : ByteBuffer, Arena;
 import dreads.dict : fmtLong, HashMap;
-import dreads.resp : RVal, RType, ParseStatus, parseValue, repArrayHeader, repBulk;
+import dreads.resp : RVal, RType, ParseStatus, parseCommand, repArrayHeader, repBulk;
 import dreads.commands : parseLong, parseDouble, fmtDouble;
 import dreads.det : detNow = now;
 import dreads.stream : StreamID;
@@ -700,7 +700,7 @@ bool commandsToRdb(scope const(ubyte)[] commands, ref Arena arena, ref ByteBuffe
     RVal cmd;
     while (pos < commands.length)
     {
-        if (parseValue(commands, pos, arena, cmd) != ParseStatus.ok
+        if (parseCommand(commands, pos, arena, cmd) != ParseStatus.ok
             || cmd.type != RType.Array || cmd.arr.length < 2)
             return false;
         auto verb = cmd.arr[0].str;
