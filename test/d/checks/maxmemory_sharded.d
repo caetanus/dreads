@@ -6,7 +6,7 @@
 /// the same keys.
 module checks.maxmemory_sharded;
 
-import lib, raw;
+import lib, raw, threads;
 import std.range : drop, stride;
 
 private enum MB = 24, N = 60_000; // the limit; keys of 1 KB
@@ -32,8 +32,8 @@ private void one(Env e, string mode, ushort port, Report rep)
 {
     immutable shards = mode.findSplit(":")[0], policy = mode.findSplit(":")[2];
     immutable refuses = policy == "noeviction", some = policy.startsWith("volatile");
-    auto s = new Server(e.bin, format("%s/maxmem-%d", e.dir, port), port, "--shards", shards, "--maxmemory", format("%dmb", MB),
-            "--maxmemory-policy", policy, "--appendonly", "yes");
+    auto s = new Server(e.bin, format("%s/maxmem-%d", e.dir, port), port, (shards[0] == 'T' ? ["--threads", shards[1 .. $]]
+            : ["--shards", shards]) ~ ["--maxmemory", format("%dmb", MB), "--maxmemory-policy", policy, "--appendonly", "yes"]);
     scope (exit) s.stop();
     s.start(true).up;
     auto c = new Client(port, 20.seconds);
@@ -47,7 +47,7 @@ private void one(Env e, string mode, ushort port, Report rep)
         R[] r;
         if (kind == 0)
             r = c.many(ks.map!(i => q("SET", k(i), v) ~ (some && i % 2 ? ["EX", "1000"] : [])).array);
-        else if (kind == 1 || !refuses) // (scripts never evict: they may be refused)
+        else if (kind == 1)
             r = c.many(ks.map!(i => [q("MULTI"), q("SET", k(i), v), q("EXEC")]).join).drop(2).stride(3)
                 .map!(x => x.type == '*' && x.a.length ? x.a[0] : x).array;
         else
@@ -83,6 +83,30 @@ private void one(Env e, string mode, ushort port, Report rep)
     }
     else if (refused || evicted != N - size)
         rep.fail(told);
+    if (!refuses && !some)
+    {
+        // a script never loses what it wrote itself, on whatever shards that is
+        foreach (n; 0 .. 100)
+        {
+            auto r = c("EVAL", "for i=1,200 do redis.call('SET','s'..ARGV[1]..'-'..i,ARGV[2]) end local n=0 "
+                    ~ "for i=1,200 do n=n+redis.call('EXISTS','s'..ARGV[1]..'-'..i) end return n", 0, n, v);
+            rep.want("a script's own keys", r.toString, ":200");
+        }
+        rep.want("a script with flags", c("EVAL", "#!lua\nreturn redis.call('SET',KEYS[1],1)", 1, "flags").toString, "OK");
+        rep.want("a function", c("FUNCTION", "LOAD", "#!lua name=l\nredis.register_function('f', function(k,a) return redis.call('SET',k[1],a[1]) end)").toString, "l");
+        foreach (i; 0 .. 2 * MB * 1024)
+            c.post(q("FCALL", "f", 1, format("f%d", i), v));
+        foreach (i; 0 .. 2 * MB * 1024)
+        {
+            auto r = c.read;
+            if (r != "OK")
+                throw new Exception("FCALL: " ~ r.toString);
+        }
+        top = info(c, "used_memory");
+        if (top > MB * 1.05 * 2 ^^ 20)
+            rep.fail(format("%d MB used after the scripts", top >> 20));
+        want = present(c);
+    }
     s.stop();
     c.close();
     s.start().up;
@@ -94,7 +118,7 @@ private void one(Env e, string mode, ushort port, Report rep)
 int run(Env e)
 {
     string[] all;
-    foreach (s; ["1", "4"])
+    foreach (s; e.withThreads("1", "4"))
         foreach (p; ["allkeys-lru", "allkeys-random", "volatile-lru", "noeviction"])
             all ~= s ~ ":" ~ p;
     return eachMode(e, all, 1, &one);

@@ -183,6 +183,29 @@ private bool scriptOverMaxmemory() nothrow @nogc
     return keyspaceBytesUsedBy(shard) > memLimit();
 }
 
+/// Makes room for this thread's shard (server.freeMemoryIfNeeded); false: it is still over its limit.
+public __gshared bool function() nothrow gScriptMakeRoom;
+private bool tScriptNoRoom; // TLS: this shard was full when the script took it, and nothing could go
+
+/// The script takes this shard. Its keys may go only now: what the script has seen stays until its end, and
+/// its own writes are then refused, or not, all alike.
+private void scriptTakes(ulong forMs, uint gen = 0) nothrow
+{
+    import dreads.config : gConfig;
+    import dreads.replicator : gReplicator;
+
+    scriptHoldBegin(forMs, gen);
+    tScriptNoRoom = gConfig.maxmemory != 0 && gReplicator is null && gScriptMakeRoom !is null && !gScriptMakeRoom();
+}
+
+/// May a write of the running script put nothing in this shard?
+private bool scriptHasNoRoom() nothrow @nogc
+{
+    import dreads.replicator : gReplicator;
+
+    return tScriptHold && gReplicator is null ? tScriptNoRoom : scriptOverMaxmemory();
+}
+
 /// Number of scripts in the EVAL cache (INFO Memory: number_of_cached_scripts).
 public size_t cachedScriptCount() nothrow @nogc
 {
@@ -1203,6 +1226,15 @@ private int wrapReply(lua_State* L, const(char)* field) nothrow @nogc
     return 1;
 }
 
+/// The error `msg`: raised by redis.call, and the answer of redis.pcall.
+private int refuse(lua_State* L, bool raise, string msg) nothrow @nogc
+{
+    lua_createtable(L, 0, 1);
+    lua_pushlstring(L, msg.ptr, msg.length);
+    lua_setfield(L, -2, "err");
+    return raise ? lua_error(L) : 1;
+}
+
 private int redisCallImpl(lua_State* L, bool raise) nothrow @nogc
 {
     if (gLoadingLib)
@@ -1214,16 +1246,14 @@ private int redisCallImpl(lua_State* L, bool raise) nothrow @nogc
     auto argc = lua_gettop(L);
     // inline mode needs a bound keyspace; pool mode round-trips (ks is null)
     if (argc == 0 || (!gCtx.viaPool && gCtx.ks is null))
-        return raiseErr(L, "ERR Please specify at least one argument for this redis lib call");
+        return refuse(L, raise, "ERR Please specify at least one argument for this redis lib call");
     auto arr = gCtx.arena.allocArray!RVal(argc);
     foreach (i; 0 .. argc)
     {
         auto t = lua_type(L, i + 1);
         if (t != LUA_TSTRING && t != LUA_TNUMBER)
         {
-            enum m = "ERR Command arguments must be strings or integers";
-            lua_pushlstring(L, m.ptr, m.length);
-            return lua_error(L);
+            return refuse(L, raise, "ERR Command arguments must be strings or integers");
         }
         if (t == LUA_TNUMBER && !lua_isinteger(L, i + 1))
         {
@@ -1254,20 +1284,15 @@ private int redisCallImpl(lua_State* L, bool raise) nothrow @nogc
                 up[ci] = ch >= 'a' && ch <= 'z' ? cast(char)(ch - 32) : ch;
             auto uc = up[0 .. cname.length];
             isWrite = isWriteCommand(uc);
-            // commands that manage the server/connection make no sense from a
-            // script and Redis flags them CMD_NOSCRIPT
+            // Those of a connection or of the server itself: not for scripts, as in Redis.
             switch (uc)
             {
-            case "CLUSTER", "SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE",
-                    "PUNSUBSCRIBE", "MULTI", "EXEC", "DISCARD", "WATCH",
-                    "SCRIPT", "FUNCTION", "FCALL", "FCALL_RO", "EVAL",
-                    "EVALSHA", "EVAL_RO", "EVALSHA_RO", "MONITOR", "SYNC",
-                    "PSYNC", "RESET", "AUTH", "HELLO", "ACL", "HOTKEYS":
-                enum ns = "ERR This Redis command is not allowed from script";
-                lua_createtable(L, 0, 1);
-                lua_pushlstring(L, ns.ptr, ns.length);
-                lua_setfield(L, -2, "err");
-                return lua_error(L);
+            case "ACL", "AUTH", "BGREWRITEAOF", "BGSAVE", "CLIENT", "CLUSTER", "CONFIG", "DEBUG", "DISCARD",
+                    "DREADS", "EVAL", "EVALSHA", "EVALSHA_RO", "EVAL_RO", "EXEC", "FAILOVER", "FCALL", "FCALL_RO",
+                    "FUNCTION", "HELLO", "HOTKEYS", "LATENCY", "MODULE", "MONITOR", "MULTI", "PSUBSCRIBE", "PSYNC",
+                    "PUNSUBSCRIBE", "QUIT", "REPLCONF", "REPLICAOF", "RESET", "ROLE", "SAVE", "SCRIPT", "SHUTDOWN",
+                    "SLAVEOF", "SSUBSCRIBE", "SUBSCRIBE", "SUNSUBSCRIBE", "SYNC", "UNSUBSCRIBE", "UNWATCH", "WATCH":
+                return refuse(L, raise, "ERR This Redis command is not allowed from script");
             default:
                 break;
             }
@@ -1322,9 +1347,9 @@ private int redisCallImpl(lua_State* L, bool raise) nothrow @nogc
                 gCtx.clock, gCtx.userId, gScriptResp, *gCtx.arena, gCtx.replyBuf, gCtx.effectBuf);
     }
     if (st == 1)
-        return raiseErr(L, "READONLY You can't write against a read only replica.");
+        return refuse(L, raise, "READONLY You can't write against a read only replica.");
     if (st == 2)
-        return raiseErr(L, notLogged());
+        return refuse(L, raise, notLogged());
 
     auto rbytes = cast(const(char)[]) gCtx.replyBuf.data;
     if (rbytes.length == 0)
@@ -1699,7 +1724,7 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
                 return 0;
             }
             if (isWrite && isDenyOomCommand(ucName)
-                && !gScriptAllowOom && !gScriptWrote && scriptOverMaxmemory())
+                && !gScriptAllowOom && !gScriptWrote && scriptHasNoRoom())
             {
                 enum oom = "OOM command not allowed when used memory > 'maxmemory'.";
                 repError(reply, oom);
@@ -2395,6 +2420,12 @@ public void scriptExecAlone() nothrow
 public void luaExecOnPool(LuaReqKind kind, scope const(RVal)[] args, bool bySha,
         bool readOnly, ushort db, ulong clock, ulong userId, ref ByteBuffer o) nothrow
 {
+    import dreads.replicator : gReplicator;
+
+    // (a script with flags is refused as a whole where there is no room)
+    if (gConfig.maxmemory != 0 && gReplicator is null && !tScriptHold && gScriptMakeRoom !is null
+            && (kind == LuaReqKind.eval || kind == LuaReqKind.fcall))
+        cast(void) gScriptMakeRoom();
     auto slot = acquireReqSlot();
     slot.kind = kind;
     slot.bySha = bySha;
@@ -2416,15 +2447,13 @@ public void luaExecOnPool(LuaReqKind kind, scope const(RVal)[] args, bool bySha,
     // made sure we are alone: scriptExecAlone). With one CPU for both threads,
     // letting requests queue up shares the switches better: only EXEC does it.
     // (Raft needs the loop: a write waits for its commit.)
-    import dreads.replicator : gReplicator;
-
     while (tExecWaiting != 0 && !tExecRunning)
         waitReqOut(); // an EXEC is waiting for its turn: get in line behind it
     slot.attended = !sharded() && gReplicator is null && tReqOut == 0 && !tScriptHold
         && (gMailSpin != 0 || tExecRunning);
     if (slot.attended)
     {
-        scriptHoldBegin(0);
+        scriptTakes(0);
         atomicStore(gMail[0].word, Mail.idle);
     }
     tReqOut++;
@@ -2755,7 +2784,7 @@ private void serveCmdSlot() nothrow
     if (slot.begin || (gReplicator is null && !tScriptHold))
     {
         immutable lim = gConfig.luaTimeLimitMs > 0 ? gConfig.luaTimeLimitMs : 5000;
-        scriptHoldBegin(gReplicator is null ? 0 : lim + 1000, slot.gen);
+        scriptTakes(gReplicator is null ? 0 : lim + 1000, slot.gen);
         if (gScriptHoldBarrier !is null && !gScriptHoldBarrier())
         {
             slot.status = 2;
