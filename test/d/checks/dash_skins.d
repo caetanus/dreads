@@ -131,6 +131,31 @@ private void check(Report rep, ushort port, ushort am, ushort mq, ushort ka, ush
     rep.want("counted for", flow.keys.sort.map!(n => format("%(%s%)=%s", [n], flow[n])).join(" "), `"both"=[20, 20] "jobs"=[6, 2] "rank"=[2, 1]`);
     both.cut;
 
+    // more queues and priorities than are asked about in one trip: to each its own
+    auto lots = new Amqp(am);
+    lots.confirms;
+    string counts;
+    foreach (i; 0 .. 90)
+    {
+        immutable name = format("lot%02d", i), deep = i % 30 == 7;
+        lots.queue(name, deep ? Decl(args: ["x-max-priority": Val(255)]) : Decl.init);
+        immutable n = deep ? 5 : i % 4;
+        foreach (j; 0 .. n)
+            lots.publish("", name, "x", Props(priority: deep ? cast(ubyte)(j * 60) : ubyte(0)));
+        counts ~= format("%s=%d ", name, n);
+    }
+    string told()
+    {
+        look;
+        string t;
+        foreach (i; 0 .. 90)
+            t ~= format("lot%02d=%s ", i, line(format("lot%02d", i)).findSplitAfter("ready=")[1].until(" "));
+        return t;
+    }
+    eventually({ return told == counts; }, 5.seconds);
+    rep.want("many queues", told, counts);
+    lots.cut;
+
     link.cut; // (kept until here, or its connection would be closed)
     taker.cut;
 

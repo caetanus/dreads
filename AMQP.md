@@ -131,8 +131,13 @@ puts the message back at the **front** of the queue.
 **Authentication** — SASL `PLAIN` / `AMQPLAIN` against the ACL user set; a refused
 login gets `ACCESS_REFUSED`. TLS via `amqp-tls-port` (`amqps://`).
 
-**Management** — the RabbitMQ management HTTP API (overview, queues with live
-message rates, users) when `management-port` is set.
+**Management** — RabbitMQ's management HTTP API when `management-port` is set: queues, exchanges,
+bindings (list, declare, delete, purge), publish and get, connections, channels, consumers, overview,
+health checks, `aliveness-test`, definitions (out and in), with `columns`, `sort`, `page`, `name` and
+`use_regex`. Codes and texts were measured with RabbitMQ 3.13. What it changes goes through dreads' own
+AMQP port as the user who asks, under the same rules and rights as any client; so it needs `amqp-port`.
+Who may ask: see [ACCESS.md](ACCESS.md). Users and permissions are shown and not changed here (that is
+`ACL SETUSER`); policies, parameters and other virtual hosts do not exist.
 
 ## Durability and publisher confirms
 
