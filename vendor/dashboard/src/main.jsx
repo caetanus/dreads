@@ -168,6 +168,15 @@ async function exec(args) {
   return v
 }
 
+// What there is in a skin (see dreads.skinview): the parts of the question have a NUL between them.
+async function askSkin(...what) {
+  const res = await fetch('/api/skin', {
+    method: 'POST', body: what.join('\0'), headers: AUTH ? { 'X-Dashboard-Auth': AUTH } : {},
+  })
+  if (res.status === 401) { if (onAuthFail) onAuthFail(); return {} }
+  try { return JSON.parse(await res.text()) } catch { return {} }
+}
+
 async function sha1hex(text) {
   const d = await crypto.subtle.digest('SHA-1', enc.encode(text))
   return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join('')
@@ -196,7 +205,7 @@ const line = (label, stroke) => ({ label, stroke, width: 1.6, points: { show: fa
 
 function useMetrics() {
   const [snap, setSnap] = useState({ live: false, cur: null, ops: null, mem: null })
-  const buf = useRef({ prev: null, t: [], cmds: [], str: [], list: [], stream: [], pub: [], mem: [], mqtt: [], amqp: [], kprod: [], kfetch: [] })
+  const buf = useRef({ prev: null, t: [], cmds: [], str: [], list: [], stream: [], pub: [], mem: [], mqtt: [], amqp: [], kprod: [], kfetch: [], sqs: [] })
   useEffect(() => {
     let ws, stop = false
     const push = (a, v) => { a.push(v); if (a.length > WINDOW) a.shift() }
@@ -219,12 +228,13 @@ function useMetrics() {
           push(d.amqp, rate(aq.msgs || 0, paq.msgs || 0))
           push(d.kprod, rate(kf.produced || 0, pkf.produced || 0))
           push(d.kfetch, rate(kf.fetched || 0, pkf.fetched || 0))
+          push(d.sqs, rate((m.sqs || {}).sent || 0, (prev.sqs || {}).sent || 0))
         }
         d.prev = m
         setSnap({ live: true, cur: m,
           ops: [d.t.slice(), d.cmds.slice(), d.str.slice(), d.list.slice(), d.stream.slice(), d.pub.slice()],
           mem: [d.t.slice(), d.mem.slice()],
-          proto: [d.t.slice(), d.mqtt.slice(), d.amqp.slice(), d.kprod.slice(), d.kfetch.slice()] })
+          proto: [d.t.slice(), d.mqtt.slice(), d.amqp.slice(), d.kprod.slice(), d.kfetch.slice(), d.sqs.slice()] })
       }
     }
     connect()
@@ -263,11 +273,11 @@ function Overview({ snap }) {
   )
 }
 
-// ---------- Protocols: MQTT / AMQP / Kafka faces over the same core ----------
+// ---------- Protocols: MQTT / AMQP / Kafka / SQS faces over the same core ----------
 const rateP = (s, i) => (s.proto && s.proto[i] && s.proto[i].length ? s.proto[i][s.proto[i].length - 1] : 0)
 
 function Protocols({ snap }) {
-  const m = snap.cur || {}, mq = m.mqtt || {}, aq = m.amqp || {}, kf = m.kafka || {}
+  const m = snap.cur || {}, mq = m.mqtt || {}, aq = m.amqp || {}, kf = m.kafka || {}, sq = m.sqs || {}
   return (
     <div>
       <div class="cards">
@@ -275,12 +285,195 @@ function Protocols({ snap }) {
         <Stat k="AMQP publish/s" v={fmt(rateP(snap, 2))} sub={fmt(aq.msgs || 0) + ' msgs · ' + (aq.consumers || 0) + ' consumers'} />
         <Stat k="Kafka produce/s" v={fmt(rateP(snap, 3))} sub={fmt(kf.produced || 0) + ' produced'} />
         <Stat k="Kafka fetch/s" v={fmt(rateP(snap, 4))} sub={fmt(kf.fetched || 0) + ' fetched'} />
+        <Stat k="SQS sent/s" v={fmt(rateP(snap, 5))} sub={fmt(sq.sent || 0) + ' sent · ' + fmt(sq.received || 0) + ' received'} />
         <Stat k="MQTT dropped" v={fmt(mq.drop || 0)} sub="QoS0 slow-consumer" />
         <Stat k="AMQP returned" v={fmt(aq.returned || 0)} sub="mandatory · no route" />
       </div>
-      <div class="panel"><div class="title">Protocol throughput / sec &mdash; one engine, four faces</div>
+      <div class="panel"><div class="title">Protocol throughput / sec &mdash; one engine, five faces</div>
         {snap.proto && <Chart data={snap.proto} series={[{}, line('mqtt', '#f778ba'),
-          line('amqp', '#d29922'), line('kafka.prod', '#3fb950'), line('kafka.fetch', '#2f81f7')]} />}</div>
+          line('amqp', '#d29922'), line('kafka.prod', '#3fb950'), line('kafka.fetch', '#2f81f7'), line('sqs', '#a371f7')]} />}</div>
+    </div>
+  )
+}
+
+// ---------- Brokers: what there is in AMQP, MQTT, Kafka and SQS ----------
+const total = (xs, f) => xs.reduce((n, x) => n + f(x), 0)
+const when = (ms) => (ms > 0 ? new Date(ms).toLocaleString() : '')
+
+// A table that sorts by its columns: cols = [title, field, numeric?, how to show it?]
+function Rows({ cols, rows, empty, on, pick, count }) {
+  const [sort, setSort] = useState({ k: cols[0][1], dir: 1 })
+  const by = (k, num) => setSort((s) => ({ k, dir: s.k === k ? -s.dir : (num ? -1 : 1) }))
+  const val = (r) => (r[sort.k] == null ? '' : r[sort.k])
+  const sorted = [...rows].sort((a, b) => (val(a) < val(b) ? -1 : val(a) > val(b) ? 1 : 0) * sort.dir)
+  return (
+    <div class="panel nopad scrollx"><table class="qtable">
+      <thead><tr>{cols.map(([t, k, num]) => (
+        <th key={k} class={num ? 'num' : ''} onClick={() => by(k, num)}>{t}{sort.k === k ? (sort.dir > 0 ? ' ▲' : ' ▼') : ''}</th>))}</tr></thead>
+      <tbody>
+        {sorted.map((r) => (
+          <tr key={r.id || r.name} class={on != null && on === (r.id || r.name) ? 'on' : ''} style={pick ? '' : 'cursor:default'}
+            onClick={() => pick && pick(r)}>
+            {cols.map(([, k, num, show], i) => <td key={k} class={num ? 'num' : i === 0 ? 'qname' : ''}>
+              {show ? show(r) : num ? fmt(r[k] || 0) : r[k]}</td>)}
+          </tr>))}
+        {rows.length === 0 && <tr><td colspan={cols.length} class="dim small" style="padding:.8rem">{empty}</td></tr>}
+        {count > rows.length && <tr><td colspan={cols.length} class="dim small" style="padding:.8rem">{rows.length} of {fmt(count)}</td></tr>}
+      </tbody></table></div>
+  )
+}
+
+// Messages, as they wait: they are not taken.
+function Messages({ of, list, head, close }) {
+  return (
+    <div class="panel"><div class="title">{of} <span class="dim">— {head}, at most 50, left where they are</span>
+      <button class="mini" style="float:right" title="close" onClick={close}>×</button></div>
+      <div class="msgs peek">
+        {list.map((m, i) => (
+          <pre class="msg" key={i}><span class="mi">{m.offset != null ? m.offset : i}</span>
+            <span class="dim small">{[when(m.at), m.exchange != null && (m.exchange || '(default)') + ' → ' + m.key,
+              m.exchange == null && m.key != null && 'key ' + m.key, m.group && 'group ' + m.group,
+              m.priority != null && 'priority ' + m.priority, m.times > 0 && 'received ' + m.times + '×', m.again && 'redelivered',
+              m.gone && 'tombstone', bytes(m.size), m.hex && 'binary'].filter(Boolean).join(' · ')}</span>{'\n'}
+            {m.hex ? m.body.replace(/(..)/g, '$1 ') : m.body}{m.size > 4096 ? ' …' : ''}</pre>))}
+        {list.length === 0 && <div class="dim small">none waits</div>}
+      </div></div>
+  )
+}
+
+const Flags = ({ r }) => (
+  <span class="small dim">{[r.durable && 'durable', r.exclusive && 'exclusive', r.autoDelete && 'auto-delete', r.single && 'single active',
+    r.priorities && 'priorities ' + r.priorities, r.ttl != null && 'ttl ' + r.ttl + ' ms', r.expires != null && 'expires ' + r.expires + ' ms',
+    r.maxLength != null && 'max ' + r.maxLength, r.maxBytes != null && 'max ' + bytes(r.maxBytes),
+    r.deadTo != null && 'dead → ' + (r.deadTo || '(default)'), r.deliveryLimit != null && 'limit ' + r.deliveryLimit]
+    .filter(Boolean).join(' · ')}</span>
+)
+
+// What came and went, over all the threads.
+const flowOf = (all, q) => ({ in: total(all, (f) => (f[q] ? f[q][0] : 0)), out: total(all, (f) => (f[q] ? f[q][1] : 0)) })
+
+const rate1 = (v) => (v ? v.toFixed(v < 10 ? 1 : 0) : '0')
+const QCOLS = [['Ready', 'ready', 1], ['in/s', 'inR', 1, (r) => rate1(r.inR)], ['out/s', 'outR', 1, (r) => rate1(r.outR)]]
+
+function AmqpView({ v, open, sel, rated, seen }) {
+  const kn = (v.known && v.known.amqp) || {}, th = (v.threads || []).map((t) => t.amqp)
+  const qs = rated((kn.queues || []).map((q, i) => ({ ...q, ready: (v.ready || [])[i] || 0, ...flowOf(th.map((t) => t.flows), q.name),
+    unacked: total(th, (t) => t.unacked[q.name] || 0) })))
+  const conns = th.flatMap((t) => t.conns).map((c, i) => ({ ...c, id: c.name + '#' + i }))
+  return (
+    <div>
+      <div class="title">queues — {fmt(kn.queueCount || 0)}</div>
+      <Rows cols={[['Name', 'name'], ...QCOLS, ['Unacked', 'unacked', 1], ['Consumers', 'consumers', 1], ['', 'durable', 0, (r) => <Flags r={r} />]]}
+        rows={qs} count={kn.queueCount} on={sel} empty="no queues"
+        pick={(q) => open(q.name, 'the next to be delivered', 'amqp', 'peek', q.name, '' + (q.priorities || 0))} />
+      {seen}
+      <div class="title">connections — {fmt(total(th, (t) => t.count))}</div>
+      <Rows cols={[['From', 'name'], ['User', 'user'], ['Protocol', 'proto'], ['Channels', 'channels', 1], ['Consumers', 'consumers', 1],
+        ['Unacked', 'unacked', 1]]} rows={conns} empty="nobody is connected" />
+      <div class="title">exchanges — {(kn.exchanges || []).length}</div>
+      <Rows cols={[['Name', 'name'], ['Type', 'type']]} rows={kn.exchanges || []} empty="none" />
+      <div class="title">bindings — {fmt(kn.bindingCount || 0)}</div>
+      <Rows cols={[['Exchange', 'from'], ['To', 'to'], ['', 'exchange', 0, (r) => (r.exchange ? 'exchange' : 'queue')], ['Routing key', 'key']]}
+        rows={(kn.bindings || []).map((b, i) => ({ ...b, id: i + 1 }))} count={kn.bindingCount} empty="only those every queue has to the default exchange" />
+    </div>
+  )
+}
+
+function MqttView({ v }) {
+  const kn = (v.known && v.known.mqtt) || {}, th = (v.threads || []).map((t) => t.mqtt)
+  return (
+    <div>
+      <div class="title">sessions — {fmt(total(th, (t) => t.count))}</div>
+      <Rows cols={[['Client', 'name'], ['User', 'user'], ['MQTT', 'version', 0, (r) => ({ 3: '3.1', 4: '3.1.1', 5: '5.0' }[r.version] || r.version)],
+        ['', 'away', 0, (r) => <span class={r.away ? 'down' : 'up'}>{r.away ? 'away' : 'connected'}</span>],
+        ['Waiting', 'waiting', 1, (r) => bytes(r.waiting)],
+        ['Subscriptions', 'filterCount', 0, (r) => <span class="small dim">{r.filters.join('  ')}{r.filterCount > r.filters.length ? ' … ' + r.filterCount : ''}</span>]]}
+        rows={th.flatMap((t) => t.sessions)} count={total(th, (t) => t.count)} empty="no sessions" />
+      <div class="title">retained messages — {fmt(kn.count || 0)}</div>
+      <Rows cols={[['Topic', 'id'], ['QoS', 'qos', 1, (r) => r.qos], ['Size', 'size', 1, (r) => bytes(r.size)], ['Payload', 'body', 0, (r) => <code>{r.body}</code>]]}
+        rows={(kn.retained || []).map((r) => ({ ...r, id: r.topic }))} count={kn.count} empty="none" />
+    </div>
+  )
+}
+
+function KafkaView({ v, open, sel, rated, seen }) {
+  const topics = v.topics || []
+  const parts = rated(topics.flatMap((t) => t.parts.map((p, i) => ({ ...p, id: t.name + '/' + i, topic: t.name, part: i, ready: p.end - p.start, out: 0 }))))
+  const ends = Object.fromEntries(parts.map((p) => [p.id, p.end]))
+  const lags = (v.groups || []).flatMap((g) => Object.entries(g.offsets).map(([p, at]) => ({ id: g.name + ' ' + p, group: g.name, p, at,
+    lag: ends[p] == null ? 0 : Math.max(0, ends[p] - at) })))
+  return (
+    <div>
+      <div class="title">partitions — {fmt(v.topicCount || 0)} topics</div>
+      <Rows cols={[['Topic', 'topic'], ['Partition', 'part', 1, (r) => r.part], ['Records', 'ready', 1], ['in/s', 'inR', 1, (r) => rate1(r.inR)],
+        ['First', 'start', 1], ['Next', 'end', 1]]} rows={parts} on={sel} empty="no topics"
+        pick={(p) => open(p.id, 'the newest first', 'kafka', 'peek', p.topic, '' + p.part)} />
+      {seen}
+      <div class="title">consumer groups — {fmt(v.groupCount || 0)}</div>
+      <Rows cols={[['Group', 'group'], ['Partition', 'p'], ['Committed', 'at', 1], ['Lag', 'lag', 1, (r) => <span class={r.lag ? 'down' : 'dim'}>{fmt(r.lag)}</span>]]}
+        rows={lags} empty="none has committed an offset" />
+    </div>
+  )
+}
+
+function SqsView({ v, open, sel, rated, seen }) {
+  const at = (r, k, d) => (r.attributes[k] == null ? d : r.attributes[k])
+  return (
+    <div>
+      <div class="title">queues — {fmt(v.queueCount || 0)}</div>
+      <Rows cols={[['Name', 'name'], ...QCOLS, ['In flight', 'flying', 1], ['Delayed', 'delayed', 1],
+        ['Visibility', 'attributes', 0, (r) => at(r, 'VisibilityTimeout', '30') + ' s'],
+        ['Dead letters', 'dead', 0, (r) => <span class="small dim">{at(r, 'RedrivePolicy', '')}</span>]]}
+        rows={rated((v.queues || []).map((q) => ({ ...q, ...flowOf((v.threads || []).map((t) => t.sqs), q.name) })))} count={v.queueCount} on={sel} empty="no queues"
+        pick={(q) => open(q.name, 'the next to be received', 'sqs', 'peek', q.name)} />
+      {seen}
+    </div>
+  )
+}
+
+const SKINS = { amqp: AmqpView, mqtt: MqttView, kafka: KafkaView, sqs: SqsView }
+
+function Brokers() {
+  const [skin, show] = useState(SKINS[location.hash.split('/')[1]] ? location.hash.split('/')[1] : 'amqp')
+  const setSkin = (s) => { location.hash = 'brokers/' + s; show(s) }
+  const [v, setV] = useState(null)
+  const [seen, setSeen] = useState(null) // { of, head, list, ask }
+  const old = useRef({})
+  const now = useRef(skin); now.current = skin
+  const poll = useCallback(async () => {
+    const x = await askSkin(skin)
+    if (now.current === skin) setV({ skin, at: Date.now() / 1000, ...x })
+  }, [skin])
+  useEffect(() => {
+    let on = true, id
+    const go = async () => { await poll(); if (on) id = setTimeout(go, 2000) }
+    setV(null); setSeen(null); old.current = {}
+    go()
+    return () => { on = false; clearTimeout(id) }
+  }, [poll])
+  // in and out per second, from what was counted the time before
+  const rated = (rows) => rows.map((r) => {
+    const k = r.id || r.name
+    let h = old.current[k]
+    if (!h || r.in < h.in || r.out < h.out) h = old.current[k] = { in: r.in, out: r.out, at: v.at, inR: 0, outR: 0 }
+    const dt = v.at - h.at
+    if (dt > 0.1) { h.inR = (r.in - h.in) / dt; h.outR = (r.out - h.out) / dt; h.in = r.in; h.out = r.out; h.at = v.at }
+    return { ...r, inR: h.inR, outR: h.outR }
+  })
+  const open = async (of, head, ...ask) => {
+    const r = await askSkin(...ask)
+    setSeen({ of, head, list: r.messages || [] })
+  }
+  const View = SKINS[skin]
+  return (
+    <div>
+      <div class="qbar">
+        {Object.keys(SKINS).map((s) => <button key={s} class={'tab ' + (s === skin ? 'on' : '')} onClick={() => setSkin(s)}>
+          {{ amqp: 'AMQP', mqtt: 'MQTT', kafka: 'Kafka', sqs: 'SQS' }[s]}</button>)}
+        <span class="dim small">{v ? (v.port ? 'port ' + v.port : 'no port is open for it (--' + skin + '-port)') + ' · refreshed every 2 s' : '…'}</span>
+      </div>
+      {v && v.skin === skin && <View v={v} open={open} sel={seen && seen.of} rated={rated}
+        seen={seen && <Messages {...seen} close={() => setSeen(null)} />} />}
     </div>
   )
 }
@@ -1336,14 +1529,15 @@ function App() {
 
 function Dashboard() {
   const snap = useMetrics()
-  const [tab, setTab] = useState('overview')
+  const [tab, show] = useState(location.hash.slice(1).split('/')[0] || 'overview') // (a tab has an address)
+  const setTab = (t) => { location.hash = t; show(t) }
   const logout = () => { AUTH = ''; sessionStorage.removeItem('dash-auth'); location.reload() }
   return (
     <div class="wrap">
       <header>
         <h1>dreads <span class="zap">⚡</span> dashboard</h1>
         <nav>
-          {['overview', 'console', 'keys', 'pubsub', 'queues', 'streams', 'playground', 'admin'].map((t) => (
+          {['overview', 'console', 'keys', 'pubsub', 'queues', 'streams', 'brokers', 'playground', 'admin'].map((t) => (
             <button key={t} class={'tab ' + (tab === t ? 'on' : '')} onClick={() => setTab(t)}>
               {t === 'playground' ? 'lua playground' : t}</button>
           ))}
@@ -1358,6 +1552,7 @@ function Dashboard() {
       {tab === 'pubsub' && <Pubsub />}
       {tab === 'queues' && <Queues />}
       {tab === 'streams' && <Streams />}
+      {tab === 'brokers' && <Brokers />}
       {tab === 'playground' && <Playground />}
       {tab === 'admin' && <Admin snap={snap} />}
     </div>

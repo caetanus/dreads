@@ -66,19 +66,24 @@ private struct Http
     }
 }
 
-/// What the command panel answers, as it is on the wire, | for the line ends.
-private string panel(A...)(ushort port, A args)
+/// The answer to a POST.
+package(checks) string posted(ushort port, string path, string body_)
 {
     import std.string : toLower;
 
-    auto cmd = q(args);
-    auto body_ = format("*%d\r\n%-(%s%)", cmd.length, cmd.map!(x => format("$%d\r\n%s\r\n", x.length, x)));
-    auto h = Http(port, format("POST /api/exec HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", body_.length, body_));
+    auto h = Http(port, format("POST %s HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", path, body_.length, body_));
     scope (exit) h.s.close();
     foreach (l; h.head.splitter("\r\n"))
         if (l.toLower.startsWith("content-length:"))
-            return h.take(l["content-length:".length .. $].strip!(c => c == ' ').to!size_t).replace("\r\n", "|");
+            return h.take(l["content-length:".length .. $].strip!(c => c == ' ').to!size_t);
     throw new Exception("no Content-Length");
+}
+
+/// What the command panel answers, as it is on the wire, | for the line ends.
+private string panel(A...)(ushort port, A args)
+{
+    auto cmd = q(args);
+    return posted(port, "/api/exec", format("*%d\r\n%-(%s%)", cmd.length, cmd.map!(x => format("$%d\r\n%s\r\n", x.length, x)))).replace("\r\n", "|");
 }
 
 private string bulk(string s) { return format("$%d|%s|", s.length, s); }

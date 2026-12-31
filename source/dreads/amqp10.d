@@ -788,6 +788,7 @@ private final class A10Conn
     long lastReadMs; // MonoTime ms (dead-peer, 0-9-1 lesson: never gClock)
     bool hbStarted;
     ulong connId; // exclusivity token (shared generator with 0-9-1 conns)
+    string peer; // where it comes from
     uint maxFrame = uint.max; // the largest its client takes
     ushort maxChannel = A10_MAX_CHANNEL;
     string user = "guest"; // who it is
@@ -814,6 +815,42 @@ private final class A10Conn
             wlock = new TaskMutex;
         catch (Exception)
             assert(false);
+    }
+}
+
+private A10Conn[ulong] tA10; // this thread's, for the dashboard
+
+version (DreadsDashboard)
+{
+    /// This thread's connections and what they hold (see amqp.amqpLive).
+    package void a10Live(ref ByteBuffer o, ref long[string] held, ref size_t n)
+    {
+        import dreads.skinview : jsonField, jsonNext, MOST;
+
+        foreach (c; tA10)
+        {
+            size_t takes, has;
+            foreach (ref s; c.sessions)
+            {
+                foreach (ref l; s.links)
+                    takes += !l.clientSender;
+                has += s.unsettled.length;
+                foreach (ref u; s.unsettled)
+                    if (!u.stream)
+                        held[u.queue]++;
+            }
+            if (++n > MOST)
+                continue;
+            jsonNext(o);
+            o.append("{");
+            jsonField(o, "name", c.peer);
+            jsonField(o, "user", c.user);
+            jsonField(o, "proto", "1.0");
+            jsonField(o, "channels", c.sessions.length);
+            jsonField(o, "consumers", takes);
+            jsonField(o, "unacked", has);
+            o.append("}");
+        }
     }
 }
 
@@ -1020,8 +1057,17 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
     auto c = new A10Conn(tcp);
     c.tlsLeg = leg; // ownership transferred from the 0-9-1 accept
     c.connId = a10NewConnId();
+    try
+    {
+        c.peer = tcp.peerAddress;
+        tA10[c.connId] = c;
+    }
+    catch (Exception)
+    {
+    }
     scope (exit)
     {
+        tA10.remove(c.connId);
         a10Flush(c);
         c.closing = true;
         wakeLinks(c);
@@ -4572,6 +4618,9 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle, string rkey,
                 sleep(2.msecs);
             catch (Exception)
                 return;
+            import dreads.amqp : tFlows;
+
+            auto flow = tFlows.of(queue);
             while (!cc.closing)
             {
                 auto ps5 = ch5 in cc.sessions;
@@ -4830,6 +4879,8 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle, string rkey,
                 immutable did = ps5.nextOutgoingId++;
                 pl5.deliveryCount++;
                 pl5.outCredit--;
+                if (flow !is null)
+                    flow.went++;
                 immutable settled = pl5.settles;
                 if (!settled)
                 try

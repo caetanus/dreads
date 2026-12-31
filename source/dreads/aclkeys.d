@@ -168,6 +168,8 @@ immutable CmdKeySpec[] gCmdKeySpecs = [
     {"pfmerge", 2, -1, 1, true, false},
     {"psetex", 1, 0, 1, false, true},
     {"pttl", 1, 0, 1, true, false},
+    {"qbytes", 1, 0, 1, true, false},
+    {"qstats", 1, 0, 1, true, false},
     {"refcount", 2, 0, 1, true, false},
     {"rename", 1, 0, 1, true, true},
     {"rename", 2, 0, 1, false, true},

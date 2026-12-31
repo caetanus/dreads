@@ -35,6 +35,7 @@ import dreads.kafkagroup : KGOP_JOIN, KGOP_JOIN_POLL, KGOP_SYNC, KGOP_HEARTBEAT,
     KG_ILLEGAL_GENERATION, KG_INCONSISTENT_PROTOCOL, KG_UNKNOWN_MEMBER,
     KG_REBALANCE_IN_PROGRESS, KG_MEMBER_ID_REQUIRED, KGOP_DROP, KGOP_SUBSCRIBED,
     KGOP_TXN_INIT, KGOP_TXN_ADD, KGOP_TXN_END, KGOP_TXN_OFFSETS;
+import core.atomic : atomicLoad, atomicOp;
 import std.digest.crc : crc32Of;
 
 /// Data-plane hook installed by server.d: execute a synthesized RESP command
@@ -1633,6 +1634,29 @@ private void registerGroupName(scope const(char)[] group, scope const(char)[] pt
     gKafkaExec(a[], rb);
 }
 
+private shared ulong gGroupDrops; // groups that were deleted
+
+/// A group nobody has joined is one, too, once it has an offset: whoever commits outside of a generation
+/// makes it known. (Once for each thread, until some group is deleted.)
+private void registerSimpleGroup(scope const(char)[] group) nothrow @trusted
+{
+    static ulong[string] known; // TLS: group -> gGroupDrops then
+
+    immutable drops = atomicLoad(gGroupDrops);
+    if (auto at = cast(string) group in known)
+        if (*at == drops)
+            return;
+    if (gKafkaExec is null || group.length == 0)
+        return;
+    ByteBuffer rb;
+    string g = group.idup; // (what follows waits)
+    const(char)[][4] a = ["hsetnx", "kafka.groups", g, ""];
+    gKafkaExec(a[], rb);
+    if (known.length >= 4096)
+        known = null;
+    known[g] = drops;
+}
+
 /// ListGroups (v0): every registered group. No filters at v0 — clients
 /// filter client-side.
 private void handleListGroups(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
@@ -1731,6 +1755,7 @@ private void handleDeleteGroups(ref Rd r, short ver, ref ByteBuffer o) nothrow @
             errs[i] = E_GROUP_AUTH_FAILED; // per-group ACL denial (echoed below)
             continue;
         }
+        atomicOp!"+="(gGroupDrops, 1);
         static ByteBuffer req, rep; // TLS: consumed synchronously per hop
         req.clear();
         req.appendByte(cast(char) KGOP_DROP);
@@ -2447,6 +2472,8 @@ private void handleOffsetCommit(ref Rd r, short ver, ref ByteBuffer o) nothrow @
             auto meta = r.str(); // committed_metadata (nullable)
             if (topicErr == E_NONE && r.ok && part >= 0 && off >= 0)
             {
+                if (genId < 0)
+                    registerSimpleGroup(group);
                 storeGroupOffset(group, topic, part, off);
                 storeGroupMeta(group, topic, part, meta);
                 storeGroupEpoch(group, topic, part, cEpoch);
@@ -6775,6 +6802,20 @@ private void putInternalRecPid(ref ByteBuffer o, long pid, bool txn, long ts,
 /// Parse a stored list element into common fields, handling BOTH the internal
 /// v2 blob (0xFF tag) and a legacy v1 message blob `[i32 size][crc magic attrs
 /// ts key val]`. A partition may hold a mix (v1 produce + v2 produce).
+version (DreadsDashboard) /// A stored record, for the dashboard.
+package void kafkaRecordJson(scope const(ubyte)[] blob, ref ByteBuffer o) nothrow @trusted
+{
+    import dreads.skinview : jsonBody, jsonField, jsonFlag;
+
+    auto r = parseStoredRec(blob);
+    jsonField(o, "at", r.ts);
+    if (!r.keyNull)
+        jsonField(o, "key", cast(const(char)[]) r.key);
+    if (r.valNull)
+        jsonFlag(o, "gone", true); // (a tombstone)
+    jsonBody(o, cast(const(char)[]) r.val);
+}
+
 private KRec2 parseStoredRec(scope const(ubyte)[] b) @nogc nothrow
 {
     KRec2 r;

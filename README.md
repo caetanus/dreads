@@ -102,8 +102,8 @@ dreads --port 6379 --dashboard yes            # http://127.0.0.1:6380
 
 Tabs: **overview** (live per-command rates + memory), **console**, **keys** (inspect any
 key by type), **pubsub** (channels + a batched live tail), **queues** (lists as RabbitMQ-
-style queues with real in/out rates), **streams** (groups / consumers / PEL), **lua
-playground** (examples + save-by-SHA), and **admin** (an ACL *builder* — no hand-writing
+style queues with real in/out rates), **streams** (groups / consumers / PEL), **brokers** (what there is
+in AMQP, MQTT, Kafka and SQS, and a look at the messages), **lua playground** (examples + save-by-SHA), and **admin** (an ACL *builder* — no hand-writing
 rules — plus memory bump/shrink). Themeable (desert / solarized / mocha / dracula, or
 upload your own — stored in the keyspace). Full guide + screenshots: **[DASHBOARD.md](DASHBOARD.md)**.
 

@@ -76,6 +76,25 @@ Per stream: `XINFO STREAM` header, the consumer-groups table (consumers / pendin
 lag / last-delivered) → click a group for its consumers (`XINFO CONSUMERS`) and pending
 summary (`XPENDING`), plus recent entries and an `XADD` form.
 
+### Brokers — AMQP, MQTT, Kafka and SQS
+<p align="center"><img src="assets/dashboard/brokers.png" alt="brokers inspector" width="820"></p>
+
+What there is behind the other protocols, which keep their data out of reach of the RESP
+databases (so the tabs above do not show it):
+
+- **AMQP** — queues (ready, in and out per second, unacknowledged, consumers, their arguments),
+  connections of 0-9-1 and 1.0, exchanges, bindings.
+- **MQTT** — sessions, connected or away, with their subscriptions and how much waits for them;
+  the retained messages.
+- **Kafka** — partitions with their first and next offsets, consumer groups with what they have
+  committed and their lag.
+- **SQS** — queues with what is ready, in flight and delayed, and their attributes.
+
+A click on a queue or a partition shows up to 50 of its messages; they are read, not taken.
+The page only looks: nothing can be published or purged from it. Each thread writes down its
+connections only while somebody has the tab open. Its data is JSON, too: `POST /api/skin` with
+the name of the protocol in the body.
+
 ### Lua playground — examples, save-by-SHA, run
 <p align="center"><img src="assets/dashboard/playground.png" alt="lua playground" width="820"></p>
 

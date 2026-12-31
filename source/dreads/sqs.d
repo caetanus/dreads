@@ -8,6 +8,8 @@
 // AOF for free.
 module dreads.sqs;
 
+import dreads.stats : Flows;
+
 import dreads.acl : aclMayDo, AclUser, Does;
 import dreads.fair : letOthers;
 import dreads.amqp : gManyLogs, settled;
@@ -1329,6 +1331,9 @@ private long takeMessages(ref const Queue q, scope const(char)[] b, long maxN, l
             unlockGroup(name, rec);
             continue;
         }
+        tSqsGot++;
+        if (auto f = tSqsFlows.of(name))
+            f.went++;
         meta.count++;
         if (meta.first == 0)
             meta.first = nowMs();
@@ -1501,6 +1506,9 @@ private void sendOne(scope const(char)[] name, scope const(char)[] body_,
 {
     import dreads.stream : nowMs;
 
+    tSqsSent++;
+    if (auto f = tSqsFlows.of(name))
+        f.came++;
     randHex(midOut[], 16);
     md5Hex(cast(const(ubyte)[]) body_, md5Out[]);
     static ByteBuffer rb, key, rec;
@@ -2104,6 +2112,25 @@ private void splitRecord(return scope const(char)[] rec, out const(char)[] mid,
     group = f[2];
     body_ = f[3];
 }
+
+version (DreadsDashboard) /// A stored message, for the dashboard.
+package void sqsRecordJson(scope const(char)[] rec, ref ByteBuffer o) nothrow @trusted
+{
+    import dreads.skinview : jsonBody, jsonField;
+
+    const(char)[] mid, md5, group, body_;
+    splitRecord(rec, mid, md5, group, body_);
+    auto m = metaOf(md5);
+    jsonField(o, "id", mid);
+    jsonField(o, "at", m.sent);
+    jsonField(o, "times", m.count);
+    if (group.length)
+        jsonField(o, "group", group);
+    jsonBody(o, body_);
+}
+
+package Flows tSqsFlows;
+package ulong tSqsSent, tSqsGot; // messages that came and went, through this thread
 
 // --- tiny JSON field extraction (request bodies are small, flat-ish) --------
 
