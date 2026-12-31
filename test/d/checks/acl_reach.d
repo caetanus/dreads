@@ -113,7 +113,7 @@ int run(Env e)
             rep.want("in a script, of " ~ x[0], SORTS.map!((w) {
                 auto r = s(q("EVAL", "local r = redis.pcall(unpack(ARGV)); if type(r) == 'table' and r.err then return {'-' .. r.err} end; return 'y'", "1", "{t}l") ~ w.split);
                 return letter(r.a.length ? r.a[0].toString : r.toString);
-            }).to!string, mode.endsWith("4") && x[1][$ - 2] == 'k' ? x[1][0 .. $ - 2] ~ 'e' ~ x[1][$ - 1] : x[1]); // (a key named BY is in another shard)
+            }).to!string, mode.endsWith("4") && mode != "T4" && x[1][$ - 2] == 'k' ? x[1][0 .. $ - 2] ~ 'e' ~ x[1][$ - 1] : x[1]); // (a key named BY is in another shard)
         }
         a("DEL", "{t}l", "{t}w_1", "{t}d", "{t}x", "BY");
 

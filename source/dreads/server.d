@@ -1931,7 +1931,10 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
                     shardPubFanout(chan, msg);
             }
         };
-        gNotifyRoom = () nothrow { laterRoom(); };
+        gNotifyRoom = () nothrow {
+            if (!tInPart && tOuter == 0) // (else what is for the others has not been sent yet)
+                laterRoom();
+        };
         // lets a script's redis.call('publish'/'spublish') reach the pub/sub layer.
         // Under sharding a script's PUBLISH is broadcast before it gets here (see
         // installScriptShardHooks); other callers get the local receiver count,
@@ -11716,17 +11719,29 @@ pragma(inline, true) private bool partExec(uint p, ref Conn c, const ref RVal cm
         if (expect(gConfig.maxmemory != 0, false))
             partTell(p);
     }
+    immutable told = gNotifyGate != 0;
+    if (expect(told, false))
+        partNotify();
     partUnlock(p);
 
     c.dbp = homeDb;
     tShard = tThread;
     trackAfterPart();
-    if (kick && partHome(p) != tThread)
-    {
+    kick = kick && partHome(p) != tThread;
+    if (kick)
         tKickMask |= 1UL << p;
+    if (kick | told)
         partDeferred();
-    }
     return keep;
+}
+
+/// partExec's events, while it has the partition: its search indexes read the keys that were touched. What is
+/// for other threads is sent after.
+pragma(inline, false) private void partNotify() nothrow
+{
+    tInPart = true;
+    flushPendingNotify();
+    tInPart = false;
 }
 
 // The serve loop's walk already hashed the key of the command it is about to
@@ -12515,8 +12530,6 @@ pragma(inline, false) private bool serveThreadsChunk(C)(C c, ref ByteBuffer inb,
                 gCmdConn = null;
                 gImportSourceActive = false;
                 postCommand(*c, outb, replyPre);
-                if (gNotifyGate)
-                    flushPendingNotify();
                 flushTracking(c.id);
                 if (!keep)
                 {
@@ -12584,7 +12597,10 @@ private bool handleCommandThreads(ref Conn c, const ref RVal cmd, scope const(ub
             return partExec(cast(uint) owner, c, cmd, rawCmd, o, arena, c.lastOpcode);
         }
     }
-    return handleCommandFull(c, cmd, rawCmd, o, arena);
+    immutable keep = handleCommandFull(c, cmd, rawCmd, o, arena);
+    if (gNotifyGate)
+        flushPendingNotify();
+    return keep;
 }
 
 @hotText
