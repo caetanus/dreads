@@ -11611,6 +11611,30 @@ pragma(inline, false) private bool partsMakeRoom() nothrow
     return false;
 }
 
+/// partExec has taken its partition for a command that may be refused, and done nothing yet: let that go
+/// while room is made. (So a server without a limit pays nothing for it.)
+pragma(inline, false) private void roomAside(ref Conn c) nothrow
+{
+    import dreads.alloc : gDataSlot;
+    import dreads.shard : tShard;
+
+    immutable p = tShard;
+    auto db = c.dbp;
+    partUnlock(p);
+    if (gAofGroup)
+        tAof = &gAofFallback;
+    tShard = tThread;
+    cast(void) partsMakeRoom();
+    afterWait(c);
+    c.dbp = db;
+    tShard = p;
+    gDataSlot = p;
+    if (!partTryLock(p))
+        partExecWait(p, c);
+    if (gAofGroup)
+        tAof = &gAofStages[p].a;
+}
+
 // Run one pure data command on partition `p`, from whatever thread this is.
 // partBegin/partEnd written out, because every cycle under the lock is paid by
 // the threads waiting for it: whatever is only this thread's business (the TLS
@@ -11627,9 +11651,6 @@ pragma(inline, true) private bool partExec(uint p, ref Conn c, const ref RVal cm
     import dreads.obj : gBlockedClients;
     import core.atomic : atomicLoad, MemoryOrder;
 
-    immutable limited = gConfig.maxmemory != 0;
-    if (expect(limited, false) && cmdDenyOomByIdx(opcode))
-        cast(void) partsMakeRoom();
     auto homeDb = c.dbp;
     c.dbp = partKeyspace(p, cast(uint) homeDb.db);
     tShard = p;
@@ -11654,9 +11675,9 @@ pragma(inline, true) private bool partExec(uint p, ref Conn c, const ref RVal cm
         // partition: zero means nobody waits here)
         if (atomicLoad!(MemoryOrder.raw)(gBlockedClients) != 0)
             kick = gPartLocks[p].waiters != 0;
+        if (expect(gConfig.maxmemory != 0, false))
+            partTell(p);
     }
-    if (expect(limited, false))
-        partTell(p);
     partUnlock(p);
 
     c.dbp = homeDb;
@@ -16229,13 +16250,22 @@ private bool roomNow() nothrow
 /// The maxmemory gate, on the shard that holds the key: make room, or refuse the
 /// command (true: the error is in `o`).
 pragma(inline, false)
-private bool refusedByMaxmemory(int cidx, ref ByteBuffer o) nothrow
+private bool refusedByMaxmemory(int cidx, ref ByteBuffer o, Conn* c = null) nothrow
 {
+    import dreads.aclcat : cmdIx;
     import dreads.shard : tShard;
 
     if (gThreadsPolicy)
     {
-        if ((tUnit != 0 ? tUnit > 0 : !tNoRoom) || !cmdDenyOomByIdx(cidx)) // (see partsMakeRoom)
+        if (!cmdDenyOomByIdx(cidx))
+            return false;
+        if (c !is null && cidx != cmdIx!"function" && tUnit == 0 && !(tOuter != 0 || tInPart || tScriptIn))
+        {
+            tNoRoom = false;
+            if (partsFull())
+                roomAside(*c);
+        }
+        if (tUnit != 0 ? tUnit > 0 : !tNoRoom)
             return false;
     }
     else if (gReplicator !is null ? !raftRefuses(cidx, tShard) : !cmdDenyOomByIdx(cidx) || roomNow())
@@ -16285,7 +16315,7 @@ private void trackAfter(ref Conn c, const ref RVal cmd, ref const ByteBuffer o, 
 private bool runDataCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] rawCmd,
         ref ByteBuffer o, ref Arena arena, int cidx) nothrow
 {
-    if (gConfig.maxmemory && refusedByMaxmemory(cidx, o))
+    if (gConfig.maxmemory && refusedByMaxmemory(cidx, o, (() @trusted => &c)()))
         return true;
     immutable errPrev = gTotalErrorReplies; // leaf-vs-propagated guard (see stats.d)
     auto outBefore = o.length;
