@@ -85,6 +85,40 @@ int run(Env e)
         rep.want("a selector without the command", may("~mine:*", "(+get ~pay:*)"), "nn");
         rep.want("the command and the keys in different ones", may("-@search", "~pay:*", "(+@search ~mine:*)"), "nn");
 
+        // SORT makes names of keys out of the data: BY (with a star) and GET are for who may read all keys. The answers are
+        // those of Redis 8: y(es), b(y) and g(et) refused, k(ey), c(ommand), e(rror in the words)
+        static immutable SORTS = ["SORT {t}l", "SORT {t}l BY {t}w_*", "SORT {t}l BY nosort", "SORT {t}l BY {t}w_1", "SORT {t}l GET {t}w_*", "SORT {t}l GET {t}w_1", "SORT {t}l GET #", "SORT {t}l BY nosort GET #", "SORT_RO {t}l GET {t}w_*", "SORT_RO {t}l BY {t}w_*", "SORT_RO {t}l GET #", "SORT {t}l STORE {t}d", "SORT {t}l GET # STORE {t}d", "SORT {t}l GET {t}w_* STORE {t}d", "SORT {t}l STORE {t}x", "SORT {t}l LIMIT 0 1 GET {t}w_*", "SORT {t}l BY", "SORT {t}l GET", "SORT {t}l foo GET {t}w_*", "SORT {t}l LIMIT GET {t}w_*", "SORT {t}l by {t}w_* STORE {t}x", "SORT {t}l STORE BY {t}w_*", "SORT {t}l GET BY"];
+        a("RPUSH", "{t}l", "1", "2");
+        a("SET", "{t}w_1", "9");
+        static char letter(string r)
+        {
+            return r.startsWith("-ERR BY") ? 'b' : r.startsWith("-ERR GET") ? 'g' : r.canFind("access a key") ? 'k'
+                : r.startsWith("-NOPERM") ? 'c' : r.startsWith("-") ? 'e' : 'y';
+        }
+
+        foreach (x; [["+@all;~{t}l;~{t}d", "ybyygggggbgyggkgeeeekkg"],
+                ["+@all;%R~*;~{t}d", "yyyyyyyyyyyyyykyeeeekky"],
+                ["+@all;%W~*;%R~{t}l", "ybyygggggbgyggygeeeebeg"],
+                ["+@all;~*", "yyyyyyyyyyyyyyyyeeeeyey"],
+                ["+@all;~{t}l;(+sort ~*)", "yyyyyyyygbgyyyyyeeeeyey"],
+                ["+@all;~{t}l;(+get ~*)", "ybyygggggbgkkkkgeeeekkg"],
+                ["+@all;~{t}l;(+sort %R~*)", "yyyyyyyygbgkkkkyeeeekky"],
+                ["+@all;~{t}*", "ybyygggggbgyggygeeeebkg"],
+                ["-@all;+get;~*", "ccccccccccccccccccccccc"]])
+        {
+            auto s = as("s" ~ x[0].length.to!string, x[0].split(";"));
+            rep.want("sort of " ~ x[0], SORTS.map!(w => letter(s(w.split).toString)).to!string, x[1]);
+            rep.want("queued, of " ~ x[0], SORTS.map!((w) {
+                auto r = s.many([q("MULTI"), w.split, q("EXEC")]);
+                return r[1].toString == "QUEUED" ? letter(r[2].a[0].toString) : letter(r[1].toString);
+            }).to!string, x[1]);
+            rep.want("in a script, of " ~ x[0], SORTS.map!((w) {
+                auto r = s(q("EVAL", "local r = redis.pcall(unpack(ARGV)); if type(r) == 'table' and r.err then return {'-' .. r.err} end; return 'y'", "1", "{t}l") ~ w.split);
+                return letter(r.a.length ? r.a[0].toString : r.toString);
+            }).to!string, mode.endsWith("4") && x[1][$ - 2] == 'k' ? x[1][0 .. $ - 2] ~ 'e' ~ x[1][$ - 1] : x[1]); // (a key named BY is in another shard)
+        }
+        a("DEL", "{t}l", "{t}w_1", "{t}d", "{t}x", "BY");
+
         // a right taken away counts at once, and at EXEC
         auto w = as("w", "~*", "+@all");
         w.many([q("MULTI"), q("FT.SEARCH", "ix", "*")]);

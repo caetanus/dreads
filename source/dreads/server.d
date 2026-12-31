@@ -11376,7 +11376,7 @@ private bool aclDenies(ref Conn c, const ref RVal cmd,
         return true;
     }
     const no = aclRefusal(c.user, cidx, lname, cmd.arr, c.dbp.db);
-    if (expect(no.kind is null, true) || always(cidx))
+    if (expect(no.kind is null, true) || always(cidx) || no.whenRun && c.inMulti && !c.inExec)
         return false;
     statRejected(cidx);
     if (auto reason = aclLogReason(no.kind))
@@ -12005,7 +12005,7 @@ private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
                         de.append(no.kind == "command" ? " has no permissions to run the '" : " has no permissions to access the '");
                         de.append(no.what);
                         de.append("' ");
-                        de.append(no.kind);
+                        de.append(no.whenRun ? "pattern" : no.kind);
                         repBulk(o, cast(const(char)[]) de.data);
                         return true;
                     }

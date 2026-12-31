@@ -1328,10 +1328,10 @@ private bool rootMayKey(const(AclUser)* u, scope const(char)[] key, bool needRea
 
 /// Does the user lack access to any key this command touches? Locates key args
 /// via the generated spec tables (dreads.aclkeys): static index+range specs, and
-/// numkeys-based ones (ZUNIONSTORE, LMPOP, …). EVAL/FCALL are NOT here — their
-/// keys are checked transparently as each redis.call round-trips. A few
-/// keyword-positioned keys (GEORADIUS STORE, XREAD STREAMS, SORT BY/GET, MIGRATE
-/// KEYS) are still Phase 2.5. `arr` is the full command array (arr[0] = name).
+/// numkeys-based ones (ZUNIONSTORE, LMPOP, …), and those that the words of a command tell.
+/// EVAL/FCALL are NOT here — their keys are checked transparently as each redis.call
+/// round-trips. Neither are the keys SORT makes of what is in the list: see `sortReaches`.
+/// `arr` is the full command array (arr[0] = name).
 bool aclKeyDenied(const(AclUser)* u, scope const(char)[] name, scope const(RVal)[] arr) @trusted nothrow @nogc
 {
     return aclDeniedKey(u, name, arr) !is null;
@@ -2215,13 +2215,56 @@ private AclRefusal refusedIndex(const(AclUser)* u, int idx, scope return const(c
     return all ? AclRefusal.init : AclRefusal("index", said);
 }
 
+/// SORT makes names of keys out of what is in the list (BY and GET), so no list of keys has them: whoever uses these
+/// words has to be allowed to read all keys, by the rules that give them the command. The words are read as `sortCmd`
+/// (dreads.miscops) does. Null: neither is there, or there is an error and nothing will be read.
+private string sortReaches(scope const(RVal)[] arr, out const(char)[] pattern) @trusted nothrow @nogc
+{
+    static bool star(scope const(char)[] s)
+    {
+        foreach (ch; s)
+            if (ch == '*')
+                return true;
+        return false;
+    }
+
+    string found;
+    for (size_t i = 2; i < arr.length;)
+    {
+        const w = arr[i].str;
+        immutable more = arr.length - i - 1;
+        if (kwLit(w, "asc") || kwLit(w, "desc") || kwLit(w, "alpha"))
+            i++;
+        else if (kwLit(w, "limit") && more >= 2)
+            i += 3;
+        else if (kwLit(w, "store") && more)
+            i += 2;
+        else if ((kwLit(w, "by") || kwLit(w, "get")) && more)
+        {
+            immutable by = kwLit(w, "by");
+            if (found is null && (!by || star(arr[i + 1].str))) // (BY without a star reads no key; GET is refused as it is)
+            {
+                found = by ? "BY" : "GET";
+                pattern = arr[i + 1].str;
+            }
+            i += 2;
+        }
+        else
+            return null;
+    }
+    return found;
+}
+
 /// Why a user may not run a command.
 struct AclRefusal
 {
     // command, key, channel, database or index; null: he may.
     // "unknown" and "no index": there is no such thing, and it is not to be run to find out.
+    // "BY" and "GET", of SORT: it may be queued in a transaction, and fails there.
     string kind;
     const(char)[] what; // good until the next call
+
+    bool whenRun() const @safe nothrow @nogc => kind == "BY" || kind == "GET";
 }
 
 /// What is answered to who may not. The one place that says it, for connections and for scripts.
@@ -2252,6 +2295,11 @@ void aclTellRefusal(ref ByteBuffer o, const(AclUser)* u, const AclRefusal no, sc
     case "index":
         eb.append("NOPERM User does not have the required permissions to query the index");
         break;
+    case "BY", "GET":
+        eb.append("ERR ");
+        eb.append(no.kind);
+        eb.append(" option of SORT denied due to insufficient ACL permissions.");
+        break;
     default:
         eb.append(no.kind == "database" ? "NOPERM No permissions to access " : "NOPERM No permissions to access a ");
         eb.append(no.kind);
@@ -2263,7 +2311,7 @@ void aclTellRefusal(ref ByteBuffer o, const(AclUser)* u, const AclRefusal no, sc
 /// For the ACL LOG: null, it is no violation of a right.
 string aclLogReason(string kind) @safe nothrow @nogc
 {
-    return kind == "unknown" || kind == "unknown subcommand" || kind == "no index" ? null : kind == "index" ? "key" : kind;
+    return kind == "unknown" || kind == "unknown subcommand" || kind == "no index" || kind == "BY" || kind == "GET" ? null : kind == "index" ? "key" : kind;
 }
 
 /// All that a user's rules say of a command (`name` LOWERCASE) in database `db` (-1: any).
@@ -2291,7 +2339,7 @@ AclRefusal aclRefusal(const(AclUser)* u, int idx, scope return const(char)[] nam
     size_t far(const ref AclRefusal x)
     {
         if (x.kind != "key")
-            return x.kind == "command" ? 0 : size_t.max;
+            return x.kind == "command" ? 0 : size_t.max; // (all keys were theirs)
         foreach (i; 1 .. arr.length)
             if (arr[i].str.ptr is x.what.ptr)
                 return i;
@@ -2312,6 +2360,8 @@ AclRefusal aclRefusal(const(AclUser)* u, int idx, scope return const(char)[] nam
 private AclRefusal rootRefusal(const(AclUser)* u, int idx, scope return const(char)[] name, scope const(char)[] sub,
         scope return const(RVal)[] arr, int db) @trusted nothrow @nogc
 {
+    import dreads.aclcat : cmdIx;
+
     static ByteBuffer obj; // TLS
 
     if (idx < 0 || gReach[idx] == Reach.inner)
@@ -2336,6 +2386,12 @@ private AclRefusal rootRefusal(const(AclUser)* u, int idx, scope return const(ch
         const no = refusedIndex(u, idx, name, arr);
         if (no.kind !is null)
             return no;
+    }
+    if ((idx == cmdIx!"sort" || idx == cmdIx!"sort_ro") && !u.root.allKeys && !rootMayPrefix(u, "", false))
+    {
+        const(char)[] pattern;
+        if (auto word = sortReaches(arr, pattern))
+            return AclRefusal(word, pattern);
     }
     if (gReach[idx] == Reach.channels)
         if (auto ch = aclCmdDeniedChannel(u, name, arr))

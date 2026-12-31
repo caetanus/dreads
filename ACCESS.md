@@ -51,6 +51,13 @@ What is taken away is gone at once: a consumer that may not take from its queue 
 subscribed to a topic they may not have is disconnected. An MQTT session is taken up again only by who may have all
 that it is subscribed to.
 
+## Commands that find their keys in the data
+
+`SORT … BY pattern` and `SORT … GET pattern` make the names of keys out of what is in the list: they need the right
+to read all keys (`~*` or `%R~*`), together with the command. Every other command names the keys it touches. That is
+tested, too: a server built with `--d-version=KeyWatch` (source/dreads/keywatch.d) tells of each key that a command
+reads or writes without having said so, while the test suites run.
+
 ## What is proven, and what is tested
 
 [proof/acl/Acl.lean](proof/acl/Acl.lean) proves of the model, in Lean 4: nothing gets through without a rule that
