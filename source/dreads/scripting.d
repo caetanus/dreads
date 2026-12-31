@@ -164,8 +164,7 @@ public __gshared bool gScriptReadOnly;
 private __gshared char[64] gScriptSource;
 private __gshared size_t gScriptSourceLen;
 
-/// True when the server is over its maxmemory limit (a read-only check; script
-/// writes don't run the eviction cycle — see DRIFT.md on approximate LRU).
+/// True when the server is over its maxmemory limit (a read-only check: gScriptMakeRoom evicts).
 private bool scriptOverMaxmemory() nothrow @nogc
 {
     import dreads.config : gConfig;

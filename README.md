@@ -138,9 +138,9 @@ The architectural exceptions — the things that will *stay* different:
   leaves the server responsive (`PING` and `SCRIPT KILL` answer, never `-BUSY`).
 - **The append log is dreads' own format.** Redis parity means the
   client-visible surface; the log only owes deterministic replay + compaction.
-- **Persistence is the AOF/Raft log, not RDB** — so `DUMP`/`RESTORE`/`MIGRATE`
-  and an RDB file format are out of scope until a documented serialization
-  lands.
+- **Persistence is the AOF/Raft log, not RDB** — there is no RDB file. `DUMP`,
+  `RESTORE` and `MIGRATE` do speak the format of Redis and Valkey, in both
+  directions.
 
 Everything else — commands, replies, error strings, encodings, RESP3 framing —
 is a convergence target, and the live Valkey blackbox suite is the yardstick.
@@ -613,22 +613,15 @@ vendor/emplace/ non-GC containers + RAII smart pointers (submodule)
 
 ## Roadmap
 
-Sharding landed — `--shards N` is thread-per-core share-nothing today, with
-Redis Cluster slot semantics (hashtags, `CROSSSLOT`, same-slot transactions) on
-one process, and Raft per shard. What is still open:
+What is still open:
 
-- **Kafka Admin API response encoding** — `CreateTopics` returns a result
-  librdkafka parses as NULL and `CreateAcls` v1 fails to parse, the residual
-  cluster in that suite (see `conformance/kafka-librdkafka/result-2026-08-26.txt`).
-  Nothing on the produce/consume path.
-- **Automated crash-consistency** — `kill -9` at each apply/log/fsync/ack point,
-  asserting no acknowledged write is ever lost. Verified by hand today; it needs
-  to be continuous, and it is the weakest link in the durability story.
-- **Closing the blackbox tail** — error-stats telemetry (`INFO Errorstats`/
-  `Commandstats`), the remaining ACL niceties (subcommand-arg validation,
-  `ACL CAT <category>` command listing, subscriber-kill on channel revoke), and
-  the remaining semantic drift listed in [DRIFT.md](DRIFT.md).
-- **Value serialization** — a documented `DUMP`/`RESTORE`/`MIGRATE` format.
+- **The remaining semantic drift** listed in [DRIFT.md](DRIFT.md).
+- **Probabilistic types and time series** (`BF.*`, `CF.*`, `CMS.*`, `TOPK.*`,
+  `TDIGEST.*`, `TS.*`).
+- **Reads from a raft leader that was cut off** — it answers from what it has
+  until it notices. A read that must be the newest goes in a `MULTI` with a write.
+- **The proof of raft** covers elections and the log; changes of members and the
+  pre-vote are tested, not proven (see `vendor/raft/docs/SAFETY.md`).
 
 ## License
 
