@@ -144,7 +144,11 @@ final class Broker
             if (m == [60, 50])
                 routed = false;
             else if (m == [60, 80])
+            {
+                if (routed)
+                    call(85, 10, "\0", 11); // (whoever counts next, from whatever shard, finds it)
                 return routed;
+            }
             else if (m == [60, 120])
                 throw new Refused(406, "PRECONDITION_FAILED - refused by a queue that is full");
             else
