@@ -1947,15 +1947,15 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         import dreads.shard : shardInit, gShardCount;
 
         // thread-per-shard: no-op when shards<=1 (single-thread path untouched).
-        if (gConfig.threads > 1 && gConfig.shards <= 1)
+        if (gConfig.threads > 1)
         {
             // threads policy: slot partitions without shard threads or rings
-            if (gConfig.raftNodeId != 0 || gConfig.maxmemory != 0
-                    || gConfig.mqttPort != 0
-                    || gConfig.kafkaPort != 0 || gConfig.sqsPort != 0)
+            if (auto what = notWithThreads())
             {
-                printf("dreads: threads > 1 (experimental) does not support"
-                        ~ " raft, maxmemory or a skin port but AMQP's\n");
+                import core.stdc.stdio : fprintf, stderr;
+
+                fprintf(stderr, "dreads: threads > 1 does not work with %.*s. Not starting.\n",
+                        cast(int) what.length, what.ptr);
                 return 1;
             }
             gThreadsPolicy = true;
@@ -11061,6 +11061,15 @@ private bool partMultiKey(ref Conn c, const ref RVal cmd, int op, ref ByteBuffer
 // What cannot be served under the threads policy, answered instead of run:
 // scripts wait on the Lua thread (a wait with the partition lock held), the
 // search indexes are per shard thread, MIGRATE reads the keyspace directly.
+/// What it was told that cannot be with `threads`; null: nothing.
+private string notWithThreads() nothrow @nogc
+{
+    with (gConfig)
+        return shards > 1 ? "shards > 1 (one or the other)" : raftNodeId != 0 ? "raft" : maxmemory != 0 ? "maxmemory"
+            : mqttPort || mqttWsPort || mqttWssPort || mqttTlsPort ? "a port for MQTT"
+            : kafkaPort || kafkaTlsPort ? "a port for Kafka" : sqsPort ? "a port for SQS" : null;
+}
+
 private bool threadsRefused(int op, scope const(char)[] lname) @nogc nothrow
 {
     switch (lname)
@@ -16758,6 +16767,7 @@ private static immutable CfgMeta[] gCfgMeta = [
     {"cluster-nodes", "string", null, false, 0, 0, ["immutable"]},
     {"cluster-proxy", "bool", null, false, 0, 0, ["immutable"]},
     {"shards", "numeric", null, false, 0, 0, ["immutable"]},
+    {"threads", "numeric", null, false, 0, 0, ["immutable"]},
     {"shard-pin", "bool", null, false, 0, 0, ["immutable"]},
     {"shard-port-base", "numeric", null, false, 0, 0, ["immutable"]},
     {"shard-announce-ip", "string", null, false, 0, 0, ["immutable"]},
