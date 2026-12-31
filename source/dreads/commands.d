@@ -338,6 +338,14 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
 {
     import dreads.slowlog : gSlowTicks, ticks;
 
+    version (KeyWatch)
+    {
+        import dreads.keywatch : keysDone, keysOf;
+
+        keysOf(cmd.type == RType.Array ? cmd.arr : null);
+        scope (exit)
+            keysDone();
+    }
     immutable timed = knownIdx < 0 || cmd.arr.length >= gTimedFrom.ofOp(knownIdx);
     immutable from = timed ? ticks() : 0, at = timed ? o.length : 0;
     immutable keep = dispatchIn(cmd, ks, o, arena, applyTime, knownIdx);

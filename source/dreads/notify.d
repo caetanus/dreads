@@ -186,9 +186,25 @@ public int gNotifyDb;
 /// The keys being deleted are evicted ones: the caller tells of it ("evicted"), not DEL.
 public bool tEvicting;
 
+version (KeyWatch) // see dreads.keywatch
+{
+    void function(scope const(char)[] key, bool write) @nogc nothrow tKeyTouched; // TLS
+
+    void keyTouched(scope const(char)[] key, bool write) @nogc nothrow
+    {
+        if (tKeyTouched !is null)
+            tKeyTouched(key, write);
+    }
+}
+
 pragma(inline, true) void notifyKeyspaceEvent(uint klass, scope const(char)[] event,
         scope const(char)[] key) @nogc nothrow
 {
+    version (KeyWatch)
+    {
+        if (!(klass & (NClass.keymiss | NClass.expired | NClass.evicted)))
+            keyTouched(key, true);
+    }
     // Delegate to the db-aware formatter with the current command's db — the
     // channel is `__keyspace@<gNotifyDb>__`, not a hardcoded @0.
     if (gNotifyGate & klass)
