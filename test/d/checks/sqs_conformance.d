@@ -6,6 +6,7 @@
 module checks.sqs_conformance;
 
 import lib, skin, wire;
+import sqs : inTurn;
 import std.digest : LetterCase, toHexString;
 import std.digest.md : md5Of;
 import std.exception : enforce;
@@ -37,7 +38,7 @@ final class Sqs
     /// The bytes that ask it.
     static string request(string op, JSONValue body_, string more = "")
     {
-        immutable b = body_.toString(JSONOptions.escapeNonAsciiChars); // (as most clients do)
+        immutable b = inTurn(body_, JSONOptions.escapeNonAsciiChars); // (as most clients do)
         return format("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Amz-Target: AmazonSQS.%s\r\n"
                 ~ "Content-Type: application/x-amz-json-1.0\r\n%sContent-Length: %d\r\n\r\n%s", op, more, b.length, b);
     }

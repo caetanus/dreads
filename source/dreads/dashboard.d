@@ -21,7 +21,7 @@ version (DreadsDashboard):
 // come next; the "no client, no watch" rule means the main loop only snapshots
 // metrics while at least one dashboard client is connected.
 
-import core.atomic : atomicOp, atomicLoad, atomicFence;
+import core.atomic : atomicOp, atomicLoad, atomicStore, atomicFence;
 import core.time : seconds, msecs;
 
 import dreads.listen : listenTCP, tryListenTCP;
@@ -224,7 +224,7 @@ private struct DashCmdSlot
     ByteBuffer reply; // RESP reply out
     int status;
     shared(ManualEvent) done;
-    bool ready;
+    shared bool ready;
     bool adminTrusted; // management API (own auth): bypass the dashboard write gate
 }
 
@@ -495,7 +495,7 @@ private void dashCmdDrainLoop() nothrow
                 }
                 else
                     repError(slot.reply, "ERR malformed dashboard command");
-                slot.ready = true;
+                atomicStore(slot.ready, true);
                 slot.done.emit();
             }
         }
@@ -536,10 +536,15 @@ private bool runCommandImpl(scope const(ubyte)[] respCmd, ushort db,
         gDashSlot.bytes.append(respCmd);
         gDashSlot.db = db;
         gDashSlot.adminTrusted = trusted;
-        gDashSlot.ready = false;
+        atomicStore(gDashSlot.ready, false);
         (cast(CrossQueue) gDashCmdQ).put(gDashSlot.bytes.data, cast(void*)&gDashSlot, 0);
-        while (!gDashSlot.ready)
-            gDashSlot.done.wait();
+        for (;;) // (the count before the look: an answer between the look and the wait is not slept over)
+        {
+            immutable ec = gDashSlot.done.emitCount;
+            if (atomicLoad(gDashSlot.ready))
+                break;
+            gDashSlot.done.wait(ec);
+        }
         reply.clear();
         reply.append(gDashSlot.reply.data);
         return true;

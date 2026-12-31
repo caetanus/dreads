@@ -840,7 +840,7 @@ private bool messageAttributes(scope const(char)[] all, scope bool delegate(scop
         o.append(i ? `,"` : `"`);
         o.append(a.name);
         o.append(`":`);
-        o.append(a.value);
+        appendDense(o, a.value);
         part(a.name);
         auto type = jsonStrRaw(a.value, "DataType");
         immutable binary = type.startsWith("Binary");
@@ -2148,7 +2148,7 @@ private const(char)[] jsonStrRaw(return scope const(char)[] j, scope const(char)
     while (i < j.length && j[i] != ':')
         i++;
     i++;
-    while (i < j.length && (j[i] == ' ' || j[i] == '	'))
+    while (i < j.length && isBlank(j[i]))
         i++;
     if (i >= j.length || j[i] != '"')
         return null;
@@ -2173,7 +2173,7 @@ private const(char)[] jsonStr(return scope const(char)[] j, scope const(char)[] 
     while (i < j.length && j[i] != ':')
         i++;
     i++;
-    while (i < j.length && (j[i] == ' ' || j[i] == '\t'))
+    while (i < j.length && isBlank(j[i]))
         i++;
     if (i >= j.length || j[i] != '"')
         return null;
@@ -2245,7 +2245,7 @@ private long jsonInt(scope const(char)[] j, scope const(char)[] key, long dflt) 
     while (i < j.length && j[i] != ':')
         i++;
     i++;
-    while (i < j.length && (j[i] == ' ' || j[i] == '\t' || j[i] == '"'))
+    while (i < j.length && (isBlank(j[i]) || j[i] == '"'))
         i++;
     bool neg = false;
     if (i < j.length && j[i] == '-')
@@ -2477,6 +2477,29 @@ private const(char)[] jsonObject(return scope const(char)[] j, scope const(char)
     return i < j.length && j[i] == '{' ? j[i .. valueEnd(j, i)] : null;
 }
 
+private bool isBlank(char c) @safe @nogc nothrow pure
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+/// The JSON `j` without the blanks that are in no string.
+private void appendDense(ref ByteBuffer o, scope const(char)[] j) nothrow @trusted
+{
+    bool inside;
+    size_t from;
+    for (size_t i; i < j.length; i++)
+        if (inside && j[i] == '\\')
+            i++;
+        else if (j[i] == '"')
+            inside = !inside;
+        else if (!inside && isBlank(j[i]))
+        {
+            o.append(j[from .. i]);
+            from = i + 1;
+        }
+    o.append(j[from .. $]);
+}
+
 /// `dg` for each member of the object `j`, its name and its value as they are written, while it says
 /// true. False: it did not, or that is no object.
 private bool jsonMembers(scope const(char)[] j, scope bool delegate(scope const(char)[], scope const(char)[]) dg) @trusted
@@ -2485,8 +2508,11 @@ private bool jsonMembers(scope const(char)[] j, scope bool delegate(scope const(
     bool skip(char c) // blanks and one `c`
     {
         bool had;
-        while (i < j.length && (j[i] == ' ' || j[i] == '\t' || j[i] == '\n' || j[i] == '\r' || (!had && j[i] == c)))
-            had = had || j[i++] == c;
+        for (; i < j.length; i++)
+            if (j[i] == c && !had)
+                had = true;
+            else if (!isBlank(j[i]))
+                break;
         return had;
     }
 
@@ -2510,6 +2536,37 @@ private bool jsonMembers(scope const(char)[] j, scope bool delegate(scope const(
             return false;
         i = d;
     }
+}
+
+unittest // blanks wherever JSON takes them, and every way to be cut short, come to an end
+{
+    static string all(string j)
+    {
+        string r;
+        immutable good = jsonMembers(j, (scope const(char)[] n, scope const(char)[] v) {
+            r ~= n ~ "=" ~ v ~ ";";
+            return r.length < 200;
+        });
+        return good ? r : "bad";
+    }
+
+    enum SPACED = "{ \"a\" : {\"b\": [1, 2]} ,\r\n\t\"c\"  :  \"d}\" }";
+    assert(all(`{"a":1,"b":"x"}`) == `a=1;b="x";`);
+    assert(all(SPACED) == `a={"b": [1, 2]};c="d}";`);
+    assert(all("{}") == "" && all("{  }") == "" && all("") == "bad" && all(`{"a" 1}`) == "bad");
+    foreach (i; 0 .. SPACED.length)
+    {
+        cast(void) all(SPACED[0 .. i]);
+        foreach (x; ["", " ", ":", ",", "\"", "{", "}", "\\"])
+            cast(void) all(SPACED[0 .. i] ~ x ~ SPACED[i + 1 .. $]);
+    }
+    ByteBuffer o;
+    appendDense(o, SPACED);
+    o.append("|");
+    appendDense(o, `{"a \" b" : "x y"` ~ "\n}  ");
+    assert(o.data == `{"a":{"b":[1,2]},"c":"d}"}|{"a \" b":"x y"}`);
+    enum MANY = "{\n \"s\":\n\"v\", \"n\":\r\n 7 }";
+    assert(jsonStr(MANY, "s") == "v" && jsonStrRaw(MANY, "s") == "v" && jsonInt(MANY, "n", 0) == 7);
 }
 
 /// Is `x` one of the strings of the array `key`?

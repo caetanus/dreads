@@ -39,7 +39,7 @@ import core.time : msecs;
 
 import dreads.dict : fmtLong;
 import dreads.list : DList;
-import dreads.mem : copyTo, ByteBuffer;
+import dreads.mem : copyTo, ByteBuffer, releaseAll;
 import dreads.stream : nowMs;
 import dreads.alloc : MAX_SHARDS;
 
@@ -4018,7 +4018,7 @@ private void connectionClose(AmqpConn c, ref ByteBuffer o, ushort code, scope co
 
 /// Send a soft channel-level close (class 20, method 40) and drop the channel;
 /// the connection survives (the client opens a fresh channel). `cls`/`mth` name
-/// the offending method. The caller must also `c.chans.remove(chan)` — see the
+/// the offending method. The caller must also `dropChan(c, chan)` — see the
 /// NOT_FOUND sites — so the dead channel's state (consumers, tx) is released.
 private void channelClose(ref ByteBuffer o, ushort chan, ushort code,
         scope const(char)[] text, ushort cls, ushort mth) nothrow @trusted
@@ -4039,7 +4039,7 @@ private bool refuse(AmqpConn c, ref ByteBuffer o, ushort chan, ushort code, usho
     foreach (x; text)
         t.append(x);
     channelClose(o, chan, code, t.data.asChars, cls, mth);
-    c.chans.remove(chan);
+    dropChan(c, chan);
     return true;
 }
 
@@ -5248,7 +5248,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 channelClose(o, chan, 403,
                         "ACCESS_REFUSED - operation not permitted on the default exchange",
                         40, 20);
-                c.chans.remove(chan);
+                dropChan(c, chan);
                 return true;
             }
             if (!may(c, Does.drop, ex))
@@ -5463,7 +5463,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                             {
                                 channelClose(o, chan, 406,
                                         "PRECONDITION_FAILED - inequivalent arg", 50, 10);
-                                c.chans.remove(chan);
+                                dropChan(c, chan);
                                 return true;
                             }
                         }
@@ -5563,7 +5563,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                                 why.append("'");
                                 channelClose(o, chan, 406, why.data.asChars, 50, 10);
                             }
-                            c.chans.remove(chan);
+                            dropChan(c, chan);
                             return true;
                         }
                 if (!passive && !legacy && queueExists(qq))
@@ -5574,7 +5574,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     if (!sameArgs(qq, meta.length > 44 ? meta.data[44 .. $] : null, has, why))
                     {
                         channelClose(o, chan, 406, why.data.asChars, 50, 10);
-                        c.chans.remove(chan);
+                        dropChan(c, chan);
                         return true;
                     }
                 }
@@ -5682,7 +5682,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     channelClose(o, chan, 403,
                             "ACCESS_REFUSED - operation not permitted on the default exchange",
                             50, 20);
-                    c.chans.remove(chan);
+                    dropChan(c, chan);
                     return true;
                 }
                 // Binding an unknown queue or exchange is a channel 404 NOT_FOUND, like
@@ -5710,7 +5710,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                             {
                                 channelClose(o, chan, 406,
                                         "PRECONDITION_FAILED - invalid x-match", 50, 20);
-                                c.chans.remove(chan);
+                                dropChan(c, chan);
                                 return true;
                             }
                         }
@@ -5734,7 +5734,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     channelClose(o, chan, 403,
                             "ACCESS_REFUSED - operation not permitted on the default exchange",
                             50, 50);
-                    c.chans.remove(chan);
+                    dropChan(c, chan);
                     return true;
                 }
                 if (exclusiveDenied(c, chan, o, q, 50, 50))
@@ -5815,7 +5815,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     t.append(q);
                     t.append(used ? "' in vhost '/' in use" : "' in vhost '/' not empty");
                     channelClose(o, chan, 406, t.data.asChars, 50, 40);
-                    c.chans.remove(chan);
+                    dropChan(c, chan);
                     return true;
                 }
                 if (gAmqpDelKey !is null)
@@ -5853,7 +5853,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                         {
                             channelClose(o, chan, 403,
                                     "ACCESS_REFUSED - cannot publish to internal exchange", 60, 40);
-                            c.chans.remove(chan);
+                            dropChan(c, chan);
                             return true;
                         }
                 catch (Exception)
@@ -6039,14 +6039,14 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     {
                         channelClose(o, chan, 406,
                                 "PRECONDITION_FAILED - reply consumer cannot acknowledge", 60, 20);
-                        c.chans.remove(chan);
+                        dropChan(c, chan);
                         return true;
                     }
                     if (ch.drConsumer)
                     {
                         channelClose(o, chan, 406,
                                 "PRECONDITION_FAILED - reply consumer already set", 60, 20);
-                        c.chans.remove(chan);
+                        dropChan(c, chan);
                         return true;
                     }
                     char[255] drtb = void;
@@ -6446,7 +6446,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     // commit without tx.select: channel 406 (RabbitMQ)
                     channelClose(o, chan, 406,
                             "PRECONDITION_FAILED - channel is not transactional", 90, 20);
-                    c.chans.remove(chan);
+                    dropChan(c, chan);
                     return true;
                 }
                 if (commitTx(c, chan, *ch, o))
@@ -6463,7 +6463,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 {
                     channelClose(o, chan, 406,
                             "PRECONDITION_FAILED - channel is not transactional", 90, 30);
-                    c.chans.remove(chan);
+                    dropChan(c, chan);
                     return true;
                 }
                 ch.txPubs = null;
@@ -6908,7 +6908,7 @@ private void requeueAndDropChannel(AmqpConn c, ushort chan) nothrow @trusted
                 else
                     c.pendingBytes = 0;
             }
-        c.chans.remove(chan);
+        dropChan(c, chan);
     }
     catch (Exception)
     {
@@ -7148,11 +7148,7 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
             {
                 channelClose(o, chan, 406,
                         "PRECONDITION_FAILED - CC/BCC header must be an array", 60, 40);
-                try
-                    c.chans.remove(chan);
-                catch (Exception)
-                {
-                }
+                dropChan(c, chan);
                 return;
             }
             if (hasBcc)
@@ -7207,11 +7203,7 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
         {
             channelClose(o, chan, 406,
                     "PRECONDITION_FAILED - fast reply consumer does not exist", 60, 40);
-            try
-                c.chans.remove(chan);
-            catch (Exception)
-            {
-            }
+            dropChan(c, chan);
             return;
         }
         char[160] drtok = void;
@@ -7556,19 +7548,29 @@ private void emitContent(ref ByteBuffer o, ushort chan, scope const(ubyte)[] blo
 
 /// A dying connection returns everything unacked to the FRONT of its queue —
 /// the at-least-once contract for no_ack=false consumers.
-// Release each channel's malloc-plane ByteBuffers on the OWNING shard thread.
-// Left to the GC, ByteBuffer.~this would run on whatever thread triggered the
-// collection and free these blocks into another shard's per-thread freelist =
-// heap corruption (the shard-registry bug class). (scope(exit) can't hold a
-// try/catch, so this lives in a named nothrow helper.)
+// What a channel or a connection keeps in memory of ours goes back HERE, on the shard
+// thread that took it. Left to the collector, ByteBuffer.~this would run on whatever
+// thread collects and put these blocks among another shard's free ones = a corrupted
+// heap. `releaseAll` goes by the fields there are, so none can be forgotten.
 private void releaseChannels(AmqpConn c) nothrow @trusted
 {
     c.done.release();
     try
         foreach (ref ch; c.chans)
+            releaseAll(ch);
+    catch (Exception)
+    {
+    }
+}
+
+/// A channel is over: what it had goes back, and its number is free.
+private void dropChan(AmqpConn c, ushort chan) nothrow @trusted
+{
+    try
+        if (auto ch = chan in c.chans)
         {
-            ch.pub.payload.release();
-            ch.pub.props.release();
+            releaseAll(*ch);
+            c.chans.remove(chan);
         }
     catch (Exception)
     {
