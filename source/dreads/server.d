@@ -1962,16 +1962,8 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
                 startDashCmdBridge();
             if (gConfig.mgmtPort != 0)
             {
-                import dreads.mgmt : startManagement, gMgmtExchanges,
-                    gMgmtConnections, gMgmtKillConn, gMgmtBindings, gMgmtMsgStats;
-                import dreads.amqp : amqpExchangeSnapshot, amqpConnectionsJson,
-                    amqpKillConnection, amqpBindingsSnapshot, amqpMessageStats;
+                import dreads.mgmt : startManagement;
 
-                gMgmtExchanges = &amqpExchangeSnapshot;
-                gMgmtBindings = &amqpBindingsSnapshot;
-                gMgmtMsgStats = &amqpMessageStats;
-                gMgmtConnections = &amqpConnectionsJson;
-                gMgmtKillConn = &amqpKillConnection;
                 startManagement();
                 {
                     import dreads.amqp : amqpSampleRates;
@@ -1980,7 +1972,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
                     setTimer(5.seconds, () nothrow { amqpSampleRates(); }, true);
                 }
             }
-            if (gConfig.dashboard)
+            if (gConfig.dashboard || gConfig.mgmtPort != 0)
             {
                 dashShardTimer();
                 setTimer(gConfig.dashboardIntervalMs.msecs, () nothrow { snapshotMetrics(); }, true);
@@ -9988,7 +9980,7 @@ version (DreadsDashboard)
         import dreads.shard : gShardCount, tShard;
         import dreads.skinview : skinsTell;
 
-        if (!gConfig.dashboard)
+        if (!gConfig.dashboard && gConfig.mgmtPort == 0)
             return;
         try
             cast(void) setTimer(gConfig.dashboardIntervalMs.msecs, () nothrow {
