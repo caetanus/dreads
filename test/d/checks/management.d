@@ -169,8 +169,10 @@ private void live(Report rep, ushort am, ushort ma)
     q = get("/queues/%2F/m1");
     rep.want("counts", format("%s %s %s", q["messages"], q["messages_ready"], q["consumers"]), "6 3 2");
     rep.want("connections", get("/connections").array.map!(x => x["protocol"].str).array.sort.join(","), "AMQP 0-9-1,AMQP 0-9-1,AMQP 1.0");
-    auto chans = get("/channels").array.map!(x => format("%s %s %s %s", x["consumer_count"], x["messages_unacknowledged"], x["prefetch_count"], x["confirm"])).array.sort.array;
-    rep.want("channels", chans.canFind("1 2 2 false") && chans.canFind("0 0 0 true"), true);
+    rep.want("channels", eventually({ // (each thread tells of its own in its turn)
+            auto chans = get("/channels").array.map!(x => format("%s %s %s %s", x["consumer_count"], x["messages_unacknowledged"], x["prefetch_count"], x["confirm"])).array;
+            return chans.canFind("1 2 2 false") && chans.canFind("0 0 0 true");
+        }, 5.seconds), true);
     rep.want("consumers", get("/consumers").array.map!(x => x["queue"]["name"].str).array, ["m1", "m1"]);
     auto totals = get("/overview")["object_totals"];
     rep.want("totals", format("%s %s", totals["connections"], totals["consumers"]), "3 2");

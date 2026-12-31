@@ -943,8 +943,31 @@ private void asClient(ref Question q, scope void delegate(Broker) dg)
         tOurs.remove(port);
     auto b = new Broker(gConfig.amqpPort, q.user, q.pass, (p) { port = p; tOurs[p] = true; });
     scope (exit)
+    {
         b.close();
+        leaves(port);
+    }
     dg(b);
+}
+
+/// Returns when the server, too, has seen our connection end: who asks next is not told of it.
+private void leaves(ushort port) @trusted
+{
+    import core.time : MonoTime, seconds, usecs;
+    import dreads.amqp : amqpEachConnection;
+    import std.algorithm : endsWith;
+    import std.conv : to;
+    import vibe.core.core : sleep;
+
+    immutable end = ":" ~ port.to!string, until = MonoTime.currTime + 1.seconds;
+    for (;;)
+    {
+        bool there;
+        amqpEachConnection((string name, string who, long since) { there |= name.endsWith(end); });
+        if (!there || MonoTime.currTime > until)
+            return;
+        sleep(100.usecs);
+    }
 }
 
 private JSONValue[string] queueArgs(scope const(ubyte)[] form)
