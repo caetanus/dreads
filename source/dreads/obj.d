@@ -174,6 +174,20 @@ public bool gImportSourceActive; // TLS: per-command flag, inherently per-thread
 // Rare-path counter: atomic add on block entry/exit only, plain load to read.
 public shared long gBlockedClients;
 
+/// Of these, the ones whose command is still on its way to the shard of its key. INFO leaves them out:
+/// who sees that somebody waits, and then comes, must come after them.
+public shared long gBlockedOnWay;
+
+/// For INFO: how many wait, each in its place in the line.
+public long blockedInLine() @nogc nothrow @safe
+{
+    import core.atomic : atomicLoad;
+
+    immutable all = atomicLoad(gBlockedClients); // (first: they are counted after they are on their way)
+    immutable n = all - atomicLoad(gBlockedOnWay);
+    return n < 0 ? 0 : n;
+}
+
 /// INFO clients: number of live client connections. TLS (not __gshared) on
 /// purpose — with the coming per-thread sharding each shard accepts and serves
 /// its own connections, so this is a per-thread tally that INFO aggregates;

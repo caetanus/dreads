@@ -3294,7 +3294,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             import dreads.mem : usedMemory;
             import dreads.alloc : connBytesUsed;
             import core.atomic : atomicLoad, MemoryOrder;
-            import dreads.obj : gBlockedClients, gConnectedClients, gDbs, gExpiredKeys, gExpiredFields,
+            import dreads.obj : blockedInLine, gConnectedClients, gDbs, gExpiredKeys, gExpiredFields,
                 gEvictedKeys, gPauseUntilMs, gPauseAll;
             import dreads.info;
             import dreads.limits : gOutputKills, gRejectedConnections;
@@ -3323,7 +3323,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             auto n = snprintf(b.ptr, b.length,
                     "# Clients\r\nconnected_clients:%lld\r\nmaxclients:%llu\r\nblocked_clients:%lld\r\npaused_reason:%s\r\n"
                     ~ "paused_actions:%s\r\npaused_timeout_milliseconds:%lld\r\n",
-                    gConnectedClients, gConfig.maxclients, atomicLoad!(MemoryOrder.raw)(gBlockedClients),
+                    gConnectedClients, gConfig.maxclients, blockedInLine,
                     reason.ptr, actions.ptr, premain);
             ib.append(b[0 .. n]);
             n = snprintf(b.ptr, b.length,
