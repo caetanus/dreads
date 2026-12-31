@@ -4002,7 +4002,8 @@ private void trackScriptRead(ulong tag, scope const(RVal)[] arr) nothrow @truste
         }
         return true;
     })(cast(const(char)[]) lc[0 .. arr[0].str.length], arr);
-    trackSend(side, m.data);
+    if (m.length > 17) // the head alone: it has no keys
+        trackSend(side, m.data);
 }
 
 /// INFO: this side's share.
@@ -11309,7 +11310,7 @@ private int scriptCallInParts(const ref RVal cmd, bool isWrite, ushort db, ulong
         ref Arena arena, ref ByteBuffer reply, ref ByteBuffer eff) nothrow @trusted
 {
     import dreads.notify : gNotifyDb;
-    import dreads.scripting : executeScriptCommand, scriptCallerTrack, scriptCallWrote, scriptRunsAhead, tScriptInPart;
+    import dreads.scripting : executeScriptCommand, SCRIPT_ASK_ALL, scriptCallerTrack, scriptCallWrote, scriptRunsAhead, tScriptInPart;
     import dreads.shard : partKeyspace;
 
     immutable op = opcodeOf(cmd);
@@ -11337,8 +11338,13 @@ private int scriptCallInParts(const ref RVal cmd, bool isWrite, ushort db, ulong
     }
     gNotifyDb = db;
     if (owner < 0) // (gScriptEveryShard sees to those of many partitions)
-        return executeScriptCommand(*partKeyspace(tThread, db), cmd, cmd.arr, isWrite, clock, userId, resp,
+    {
+        immutable many = executeScriptCommand(*partKeyspace(tThread, db), cmd, cmd.arr, isWrite, clock, userId, resp,
                 arena, reply, eff);
+        if ((track & TRACK_READS) && !isWrite && many != SCRIPT_ASK_ALL && reply.length && reply.data[0] != '-')
+            trackScriptRead(track & ~TRACK_READS, cmd.arr); // the script holds them till its end
+        return many;
+    }
     partBegin(cast(uint) owner);
     tScriptInPart = true;
     auto ks = partKeyspace(cast(uint) owner, db);
