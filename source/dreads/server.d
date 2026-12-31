@@ -926,10 +926,12 @@ private bool setupAofThreads(const(char)[] path) nothrow
             pure1 ? "".ptr : " (converted)".ptr);
     gFtLoading = false;
     syncNotifyGate();
+    bool freed;
     foreach (uint p; 0 .. T_PARTS)
     {
         tShard = p;
         gDataSlot = p;
+        freed |= freeSkins(gShardKs[p * NUM_DBS .. (p + 1) * NUM_DBS]) > 0;
         ftAfterLoad();
     }
     tShard = 0;
@@ -955,7 +957,7 @@ private bool setupAofThreads(const(char)[] path) nothrow
         printf("dreads: cannot open AOF for append\n");
         return false;
     }
-    if (gAofDamaged && pure1 && !aofRewrite(gAofLog, path, gShardKs))
+    if ((gAofDamaged || freed) && pure1 && !aofRewrite(gAofLog, path, gShardKs))
     {
         printf("dreads: AOF rewrite failed\n");
         return false;
@@ -2323,6 +2325,8 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     {
         import dreads.sqs : startSqs, gSqsExec, gSqsTerm, sqsBegin, sqsVisibilitySweep;
 
+        if (gThreadsPolicy)
+            dryHooks();
         gSqsExec = (scope const(char)[][] args, ref ByteBuffer reply) nothrow {
             amqpDataExec(args, reply, cast(int) gConfig.sqsDb); // SQS's db
         };
@@ -6540,6 +6544,30 @@ private Keyspace* myKeyspace2(uint db) nothrow @trusted
     return myKeyspace(db);
 }
 
+/// Threads policy: consumers of an empty queue, and who waits for SQS messages, are told by the partition.
+private void dryHooks() nothrow
+{
+    import dreads.amqpdry : dryInParts, gDryAsk, gDryTell;
+
+    dryInParts(); // (the main thread; for the others see amqpListenHere)
+    gDryAsk = (scope const(char)[] key, scope void delegate() nothrow fn) nothrow {
+        import dreads.shard : shardOfSlot;
+        import dreads.slots : keyToSlot;
+
+        immutable p = cast(uint) shardOfSlot(keyToSlot(key));
+        partBegin(p);
+        fn();
+        partEnd(p);
+    };
+    gDryTell = (uint dst, scope const(char)[] key, ulong meta) nothrow {
+        auto inb = gThreadIn[dst];
+        if (!inb.lanes[tThread].push(cast(const(ubyte)[]) key, null, meta, TMsg.amqpDry))
+            return false;
+        inb.wake();
+        return true;
+    };
+}
+
 private void amqpInstallHooks() nothrow
 {
     import dreads.amqp : gAmqpPush, gAmqpPushStage, gAmqpPushFront, gAmqpPop, gAmqpPopN, gAmqpLen, gAmqpBytes, gAmqpDelKey, gAmqpPeekHead, gAmqpPeekAt, gAmqpOwns, gAmqpCtlFanout, gAmqpCtlKnown, gAmqpMayWait;
@@ -6765,9 +6793,7 @@ private void amqpInstallHooks() nothrow
     if (gThreadsPolicy)
     {
         import dreads.amqp : gAmqpAlone;
-        import dreads.amqpdry : dryInParts, gDryAsk, gDryTell;
 
-        dryInParts(); // (the main thread; the others in amqpListenHere)
         gAmqpAlone = (scope const(char)[] key, bool on) nothrow {
             import dreads.shard : shardOfSlot;
             import dreads.slots : keyToSlot;
@@ -6777,22 +6803,7 @@ private void amqpInstallHooks() nothrow
             else
                 partOuterUnlock();
         };
-        gDryAsk = (scope const(char)[] key, scope void delegate() nothrow fn) nothrow {
-            import dreads.shard : shardOfSlot;
-            import dreads.slots : keyToSlot;
-
-            immutable p = cast(uint) shardOfSlot(keyToSlot(key));
-            partBegin(p);
-            fn();
-            partEnd(p);
-        };
-        gDryTell = (uint dst, scope const(char)[] key, ulong meta) nothrow {
-            auto inb = gThreadIn[dst];
-            if (!inb.lanes[tThread].push(cast(const(ubyte)[]) key, null, meta, TMsg.amqpDry))
-                return false;
-            inb.wake();
-            return true;
-        };
+        dryHooks();
     }
     gAmqpCtlFanout = (scope const(ubyte)[] ctl) nothrow {
         import dreads.shard : gShardCount, tShard, shardEnqueue, shardWake,
@@ -11361,6 +11372,7 @@ private bool threadServe(const ref RVal cmd, int op, uint db, uint requester, vo
 private void threadInfoKeyspace(ref ByteBuffer ib) @trusted @nogc nothrow
 {
     import core.stdc.stdio : snprintf;
+    import dreads.obj : dbNumber;
     import dreads.shard : partKeyspace;
 
     foreach (uint db; 0 .. NUM_DBS)
@@ -11382,7 +11394,7 @@ private void threadInfoKeyspace(ref ByteBuffer ib) @trusted @nogc nothrow
         char[192] b = void;
         immutable n = snprintf(b.ptr, b.length,
                 "db%u:keys=%zu,expires=%zu,avg_ttl=0,keys_with_volatile_items=%zu\r\n",
-                db, live, vol, volItems);
+                dbNumber(db), live, vol, volItems);
         ib.append(b[0 .. n]);
     }
 }
@@ -11816,7 +11828,7 @@ private void amqpListenHere(TCPListenOptions sopts) nothrow
 {
     import dreads.amqpdry : dryInParts;
 
-    if (gThreadsPolicy && gConfig.amqpPort != 0)
+    if (gThreadsPolicy && (gConfig.amqpPort != 0 || gConfig.sqsPort != 0))
         dryInParts();
     if (gConfig.amqpPort != 0)
     {
