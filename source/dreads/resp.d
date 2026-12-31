@@ -180,6 +180,31 @@ unittest
 // ample margin over any legitimate use.
 private enum MAX_DEPTH = 16;
 
+/// A command, as a log, a snapshot or another shard brings it: a list of strings, at least one. `RVal` is a
+/// union: who takes `.str` of what is a number or a list has an address that whoever wrote it chose.
+@hotText
+public ParseStatus parseCommand(scope const(ubyte)[] buf, ref size_t pos, ref Arena arena, out RVal cmd) @nogc nothrow
+{
+    if (pos >= buf.length)
+        return ParseStatus.incomplete;
+    return buf[pos] == '*' ? parseArray!true(buf, pos, arena, cmd, 0) : ParseStatus.protocolError;
+}
+
+@("resp.a_command_is_a_list_of_strings")
+unittest
+{
+    Arena a;
+    foreach (t; ["*-1\r\n", "*0\r\n", "$-1\r\n", "+x\r\n", ":1\r\n", "*1\r\n:1\r\n", "*1\r\n*1\r\n$1\r\na\r\n", "*2\r\n$1\r\na\r\n$-1\r\n"])
+    {
+        RVal c;
+        size_t pos;
+        assert(parseCommand(cast(const(ubyte)[]) t, pos, a, c) == ParseStatus.protocolError, t);
+    }
+    RVal c;
+    size_t pos;
+    assert(parseCommand(cast(const(ubyte)[]) "*2\r\n$1\r\na\r\n$0\r\n\r\n", pos, a, c) == ParseStatus.ok);
+}
+
 @hotText
 public ParseStatus parseValue(scope const(ubyte)[] buf, ref size_t pos,
         ref Arena arena, out RVal val, int depth = 0) @nogc nothrow
@@ -241,50 +266,61 @@ public ParseStatus parseValue(scope const(ubyte)[] buf, ref size_t pos,
             return ParseStatus.ok;
         }
     case '*':
-        {
-            size_t p = pos + 1;
-            long n;
-            ParseStatus st;
-            // `*<one digit>\r\n`, nearly every command: no general integer parse
-            const b = buf.ptr + pos; // (read behind the look at the length only)
-            if (buf.length - pos >= 4 && cast(uint)(b[1] - '0') <= 9 && b[2] == '\r' && b[3] == '\n')
-            {
-                n = b[1] - '0';
-                p = pos + 4;
-            }
-            else
-            {
-                st = parseLineInt(buf, p, n);
-                if (st != ParseStatus.ok)
-                    return st;
-            }
-            if (n == -1)
-            {
-                val.type = RType.Null;
-                pos = p;
-                return ParseStatus.ok;
-            }
-            if (n < 0 || n > MAX_ARRAY)
-                return ParseStatus.protocolError;
-            auto items = arena.allocArray!RVal(cast(size_t) n);
-            foreach (ref item; items)
-            {
-                // a command's arguments: complete bulk strings with a plain length
-                if (parseBulkFast(buf, p, item))
-                    continue;
-                st = parseValue(buf, p, arena, item, depth + 1);
-                if (st != ParseStatus.ok)
-                    return st;
-            }
-            val.type = RType.Array;
-            val.arr = items;
-            pos = p;
-            return ParseStatus.ok;
-        }
+        return parseArray!false(buf, pos, arena, val, depth);
     default:
         // (a line stands for a whole command, never for an argument of one)
         return depth ? ParseStatus.protocolError : parseInline(buf, pos, arena, val);
     }
+}
+
+// The list at `pos`; with `command`, one of strings and nothing else, at least one.
+pragma(inline, true)
+private ParseStatus parseArray(bool command)(scope const(ubyte)[] buf, ref size_t pos, ref Arena arena, ref RVal val, int depth) @nogc nothrow
+{
+    size_t p = pos + 1;
+    long n;
+    ParseStatus st;
+    // `*<one digit>\r\n`, nearly every command: no general integer parse
+    const b = buf.ptr + pos; // (read behind the look at the length only)
+    if (buf.length - pos >= 4 && cast(uint)(b[1] - '0') <= 9 && b[2] == '\r' && b[3] == '\n')
+    {
+        n = b[1] - '0';
+        p = pos + 4;
+    }
+    else
+    {
+        st = parseLineInt(buf, p, n);
+        if (st != ParseStatus.ok)
+            return st;
+    }
+    static if (command)
+        if (n < 1)
+            return ParseStatus.protocolError;
+    if (n == -1)
+    {
+        val.type = RType.Null;
+        pos = p;
+        return ParseStatus.ok;
+    }
+    if (n < 0 || n > MAX_ARRAY)
+        return ParseStatus.protocolError;
+    auto items = arena.allocArray!RVal(cast(size_t) n);
+    foreach (ref item; items)
+    {
+        // a command's arguments: complete bulk strings with a plain length
+        if (parseBulkFast(buf, p, item))
+            continue;
+        st = parseValue(buf, p, arena, item, depth + 1);
+        if (st != ParseStatus.ok)
+            return st;
+        static if (command)
+            if (item.type != RType.BulkString)
+                return ParseStatus.protocolError;
+    }
+    val.type = RType.Array;
+    val.arr = items;
+    pos = p;
+    return ParseStatus.ok;
 }
 
 /// What is wrong with a request that parseValue refused, in Redis' words. `buf` begins with it.
