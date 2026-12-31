@@ -18383,12 +18383,16 @@ private struct MigrateSock
     /// Has it been closed there since, or did something come that nobody asked for?
     bool stale() nothrow
     {
-        import core.stdc.errno : EAGAIN, errno, EWOULDBLOCK;
-        import core.sys.posix.sys.socket : MSG_PEEK, recv;
+        import std.socket : wouldHaveBlocked;
+
+        version (Windows)
+            import core.sys.windows.winsock2 : MSG_PEEK, recv;
+        else
+            import core.sys.posix.sys.socket : MSG_PEEK, recv;
 
         ubyte[1] b;
         immutable n = recv(cast(int) __traits(getMember, conn, "m_socket").value, b.ptr, 1, MSG_PEEK); // (it never blocks: the event loop's)
-        return n >= 0 || errno != EAGAIN && errno != EWOULDBLOCK;
+        return n >= 0 || !wouldHaveBlocked();
     }
 
     void drop() nothrow
@@ -18486,7 +18490,10 @@ private struct Migration
     /// Send what is staged. A target that takes nothing is given up after the limit.
     bool flush() nothrow
     {
-        import core.sys.posix.sys.socket : SHUT_RDWR, shutdown;
+        version (Windows)
+            import core.sys.windows.winsock2 : SHUT_RDWR = SD_BOTH, shutdown;
+        else
+            import core.sys.posix.sys.socket : SHUT_RDWR, shutdown;
         import vibe.core.core : createTimer;
 
         scope (exit)
