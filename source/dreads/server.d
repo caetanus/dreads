@@ -12549,7 +12549,7 @@ private void policyThreadEntry(uint i, ushort port) nothrow
 
             scriptCmdDrain(tThread);
         });
-        if (gUnixAdopt.length > i)
+        version (Posix) if (gUnixAdopt.length > i)
             runTask(() nothrow { unixAdoptLoop(); }); // unix-socket clients dealt to this thread
         if (port != 0)
             listenTCP(port, delegate(TCPConnection conn) @trusted nothrow {
