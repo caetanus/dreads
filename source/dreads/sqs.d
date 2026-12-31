@@ -1034,19 +1034,23 @@ private bool opReceiveMessage(scope const(char)[] b, ref ByteBuffer o, ref SqsEr
         auto dry = new Dry([(cast(const(char)[]) key.data).idup]);
         scope (exit)
             dry.end();
-        // Not only when it is told: a FIFO queue may have messages whose group is free again, and a
-        // notice may be lost.
+        // Not only when it is told: a notice may be lost.
+        bool taken; // a FIFO queue has something, but of groups that are not free (see unlockGroup)
         bool told()
         {
             stepOut(); // (who mends does not wait for this)
             scope (exit)
                 stepIn();
-            return dry.wait(gConfig.sqsDb);
+            return dry.wait(gConfig.sqsDb, taken) || dry.poked;
         }
 
         for (uint ticks = 1; MonoTime.currTime < until && !gone(); ticks++)
-            if ((told() || ticks % 4 == 0) && !gone() && takeMessages(q, b, maxN, visTimeout, o))
+        {
+            immutable came = told();
+            if ((came || ticks % 4 == 0) && !gone() && takeMessages(q, b, maxN, visTimeout, o))
                 break;
+            taken = taken || came;
+        }
     }
     o.append("]}");
     return true;
@@ -1409,6 +1413,12 @@ private void unlockGroup(scope const(char)[] name, scope const(char)[] rec) @tru
     grpkey.append(name);
     const(char)[][3] sr = ["srem", cast(const(char)[]) grpkey.data, group2];
     exec(sr[], rb);
+    import dreads.amqpdry : wakeAll;
+
+    ByteBuffer key; // who waits for one of this group
+    key.append(Q_PREFIX);
+    key.append(name);
+    wakeAll(cast(const(char)[]) key.data);
 }
 
 private bool opDeleteMessage(scope const(char)[] b, ref ByteBuffer o) @trusted

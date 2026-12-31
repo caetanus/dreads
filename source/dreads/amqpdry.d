@@ -65,6 +65,7 @@ final class Dry
     private string[] keys; // the queue's, or one for each of its priorities
     private bool told; // something came in
     private bool look; // see wake
+    bool poked; // the last `wait` ended, or did not begin, because of a `wake`
 
     this(string[] keys) nothrow
     {
@@ -121,20 +122,24 @@ final class Dry
     }
 
     /// The queue was empty: until something comes into it, or a TICK. True: it was told.
-    bool wait(uint db)
+    /// `more`: there is something, but nothing for us; until more comes (also since the last time).
+    bool wait(uint db, bool more = false)
     {
-        told = false;
+        if (!more) // (the owner looks whether there is something)
+            told = false;
         auto seen = evt.emitCount;
         foreach (key; keys) // (only of those that told us since)
-            ask(key, db);
+            ask(key, db, more);
         if (!told && !look)
             cast(void) evt.wait(TICK, seen);
-        look = false;
-        return told;
+        immutable came = told;
+        poked = look;
+        told = look = false;
+        return came;
     }
 }
 
-private void ask(string key, uint db) nothrow
+private void ask(string key, uint db, bool more) nothrow
 {
     import dreads.mem : ByteBuffer;
     import dreads.slots : keyToSlot;
@@ -146,21 +151,23 @@ private void ask(string key, uint db) nothrow
     catch (Exception)
         return;
     if (gThreadsPolicy)
-        return gDryAsk(key, () nothrow { want(key, me, db); });
+        return gDryAsk(key, () nothrow { want(key, me, db, more); });
     immutable owner = sharded() ? cast(uint) shardOfSlot(keyToSlot(key)) : tShard;
     if (owner == tShard)
-        return want(key, tShard, db);
+        return want(key, tShard, db, more);
     ByteBuffer m; // (not static: a full lane makes this fiber wait)
-    m.appendByte(cast(char) db);
+    m.appendByte(cast(char)(db | (more ? MORE : 0)));
     m.append(key);
     shardEnqueue(owner, m.data, null, tShard, ShardMsg.amqpDry);
     shardWake(owner);
 }
 
-// (owner) `shard` has a consumer that found the queue empty.
-private void want(scope const(char)[] key, uint shard, uint db) nothrow @trusted
+private enum ubyte MORE = 0x80; // (with the database, in a message)
+
+// (owner) `shard` has a consumer that found the queue empty, or (`more`) nothing for it in there.
+private void want(scope const(char)[] key, uint shard, uint db, bool more) nothrow @trusted
 {
-    auto o = (sharded() ? myKeyspace(db) : &gDbs[db]).lookup(key);
+    auto o = more ? null : (sharded() ? myKeyspace(db) : &gDbs[db]).lookup(key);
     if (o !is null && o.type == ObjType.list && o.list.length != 0) // it came meanwhile
     {
         if (tell(key, shard))
@@ -260,5 +267,5 @@ void dryMsg(scope const(ubyte)[] p, ulong meta) nothrow @trusted
     if (meta & TOLD)
         cameIn(cast(const(char)[]) p);
     else if (p.length > 1)
-        want(cast(const(char)[]) p[1 .. $], cast(uint) meta, p[0]);
+        want(cast(const(char)[]) p[1 .. $], cast(uint) meta, p[0] & ~MORE, (p[0] & MORE) != 0);
 }
