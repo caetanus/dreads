@@ -103,8 +103,41 @@ private void check(Report rep, ushort port, ushort kport)
         rep.want("offsets it left", kept, commit ? N : 0);
     }
 
+    // groups: all of them, and with v4 what each is doing
+    enum GROUPS = 700;
+    foreach (i; 0 .. GROUPS)
+        k.call(8, 2, str(format("lg%d", i)) ~ be(-1, 4) ~ str("") ~ be(-1, 8) ~ arr([str(name(0)) ~ arr([be(0, 4) ~ be(1, 8) ~ str("")])]));
+    auto r = k.call(16, 0, []);
+    r.i16;
+    rep.want("ListGroups, answers", r.i32, GROUPS + 1);
+    foreach (want; ["", "Empty", "Stable", "nosuch"])
+    {
+        // (compact: a length is one more than it is, in 7 bits a byte; and tags, none, at the end of each thing)
+        r = k.call(16, 4, "\0" ~ (want.length ? "\x02" ~ cast(char)(want.length + 1) ~ want : "\x01") ~ "\0");
+        uint compact()
+        {
+            uint n;
+            for (int shift = 0;; shift += 7)
+            {
+                immutable b = r.take(1)[0];
+                n |= (b & 0x7F) << shift;
+                if (b < 0x80)
+                    return n - 1;
+            }
+        }
+
+        r.take(1), r.i32, r.i16;
+        immutable some = want.length == 0 || want == "Empty";
+        rep.want("in state " ~ want, compact(), some ? GROUPS + 1 : 0);
+        if (some)
+        {
+            r.take(compact()), r.take(compact());
+            rep.want("the state", r.take(compact()), "Empty");
+        }
+    }
+
     // members and groups nobody knows
-    auto r = k.call(13, 3, str("nogroup") ~ arr(names.map!(m => str(m) ~ be(-1, 2)).array));
+    r = k.call(13, 3, str("nogroup") ~ arr(names.map!(m => str(m) ~ be(-1, 2)).array));
     r.i32, r.i16;
     rep.want("LeaveGroup, answers", r.i32, N);
     r = k.call(15, 0, arr(names.map!(g => str(g)).array));

@@ -119,6 +119,59 @@ int run(Env e)
         }
         a("DEL", "{t}l", "{t}w_1", "{t}d", "{t}x", "BY");
 
+        // a key named like a word, and a word where a name is: the keys Redis 8 tells, and no other is asked about
+        foreach (x; [[`SORT s STORE store ALPHA`, "s store"],
+                [`SORT s STORE by STORE d`, "s d"],
+                [`SORT s STORE get STORE d`, "s d"],
+                [`SORT s STORE limit STORE d`, "s d"],
+                [`SORT s BY store ALPHA`, "s"],
+                [`SORT s GET store STORE d`, "s d"],
+                [`SORT s LIMIT store store STORE d`, "s d"],
+                [`SORT s LIMIT 0 1 STORE d DESC`, "s d"],
+                [`SORT s STORE a STORE b`, "s b"],
+                [`GEORADIUS s 1 1 1 km STORE store`, "s store"],
+                [`GEORADIUS s 1 1 1 km STORE storedist`, "s storedist"],
+                [`GEORADIUS s 1 1 1 km STOREDIST store WITHDIST`, "s store"],
+                [`GEORADIUSBYMEMBER s store 1 km`, "s"],
+                [`GEORADIUSBYMEMBER s store 1 km STORE d`, "s d"],
+                [`XREAD STREAMS streams 0`, "streams"],
+                [`XREAD STREAMS block 0`, "block"],
+                [`XREAD COUNT 1 BLOCK 1 STREAMS a streams 0 0`, "a streams"],
+                [`XREADGROUP GROUP streams c STREAMS k >`, "k"],
+                [`XREADGROUP GROUP streams streams STREAMS k >`, "k"],
+                [`XREADGROUP GROUP block streams COUNT 1 NOACK STREAMS k >`, "k"],
+                [`XREADGROUP GROUP noack count STREAMS k1 k2 > >`, "k1 k2"],
+                [`XREADGROUP GROUP g c BLOCK 1 NOACK STREAMS block streams > >`, "block streams"],
+                [`MIGRATE h 1 k 0 1`, "k"],
+                [`MIGRATE h 1 "" 0 1 AUTH keys KEYS a b`, "a b"],
+                [`MIGRATE h 1 "" 0 1 AUTH2 u keys KEYS a b`, "a b"],
+                [`MIGRATE h 1 "" 0 1 AUTH2 keys auth KEYS keys`, "keys"],
+                [`MIGRATE keys 1 "" 0 1 COPY KEYS a`, "a"]])
+        {
+            const cmd = x[0].split.map!(w => w == `""` ? "" : w).array, keys = x[1].split;
+            rep.want("keys of " ~ x[0], a(q("COMMAND", "GETKEYS") ~ cmd).a.map!(k => k.toString).array.sort.array, keys.dup.sort.array);
+            string dry(const string[] have)
+            {
+                a(q("ACL", "SETUSER", "p", "reset", "on", "nopass", "+@all") ~ have.map!(k => "~" ~ k).array);
+                return a(q("ACL", "DRYRUN", "p") ~ cmd).toString;
+            }
+
+            if (!x[0].canFind(" GET "))
+                rep.want("may, " ~ x[0], dry(keys), "OK");
+            foreach (i, k; keys) // (without this one, and with every other word there is)
+                rep.want("without " ~ k ~ ", " ~ x[0], dry(cmd[1 .. $].filter!(w => w != k && w.length).array), "User p has no permissions to access the '" ~ k ~ "' key");
+        }
+        a("XADD", "{t}k", "1-1", "f", "v");
+        a("XADD", "block", "1-1", "f", "v");
+        foreach (g; ["streams", "block"])
+        {
+            a("XGROUP", "CREATE", "{t}k", g, "0");
+            rep.want("a group named " ~ g, a("XREADGROUP", "GROUP", g, "streams", "BLOCK", "10", "STREAMS", "{t}k", ">").toString, "[[{t}k, [[1-1, [f, v]]]]]");
+        }
+        rep.want("a stream named block", a("XREAD", "STREAMS", "block", "0").toString, "[[block, [[1-1, [f, v]]]]]");
+        a("DEL", "{t}k");
+        a("DEL", "block");
+
         // a right taken away counts at once, and at EXEC
         auto w = as("w", "~*", "+@all");
         w.many([q("MULTI"), q("FT.SEARCH", "ix", "*")]);

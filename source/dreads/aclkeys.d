@@ -153,7 +153,6 @@ immutable CmdKeySpec[] gCmdKeySpecs = [
     {"json.toggle", 1, 0, 1, true, true},
     {"json.type", 1, 0, 1, true, false},
     {"mget", 1, -1, 1, true, false},
-    {"migrate", 3, 0, 1, true, true},
     {"move", 1, 0, 1, true, true},
     {"mset", 1, -1, 2, false, true},
     {"msetnx", 1, -1, 2, false, true},
