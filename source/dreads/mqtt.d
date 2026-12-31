@@ -4271,6 +4271,7 @@ private void mqttTeardown(MqttConn c, Task writer) nothrow
     {
     }
     c.obox.release(); // the writer no longer releases obox (offline-hold keeps it)
+    c.wsOut.release();
 }
 
 public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false) nothrow

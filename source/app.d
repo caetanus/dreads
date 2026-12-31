@@ -216,6 +216,12 @@ else
         // confirmed by adversarial connection-churn fuzzing). GC-free hot paths
         // stay GC-free regardless; only the GC-normal places get collected.
 
+        version (GcWatch)
+        {
+            import dreads.alloc : collectAllTheTime;
+
+            collectAllTheTime();
+        }
         return runServer(gConfig.port, gConfig.appendonly ? gConfig.appendfilename : null, cliLock);
     }
 }

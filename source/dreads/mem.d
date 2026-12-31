@@ -215,6 +215,40 @@ public struct ByteBuffer
     }
 }
 
+/// Every buffer in `x`, and in the structs in it, gives its memory back now, on this thread:
+/// for what lives in memory of the collector (see `ByteBuffer.release`).
+void releaseAll(T)(ref T x) @nogc nothrow @trusted if (is(T == struct))
+{
+    foreach (i, F; typeof(T.tupleof))
+        static if (is(F == ByteBuffer))
+            x.tupleof[i].release();
+        else static if (is(F == struct) && __traits(compiles, x.tupleof[i].tupleof))
+            releaseAll(x.tupleof[i]);
+}
+
+@nogc nothrow unittest
+{
+    static struct In
+    {
+        ByteBuffer b;
+        int n;
+    }
+
+    static struct Out
+    {
+        int n;
+        ByteBuffer a;
+        In i;
+    }
+
+    Out o;
+    o.a.append("x");
+    o.i.b.append("y");
+    o.n = o.i.n = 7;
+    releaseAll(o);
+    assert(o.a.capacity == 0 && o.i.b.capacity == 0 && o.n == 7 && o.i.n == 7);
+}
+
 /// Region allocator: bump-pointer allocation, freed all at once with reset().
 /// One arena per connection; reset after each command.
 public struct Arena

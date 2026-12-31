@@ -241,12 +241,55 @@ public enum uint LUA_ALLOC_SLOT = MAX_SHARDS - 2;
 public enum uint DASH_ALLOC_SLOT = MAX_SHARDS - 3; /// ditto
 public enum uint MAX_DATA_SHARDS = MAX_SHARDS - 3; /// slots left for shards
 
+// Built with `version=GcWatch` (for tests only) a thread collects all the time, and memory of
+// ours that is given back by a destructor the collector runs — on the thread that happens to
+// collect, not on its owner's: a corrupted heap — is told on stderr with who did it.
+version (GcWatch)
+{
+    private void notByTheCollector() @nogc nothrow @trusted
+    {
+        import core.memory : GC;
+        import core.stdc.stdio : fflush, fprintf, stderr;
+
+        if (!GC.inFinalizer)
+            return;
+        void*[12] at;
+        fprintf(stderr, "GCWATCH memory of ours given back by the collector\n");
+        fflush(stderr);
+        backtrace_symbols_fd(at.ptr, backtrace(at.ptr, cast(int) at.length), 2);
+    }
+
+    private extern (C) int backtrace(void**, int) @nogc nothrow;
+    private extern (C) void backtrace_symbols_fd(const(void*)*, int, int) @nogc nothrow;
+
+    /// ditto
+    public void collectAllTheTime()
+    {
+        import core.memory : GC;
+        import core.thread : Thread;
+        import core.time : msecs;
+
+        auto t = new Thread({
+            gAllocShard = MAX_SHARDS - 4; // (what it frees wrongly is nobody's from then on)
+            for (;;)
+            {
+                Thread.sleep(20.msecs);
+                GC.collect();
+            }
+        });
+        t.isDaemon = true;
+        t.start();
+    }
+}
+
 /// Keyspace (data) plane — every RObj value routes here; drives maxmemory.
 struct KeyspaceAllocator
 {
     static @property ref DataAllocator instance() @nogc nothrow @trusted
     {
         assert(gAllocShard < MAX_SHARDS); // (set to a shard's number, or to one of the slots above, only)
+        version (GcWatch)
+            notByTheCollector();
         return gDataAllocs.ptr[gAllocShard];
     }
 }
@@ -258,6 +301,8 @@ struct ConnAllocator
     static @property ref ConnAllocatorT instance() @nogc nothrow @trusted
     {
         assert(gAllocShard < MAX_SHARDS);
+        version (GcWatch)
+            notByTheCollector();
         return gConnAllocs.ptr[gAllocShard];
     }
 }
