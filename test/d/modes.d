@@ -18,12 +18,13 @@ private string[] options(string mode, ushort port)
     case "T4": return ["--threads", "4"];
     case "raft": return raft;
     case "raft4": return ["--shards", "4"] ~ raft;
+    case "raftT4": return ["--threads", "4"] ~ raft;
     default: return null;
     }
 }
 
 /// `mode` is one of ours, not the name of a server that is already there.
-bool ours(string mode) { return mode == "T4" || ALL.canFind(mode); }
+bool ours(string mode) { return mode == "T4" || mode == "raftT4" || ALL.canFind(mode); }
 
 /// The server was built with --threads.
 bool threaded(string bin)
@@ -48,7 +49,7 @@ void writable(ushort port)
 int each(Env e, string name, const string[] modes, void delegate(Report r, string mode, ushort port, Server srv) job, string[] opts...)
 {
     bool ok = true;
-    foreach (i, mode; e.args.length ? e.args[0].split(",") : modes ~ (e.bin.threaded ? ["T4"] : []))
+    foreach (i, mode; e.args.length ? e.args[0].split(",") : modes ~ (e.bin.threaded ? modes.canFind("raft4") ? ["T4", "raftT4"] : ["T4"] : []))
     {
         immutable port = cast(ushort)(e.port + i);
         auto r = new Report;

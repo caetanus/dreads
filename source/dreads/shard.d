@@ -53,8 +53,12 @@ public __gshared ShardRoom[64] gShardRoom;
 public bool shardIsFull(uint shard) nothrow @nogc @trusted
 {
     import core.atomic : atomicLoad, MemoryOrder;
+    import dreads.alloc : gThreadsPolicy;
     import dreads.config : gConfig;
 
+    if (gThreadsPolicy) // one limit over all the partitions
+        return gConfig.maxmemory != 0 && atomicLoad!(MemoryOrder.raw)(gShardRoom[0].used) > gConfig.maxmemory
+            && (gConfig.maxmemoryPolicy == "noeviction" || atomicLoad!(MemoryOrder.raw)(gShardRoom[0].nothingLeft));
     return gConfig.maxmemory != 0
         && atomicLoad!(MemoryOrder.raw)(gShardRoom[shard].used) > memLimit()
         && (gConfig.maxmemoryPolicy == "noeviction"
@@ -607,6 +611,8 @@ public ulong haltAll(ShardInbound[] all, uint me) nothrow @trusted
 /// partition `dst` is executed at once, by the calling thread, under that
 /// partition's lock (set by the server at boot; null otherwise).
 public __gshared void function(uint, scope const(ubyte)[], void*, ulong, ShardMsg) nothrow gInlineEnqueue;
+/// ditto: the reply for a client of another thread.
+public __gshared void function(uint, scope const(ubyte)[], void*) nothrow gInlineReply;
 
 /// Partition `p`'s keyspace for `db` (threads policy: any thread, lock held).
 public Keyspace* partKeyspace(uint p, uint db) @nogc nothrow @trusted
@@ -671,6 +677,15 @@ public void shardEnqueue2(uint dst, scope const(ubyte)[] hdr, scope const(ubyte)
 public bool shardTryEnqueue(uint dst, scope const(ubyte)[] payload, void* tag, ulong meta, ShardMsg k) @nogc nothrow
 {
     return gInbound[dst].lanes[tShard].push(payload, tag, meta, cast(uint) k);
+}
+
+/// The answer for the ShardPending `pend` of shard (or thread) `to`. May wait for room, but not in its drain.
+public void shardReply(uint to, scope const(ubyte)[] data, void* pend) nothrow
+{
+    if (gInlineReply !is null)
+        return gInlineReply(to, data, pend);
+    shardEnqueue(to, data, pend, 0, ShardMsg.reply);
+    shardWake(to);
 }
 
 public void shardWake(uint dst) nothrow

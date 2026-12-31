@@ -586,7 +586,7 @@ final class Raft
                 if (j != i)
                     peers ~= format("%d@127.0.0.1:%d", j + 1, via is null ? port + j + 100 : via(i, j, cast(ushort)(port + j + 100)));
             nodes ~= new Server(e.bin, e.dir.buildPath(format("%s-%d", name, port + i)), cast(ushort)(port + i),
-                    ["--shards", shards, "--raft-node-id", (i + 1).to!string, "--raft-port",
+                    [shards[0] == 'T' ? "--threads" : "--shards", shards.stripLeft('T'), "--raft-node-id", (i + 1).to!string, "--raft-port",
                         (port + i + 100).to!string, "--raft-peers", peers.join(","),
                         "--raft-election-timeout", usual ? "50" : "20"]
                     ~ opts.map!(o => o.startsWith("+") ? (port + i + o[1 .. $].to!int).to!string : o).array);

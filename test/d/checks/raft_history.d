@@ -34,7 +34,7 @@ int run(Env e)
     Server[] nodes;
     foreach (i; 0 .. NODES)
         nodes ~= new Server(e.bin, e.dir.buildPath(format("history-%d", e.port + i)), cast(ushort)(e.port + i),
-                ["--shards", sh, "--raft-node-id", (i + 1).to!string, "--raft-port", (e.port + 100 + i).to!string, "--raft-peers",
+                [sh[0] == 'T' ? "--threads" : "--shards", sh.stripLeft('T'), "--raft-node-id", (i + 1).to!string, "--raft-port", (e.port + 100 + i).to!string, "--raft-peers",
                     iota(NODES).filter!(j => j != i).map!(j => format("%d@127.0.0.1:%d", j + 1, links.port(i, j))).join(",")]);
     foreach (n; nodes)
         n.start(true);

@@ -4968,6 +4968,17 @@ private void shardDrainLoop() nothrow
         answerHere(to, pend, r);
     }
 
+    // (with threads what is staged is for this thread)
+    static void raftAnswer(uint to, void* pend, scope const(ubyte)[] r) nothrow
+    {
+        import dreads.shard : shardReply;
+
+        if (gThreadsPolicy)
+            shardReply(to, r, pend);
+        else
+            answer(to, pend, r);
+    }
+
     static void handle(scope const(ubyte)[] p, void* tag, ulong meta, uint kind) nothrow
     {
         if (expect(tDeferHops, false))
@@ -5471,9 +5482,7 @@ private void shardDrainLoop() nothrow
                 reply.clear();
                 repNullArray(reply);
                 if (pend !is null)
-                {
-                    answer(rq, cast(void*) pend, reply.data);
-                }
+                    raftAnswer(rq, pend, reply.data);
                 return;
             }
             if (p.length >= 2)
@@ -5492,7 +5501,7 @@ private void shardDrainLoop() nothrow
                 eb.clear();
                 repError(eb, tooBig && gReplicator.isLeader ? gReplicator.TOO_BIG
                         : "READONLY You can't write against a read only replica.");
-                answer(rq, cast(void*) pend, eb.data);
+                raftAnswer(rq, pend, eb.data);
             }
         }
         else if (cast(ShardMsg) kind == ShardMsg.amqpPush)
@@ -5542,7 +5551,12 @@ private void shardDrainLoop() nothrow
         }
         else if (cast(ShardMsg) kind == ShardMsg.raftWatch)
         {
-            if (p.length > 1)
+            if (gThreadsPolicy)
+            {
+                immutable ulong at = gReplicator.appliedIndex;
+                raftAnswer(cast(uint) meta, tag, (cast(const(ubyte)*)&at)[0 .. 8]);
+            }
+            else if (p.length > 1)
             {
                 immutable ulong place = gReplicator.appliedIndex;
                 ByteBuffer b; // on the stack: an enqueue may yield
@@ -7289,7 +7303,7 @@ private void raftDispatch(const ref RVal cmd, uint db, ref ByteBuffer reply, ref
     auto ks = sharded() ? myKeyspace2(db) : &gDbs[db];
     immutable part = isUnitPart(cmd);
     scope (exit)
-        if (gConfig.maxmemory)
+        if (gConfig.maxmemory && !gThreadsPolicy) // (with threads once the partition is let go)
             raftMakeRoom();
     if (!part && !isRaftUnit(cmd))
     {
@@ -7475,7 +7489,7 @@ private void raftApplyParts(const ref RVal unit, ushort db, ulong clock, uint re
 private void raftGather(immutable(size_t)[] pends, immutable(ubyte)[] owners,
         immutable(ubyte)[] mine, uint to, size_t clientPend) nothrow @trusted
 {
-    import dreads.shard : ShardPending, releaseShardPending, shardEnqueue, shardWake, ShardMsg;
+    import dreads.shard : ShardPending, releaseShardPending, shardReply;
 
     const(ubyte)[][64] left;
     foreach (s, p; pends)
@@ -7503,8 +7517,7 @@ private void raftGather(immutable(size_t)[] pends, immutable(ubyte)[] owners,
     foreach (p; pends)
         if (p != 0)
             releaseShardPending(cast(ShardPending*) p);
-    shardEnqueue(to, o.data, cast(void*) clientPend, 0, ShardMsg.reply);
-    shardWake(to);
+    shardReply(to, o.data, cast(void*) clientPend);
 }
 
 // The shard with all of its keys (commands without keys go along), or -1.
@@ -7777,7 +7790,7 @@ private bool raftExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena) nothr
         if (restricted && !aclAllowsKeyed(c, q, op, gCmdCats[op].name))
             return false;
         immutable owner = sharded() ? shardOwnerOf(q, op, gCmdCats[op].name) : 0;
-        if (owner == SHARD_CROSSSLOT)
+        if (owner == SHARD_CROSSSLOT && !(gThreadsPolicy && keyStep(op)))
             return false;
         if (gConfig.maxmemory && raftRefuses(op, owner))
         {
@@ -7939,6 +7952,8 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
 
     if (!sharded())
         return 0; // shards==1: caller uses gDbs[db]
+    if (gThreadsPolicy)
+        return raftApplyInParts(raw, db, clock, reqShard, clientPend, reply);
     immutable proto = gRespProto; // the client's (see applyOne); an enqueue below may yield
     immutable writer = gApplyWriter; // ditto
     static Arena aarena;
@@ -8035,6 +8050,387 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
     shardEnqueue(cast(uint) owner, hb.data, clientPend, reqShard | writer << 8, ShardMsg.raftApply);
     shardWake(cast(uint) owner);
     return 1; // handled (reply, if any, is delivered by the owner)
+}
+
+// RAFT WITH THREADS. One log, fed and applied by the main thread, which takes the partitions of each entry
+// while it is applied. A client's write goes to the main thread and its reply comes back (raftWriteViaHop); reads
+// go where they always go.
+
+/// (main thread) Before partitions are taken for the log: nobody else's script has them. A script of the leader
+/// whose own entry was lost waits with its partitions held, and is undone in them: true, they are lent.
+private bool raftBorrow(ulong mask) nothrow
+{
+    if (tPropHold && tScriptParts != 0)
+    {
+        tOuter = tScriptParts;
+        tScriptIn = true;
+        return true;
+    }
+    cast(void) partsWaitScript(mask);
+    return false;
+}
+
+private void raftGiveBack(bool lent) nothrow
+{
+    if (!lent)
+        return;
+    tScriptParts = tOuter;
+    tOuter = 0;
+    tScriptIn = false;
+}
+
+private enum ulong ALL_PARTS = ulong.max;
+static assert(T_PARTS == 64);
+
+/// How many arguments each key takes, for the commands that are a loop over their keys. 0: it is not one.
+private int keyStep(int op) @nogc nothrow pure @safe
+{
+    import dreads.aclcat : cmdIx;
+
+    return op == cmdIx!"del" || op == cmdIx!"unlink" || op == cmdIx!"exists" || op == cmdIx!"touch"
+        || op == cmdIx!"mget" ? 1 : op == cmdIx!"mset" ? 2 : 0;
+}
+
+/// The partitions of a command of the log; -1: of none. `mask`: added to.
+private int partsOf(const ref RVal cmd, int op, ref ulong mask) nothrow
+{
+    import dreads.shard : shardOfKey;
+
+    immutable owner = op < 0 ? -1 : shardOwnerOf(cmd, op, gCmdCats[op].name);
+    if (owner >= 0)
+        mask |= 1UL << owner;
+    else if (owner == SHARD_CROSSSLOT)
+    {
+        immutable step = keyStep(op);
+        if (step == 0)
+            mask |= 1UL << shardOfKey(cmd.arr[1].str); // (as on one keyspace it cannot run: see runInParts)
+        else
+            for (size_t i = 1; i < cmd.arr.length; i += step)
+                mask |= 1UL << shardOfKey(cmd.arr[i].str);
+    }
+    return owner;
+}
+
+/// Run a command of the log (or a script's) whose partitions this thread has, or may take. `p`: where one without
+/// keys runs.
+private void runInParts(const ref RVal cmd, int op, uint db, uint p, ref ByteBuffer reply, ref Arena arena,
+        ulong clock) nothrow @trusted
+{
+    import dreads.shard : partKeyspace, shardOfKey;
+
+    void one(const ref RVal q, uint part) nothrow
+    {
+        import dreads.notify : gNotifyDb;
+
+        partBegin(part);
+        gNotifyDb = cast(int) db;
+        immutable at = reply.length;
+        cast(void) dispatchWrite(q, *partKeyspace(part, db), reply, arena, clock, op);
+        if (!appliedNothing(q, reply.data[at .. $]))
+            noteWriteInside(q);
+        propagationOverride.clear();
+        partEnd(part);
+    }
+
+    immutable owner = op < 0 ? -1 : shardOwnerOf(cmd, op, gCmdCats[op].name);
+    immutable step = owner == SHARD_CROSSSLOT ? keyStep(op) : 0;
+    if (step == 0)
+        return one(cmd, owner >= 0 ? cast(uint) owner : owner == SHARD_CROSSSLOT ? shardOfKey(cmd.arr[1].str) : p);
+    if ((cmd.arr.length - 1) % step != 0)
+        return one(cmd, shardOfKey(cmd.arr[1].str)); // (its error)
+    import dreads.aclcat : cmdIx;
+
+    immutable isMget = op == cmdIx!"mget", isMset = op == cmdIx!"mset";
+    ByteBuffer all;
+    long n = 0;
+    immutable at = reply.length;
+    RVal[3] a;
+    RVal q;
+    q.type = RType.Array;
+    a[0] = cast(RVal) cmd.arr[0];
+    for (size_t i = 1; i < cmd.arr.length; i += step)
+    {
+        foreach (j; 0 .. step)
+            a[1 + j] = cast(RVal) cmd.arr[i + j];
+        q.arr = a[0 .. 1 + step];
+        one(q, shardOfKey(cmd.arr[i].str));
+        auto got = reply.data[at .. $]; // ":1", or "*1" and the value
+        if (isMget)
+            all.append(got[4 .. $]);
+        n += got.length > 1 && got[1] == '1';
+        reply.truncate(at);
+    }
+    if (isMset)
+        return repSimple(reply, "OK");
+    if (!isMget)
+        return repInt(reply, n);
+    repArrayHeader(reply, cmd.arr.length - 1);
+    reply.append(all.data);
+}
+
+/// (main thread) An entry of the log.
+private int raftApplyInParts(scope const(ubyte)[] raw, ushort db, ulong clock, uint reqShard, void* clientPend,
+        ref ByteBuffer reply) nothrow @trusted
+{
+    import core.bitop : bsf;
+    import dreads.obj : gApplying;
+    import dreads.shard : shardReply;
+
+    static Arena arena, inner;
+    immutable proto = gRespProto, writer = gApplyWriter;
+    arena.reset();
+    inner.reset();
+    reply.clear();
+    RVal cmd;
+    size_t pos = 0;
+    if (parseCommand(raw, pos, arena, cmd) != ParseStatus.ok || cmd.type != RType.Array || cmd.arr.length == 0)
+        return 0;
+
+    void context() nothrow // (others ran)
+    {
+        gRespProto = proto;
+        gApplyWriter = writer;
+    }
+
+    immutable op = opcodeOf(cmd);
+    ulong mask;
+    if (isRaftUnit(cmd))
+    {
+        if (cmd.arr.length <= 2) // a watched key had changed (see logOrder)
+            repNullArray(reply);
+        else
+        {
+            auto cmds = cmd.arr[2 .. $];
+            {
+                Arena a;
+                foreach (ref x; cmds)
+                {
+                    RVal q;
+                    pos = 0;
+                    uint sel;
+                    if (parseCommand(cast(const(ubyte)[]) x.str, pos, a, q) == ParseStatus.ok && !unitSelects(q, sel))
+                        cast(void) partsOf(q, opcodeOf(q), mask);
+                }
+            }
+            if (mask == 0)
+                mask = 1;
+            immutable evicting = evictionArrived(cmd);
+            immutable lent = raftBorrow(mask);
+            partOuterLock(mask);
+            context();
+            uint last = cast(uint) bsf(mask), at = db; // (without keys: with the one before)
+            repArrayHeader(reply, cmds.length);
+            gApplying = true;
+            foreach (ref x; cmds)
+            {
+                RVal q;
+                pos = 0;
+                if (parseCommand(cast(const(ubyte)[]) x.str, pos, inner, q) != ParseStatus.ok)
+                    break; // impossible: parsed by the leader, and by logOrder
+                if (unitSelects(q, at))
+                    continue; // (nobody waits for the replies of such a one)
+                immutable qop = opcodeOf(q);
+                ulong of;
+                if (partsOf(q, qop, of) >= 0)
+                    last = cast(uint) bsf(of);
+                tEvicting = evicting;
+                immutable body0 = reply.length;
+                runInParts(q, qop, at, last, reply, inner, clock);
+                tEvicting = false;
+                if (evicting && reply.data[body0 .. $] == ":1\r\n")
+                    noteEvicted(q.arr[1].str);
+            }
+            gApplying = false;
+            for (auto m = mask; m != 0; m &= m - 1) // whoever waits is woken at the end
+                wakeInPart(cast(uint) bsf(m));
+            flushTracking(writer);
+            partOuterUnlock();
+            raftGiveBack(lent);
+        }
+    }
+    else if (raftFansOut(op))
+    {
+        immutable lent = raftBorrow(ALL_PARTS);
+        partOuterLock(ALL_PARTS);
+        ByteBuffer other;
+        foreach (uint p; 0 .. T_PARTS)
+        {
+            context();
+            other.clear();
+            partBegin(p);
+            raftDispatch(cmd, db, p == 0 ? reply : other, inner, clock);
+            partEnd(p);
+        }
+        partOuterUnlock();
+        raftGiveBack(lent);
+    }
+    else
+    {
+        immutable owner = partsOf(cmd, op, mask);
+        if (mask == 0) // users: every thread's, nobody's partition
+            raftDispatch(cmd, db, reply, inner, clock);
+        else
+        {
+            immutable lent = raftBorrow(mask);
+            context();
+            if (owner >= 0)
+            {
+                partBegin(cast(uint) owner);
+                raftDispatch(cmd, db, reply, inner, clock);
+                partEnd(cast(uint) owner);
+            }
+            else
+            {
+                partOuterLock(mask);
+                gApplying = true;
+                runInParts(cmd, op, db, cast(uint) bsf(mask), reply, inner, clock);
+                gApplying = false;
+                for (auto m = mask; m != 0; m &= m - 1)
+                    wakeInPart(cast(uint) bsf(m));
+                flushTracking(writer);
+                partOuterUnlock();
+            }
+            raftGiveBack(lent);
+        }
+    }
+    if (gConfig.maxmemory && !(tPropHold && tScriptParts != 0))
+        raftRoomInParts();
+    if (clientPend !is null)
+        shardReply(reqShard, reply.data, clientPend);
+    return 1;
+}
+
+/// How far this node has applied the log.
+private ulong raftPlace() nothrow @trusted
+{
+    import dreads.shard : acquireShardPending, releaseShardPending, shardEnqueue, tShard;
+
+    auto p = acquireShardPending();
+    shardEnqueue(0, null, cast(void*) p, tShard, ShardMsg.raftWatch);
+    awaitShardPending(p);
+    immutable at = p.data.length == 8 ? *cast(const(ulong)*) p.data.ptr : 0;
+    releaseShardPending(p);
+    return at;
+}
+
+/// (main thread, no partition held) raftMakeRoom for one limit over all the partitions. Nobody else changes the
+/// keyspace, so how many keys there are is read as it stands.
+private void raftRoomInParts() nothrow
+{
+    import core.atomic : atomicStore, MemoryOrder;
+    import dreads.shard : gShardRoom, partKeyspace;
+
+    enum BATCH = 64, FEW = 8;
+    static size_t keys; // TLS
+    static uint counted;
+    immutable limit = gConfig.maxmemory;
+    immutable has = atomicLoad!(MemoryOrder.raw)(gDataUsed);
+    immutable used = has < 0 ? 0 : cast(ulong) has;
+    auto room = &gShardRoom[0];
+    atomicStore!(MemoryOrder.raw)(room.used, used);
+    if (used <= limit)
+        atomicStore!(MemoryOrder.raw)(room.nothingLeft, false);
+    immutable goal = limit - limit / 32;
+    if (limit == 0 || used <= goal || gConfig.maxmemoryPolicy == "noeviction" || !gReplicator.isLeader || tPropHold)
+        return;
+    immutable now = nowMs();
+    size_t asked = 0;
+    foreach (ref a; tEvictAsks)
+    {
+        if (a.at != 0 && now - a.at > 2000)
+            a.at = 0; // lost (no room in a queue, another leader)
+        if (a.at != 0)
+            asked += a.keys;
+    }
+    if (keys == 0 || ++counted % 256 == 0)
+    {
+        keys = 0;
+        foreach (uint p; 0 .. T_PARTS)
+            foreach (uint d; 0 .. NUM_DBS)
+                keys += partKeyspace(p, d).length;
+    }
+    if (keys == 0)
+        return atomicStore!(MemoryOrder.raw)(room.nothingLeft, used > limit);
+    immutable size_t need = cast(size_t)((used - goal) / (used / keys + 1)) + 1;
+    if (need <= asked || (asked != 0 && need - asked < BATCH / 4))
+        return;
+    size_t left = need - asked;
+    if (left < BATCH / 4)
+        left = keys / 64 < left ? left : keys / 64 < BATCH / 4 ? keys / 64 : BATCH / 4;
+    bool volatileOnly;
+    EvictBy by;
+    evictionMode(volatileOnly, by);
+    accessClock();
+    bool any = asked != 0;
+    foreach (uint d; 0 .. NUM_DBS)
+    {
+        size_t here = 0;
+        foreach (uint p; 0 .. T_PARTS)
+            here += partKeyspace(p, d).length;
+        if (here == 0)
+            continue;
+        foreach (ref a; tEvictAsks)
+        {
+            if (left == 0)
+                break;
+            if (a.at != 0)
+                continue;
+            ByteBuffer dels;
+            uint n = 0;
+            ulong first;
+            foreach (_; 0 .. T_PARTS)
+            {
+                if (n >= BATCH || n >= left || dels.length >= 3000)
+                    break;
+                immutable p = tEvictPart++ % T_PARTS;
+                if (partKeyspace(p, d).length == 0 || (atomicLoad!(MemoryOrder.raw)(gScriptHolds) & (1UL << p)))
+                    continue;
+                partBegin(p);
+                foreach (_2; 0 .. FEW)
+                {
+                    if (n >= BATCH || n >= left)
+                        break;
+                    bool reaped;
+                    auto victim = pickVictim(*partKeyspace(p, d), volatileOnly, by, reaped);
+                    any |= reaped || victim !is null;
+                    if (victim is null)
+                        break; // (reaped: it asked the log by itself)
+                    ByteBuffer del;
+                    repArrayHeader(del, 2);
+                    repBulk(del, "DEL");
+                    repBulk(del, victim);
+                    if (n++ == 0)
+                        first = plainHash(cast(const(char)[]) del.data);
+                    repBulk(dels, cast(const(char)[]) del.data);
+                }
+                partEnd(p);
+            }
+            if (n == 0)
+                break; // the next database
+            ByteBuffer unit;
+            repArrayHeader(unit, 2 + n);
+            repBulk(unit, "MULTI");
+            repBulk(unit, ""); // no watched keys
+            unit.append(dels.data);
+            if (!raftServerWrite(unit.data, cast(ushort) d))
+                return; // no room in the queue: after the next entry
+            a = EvictAsk(first, now, n);
+            left -= n;
+        }
+    }
+    atomicStore!(MemoryOrder.raw)(room.nothingLeft, !any && used > limit);
+    gReplicator.nudgeProposals();
+}
+
+/// Who waits for data in `p`, which is held from outside, or for its events.
+private void wakeInPart(uint p) nothrow
+{
+    partBegin(p);
+    wakeKeyActivity();
+    signalAllDbs();
+    if (gNotifyGate)
+        flushPendingNotify();
+    partEnd(p);
 }
 
 /// THIS shard's 16-db keyspace partition (sharded mode).
@@ -8208,6 +8604,27 @@ private void shardedSnapshotDump(ref ByteBuffer outBuf) nothrow
     import dreads.shard : tShard, gShardCount, shardEnqueue, shardWake, ShardMsg,
         ShardPending, acquireShardPending, releaseShardPending;
 
+    if (gThreadsPolicy)
+    {
+        import dreads.ftindex : ftDumpDefs;
+
+        // (the log stands still meanwhile, so nothing changes from one to the next)
+        foreach (uint p; 0 .. T_PARTS)
+        {
+            cast(void) partsWaitScript(1UL << p);
+            partBegin(p);
+            dumpKeyspaces(outBuf, mySlice());
+            if (p == T_PARTS - 1)
+                ftDumpDefs(outBuf);
+            partEnd(p);
+            try
+                yield();
+            catch (Exception)
+            {
+            }
+        }
+        return;
+    }
     immutable n = gShardCount;
     ShardPending*[64] pend = void;
     assert(n <= pend.length);
@@ -8334,6 +8751,21 @@ private void shardedSnapshotLoad(scope const(ubyte)[] data) nothrow
         }
         ar.reset();
     }
+    if (gThreadsPolicy)
+    {
+        immutable lent = raftBorrow(ALL_PARTS);
+        partOuterLock(ALL_PARTS);
+        foreach (uint p; 0 .. T_PARTS)
+        {
+            partBegin(p);
+            snapshotApplyLocal(share[p].data);
+            partEnd(p);
+            share[p].release();
+        }
+        partOuterUnlock();
+        raftGiveBack(lent);
+    }
+    else
     foreach (uint s; 0 .. n)
     {
         if (s == tShard)
@@ -8350,7 +8782,8 @@ private void shardedSnapshotLoad(scope const(ubyte)[] data) nothrow
         shardEnqueue(s, (cast(ubyte*) r.ptr)[0 .. 16], null, tShard, ShardMsg.snapLoad);
         shardWake(s);
     }
-    snapshotApplyLocal(share[tShard].data);
+    if (!gThreadsPolicy)
+        snapshotApplyLocal(share[tShard].data);
     // global commands (ACL SETUSER, SCRIPT LOAD, ...) once, on shard 0
     pos = 0;
     gApplying = true;
@@ -8367,7 +8800,7 @@ private void shardedSnapshotLoad(scope const(ubyte)[] data) nothrow
         if (gReplicator.forLua(cmd))
             gReplicator.luaLater(globals.data[at .. pos]);
         else
-            cast(void) dispatch(cmd, *myKeyspace(0), sink, ar);
+            cast(void) dispatch(cmd, *myKeyspace(0), sink, ar); // (it touches no keys)
         ar.reset();
     }
 }
@@ -9725,7 +10158,7 @@ private void flushShardPending(ref Conn c, ref ByteBuffer o,
     // The push must come first (a wake with an empty ring is a lost signal for
     // commands still sitting in staging), and the whole batch travels in one
     // cross-core cache-line handoff instead of one per command.
-    if (gThreadsPolicy && !c.inExec && partsWaitScript(c.shardTouch))
+    if (gThreadsPolicy && (!c.inExec || gReplicator !is null) && partsWaitScript(c.shardTouch))
         afterWait(c);
     auto t = c.shardTouch;
     c.shardTouch = 0;
@@ -10632,6 +11065,7 @@ pragma(inline, false) private void partHelpScript() @trusted nothrow @nogc
     import dreads.shard : tShard;
 
     assert(tOuter == 0 && !tScriptIn, "a partition is held: the script may be waiting for it");
+    assert(gReplicator is null || tThread != 0, "raft: the script needs this thread's event loop");
     immutable shard = tShard, slot = gDataSlot, proto = gRespProto, ndb = gNotifyDb, nothing = gWriteNoOp;
     immutable inPart = tInPart, hold = tTrackHold, clock = gClock;
     auto aof = tAof;
@@ -10673,6 +11107,19 @@ pragma(inline, false) private bool partsWaitSlow(ulong mask) nothrow
 
     assert(tOuter == 0 && !tInPart);
     bool slept;
+    while (gReplicator !is null && tThread == 0) // (which serves the script, but not from here)
+    {
+        try
+            sleep(200.usecs);
+        catch (Exception)
+        {
+        }
+        if ((atomicLoad!(MemoryOrder.raw)(gScriptHolds) & mask) == 0)
+        {
+            refreshDetClock();
+            return true;
+        }
+    }
     for (;;)
     {
         // most scripts end sooner than a fiber could sleep
@@ -10704,12 +11151,23 @@ private int scriptCallInParts(const ref RVal cmd, bool isWrite, ushort db, ulong
         ref Arena arena, ref ByteBuffer reply, ref ByteBuffer eff) nothrow @trusted
 {
     import dreads.notify : gNotifyDb;
-    import dreads.scripting : executeScriptCommand, scriptCallerTrack, scriptCallWrote, tScriptInPart;
+    import dreads.scripting : executeScriptCommand, scriptCallerTrack, scriptCallWrote, scriptRunsAhead, tScriptInPart;
     import dreads.shard : partKeyspace;
 
     immutable op = opcodeOf(cmd);
     immutable owner = op < 0 ? -1 : shardOwnerOf(cmd, op, gCmdCats[op].name);
     immutable track = scriptCallerTrack();
+    if (gReplicator !is null && (isWrite || raftLogsByIdx(op)))
+    {
+        if (owner == SHARD_CROSSSLOT && !keyStep(op))
+        {
+            repError(reply, "CROSSSLOT Keys in request don't hash to the same slot");
+            return 0;
+        }
+        if (!scriptRunsAhead()) // it waits for the log, which needs what the script has (see raftBorrow)
+            return executeScriptCommand(*partKeyspace(tThread, db), cmd, cmd.arr, isWrite, clock, userId, resp,
+                    arena, reply, eff);
+    }
     tOuter = tScriptParts;
     tScriptIn = true;
     tTrackWriter = track & TRACK_ID;
@@ -10726,12 +11184,15 @@ private int scriptCallInParts(const ref RVal cmd, bool isWrite, ushort db, ulong
     partBegin(cast(uint) owner);
     tScriptInPart = true;
     auto ks = partKeyspace(cast(uint) owner, db);
+    immutable epoch0 = gWriteEpoch;
     immutable st = executeScriptCommand(*ks, cmd, cmd.arr, isWrite, clock, userId, resp, arena, reply, eff);
     if (scriptCallWrote())
     {
         noteWrite(cmd);
         signalWritten(db, *ks, cmd);
     }
+    else if (gWriteEpoch != epoch0) // (ahead of the log: noted already)
+        signalWritten(db, *ks, cmd);
     else if ((track & TRACK_READS) && !isWrite && reply.length && reply.data[0] != '-')
         trackRead(track & ~TRACK_READS, cmd.arr);
     tScriptInPart = false;
@@ -10793,6 +11254,10 @@ private void installScriptPartHooks() nothrow
     }
 
     gScriptInParts = &scriptCallInParts;
+    if (gConfig.raftNodeId != 0)
+        gScriptShardPropose = (scope const(ubyte)[] raw, ushort db, ref ByteBuffer reply) nothrow {
+            raftWriteViaHop(raw, db, reply, true);
+        };
     gScriptPartsDone = &scriptPartsDone;
     gScriptPartsAfter = () nothrow {
         trackAfterPart();
@@ -11060,7 +11525,11 @@ private enum TMsg : uint
     mqttPub, // as in ShardMsg, these four
     mqttConnect,
     mqttResume,
-    kafkaGroup
+    kafkaGroup,
+    raftPropose, // as in ShardMsg, for the main thread, these four
+    raftServer,
+    raftWatch, // (it says how far the log is applied)
+    raftAdmin
 }
 
 private __gshared ShardInboundT[] gThreadIn;
@@ -11278,6 +11747,14 @@ private void threadMsg(scope const(ubyte)[] p, void* tag, ulong meta, TMsg k) no
             kgroupApply(p[8 .. $], said); // (one step of the group: nothing in it waits)
             return threadSend(cast(uint) meta, said.data, cast(void*)*cast(const(ulong)*) p.ptr, 0, TMsg.reply);
         }
+    case TMsg.raftPropose:
+        return tDrainHandle(p, tag, meta, ShardMsg.raftPropose);
+    case TMsg.raftServer:
+        return tDrainHandle(p, tag, meta, ShardMsg.raftServer);
+    case TMsg.raftWatch:
+        return tDrainHandle(p, tag, meta, ShardMsg.raftWatch);
+    case TMsg.raftAdmin:
+        return tDrainHandle(p, tag, meta, ShardMsg.raftAdmin);
     case TMsg.block:
     case TMsg.cmd:
         break;
@@ -11537,14 +12014,11 @@ private bool partMultiKey(ref Conn c, const ref RVal cmd, int op, ref ByteBuffer
     return true;
 }
 
-// What cannot be served under the threads policy, answered instead of run:
-// scripts wait on the Lua thread (a wait with the partition lock held), the
-// search indexes are per shard thread, MIGRATE reads the keyspace directly.
 /// What it was told that cannot be with `threads`; null: nothing.
 private string notWithThreads() nothrow @nogc
 {
     with (gConfig)
-        return shards > 1 ? "shards > 1 (one or the other)" : raftNodeId != 0 ? "raft" : null;
+        return shards > 1 ? "shards > 1 (one or the other)" : null;
 }
 
 // Somebody has `p`: returns with it locked. (If it is a script that takes its time, the fiber
@@ -11554,7 +12028,7 @@ pragma(inline, false) private void partExecWait(uint p, ref Conn c) nothrow
     import dreads.alloc : gDataSlot;
     import dreads.shard : tShard;
 
-    if (atomicLoad!(MemoryOrder.raw)(gPartLocks[p].w) == PART_SCRIPT && !c.inExec)
+    if (atomicLoad!(MemoryOrder.raw)(gPartLocks[p].w) == PART_SCRIPT && (!c.inExec || gReplicator !is null))
     {
         tShard = tThread;
         if (partsWaitScript(1UL << p))
@@ -11617,6 +12091,8 @@ pragma(inline, false) private bool partsMakeRoom() nothrow
 {
     import core.time : MonoTime;
 
+    if (gReplicator !is null) // what goes, goes by the log (raftRoomInParts)
+        return !threadsAreFull();
     if (tOuter != 0 || tInPart || tScriptIn || tUnit != 0)
         return !tNoRoom; // (part of something that began before)
     tNoRoom = false;
@@ -11767,6 +12243,22 @@ private uint tOwnerHint;
 private void function(scope const(ubyte)[], void*, ulong, uint) nothrow tDrainHandle;
 private ByteBuffer* tDrainReplies;
 
+private void toMain(scope const(ubyte)[] payload, void* tag, ulong meta, ShardMsgT k, TMsg t) nothrow
+{
+    if (tThread == 0)
+        tDrainHandle(payload, tag, meta, k); // (none of these waits)
+    else
+        threadSend(0, payload, tag, meta, t);
+}
+
+private void replyToThread(uint to, scope const(ubyte)[] data, void* pend) nothrow
+{
+    if (to == tThread)
+        tDrainHandle(data, pend, 0, ShardMsg.reply);
+    else
+        threadSend(to, data, pend, 0, TMsg.reply);
+}
+
 private void inlineEnqueue(uint dst, scope const(ubyte)[] payload, void* tag, ulong meta,
         ShardMsgT k) nothrow
 {
@@ -11777,6 +12269,17 @@ private void inlineEnqueue(uint dst, scope const(ubyte)[] payload, void* tag, ul
         tDrainHandle(payload, tag, 0, cast(uint) k); // fills the pending, same thread
         return;
     }
+    if (expect(gReplicator !is null, false) && k != ShardMsg.cmd) // the main thread's
+        switch (k)
+        {
+        case ShardMsg.raftPropose:
+            return toMain(payload, tag, meta, k, TMsg.raftPropose);
+        case ShardMsg.raftWatch:
+            return toMain(payload, tag, meta, k, TMsg.raftWatch);
+        case ShardMsg.raftAdmin:
+            return toMain(payload, tag, meta, k, TMsg.raftAdmin);
+        default:
+        }
     if (expect(gConfig.maxmemory != 0, false) && k == ShardMsg.cmd && payload.length >= 20)
     {
         immutable op = *cast(const(uint)*)(payload.ptr + 16) & (HOP_TRACK - 1); // (see appendHopCmd)
@@ -11963,7 +12466,13 @@ private void policyThreadEntry(uint i, ushort port) nothrow
 
                 kgroupSweep(); // group barriers/evictions on THIS shard
             }, true);
-        cast(void) setTimer(1.seconds, () nothrow { pubsubTapExpire(nowMs()); idleTick(); mqttSecond(); }, true);
+        cast(void) setTimer(1.seconds, () nothrow {
+            pubsubTapExpire(nowMs());
+            idleTick();
+            mqttSecond();
+            if (tSkinConns.length && gReplicator !is null && !gReplicator.isLeader)
+                skinsDrop();
+        }, true);
         version (DreadsDashboard)
             dashShardTimer();
     }
@@ -11998,6 +12507,11 @@ private void startPolicyThreads(ushort port) nothrow
         import dreads.commands : gInfoKeyspaceHook;
 
         gInlineEnqueue = &inlineEnqueue;
+        {
+            import dreads.shard : gInlineReply;
+
+            gInlineReply = &replyToThread;
+        }
         gInfoKeyspaceHook = &threadInfoKeyspace;
         gPolicyThreads = gConfig.threads;
         foreach (_; 0 .. gConfig.threads)
@@ -12043,6 +12557,8 @@ private bool deferForScript(scope ref const(ubyte)[] p, void* tag, ulong meta, S
         tDeferred.append(b);
     }
 
+    if (gThreadsPolicy && kind != ShardMsg.raftPropose) // (a script's partitions keep others out)
+        return false;
     // behind an unplayed backlog everything waits, held or not
     immutable backlog = !tDeferred.empty;
     switch (kind)
@@ -12117,6 +12633,14 @@ private void wakeForDeferred() nothrow
     {
         if (!tScriptHold && !tPropHold)
             tDeferHops = false;
+        return;
+    }
+    if (gThreadsPolicy)
+    {
+        immutable was = tInDrain; // (what is answered at once must not wait for room)
+        tInDrain = true;
+        replayDeferred(tDrainHandle);
+        tInDrain = was;
         return;
     }
     shardEnqueue(tShard, null, null, 0, ShardMsg.nop);
@@ -12207,6 +12731,15 @@ private void installScriptHoldHooks() nothrow
         gScriptRunAhead = (const ref RVal cmd, ushort db, ulong clock, ref Arena arena, ref ByteBuffer reply) nothrow {
             import dreads.obj : gApplying;
 
+            if (gThreadsPolicy && !tInPart) // keys of several partitions
+            {
+                gApplying = true;
+                runInParts(cmd, opcodeOf(cmd), db, 0, reply, arena, clock);
+                gApplying = false;
+                gWriteNoOp = false;
+                flushTracking(scriptCallerTrack() & TRACK_ID);
+                return;
+            }
             gApplying = true;
             cast(void) dispatchWrite(cmd, *(sharded() ? myKeyspace2(db) : &gDbs[db]), reply, arena, clock,
                     opcodeOf(cmd));
@@ -12243,6 +12776,9 @@ private void installScriptHoldHooks() nothrow
     };
     if (sharded() && gConfig.raftNodeId != 0)
         gScriptFence = (bool on) nothrow {
+            import dreads.hold : tFenced;
+
+            tFenced = on && gReplicator.isLeader;
             if (!on)
             {
                 tPropHold = false;
@@ -12582,6 +13118,13 @@ pragma(inline, false) private bool serveThreadsChunk(C)(C c, ref ByteBuffer inb,
             {
             }
         aofBeforeReply();
+    }
+    else if (gReplicator !is null)
+    {
+        if (c.shardPendCount > 0) // the writes on their way through the log
+            flushShardPending(*c, outb);
+        if (gExpireDelPending)
+            wakeReaps();
     }
     return keep;
 }
@@ -15120,11 +15663,15 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
                     c.watchSum = 0;
                 }
                 atomicStore(gWatchUsed, true);
+                if (c.shardPendCount > 0) // its own writes on their way through the raft log
+                    flushShardPending(c, o);
+                immutable place = gReplicator is null ? 0 : raftPlace(); // before the samples
+                afterWait(c);
                 foreach (ref k; cmd.arr[1 .. $])
                 {
                     immutable wp = shardOfKey(k.str);
                     immutable bit = 1UL << wp;
-                    putWatched(c.watched, wp, cast(ushort) c.dbp.db, k.str);
+                    putWatched(c.watched, wp, cast(ushort) c.dbp.db, k.str, 0, place);
                     partReap(wp, cast(ushort) c.dbp.db, k.str);
                     if (c.watchParts & bit)
                         continue;
@@ -15423,8 +15970,24 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     immutable int shardOwner = sharded() ? shardOwnerOf(cmd, opcode, lname) : -1;
     if (gThreadsPolicy)
     {
-        if (shardOwner == SHARD_CROSSSLOT && partMultiKey(c, cmd, opcode, o, arena))
-            return true;
+        if (shardOwner == SHARD_CROSSSLOT)
+        {
+            if (gReplicator !is null && raftLogsByIdx(opcode) && keyStep(opcode))
+            {
+                if (gConfig.maxmemory && raftRefuses(opcode, -1))
+                {
+                    if (c.shardPendCount > 0)
+                        flushShardPending(c, o);
+                    afterWait(c);
+                    repOom(opcode, o);
+                }
+                else
+                    raftWriteStage(c, rawCmd, c.inMulti || c.inExec || c.scriptCaller, o);
+                return true;
+            }
+            if (partMultiKey(c, cmd, opcode, o, arena))
+                return true;
+        }
     }
     if (shardOwner == SHARD_CROSSSLOT)
     {
@@ -16407,12 +16970,23 @@ private void repOom(int cidx, ref ByteBuffer o) nothrow
     repError(o, oom);
 }
 
+/// Raft with threads: over the limit, and nothing that may go.
+private bool threadsAreFull() nothrow @nogc
+{
+    import dreads.shard : gShardRoom;
+
+    return gConfig.maxmemory != 0 && atomicLoad!(MemoryOrder.raw)(gDataUsed) > cast(long) gConfig.maxmemory
+        && (gConfig.maxmemoryPolicy == "noeviction" || atomicLoad!(MemoryOrder.raw)(gShardRoom[0].nothingLeft));
+}
+
 /// Raft leader: no room for this command on the shard of its keys (-1: no keys). Asked
 /// before the write is put in the log; there it is applied on every node.
 private bool raftRefuses(int cidx, int owner) nothrow
 {
     import dreads.shard : shardIsFull, tShard;
 
+    if (gThreadsPolicy)
+        return cmdDenyOomByIdx(cidx) && threadsAreFull() && gReplicator.isLeader;
     return cmdDenyOomByIdx(cidx) && shardIsFull(owner < 0 ? tShard : cast(uint) owner) && gReplicator.isLeader;
 }
 
@@ -16512,7 +17086,7 @@ private void raftCmd(const ref RVal cmd, scope const(ubyte)[] raw, ref ByteBuffe
 
 private void raftAdminTask(immutable(ubyte)[] raw, uint to, size_t pend) nothrow
 {
-    import dreads.shard : shardEnqueue, shardWake;
+    import dreads.shard : shardReply;
 
     Arena a;
     RVal cmd;
@@ -16520,8 +17094,7 @@ private void raftAdminTask(immutable(ubyte)[] raw, uint to, size_t pend) nothrow
     size_t pos = 0;
     if (parseValue(raw, pos, a, cmd) == ParseStatus.ok && cmd.arr.length > 1)
         raftCmdHere(cmd.arr[1 .. $], o);
-    shardEnqueue(to, o.data, cast(void*) pend, 0, ShardMsg.reply);
-    shardWake(to);
+    shardReply(to, o.data, cast(void*) pend);
 }
 
 private void raftCmdHere(const(RVal)[] args, ref ByteBuffer o) nothrow
@@ -17694,6 +18267,16 @@ private bool raftServerWrite(scope const(ubyte)[] cmd, ushort db) @nogc nothrow
     import dreads.shard : tShard, shardTryEnqueue;
 
     gExpireDelPending = true; // the timer wakes the consumer
+    if (gThreadsPolicy)
+    {
+        if (tThread == 0)
+            return gReplicator.proposeServerWrite(cmd, db);
+        static ByteBuffer t; // TLS
+        t.clear();
+        t.append((&db)[0 .. 1]);
+        t.append(cmd);
+        return gThreadIn[0].lanes[tThread].push(t.data, null, 0, TMsg.raftServer);
+    }
     if (tShard == 0)
         return gReplicator.proposeServerWrite(cmd, db);
     static ByteBuffer b; // TLS
@@ -18076,7 +18659,9 @@ private void wakeReaps() nothrow
     if (!gExpireDelPending || gReplicator is null)
         return;
     gExpireDelPending = false;
-    if (tShard == 0)
+    if (gThreadsPolicy)
+        tThread == 0 ? gReplicator.nudgeProposals() : gThreadIn[0].wake();
+    else if (tShard == 0)
         gReplicator.nudgeProposals();
     else
         shardWake(0);
@@ -18478,7 +19063,13 @@ private void runEvictionCycle() nothrow
     import dreads.shard : memLimit;
 
     if (gReplicator !is null)
-        return raftMakeRoom();
+    {
+        if (!gThreadsPolicy)
+            return raftMakeRoom();
+        if (!tInPart) // (called again when no partition is held)
+            raftRoomInParts();
+        return;
+    }
 
     if (!gActiveEviction || gConfig.maxmemory == 0
         || gConfig.maxmemoryPolicy == "noeviction")
@@ -19425,6 +20016,9 @@ private void raftServe(ref Conn c, scope const(ubyte)[] cmd, ref ByteBuffer rep)
     immutable db = cast(ushort) c.dbp.db;
     rep.clear();
     gRespProto = c.resp3 ? 3 : 2;
+    immutable parked = partPark();
+    scope (exit)
+        partUnpark(parked);
     if (sharded())
         raftWriteViaHop(cmd, db, rep);
     else

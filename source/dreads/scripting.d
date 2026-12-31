@@ -1808,7 +1808,7 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
             dbIdx = 0;
         if (gRunAhead)
         {
-            if (!gReplicator.isLeader || !tScriptHold) // (the hold was given up)
+            if (!gReplicator.isLeader || !(gThreadsPolicy ? tFenced : tScriptHold)) // (the hold was given up)
                 return 1;
             gInScript = true;
             gScriptRunAhead(cmd, cast(ushort) dbIdx, clock, arena, reply);
@@ -1897,7 +1897,7 @@ import vibe.core.taskpool : TaskPool;
 
 import dreads.alloc : gThreadsPolicy, MAX_SHARDS;
 import dreads.config : gConfig;
-import dreads.hold : scriptHoldBegin, scriptHoldEnd, scriptHoldEndOf, scriptHoldTurn,
+import dreads.hold : tFenced, scriptHoldBegin, scriptHoldEnd, scriptHoldEndOf, scriptHoldTurn,
     tExecRunning, tScriptHold;
 import dreads.raftq : CrossQueue;
 import dreads.shard : gShardCount, sharded, tShard;
@@ -2044,7 +2044,10 @@ private bool poolAclCheck(scope const(RVal)[] arr) nothrow
 /// status; the RESP reply lands in `reply`.
 private int poolRoundTrip(scope const(RVal)[] arr, bool isWrite, ref ByteBuffer reply) nothrow
 {
-    uint shard = gPoolShard;
+    import dreads.replicator : gReplicator;
+
+    // (threads with raft: all by the main thread, which feeds the log and applies it)
+    uint shard = gThreadsPolicy && gReplicator !is null ? 0 : gPoolShard;
     if (gScriptRoute !is null)
     {
         RVal cmd;
@@ -2815,6 +2818,12 @@ public bool scriptServeWaiting(uint thread) nothrow
     atomicStore(*cast(shared(bool)*)&gCmdSlot.ready, true);
     gCmdSlot.done.emit();
     return true;
+}
+
+/// The call that is served writes ahead of the raft log: it goes there with the script's others at its end.
+public bool scriptRunsAhead() nothrow @nogc
+{
+    return gRunAhead;
 }
 
 /// Run what gCmdSlot asks for on this shard. The caller publishes `ready`.
