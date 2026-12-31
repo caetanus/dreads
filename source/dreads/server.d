@@ -7126,6 +7126,7 @@ private void spawnRemoteBlock(const ref RVal cmd, uint reqShard, ShardPending* p
     catch (Exception)
     {
         // spawn failed: reply an error so the requester never hangs
+        inLine(pend);
         static ByteBuffer eb; // TLS, drain fiber only
         eb.clear();
         repError(eb, "ERR shard: blocking task spawn failed");
@@ -7137,6 +7138,18 @@ private void spawnRemoteBlock(const ref RVal cmd, uint reqShard, ShardPending* p
         shardEnqueue(reqShard, eb.data, cast(void*) pend, 0, ShardMsg.reply);
         shardWake(reqShard);
     }
+}
+
+/// Who waits from another shard has its place in the line here, or is through: INFO may count it.
+private void inLine(ShardPending* pend) nothrow @nogc
+{
+    import core.atomic : atomicOp;
+    import dreads.obj : gBlockedOnWay;
+
+    if (!pend.onWay)
+        return;
+    pend.onWay = false;
+    atomicOp!"-="(gBlockedOnWay, 1);
 }
 
 // Serve a hopped BLOCKING command on its key-owner shard, in its own fiber
@@ -7205,6 +7218,7 @@ private void remoteBlockServe(ubyte[] cmdBytes, uint reqShard, ShardPending* pen
     if (gNotifyGate) // events queued by the blocking serve (nobody else flushes here)
         flushPendingNotify();
     flushTracking(track & TRACK_ID);
+    inLine(pend); // (one that did not have to wait)
     if (part >= 0)
     {
         gPartLocks[part].waiters--;
@@ -10576,6 +10590,14 @@ private void shardFireBlocking(ref Conn c, int owner, int opcode, uint db,
     flushBeforeBlock(c, o);
     auto p = acquireShardPending();
     p.user = c.user is null ? 0 : c.user.id;
+    if (!noBlock)
+    {
+        import core.atomic : atomicOp;
+        import dreads.obj : gBlockedOnWay;
+
+        p.onWay = true;
+        atomicOp!"+="(gBlockedOnWay, 1);
+    }
     c.shardBc.clear();
     appendHopCmd(c.shardBc, cmd, rawCmd,
             cast(int)(cast(uint) opcode | HOP_BLOCKING | (c.resp3 ? HOP_RESP3 : 0)
@@ -19787,6 +19809,8 @@ private bool waitForActivity(Conn* c, ref int ec, ref long remainingMs, ulong ti
     immutable count = c is null || !c.remoteBlock;
     if (count)
         atomicOp!"+="(gBlockedClients, 1);
+    else
+        inLine(c.remotePend);
     immutable own = c !is null && !c.remoteBlock;
     if (own)
         c.blocked = c.streamWait = true; // (for CLIENT UNBLOCK and streamWatch)
@@ -19928,6 +19952,8 @@ private BlockWake blockWait(Conn* c, int ec, ref long remainingMs, ulong timeout
     immutable count = !c.remoteBlock;
     if (count)
         atomicOp!"+="(gBlockedClients, 1); // INFO clients: parked in a blocking wait
+    else
+        inLine(c.remotePend);
     c.blocked = true; // eligible for CLIENT UNBLOCK while parked here
     scope (exit)
     {

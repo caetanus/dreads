@@ -141,7 +141,7 @@ private size_t buildMetricsJson(scope char[] dst) @nogc nothrow
 {
     import core.atomic : atomicLoad, MemoryOrder;
     import core.stdc.stdio : snprintf;
-    import dreads.obj : gBlockedClients;
+    import dreads.obj : blockedInLine;
     import dreads.alloc : gPolicyThreads, gThreadsPolicy;
     import dreads.shard : gShardCount;
 
@@ -172,7 +172,7 @@ private size_t buildMetricsJson(scope char[] dst) @nogc nothrow
         ~ `"amqp":{"msgs":%llu,"consumers":%lld,"returned":%llu},`
         ~ `"kafka":{"produced":%llu,"fetched":%llu},"sqs":{"sent":%llu,"received":%llu},"db":[`,
         cast(ulong) nowMs(), all.mem, cast(ulong) gConfig.maxmemory, cast(long) all.clients,
-        cast(long) atomicLoad!(MemoryOrder.raw)(gBlockedClients), all.expired,
+        blockedInLine, all.expired,
         all.evicted, all.cmds, keys, all.str, all.list,
         all.stream, all.pub, cast(size_t) all.channels, cast(size_t) all.patterns,
         cast(ulong) atomicLoad!(MemoryOrder.raw)(gMqttMessages),
