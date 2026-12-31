@@ -6451,7 +6451,9 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
             {
                 if (ch.txMode)
                     return refuse(c, o, chan, 406, 85, 10, "PRECONDITION_FAILED - cannot switch from tx to confirm mode");
-                if (!ch.confirmMode)
+                if (ch.confirmMode) // asked again: no change, told to every shard behind what was published before
+                    ctlBroadcast(0, "", "", "");
+                else
                     ch.confirmSeq = 1;
                 ch.confirmMode = true;
             }
