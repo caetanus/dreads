@@ -5,7 +5,7 @@
 /// what OBJECT FREQ/IDLETIME tell, and that CONFIG SET takes all of what it is given or nothing.
 module checks.eviction;
 
-import lib, raw;
+import lib, raw, threads;
 import std.string : toUpper;
 
 private enum N = 4000; // keys of each half, of 1 KB
@@ -99,7 +99,7 @@ private void one(Env e, string mode, ushort port, Report rep)
 int run(Env e)
 {
     string[] all;
-    foreach (s; ["1", "4"])
+    foreach (s; e.withThreads("1", "4"))
         foreach (p; ["allkeys-lru", "allkeys-lfu", "volatile-ttl"])
             all ~= s ~ ":" ~ p;
     return eachMode(e, all, 1, &one);

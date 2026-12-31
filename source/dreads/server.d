@@ -1880,7 +1880,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     gPauseEvt = createManualEvent();
     tAclFree = createManualEvent();
     {
-        import dreads.notify : gNotifyPublish, gNotifyRoom, gPublishHook, notifyFlagsToString, parseNotifyFlags;
+        import dreads.notify : gNotifyPublish, gNotifyRoom, gPublishHook, gServerHook, notifyFlagsToString, parseNotifyFlags;
 
         if (parseNotifyFlags(gConfig.notifyKeyspaceEvents, gNotifyFlags))
         {
@@ -1926,6 +1926,21 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             }
             return shard ? gShardPubSub.publish(chan, msg, "smessage")
                 : gPubSub.publish(chan, msg);
+        };
+        {
+            import dreads.scripting : gScriptMakeRoom;
+
+            gScriptMakeRoom = &freeMemoryIfNeeded;
+        }
+        gServerHook = (bool lastSave, scope const(RVal)[] args, ref ByteBuffer o) nothrow {
+            if (!lastSave && args.length == 1 && eqICDebug(args[0].str, "TAP"))
+                repUnknownSubcommand(o, "PUBSUB", args[0].str); // (it empties the dashboard's)
+            else if (!lastSave)
+                pubsubIntrospect(args, o);
+            else if (args.length)
+                repError(o, "ERR wrong number of arguments for 'lastsave' command");
+            else
+                repInt(o, myAof().lastFsyncUnix);
         };
     }
     if (gConfig.tlsPort != 0 || gConfig.mqttTlsPort != 0 || gConfig.amqpTlsPort != 0
@@ -11545,7 +11560,7 @@ pragma(inline, false) private bool partsMakeRoom() nothrow
 {
     import core.time : MonoTime;
 
-    if (tOuter != 0 || tInPart || tScriptIn)
+    if (tOuter != 0 || tInPart || tScriptIn || tUnit != 0)
         return !tNoRoom; // (part of something that began before)
     tNoRoom = false;
     if (!partsFull())
@@ -11609,7 +11624,7 @@ pragma(inline, true) private bool partExec(uint p, ref Conn c, const ref RVal cm
     import core.atomic : atomicLoad, MemoryOrder;
 
     immutable limited = gConfig.maxmemory != 0;
-    if (expect(limited, false))
+    if (expect(limited, false) && cmdDenyOomByIdx(opcode))
         cast(void) partsMakeRoom();
     auto homeDb = c.dbp;
     c.dbp = partKeyspace(p, cast(uint) homeDb.db);
@@ -11672,8 +11687,12 @@ private void inlineEnqueue(uint dst, scope const(ubyte)[] payload, void* tag, ul
         tDrainHandle(payload, tag, 0, cast(uint) k); // fills the pending, same thread
         return;
     }
-    if (expect(gConfig.maxmemory != 0, false))
-        cast(void) partsMakeRoom();
+    if (expect(gConfig.maxmemory != 0, false) && k == ShardMsg.cmd && payload.length >= 20)
+    {
+        immutable op = *cast(const(uint)*)(payload.ptr + 16) & (HOP_TRACK - 1); // (see appendHopCmd)
+        if (op < gCmdCats.length && cmdDenyOomByIdx(op))
+            cast(void) partsMakeRoom();
+    }
     partBegin(dst);
     tDrainHandle(payload, tag, 0, cast(uint) k); // replies staged for requester 0 = me
     partEnd(dst);
@@ -12213,7 +12232,8 @@ private void installScriptShardHooks() nothrow
         auto lname = lower(cmd.arr[0].str, b);
         immutable op = lname.length ? aclCmdIndex(lname) : -1;
         if (op < 0 || (broadcastKindOf(op) == BroadcastKind.none && op != cmdIx!"scan"
-                && op != cmdIx!"info" && op != cmdIx!"publish" && op != cmdIx!"spublish"))
+                && op != cmdIx!"info" && op != cmdIx!"publish" && op != cmdIx!"spublish"
+                && !(op == cmdIx!"pubsub" && cmd.arr.length > 1 && !eqICDebug(cmd.arr[1].str, "TAP"))))
             return false;
         Conn cx; // synthetic: carries the database and the RESP level
         cx.authed = true;
@@ -17762,6 +17782,8 @@ private bool freeMemoryIfNeeded() nothrow
     import core.time : MonoTime;
     import dreads.shard : memLimit;
 
+    if (gThreadsPolicy)
+        return partsMakeRoom();
     immutable limit = memLimit();
     if (usedMemory() <= limit)
         return true;
