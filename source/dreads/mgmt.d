@@ -12,7 +12,8 @@ module dreads.mgmt;
 version (DreadsDashboard):
 
 import core.time : seconds;
-import std.json : JSONException, JSONOptions, JSONType, JSONValue, parseJSON;
+import std.utf : UTFException;
+import std.json : JSONOptions, JSONType, JSONValue, parseJSON;
 
 import vibe.core.net : TCPConnection;
 import vibe.core.stream : IOMode;
@@ -58,10 +59,12 @@ private struct Question
     {
         if (body_.length == 0)
             return JSONValue((JSONValue[string]).init);
+        import std.encoding : isValid;
+
         JSONValue v;
         try
-            v = body_.parseJSON(64);
-        catch (JSONException)
+            v = body_.isValid ? body_.parseJSON(64) : JSONValue(null);
+        catch (Exception)
             throw bad("not_json");
         if (v.type != JSONType.object)
             throw bad("not_json");
@@ -197,12 +200,17 @@ private void serve(TCPConnection conn) nothrow
             code = e.code;
             text = e.json.type == JSONType.null_ ? "" : e.json.toString(JSONOptions.doNotEscapeSlashes);
         }
+        catch (UTFException)
+        {
+            code = 400;
+            text = `{"error":"bad_request","reason":"no UTF-8"}`;
+        }
         catch (Exception e)
         {
             code = 500;
             text = JSONValue(["error": "internal_error", "reason": jsonString(e.msg)]).toString;
         }
-        send(conn, code, text, more);
+        send(conn, code, text, more, q.method == "HEAD");
     }
     catch (Exception)
     {
@@ -244,6 +252,8 @@ private bool parse(string head, ref Question q, out string auth, out string expe
     import std.string : strip;
     import std.uni : icmp;
 
+    if (head.length == 0)
+        return false;
     auto lines = head.splitter("\r\n");
     auto first = lines.front.findSplit(" ");
     q.method = first[0];
@@ -367,7 +377,7 @@ private string login(string header, ref Question q)
     return null;
 }
 
-private void send(TCPConnection conn, int code, string text, string more = null)
+private void send(TCPConnection conn, int code, string text, string more = null, bool headOnly = false)
 {
     import std.format : format;
 
@@ -386,7 +396,7 @@ private void send(TCPConnection conn, int code, string text, string more = null)
     default: words = "Internal Server Error";
     }
     conn.write(cast(const(ubyte)[]) format("HTTP/1.1 %d %s\r\n%s%sConnection: close\r\n\r\n%s", code, words, more,
-            code == 204 ? "" : format("%sContent-Length: %d\r\n", text.length ? "Content-Type: application/json\r\n" : "", text.length), text));
+            code == 204 ? "" : format("%sContent-Length: %d\r\n", text.length ? "Content-Type: application/json\r\n" : "", text.length), headOnly ? "" : text));
 }
 
 // ---------------------------------------------------------------------------- which part of a list
