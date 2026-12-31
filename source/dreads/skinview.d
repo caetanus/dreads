@@ -13,7 +13,7 @@ import core.sync.mutex : Mutex;
 import core.time : msecs, MonoTime;
 
 import dreads.config : gConfig;
-import dreads.dashboard : runCommand;
+import dreads.dashboard : runCommand, runReads;
 import dreads.mem : Arena, ByteBuffer;
 import dreads.resp : ParseStatus, parseValue, RType, RVal, repArrayHeader, repBulk;
 
@@ -286,10 +286,15 @@ private struct Answer
         foreach (a; args)
             repBulk(cmd, a);
         raw.clear();
+        return runCommand(cmd.data, cast(ushort) db, raw) && parse();
+    }
+
+    private bool parse() nothrow @trusted
+    {
         arena.reset();
         v = RVal.init;
         size_t pos;
-        return runCommand(cmd.data, cast(ushort) db, raw) && parseValue(raw.data, pos, arena, v) == ParseStatus.ok;
+        return parseValue(raw.data, pos, arena, v) == ParseStatus.ok;
     }
 
     /// The array, when it is one.
@@ -341,13 +346,65 @@ private const(char)[] digits(return ref char[20] b, ulong v) nothrow @nogc @safe
     return b[at .. $];
 }
 
-/// How many are in a list, and how many ever came and went (while there was one): added to n.
-private void countList(uint db, scope const(char)[] key, ref long[3] n) nothrow
+/// Questions that only read, each about one key: asked together, answered in their order.
+/// (One by one, each is a trip to the main thread and to the key's shard.)
+private struct Reads
 {
-    Answer a;
-    if (a.of(db, "QSTATS", key) && a.list.length == 6)
-        foreach (i, at; [5, 1, 3]) // depth, enqueued, dequeued
-            n[i] += a.list[at].integer;
+    ByteBuffer asked;
+    ByteBuffer raw;
+    Arena arena;
+    Answer a; /// the one `next` came to
+    uint db, waiting;
+    size_t at;
+
+    @disable this(this);
+
+    this(uint db) nothrow
+    {
+        this.db = db;
+    }
+
+    void ask(scope const(char)[][] args...) nothrow @trusted
+    {
+        repArrayHeader(asked, args.length);
+        foreach (a; args)
+            repBulk(asked, a);
+        if (++waiting == 256) // (the main thread has others to answer)
+            send();
+    }
+
+    private void send() nothrow
+    {
+        ByteBuffer got;
+        if (waiting && runReads(asked.data, cast(ushort) db, got))
+            raw.append(got.data);
+        asked.clear();
+        waiting = 0;
+    }
+
+    /// The next answer, in `a`; nothing in it: there is none.
+    ref Answer next() return nothrow @trusted
+    {
+        send();
+        immutable from = at;
+        arena.reset();
+        a.raw.clear();
+        RVal v;
+        if (at < raw.length && parseValue(raw.data, at, arena, v) == ParseStatus.ok)
+            a.raw.append(raw.data[from .. at]);
+        a.parse;
+        return a;
+    }
+
+    /// The next one, to `QSTATS`: how many are in a list, and how many ever came and went (while
+    /// there was one), added to n.
+    void nextList(ref long[3] n) nothrow
+    {
+        auto l = next().list;
+        if (l.length == 6)
+            foreach (i, to; [5, 1, 3]) // depth, enqueued, dequeued
+                n[i] += l[to].integer;
+    }
 }
 
 /// POST /api/skin: the name of the skin, or it, "peek" and what to look into, with a NUL between them.
@@ -444,22 +501,28 @@ private void amqpCounts(ref ByteBuffer o)
         names.append(gTold[0].names.data);
     jsonName(o, "ready");
     o.append("[");
-    auto d = cast(const(char)[]) names.data;
-    while (d.length >= 5) // its priorities, the length of its name, the name
-    {
-        immutable uint levels = d[0];
-        immutable size_t len = d[1] << 24 | d[2] << 16 | d[3] << 8 | d[4];
-        auto q = d[5 .. 5 + len];
-        d = d[5 + len .. $];
-        long[3] n;
-        foreach (l; 0 .. levels + 1)
+    auto reads = Reads(gConfig.amqpDb);
+    foreach (answers; [false, true])
+        for (auto d = cast(const(char)[]) names.data; d.length >= 5;) // its priorities, the length of its name, the name
         {
-            amqpKey(k, q, l);
-            countList(gConfig.amqpDb, cast(const(char)[]) k.data, n);
+            immutable uint levels = d[0];
+            immutable size_t len = d[1] << 24 | d[2] << 16 | d[3] << 8 | d[4];
+            auto q = d[5 .. 5 + len];
+            d = d[5 + len .. $];
+            long[3] n;
+            foreach (l; 0 .. levels + 1)
+                if (answers)
+                    reads.nextList(n);
+                else
+                {
+                    amqpKey(k, q, l);
+                    reads.ask("QSTATS", cast(const(char)[]) k.data);
+                }
+            if (!answers)
+                continue;
+            jsonNext(o);
+            jsonNumber(o, n[0]);
         }
-        jsonNext(o);
-        jsonNumber(o, n[0]);
-    }
     o.append("]");
 }
 
@@ -530,13 +593,20 @@ private void tellKafka(ref ByteBuffer o)
             foreach (c; all.list[i + 1].str)
                 if (c >= '0' && c <= '9' && count < 100_000)
                     count = count * 10 + (c - '0');
-            foreach (p; 0 .. count > MOST ? MOST : count)
+            if (count > MOST)
+                count = MOST;
+            auto reads = Reads(db);
+            foreach (p; 0 .. count)
+            {
+                reads.ask("QSTATS", joined(k, "kafka.t.", t, ".", digits(no, p)));
+                reads.ask("GET", joined(k, "kafka.tb.", t, ".", digits(no, p)));
+            }
+            foreach (p; 0 .. count)
             {
                 parts++;
                 long[3] n;
-                countList(db, joined(k, "kafka.t.", t, ".", digits(no, p)), n);
-                a.of(db, "GET", joined(k, "kafka.tb.", t, ".", digits(no, p)));
-                immutable start = a.number;
+                reads.nextList(n);
+                immutable start = reads.next().number;
                 jsonNext(o);
                 o.append("{");
                 jsonField(o, "start", start);
@@ -613,13 +683,22 @@ private void peekKafka(scope const(char)[] topic, scope const(char)[] part, ref 
 
 private void tellSqs(ref ByteBuffer o)
 {
-    Answer all, a;
+    Answer all;
     ByteBuffer k;
     immutable db = gConfig.sqsDb;
     jsonName(o, "queues");
     o.append("[");
     size_t n;
+    auto reads = Reads(db);
     if (all.of(db, "SMEMBERS", "sqs.queues"))
+    {
+        foreach (ref q; all.list[0 .. all.list.length < MOST ? $ : MOST])
+        {
+            reads.ask("QSTATS", joined(k, "sqs.q.", q.str));
+            reads.ask("HLEN", joined(k, "sqs.if.", q.str));
+            reads.ask("HLEN", joined(k, "sqs.dl.", q.str));
+            reads.ask("HGETALL", joined(k, "sqs.at.", q.str));
+        }
         foreach (ref q; all.list)
         {
             if (++n > MOST)
@@ -628,25 +707,24 @@ private void tellSqs(ref ByteBuffer o)
             o.append("{");
             jsonField(o, "name", q.str);
             long[3] c;
-            countList(db, joined(k, "sqs.q.", q.str), c);
+            reads.nextList(c);
             jsonField(o, "ready", c[0]);
-            a.of(db, "HLEN", joined(k, "sqs.if.", q.str));
-            jsonField(o, "flying", a.number);
-            a.of(db, "HLEN", joined(k, "sqs.dl.", q.str));
-            jsonField(o, "delayed", a.number);
+            jsonField(o, "flying", reads.next().number);
+            jsonField(o, "delayed", reads.next().number);
             jsonName(o, "attributes");
             o.append("{");
-            if (a.of(db, "HGETALL", joined(k, "sqs.at.", q.str)))
-                for (size_t j; j + 1 < a.list.length; j += 2)
-                {
-                    if (j)
-                        o.append(",");
-                    jsonText(o, a.list[j].str);
-                    o.append(":");
-                    jsonText(o, a.list[j + 1].str);
-                }
+            auto attrs = reads.next().list;
+            for (size_t j; j + 1 < attrs.length; j += 2)
+            {
+                if (j)
+                    o.append(",");
+                jsonText(o, attrs[j].str);
+                o.append(":");
+                jsonText(o, attrs[j + 1].str);
+            }
             o.append("}}");
         }
+    }
     o.append("]");
     jsonField(o, "queueCount", n);
 }

@@ -10037,6 +10037,40 @@ version (DreadsDashboard)
             flushPendingNotify();
         return true;
     }
+
+    /// Many of them, that only read, each about one key: their owners are asked all at once, as for
+    /// a client's pipeline. An answer to each, in order. False: there are no shards.
+    package bool dashShardMany(scope const(ubyte)[] raw, ushort db, ref ByteBuffer reply, ref Arena arena) nothrow
+    {
+        import dreads.shard : myKeyspace;
+
+        if (!sharded())
+            return false;
+        Conn cx; // (as above)
+        cx.authed = true;
+        cx.inExec = true;
+        cx.dbp = myKeyspace(db);
+        if (tScriptHold)
+            scriptHoldWait();
+        size_t pos;
+        while (pos < raw.length)
+        {
+            RVal cmd;
+            immutable at = pos;
+            if (parseCommand(raw, pos, arena, cmd) != ParseStatus.ok)
+                break;
+            char[32] b = void;
+            auto name = cmd.arr[0].str;
+            foreach (i, ch; name[0 .. name.length < b.length ? name.length : b.length])
+                b[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
+            auto lname = cast(const(char)[]) b[0 .. name.length < b.length ? name.length : b.length];
+            gRespProto = 2; // (a wait lets others run)
+            cast(void) executeCommand(cx, cmd, raw[at .. pos], reply, arena, aclCmdIndex(lname), lname);
+        }
+        if (cx.shardPendCount > 0)
+            flushShardPending(cx, reply);
+        return true;
+    }
 }
 
 // Scripts under sharding (see dreads.scripting): route each redis.call like the
