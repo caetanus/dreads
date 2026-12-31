@@ -344,7 +344,7 @@ private void unixAdoptLoop() nothrow
         {
             immutable fd = q.fds[h & (UnixAdoptQ.CAP - 1)];
             atomicStore!(MemoryOrder.rel)(q.head, ++h);
-            runTask((int f) nothrow { serveAdopted(f); }, fd);
+            runTask(function (int f) nothrow { serveAdopted(f); }, fd);
         }
         q.evt.waitUninterruptible(ec);
     }
@@ -4699,7 +4699,7 @@ private void shardDrainLoop() nothrow
                             immutable wgen = wp.genq;
                             try
                             {
-                                cast(void) runTask((ShardPending* w, uint g,
+                                cast(void) runTask(function (ShardPending* w, uint g,
                                         uint rq, void* pd) nothrow {
                                     watchUnblockDone(w, g, rq, pd);
                                 }, wp, wgen, cast(uint) meta, pend);
@@ -5250,7 +5250,7 @@ private void shardDrainLoop() nothrow
                 b.append((&place)[0 .. 1]);
                 b.append(p[1 .. $]);
                 if (!shardTryEnqueue(p[0], b.data, tag, meta, ShardMsg.watch))
-                    runTask((immutable(ubyte)[] m, uint to, size_t t, ulong rq) nothrow {
+                    runTask(function (immutable(ubyte)[] m, uint to, size_t t, ulong rq) nothrow {
                         shardEnqueue(to, m, cast(void*) t, rq, ShardMsg.watch);
                         shardWake(to);
                     }, b.data.idup, cast(uint) p[0], cast(size_t) tag, meta);
@@ -6588,7 +6588,7 @@ private void spawnRemoteBlock(const ref RVal cmd, uint reqShard, ShardPending* p
         repBulk(enc, a.str);
     auto bytes = enc.data.dup;
     try
-        cast(void) runTask((ubyte[] by, uint rq, ShardPending* pd, uint dbx, bool r3,
+        cast(void) runTask(function (ubyte[] by, uint rq, ShardPending* pd, uint dbx, bool r3,
                 bool nb, ulong tr) nothrow {
             remoteBlockServe(by, rq, pd, dbx, r3, nb, tr);
         }, bytes, reqShard, pend, db, resp3, noBlock, track);

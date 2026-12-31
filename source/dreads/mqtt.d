@@ -1632,7 +1632,7 @@ public void mqttSessionRestore(scope const(char)[] clientId, long ttl, scope con
         queueRead(c, fields);
         gLocalClients[c.clientId] = c;
         auto writer = runTask(&mqttWriter, c);
-        cast(void) runTask((MqttConn c, Task w) nothrow {
+        cast(void) runTask(function (MqttConn c, Task w) nothrow {
             cast(void) mqttParkOrEnd(c, true);
             mqttTeardown(c, w);
         }, c, writer);
