@@ -200,6 +200,10 @@ private void live(Report rep, ushort am, ushort ma)
     rep.want("the same", m["payload"].str == text && m["properties"].toString == `{"headers":{"n":[1,"x",null]}}`, true);
     Msg got;
     rep.want("and for a client", c.get("big", got) && got.body_ == text, true);
+    rep.want("no such priority", http(ma, "POST", "/exchanges/%2F/amq.default/publish",
+        `{"properties":{"priority":256},"routing_key":"big","payload":"x","payload_encoding":"string"}`).code, 400);
+    rep.want("only the head", http(ma, "HEAD", "/queues").body_, "");
+    rep.want("no UTF-8 in a question", http(ma, "PUT", "/queues/%2F/u", "{\"a\":\"\xFF\"}").code, 400);
     // what is no UTF-8, in a name and in a message
     c.queue("n\xFF");
     c.publish("", "n\xFF", "\xFE");

@@ -459,7 +459,7 @@ private string propertiesOf(JSONValue v)
             if (x is null)
                 continue;
             flags |= 0x8000 >> i;
-            immutable isInt = x.type == JSONType.integer || x.type == JSONType.uinteger;
+            immutable isInt = x.type == JSONType.integer && x.integer >= 0;
             switch (name)
             {
             case "headers":
@@ -468,7 +468,7 @@ private string propertiesOf(JSONValue v)
                 r ~= table(*x);
                 break;
             case "delivery_mode", "priority":
-                if (!isInt)
+                if (!isInt || x.integer > 255)
                     throw new Refused(-1, `["not_int","` ~ name ~ `"]`);
                 r ~= cast(char) x.integer;
                 break;
