@@ -27,7 +27,7 @@ module dreads.kafka;
 import vibe.core.net : TCPConnection;
 import vibe.core.sync : TaskMutex;
 
-import dreads.acl : aclAnonymous;
+import dreads.acl : aclAnonymous, aclMayChangeRights, aclMayDo, aclMayDoToAll, AclUser, aclDefault, Does;
 import dreads.fair : letOthers;
 import dreads.mem : ByteBuffer, tByteBufferOom;
 import dreads.kafkagroup : KGOP_JOIN, KGOP_JOIN_POLL, KGOP_SYNC, KGOP_HEARTBEAT,
@@ -1368,7 +1368,7 @@ public struct KafkaConnCtx
 private bool kafkaScramStep(scope const(ubyte)[] tok, KafkaConnCtx* ctx,
         ref ByteBuffer rtok) nothrow @trusted
 {
-    import dreads.acl : aclUser;
+    import dreads.acl : aclScram, aclUser;
     import dreads.tls : b64enc, b64dec, scramHmac, scramSha, tlsRandBytes;
 
     immutable dl = ctx.scram512 ? 64 : 32;
@@ -1408,17 +1408,18 @@ private bool kafkaScramStep(scope const(ubyte)[] tok, KafkaConnCtx* ctx,
                 || bare.length > ctx.cfbBuf.length)
             return false;
         auto au = aclUser(user);
-        if (au is null || !au.enabled || !au.hasScram)
+        const v = au is null || !au.enabled ? null : aclScram(au);
+        if (v is null)
             return false; // SCRAM needs a real user with a stored verifier
         if (ctx.scram512)
         {
-            ctx.scramStored[0 .. 64] = au.scram512Stored;
-            ctx.scramServer[0 .. 64] = au.scram512Server;
+            ctx.scramStored[0 .. 64] = v.scram512Stored;
+            ctx.scramServer[0 .. 64] = v.scram512Server;
         }
         else
         {
-            ctx.scramStored[0 .. 32] = au.scram256Stored;
-            ctx.scramServer[0 .. 32] = au.scram256Server;
+            ctx.scramStored[0 .. 32] = v.scram256Stored;
+            ctx.scramServer[0 .. 32] = v.scram256Server;
         }
         if (user.length <= ctx.principalBuf.length)
         {
@@ -1438,7 +1439,7 @@ private bool kafkaScramStep(scope const(ubyte)[] tok, KafkaConnCtx* ctx,
         ctx.cfbLen = cast(ushort) bare.length;
         // server-first: r=<nonce>,s=<b64 salt>,i=<iter>
         char[32] sb = void;
-        auto saltB = b64enc(au.scramSalt, sb);
+        auto saltB = b64enc(v.scramSalt, sb);
         char[192] sf = void;
         size_t o;
         sf[o .. o + 2] = "r=";
@@ -1451,7 +1452,7 @@ private bool kafkaScramStep(scope const(ubyte)[] tok, KafkaConnCtx* ctx,
         o += saltB.length;
         sf[o .. o + 3] = ",i=";
         o += 3;
-        uint iv = au.scramIter;
+        uint iv = v.scramIter;
         char[10] itmp = void;
         size_t il;
         do
@@ -4097,7 +4098,6 @@ private void handleCreateTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     // REQUESTED TOPIC, so an empty array leaves the client with no topics array
     // at all (librdkafka: "CreateTopics_result_topics returned NULL"). Parse as
     // usual and answer every requested topic with the auth error instead.
-    immutable denied = !authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_CREATE);
     immutable ntopics = safeCount(r.i32());
     // STACK-local (not TLS static): registerTopic below hops cross-shard and
     // yields; a shared static would be clobbered by another connection's
@@ -4152,7 +4152,7 @@ private void handleCreateTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
         if (nt < names.length && r.ok)
         {
             names[nt] = name;
-            errs[nt] = denied ? E_CLUSTER_AUTH_FAILED
+            errs[nt] = !authorizeTopic(ctx, name, KOP_CREATE) ? E_CLUSTER_AUTH_FAILED
                 : (validTopic(name) ? terr : E_INVALID_TOPIC);
             immutable c = effNp > 0 ? effNp : cast(int) KAFKA_PARTITIONS;
             nparts[nt] = c > KAFKA_MAX_PARTITIONS ? KAFKA_MAX_PARTITIONS : c; // cap
@@ -4163,7 +4163,7 @@ private void handleCreateTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     }
     cast(void) r.i32(); // timeout_ms
     immutable validateOnly = ver >= 1 && r.ok && r.i8() != 0;
-    if (!validateOnly && !denied) // denied: answer the errors, create nothing
+    if (!validateOnly) // (one that is denied has its error)
         foreach (i; 0 .. nt)
             if (errs[i] == E_NONE)
             {
@@ -4753,11 +4753,40 @@ private bool aclCovers(byte rule, byte op, bool allow) @nogc nothrow pure @safe
     return op == KOP_DESCRIBE_CONFIGS && rule == KOP_ALTER_CONFIGS;
 }
 
+private const(AclUser)* userOf(KafkaConnCtx* ctx) nothrow @nogc @trusted
+{
+    // (one that never said who it is has the rights of `default`)
+    return ctx !is null && ctx.user !is null ? cast(const(AclUser)*) ctx.user : aclDefault();
+}
+
+/// Has the user the right to it? What is of the whole cluster is of everything there is.
+private bool mayByRights(KafkaConnCtx* ctx, byte rtype, scope const(char)[] name, byte op) nothrow @nogc @trusted
+{
+    Does what;
+    switch (op)
+    {
+    case KOP_READ: what = Does.read; break;
+    case KOP_WRITE: what = Does.put; break;
+    case KOP_DELETE: what = Does.drop; break;
+    case KOP_DESCRIBE: case KOP_DESCRIBE_CONFIGS: what = Does.look; break;
+    default: what = Does.make; break;
+    }
+    return rtype == KRES_CLUSTER ? aclMayDoToAll(userOf(ctx), what) : aclMayDo(userOf(ctx), what, name);
+}
+
+/// Of a topic by its name, or of all of them.
+private bool authorizeTopic(KafkaConnCtx* ctx, scope const(char)[] topic, byte op) nothrow @trusted
+{
+    return authorize(ctx, KRES_CLUSTER, "kafka-cluster", op) || authorize(ctx, KRES_TOPIC, topic, op);
+}
+
 /// True if op is authorized on (rtype,name) for principal. resourceName is the
 /// topic/group/txn id; cluster ops pass "kafka-cluster".
 private bool authorize(KafkaConnCtx* ctx, byte rtype, scope const(char)[] name,
         byte op) nothrow @trusted
 {
+    if (!mayByRights(ctx, rtype, name, op))
+        return false; // (the lists of Kafka, here below, only take away from what the user has)
     if (atomicLoad!(MemoryOrder.raw)(gKafkaAclActive) == 0)
         return true; // no ACLs configured: allow-all (legacy, zero cost)
     const(char)[] principal = ctx is null ? "ANONYMOUS" : ctx.principal;
@@ -4936,7 +4965,7 @@ private void handleCreateAcls(ref Rd r, short ver, ref ByteBuffer o) nothrow @tr
     // RESULT PER REQUESTED BINDING, so an empty array is an unparseable frame
     // (librdkafka: "parse failure for CreateAcls v1 at 8/8"). Parse the request
     // as usual and answer every binding with the auth error instead.
-    immutable denied = !authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_ALTER);
+    immutable denied = !aclMayChangeRights(userOf(ctx)) || !authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_ALTER);
     immutable n = safeCount(r.i32());
     auto bs = roomFor!KAclBinding(r, n);
     auto errs = new short[bs.length];
@@ -5045,7 +5074,7 @@ private void handleDeleteAcls(ref Rd r, short ver, ref ByteBuffer o) nothrow @tr
     // ACL administration requires cluster ALTER (super-users pass). Denial
     // answers EVERY requested filter (one filter_result per filter) with the
     // auth error and zero matches — an empty array would be unparseable.
-    immutable denied = !authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_ALTER);
+    immutable denied = !aclMayChangeRights(userOf(ctx)) || !authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_ALTER);
     immutable nf = safeCount(r.i32());
     auto filters = roomFor!KAclBinding(r, nf);
     size_t nfl;
@@ -5287,7 +5316,6 @@ private void handleDeleteTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
     // Denial answers EVERY requested topic (one result per topic is required);
     // an empty array would leave the client with no results to read.
-    immutable denied = !authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_DELETE);
     immutable ntopics = safeCount(r.i32());
     auto names = roomFor!(const(char)[])(r, ntopics);
     size_t nt;
@@ -5303,7 +5331,7 @@ private void handleDeleteTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     auto derrs = new short[nt];
     foreach (i; 0 .. nt)
     {
-        if (denied)
+        if (!authorizeTopic(ctx, names[i], KOP_DELETE))
         {
             derrs[i] = E_CLUSTER_AUTH_FAILED; // answer the error, delete nothing
             continue;
@@ -5462,7 +5490,7 @@ private void handleMetadataFlex(ref Rd r, short ver, ref ByteBuffer o) nothrow @
                     break;
                 auto m = d[i .. i + cast(size_t) ln];
                 i += cast(size_t) ln + 2;
-                if (nt < topics.length && validTopic(m))
+                if (nt < topics.length && validTopic(m) && mayByRights(ctx, KRES_TOPIC, m, KOP_DESCRIBE))
                     topics[nt++] = m;
             }
         }
@@ -5531,7 +5559,7 @@ private void handleMetadataFlex(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     // Safe to yield here — only fiber-local state (o) is staged.
     if (gKafkaAutoCreate && allowAuto)
         foreach (k, t; topics[0 .. nt])
-            if (tauth[k] && validTopic(t))
+            if (tauth[k] && validTopic(t) && mayByRights(ctx, KRES_TOPIC, t, KOP_CREATE))
                 registerTopic(t);
 
     putI32(o, 0); // throttle_time_ms
@@ -6422,6 +6450,7 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
 
 private void handleListOffsets(ref Rd r, short ver, ref ByteBuffer o) nothrow
 {
+    auto ctx = tKafkaCtx; // (taken before anything yields)
     cast(void) r.i32(); // replica_id
     byte isolation = 0;
     if (ver >= 2)
@@ -6443,6 +6472,7 @@ private void handleListOffsets(ref Rd r, short ver, ref ByteBuffer o) nothrow
         immutable nparts = safeCount(r.i32());
         if (!r.ok)
             break; // truncated mid-topic: don't emit a phantom (zeroed) topic entry
+        immutable seen = authorize(ctx, KRES_TOPIC, topic, KOP_DESCRIBE);
         putStr(o, topic);
         immutable partsCountOff = o.length; // backpatched to emittedParts below
         putI32(o, nparts);
@@ -6462,6 +6492,22 @@ private void handleListOffsets(ref Rd r, short ver, ref ByteBuffer o) nothrow
                 cast(void) r.i32(); // max_num_offsets (v0)
             if (!r.ok)
                 break; // truncated mid-partition: don't emit a phantom entry
+            if (!seen)
+            {
+                putI32(o, part);
+                putI16(o, E_TOPIC_AUTH_FAILED);
+                if (ver == 0)
+                    putI32(o, 0); // no offsets
+                else
+                {
+                    putI64(o, -1); // timestamp
+                    putI64(o, -1); // offset
+                    if (ver >= 4)
+                        putI32(o, -1); // leader_epoch
+                }
+                emittedParts++;
+                continue;
+            }
             immutable base = validTopic(topic) && part >= 0 ? partBase(topic, part) : 0;
             static ByteBuffer kb3build; // TLS scratch (pre-yield only)
             partKey(topic, part, kb3build);

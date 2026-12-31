@@ -4,6 +4,7 @@ module amqp10;
 
 import lib;
 import eventcore.driver : IOMode;
+import std.utf : byCodeUnit;
 import std.exception : enforce;
 import vibe.core.net : connectTCP, TCPConnection, WaitForDataStatus;
 
@@ -48,14 +49,14 @@ abstract class Link
     private TCPConnection sock;
     private ubyte[] buf;
 
-    private this(ushort port)
+    private this(ushort port, string user = "guest", string pass = "guest")
     {
         sock = connectTCP("127.0.0.1", port);
         sock.tcpNoDelay = true;
         write("AMQP\3\1\0\0");
         take(8);
         frame(); // mechanisms
-        send(list('\x41', symbol("PLAIN"), binary("\0guest\0guest")), 1);
+        send(list('\x41', symbol("PLAIN"), binary("\0" ~ user ~ "\0" ~ pass)), 1);
         enforce(frame().startsWith("\0\x53\x44"), "AMQP 1.0: no outcome of the login");
         write("AMQP\0\1\0\0");
         take(8);
@@ -117,7 +118,7 @@ abstract class Link
         }
     }
 
-    private static string cut(string p) { return p.filter!(c => c >= ' ' && c < 127).to!string; }
+    private static string cut(string p) { return p.byCodeUnit.filter!(c => c >= ' ' && c < 127).to!string; }
 }
 
 /// One that receives.
@@ -125,9 +126,9 @@ final class Receiver : Link
 {
     uint[] ids; /// the deliveries that came
 
-    this(ushort port, string queue, uint credit, ubyte priority = 0)
+    this(ushort port, string queue, uint credit, ubyte priority = 0, string user = "guest", string pass = "guest")
     {
-        super(port);
+        super(port, user, pass);
         send(list('\x12', text("link"), uint_(0), TRUE, NULL, NULL, list('\x28', text(queue)), NULL,
                 NULL, NULL, uint_(0), NULL, NULL, NULL, map("rabbitmq:priority", priority))); // attach
         until('\x12');
@@ -183,9 +184,9 @@ final class Sender : Link
 {
     private uint sent;
 
-    this(ushort port, string queue)
+    this(ushort port, string queue, string user = "guest", string pass = "guest")
     {
-        super(port);
+        super(port, user, pass);
         send(list('\x12', text("link"), uint_(0), FALSE, NULL, NULL, list('\x28'), list('\x29', text(queue)),
                 NULL, NULL, uint_(0))); // attach
         until('\x13'); // (there is credit)
@@ -228,9 +229,9 @@ final class Manager : Link
 {
     private uint asked;
 
-    this(ushort port)
+    this(ushort port, string user = "guest", string pass = "guest")
     {
-        super(port);
+        super(port, user, pass);
         foreach (n, receives; [FALSE, TRUE])
             send(list('\x12', text("manage"), uint_(n), receives, NULL, NULL, list('\x28', text("/management")),
                     list('\x29', text("/management")), NULL, NULL, uint_(0), NULL, NULL, NULL,
@@ -238,6 +239,15 @@ final class Manager : Link
         until('\x12');
         until('\x12');
         send(list('\x13', uint_(0), uint_(2048), uint_(0), uint_(2048), uint_(1), uint_(0), uint_(1_000_000))); // flow
+    }
+
+    /// Delete, or look at, what is at this path; the status the server answers.
+    string ask(string method, string path) { return ask(method, path, "\x40"); }
+
+    string bind(string source, string queue)
+    {
+        return ask("POST", "/bindings", fields(text("source"), text(source), text("binding_key"), text("k"), text("destination_queue"), text(queue),
+                text("arguments"), fields()));
     }
 
     /// The status the server answers.

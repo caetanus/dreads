@@ -15,6 +15,7 @@ import dreads.hot : hotText;
 
 import dreads.aclcat : AclCat, gCmdCats, aclCatBit;
 import dreads.mem : mallocDup, freeSlice;
+import dreads.awssign : Signed;
 import dreads.resp : RVal;
 import emplace.vector : Vector;
 
@@ -316,6 +317,18 @@ struct AclPerm
     }
 }
 
+/// Made of a password at `>password`, the only moment it is there to be read.
+struct Verifiers
+{
+    // SCRAM-SHA-256/512 (Kafka): one salt for both
+    ubyte[16] scramSalt;
+    uint scramIter;
+    ubyte[32] scram256Stored, scram256Server;
+    ubyte[64] scram512Stored, scram512Server;
+    ubyte[64] aws; // signatures of AWS (SQS): dreads.awssign
+    bool hasScram, hasAws;
+}
+
 /// An ACL user.
 struct AclUser
 {
@@ -324,14 +337,9 @@ struct AclUser
     bool enabled;
     bool nopass;
     Vector!(const(char)[]) passwords; // malloc'd hashes (Argon2id PHC or sha256 hex)
-    // SCRAM verifiers (Kafka SASL SCRAM-SHA-256/512) — derived at `>password`
-    // time, the only moment the plaintext exists. One credential per user
-    // (the LAST password set wins), one salt shared by both digests.
-    ubyte[16] scramSalt;
-    uint scramIter;
-    ubyte[32] scram256Stored, scram256Server;
-    ubyte[64] scram512Stored, scram512Server;
-    bool hasScram;
+    // Of each password (at the same place): what checks it where the client does not send it. It goes with it.
+    // Null: the password was given as a hash.
+    Vector!(Verifiers*) verifiers;
     AclPerm root;
     // `(rules)`: other sets of permissions, each on its own. A command is allowed that the root or one
     // of them allows whole. Each is a user without a name, of whom only `root` counts.
@@ -342,6 +350,8 @@ struct AclUser
         freeSlice(name);
         foreach (i; 0 .. passwords.length)
             freeSlice(passwords[i]);
+        foreach (i; 0 .. verifiers.length)
+            wipe(verifiers[i]);
         clearSelectors();
     }
 
@@ -605,6 +615,13 @@ private bool applyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] er
         // sv256>:<b64 st512>:<b64 sv512> — verifiers verbatim, no re-derive
         import dreads.tls : b64dec;
 
+        auto v = lastVerifiers(u);
+        if (v is null)
+        {
+            err = "malformed";
+            return false;
+        }
+
         auto rest = tok[6 .. $];
         const(char)[][6] parts;
         size_t np, st;
@@ -635,30 +652,46 @@ private bool applyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] er
         auto salt = b64dec(parts[1], db[0 .. 24]);
         bool ok = salt !is null && salt.length == 16;
         if (ok)
-            u.scramSalt[] = salt[0 .. 16];
+            v.scramSalt[] = salt[0 .. 16];
         auto s256 = b64dec(parts[2], db[0 .. 48]);
         ok = ok && s256 !is null && s256.length == 32;
         if (ok)
-            u.scram256Stored[] = s256[0 .. 32];
+            v.scram256Stored[] = s256[0 .. 32];
         auto v256 = b64dec(parts[3], db[0 .. 48]);
         ok = ok && v256 !is null && v256.length == 32;
         if (ok)
-            u.scram256Server[] = v256[0 .. 32];
+            v.scram256Server[] = v256[0 .. 32];
         auto s512 = b64dec(parts[4], db[0 .. 80]);
         ok = ok && s512 !is null && s512.length == 64;
         if (ok)
-            u.scram512Stored[] = s512[0 .. 64];
+            v.scram512Stored[] = s512[0 .. 64];
         auto v512 = b64dec(parts[5], db[0 .. 80]);
         ok = ok && v512 !is null && v512.length == 64;
         if (ok)
-            u.scram512Server[] = v512[0 .. 64];
+            v.scram512Server[] = v512[0 .. 64];
         if (!ok)
         {
             err = "malformed";
             return false;
         }
-        u.scramIter = iter;
-        u.hasScram = true;
+        v.scramIter = iter;
+        v.hasScram = true;
+        return true;
+    }
+    if (tok.length > 5 && tok[0 .. 5] == "aws4=")
+    {
+        import dreads.tls : b64dec;
+
+        ubyte[96] db = void;
+        auto v = lastVerifiers(u);
+        auto k = tok.length == 5 + 88 ? b64dec(tok[5 .. $], db[]) : null;
+        if (v is null || k is null || k.length != 64)
+        {
+            err = "malformed";
+            return false;
+        }
+        v.aws[] = k[0 .. 64];
+        v.hasAws = true;
         return true;
     }
 
@@ -667,21 +700,32 @@ private bool applyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] er
     case '(':
         return addSelector(u, tok, err, logged);
     case '>':
-        u.nopass = false;
-        u.passwords.put(cast(const(char)[]) mallocDup(hashPassword(tok[1 .. $])));
         {
-            // SCRAM credential (Kafka drop-in): salt + verifiers for both
-            // digests, derived NOW — replay carries them via the scram= token
+            import dreads.awssign : keep;
             import dreads.tls : scramDerive, tlsRandBytes;
 
-            if (tlsRandBytes(u.scramSalt))
+            const pass = tok[1 .. $];
+            u.nopass = false;
+            foreach (i; 0 .. u.passwords.length)
+                if (verifyPassword(pass, u.passwords[i]))
+                {
+                    if (u.verifiers[i] !is null)
+                        return true; // it is there already, and once is enough: `<` has to take it away
+                    removePasswordAt(u, i);
+                    break;
+                }
+            addPassword(u, hashPassword(pass));
+            if (auto v = lastVerifiers(u))
             {
-                u.scramIter = 4096;
-                scramDerive(tok[1 .. $], u.scramSalt, u.scramIter, false,
-                        u.scram256Stored, u.scram256Server);
-                scramDerive(tok[1 .. $], u.scramSalt, u.scramIter, true,
-                        u.scram512Stored, u.scram512Server);
-                u.hasScram = true;
+                v.aws = keep(pass);
+                v.hasAws = true;
+                if (tlsRandBytes(v.scramSalt))
+                {
+                    v.scramIter = 4096;
+                    scramDerive(pass, v.scramSalt, v.scramIter, false, v.scram256Stored, v.scram256Server);
+                    scramDerive(pass, v.scramSalt, v.scramIter, true, v.scram512Stored, v.scram512Server);
+                    v.hasScram = true;
+                }
             }
         }
         return true;
@@ -698,7 +742,10 @@ private bool applyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] er
                 return false;
             }
             u.nopass = false;
-            u.passwords.put(cast(const(char)[]) mallocDup(h));
+            foreach (i; 0 .. u.passwords.length)
+                if (u.passwords[i] == h)
+                    return true;
+            addPassword(u, h);
             return true;
         }
     case '<':
@@ -713,9 +760,9 @@ private bool applyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] er
         return false;
     case '!':
         {
-            // remove a password by its (SHA-256 hex) hash
+            // remove a password by its hash, as ACL GETUSER tells it
             auto h = tok[1 .. $];
-            if (!isSha256Hex(h))
+            if (!isSha256Hex(h) && !(h.length >= 7 && h[0 .. 7] == "$argon2"))
             {
                 err = BAD_HASH;
                 return false;
@@ -1112,16 +1159,60 @@ private void clearPasswords(AclUser* u) @nogc nothrow @trusted
     foreach (i; 0 .. u.passwords.length)
         freeSlice(u.passwords[i]);
     u.passwords.clear();
+    foreach (i; 0 .. u.verifiers.length)
+        wipe(u.verifiers[i]);
+    u.verifiers.clear();
 }
 
-/// Remove the password hash at `idx` (order-agnostic swap-remove).
+/// What checks a password goes with it: one that was taken away opens no door at all.
 private void removePasswordAt(AclUser* u, size_t idx) @nogc nothrow @trusted
 {
     freeSlice(u.passwords[idx]);
-    immutable last = u.passwords.length - 1;
-    if (idx != last)
-        u.passwords[idx] = u.passwords[last];
+    wipe(u.verifiers[idx]);
+    foreach (i; idx .. u.passwords.length - 1) // (in the order they came: SCRAM is told of the last)
+    {
+        u.passwords[i] = u.passwords[i + 1];
+        u.verifiers[i] = u.verifiers[i + 1];
+    }
     u.passwords.popBack();
+    u.verifiers.popBack();
+}
+
+private void addPassword(AclUser* u, scope const(char)[] hash) @nogc nothrow @trusted
+{
+    u.passwords.put(cast(const(char)[]) mallocDup(hash));
+    u.verifiers.put(cast(Verifiers*) null);
+}
+
+/// Those of the last password, made if there are none; null: no password, or no memory.
+private Verifiers* lastVerifiers(AclUser* u) @nogc nothrow @trusted
+{
+    import core.stdc.stdlib : calloc;
+
+    if (u.verifiers.length == 0)
+        return null;
+    if (u.verifiers[u.verifiers.length - 1] is null)
+        u.verifiers[u.verifiers.length - 1] = cast(Verifiers*) calloc(1, Verifiers.sizeof);
+    return u.verifiers[u.verifiers.length - 1];
+}
+
+private void wipe(Verifiers* v) @nogc nothrow @trusted
+{
+    import core.stdc.stdlib : free;
+
+    if (v is null)
+        return;
+    (cast(ubyte*) v)[0 .. Verifiers.sizeof] = 0;
+    free(v);
+}
+
+/// What SCRAM is to be spoken with: of the last password it can be. Null: of none.
+const(Verifiers)* aclScram(const(AclUser)* u) @nogc nothrow @trusted
+{
+    foreach_reverse (i; 0 .. u.verifiers.length)
+        if (u.verifiers[i] !is null && u.verifiers[i].hasScram)
+            return u.verifiers[i];
+    return null;
 }
 
 private void freeKeyPats(AclUser* u) @nogc nothrow @trusted
@@ -1747,6 +1838,87 @@ private const(char)[] deniedKeyIx(const(AclUser)* u, int idx, scope const(char)[
     return denied;
 }
 
+// --- the other protocols -----------------------------------------------------
+
+/// What an operation of another protocol does to the thing it names (a queue, an exchange, a topic, a group: asked
+/// about as a key; what is published to: as a channel). For a right to it, it is the command of the engine that does
+/// as much: whoever may not LPOP takes nothing out of a queue either, in no protocol.
+enum Does : ubyte
+{
+    put, take, read, make, drop, look, // of keys
+    publish, subscribe // of channels
+}
+
+private struct DoesAs
+{
+    string command;
+    bool read, write;
+}
+
+private static immutable DoesAs[Does.max + 1] DOES = [
+    Does.put: DoesAs("rpush", false, true), Does.take: DoesAs("lpop", true, false), Does.read: DoesAs("xread", true, false),
+    Does.make: DoesAs("hset", false, true), Does.drop: DoesAs("del", false, true), Does.look: DoesAs("exists", false, false), // (any of the two)
+    Does.publish: DoesAs("publish"), Does.subscribe: DoesAs("subscribe")];
+
+private static immutable int[Does.max + 1] DOES_AT = () {
+    int[Does.max + 1] at;
+    foreach (i, ref d; DOES)
+    {
+        at[i] = aclCmdIndex(d.command);
+        assert(at[i] >= 0);
+    }
+    return at;
+}();
+
+/// The one place where the other protocols ask. Command and name have to be of ONE set of permissions, as for a
+/// command (proof/acl). No user: there are none at all.
+pragma(inline, true)
+bool aclMayDo(const(AclUser)* u, Does what, scope const(char)[] name, bool pattern = false) @nogc nothrow @trusted
+{
+    // (most may do anything: no call for them)
+    return u is null || bitGet(u.root.allowed, DOES_AT[what])
+        && (what < Does.publish ? u.root.allKeys : u.root.allChannels && u.root.denyChanPats.length == 0)
+        || aclMayDoThis(u, what, name, pattern);
+}
+
+private bool aclMayDoThis(const(AclUser)* u, Does what, scope const(char)[] name, bool pattern) @nogc nothrow @trusted
+{
+    return mayDo(u, what, name, pattern) || mayDoBySelector(u, what, name, pattern);
+}
+
+/// The same of everything there is, whatever its name.
+bool aclMayDoToAll(const(AclUser)* u, Does what) @nogc nothrow @trusted
+{
+    static bool may(const(AclUser)* s, Does what) { return s.root.allKeys && bitGet(s.root.allowed, DOES_AT[what]); }
+
+    if (u is null || may(u, what))
+        return true;
+    foreach (i; 0 .. u.selectors.length)
+        if (may(u.selectors[i], what))
+            return true;
+    return false;
+}
+
+private bool mayDo(const(AclUser)* set, Does what, scope const(char)[] name, bool pattern) @nogc nothrow @trusted
+{
+    return bitGet(set.root.allowed, DOES_AT[what]) && (what >= Does.publish ? rootMayChannel(set, name, pattern)
+        : rootMayKey(set, name, DOES[what].read, DOES[what].write));
+}
+
+private bool mayDoBySelector(const(AclUser)* u, Does what, scope const(char)[] name, bool pattern) @nogc nothrow @trusted
+{
+    foreach (i; 0 .. u.selectors.length)
+        if (mayDo(u.selectors[i], what, name, pattern))
+            return true;
+    return false;
+}
+
+/// May they say who has which rights (also those of Kafka's own lists)?
+bool aclMayChangeRights(const(AclUser)* u) @nogc nothrow @trusted
+{
+    return u is null || u.root.allKeys && aclCanRunCmdSub(u, aclCmdIndex("acl"), "setuser");
+}
+
 // --- database (db=) permission checks ---------------------------------------
 
 /// Can this user touch database `dbid`? `allDbs` (the default) allows every db;
@@ -2330,6 +2502,52 @@ bool aclDbToken(const(AclUser)* u, ref ByteBuffer tb) @trusted nothrow @nogc
 
 import dreads.resp : repArrayHeader, repBulk, RVal;
 
+/// (An older dreads knows but the last scram=, and passes over aws4=.)
+private void tellVerifiers(const(Verifiers)* v, ref ByteBuffer o) @trusted nothrow @nogc
+{
+    import dreads.tls : b64enc;
+
+    static ByteBuffer tb; // TLS
+    if (v.hasAws)
+    {
+        char[96] ab = void;
+        tb.clear();
+        tb.append("aws4=");
+        tb.append(b64enc(v.aws, ab));
+        repBulk(o, cast(const(char)[]) tb.data);
+    }
+    if (v.hasScram)
+    {
+
+        char[96] eb = void;
+        char[16] ib = void;
+        tb.clear();
+        tb.append("scram=");
+        size_t il = 0;
+        uint iv = v.scramIter;
+        char[10] tmp = void;
+        do
+        {
+            tmp[il++] = cast(char)('0' + iv % 10);
+            iv /= 10;
+        }
+        while (iv);
+        foreach_reverse (k; 0 .. il)
+            tb.append(tmp[k .. k + 1]);
+        tb.append(":");
+        tb.append(b64enc(v.scramSalt, eb));
+        tb.append(":");
+        tb.append(b64enc(v.scram256Stored, eb));
+        tb.append(":");
+        tb.append(b64enc(v.scram256Server, eb));
+        tb.append(":");
+        tb.append(b64enc(v.scram512Stored, eb));
+        tb.append(":");
+        tb.append(b64enc(v.scram512Server, eb));
+        repBulk(o, cast(const(char)[]) tb.data);
+    }
+}
+
 /// RESP-encode the canonical `ACL SETUSER <name> reset …` that fully rebuilds
 /// this user from scratch — the deterministic, idempotent propagation form for
 /// the AOF/raft log. Passwords go in verbatim as `#<stored-hash>` (already
@@ -2341,8 +2559,9 @@ void aclEncodeCanonicalSetuser(const(AclUser)* u, ref ByteBuffer o) @trusted not
     if (u.nopass)
         n++;
     n += u.passwords.length;
-    if (u.hasScram)
-        n++;
+    foreach (i; 0 .. u.verifiers.length)
+        if (u.verifiers[i] !is null)
+            n += u.verifiers[i].hasScram + u.verifiers[i].hasAws;
     n += u.root.allKeys ? 1 : u.root.keyPats.length;
     n += (u.root.allChannels ? 1 : u.root.chanPats.length) + u.root.denyChanPats.length;
     if (!u.root.allDbs)
@@ -2366,37 +2585,8 @@ void aclEncodeCanonicalSetuser(const(AclUser)* u, ref ByteBuffer o) @trusted not
         tb.append("#");
         tb.append(u.passwords[i]);
         repBulk(o, cast(const(char)[]) tb.data);
-    }
-    if (u.hasScram)
-    {
-        import dreads.tls : b64enc;
-
-        char[96] eb = void;
-        char[16] ib = void;
-        tb.clear();
-        tb.append("scram=");
-        size_t il = 0;
-        uint iv = u.scramIter;
-        char[10] tmp = void;
-        do
-        {
-            tmp[il++] = cast(char)('0' + iv % 10);
-            iv /= 10;
-        }
-        while (iv);
-        foreach_reverse (k; 0 .. il)
-            tb.append(tmp[k .. k + 1]);
-        tb.append(":");
-        tb.append(b64enc(u.scramSalt, eb));
-        tb.append(":");
-        tb.append(b64enc(u.scram256Stored, eb));
-        tb.append(":");
-        tb.append(b64enc(u.scram256Server, eb));
-        tb.append(":");
-        tb.append(b64enc(u.scram512Stored, eb));
-        tb.append(":");
-        tb.append(b64enc(u.scram512Server, eb));
-        repBulk(o, cast(const(char)[]) tb.data);
+        if (auto v = u.verifiers[i]) // right after the password they are of
+            tellVerifiers(v, o);
     }
     if (u.root.allKeys)
         repBulk(o, "~*");
@@ -2551,6 +2741,17 @@ bool aclLogin(scope const(char)[] user, scope const(char)[] pass, out AclUser* u
     return true;
 }
 
+/// The user that signed so, if it is one and that is a password of theirs; null: not.
+AclUser* aclSigned(ref const Signed r) nothrow @nogc @trusted
+{
+    auto u = aclUser(r.user);
+    if (u !is null && u.enabled)
+        foreach (i; 0 .. u.verifiers.length)
+            if (u.verifiers[i] !is null && u.verifiers[i].hasAws && r.by(u.verifiers[i].aws))
+                return u;
+    return null;
+}
+
 // --- global registry ---------------------------------------------------------
 
 import dreads.dict : Dict;
@@ -2629,6 +2830,15 @@ AclUser* aclUser(scope const(char)[] name) @nogc nothrow
 {
     auto pp = gUsers.get(name);
     return pp ? *pp : null;
+}
+
+/// `default`, which is never deleted. Null: there are no users at all.
+AclUser* aclDefault() @nogc nothrow
+{
+    static AclUser* it; // TLS, as they are
+    if (it is null)
+        it = aclUser("default");
+    return it;
 }
 
 /// The user, creating a fresh disabled one if absent (ACL SETUSER semantics).
@@ -3268,4 +3478,55 @@ unittest
     assert(newest.updated == 3000);
     assert(gAclDeniedCmd == a0 + 3); // every attempt counted for metrics
     aclLogReset();
+}
+
+unittest // what checks a password goes with it, and is told in the log with it
+{
+    import dreads.awssign : keep;
+    import dreads.resp : parseValue, ParseStatus;
+    import dreads.mem : Arena;
+
+    auto u = aclNewUser("v"), w = aclNewUser("w");
+    const(char)[] err;
+    void rule(AclUser* x, string r) { assert(aclApplyRule(x, r, err), r); }
+
+    static size_t hasAws(const(AclUser)* x, string pass)
+    {
+        const k = keep(pass);
+        size_t n;
+        foreach (i; 0 .. x.verifiers.length)
+            n += x.verifiers[i] !is null && x.verifiers[i].hasAws && x.verifiers[i].aws == k;
+        return n;
+    }
+
+    rule(u, "on");
+    rule(u, ">a");
+    const first = *aclScram(u);
+    rule(u, ">b");
+    rule(u, ">a"); // again
+    assert(u.passwords.length == 2 && u.verifiers.length == 2 && hasAws(u, "a") == 1 && hasAws(u, "b") == 1);
+    const second = *aclScram(u);
+    assert(second.scram256Stored != first.scram256Stored);
+
+    ByteBuffer o;
+    aclEncodeCanonicalSetuser(u, o);
+    Arena ar;
+    size_t pos;
+    RVal v;
+    assert(parseValue(o.data, pos, ar, v) == ParseStatus.ok && pos == o.data.length);
+    foreach (ref r; v.arr[3 .. $])
+        assert(aclApplyRule(w, r.str, err, true), r.str);
+    assert(w.verifiers.length == 2 && hasAws(w, "a") == 1 && hasAws(w, "b") == 1 && aclScram(w).scram512Server == second.scram512Server);
+
+    rule(w, "<b");
+    assert(hasAws(w, "b") == 0 && hasAws(w, "a") == 1 && aclScram(w).scram256Stored == first.scram256Stored);
+    rule(w, "!" ~ w.passwords[0].idup);
+    assert(w.passwords.length == 0 && w.verifiers.length == 0 && aclScram(w) is null);
+    rule(u, "resetpass");
+    assert(aclScram(u) is null && u.verifiers.length == 0);
+    rule(u, ">c");
+    rule(u, "nopass");
+    assert(aclScram(u) is null);
+    aclFreeUser(u);
+    aclFreeUser(w);
 }

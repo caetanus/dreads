@@ -74,9 +74,9 @@ would expect from swapping a managed cloud service for one process.
 
 ### Divergent by design — these will stay
 
-- **No AWS authentication.** SigV4 signatures on the request are **not verified**
-  — any credentials are accepted. dreads is meant to run inside your trust
-  boundary (or behind your own gateway), not exposed as a public AWS endpoint.
+- **Users are those of the server.** Signature Version 4 is checked as soon as there is a password or a second
+  user: the access key id is the name of an ACL user, the secret key their password (see [ACCESS.md](ACCESS.md)).
+  With neither, any credentials are accepted. There are no IAM policies, no session tokens and no presigned URLs.
 - **Durability is the AOF (everysec), not AWS's managed redundancy.** A confirmed
   send is in memory + written to the AOF, fsync within 1s / on clean shutdown —
   not the cloud service's cross-AZ 11-nines. Redundancy, if you want it, is
