@@ -1,5 +1,8 @@
 module dreads.amqp;
 
+import dreads.stats : Flows;
+
+import dreads.acl : aclMayDo, aclMayDoToAll, AclUser, Does;
 import dreads.fair : letOthers;
 import dreads.tls : TlsLeg, legPump, legTake, legDrainInto, legSend;
 
@@ -449,7 +452,7 @@ public void queueKey(scope const(char)[] q, ref ByteBuffer o) @nogc nothrow
 /// The backing list for one priority LEVEL of a queue. Level 0 IS the queue's
 /// own key, so a queue without x-max-priority is byte-identical to what it was
 /// and no other call site has to know about levels.
-private void queueKeyPrio(scope const(char)[] q, uint lvl, ref ByteBuffer o) @nogc nothrow
+package void queueKeyPrio(scope const(char)[] q, uint lvl, ref ByteBuffer o) @nogc nothrow
 {
     queueKey(q, o);
     if (lvl == 0)
@@ -1092,6 +1095,144 @@ public void amqpBindingsSnapshot(ref ByteBuffer o) nothrow @trusted
             o.appendByte('\n');
         }
 }
+
+version (DreadsDashboard)
+{
+    /// For the dashboard: this thread's connections of both protocols, and what each queue has at them.
+    package void amqpLive(ref ByteBuffer o) nothrow @trusted
+    {
+        import dreads.amqp10 : a10Live;
+        import dreads.skinview : jsonField, jsonName, jsonNext, jsonNumber, jsonText, MOST;
+
+        long[string] held; // queue -> delivered and not settled
+        size_t n;
+        o.append(`{"conns":[`);
+        try
+        {
+            foreach (c; gConnsById)
+            {
+                if (!c.opened)
+                    continue; // (it is one of AMQP 1.0, or on its way)
+                foreach (t, ref u; c.unacked)
+                    held[u.queue]++;
+                if (++n > MOST)
+                    continue;
+                jsonNext(o);
+                o.append("{");
+                jsonField(o, "name", c.peerName[0 .. c.peerNameLen]);
+                jsonField(o, "user", c.loginUser[0 .. c.loginUserLen]);
+                jsonField(o, "proto", "0-9-1");
+                jsonField(o, "channels", c.chans.length);
+                jsonField(o, "consumers", c.consumerCount);
+                jsonField(o, "unacked", c.unacked.length);
+                o.append("}");
+            }
+            a10Live(o, held, n);
+            o.append("]");
+            jsonField(o, "count", n);
+            jsonName(o, "flows");
+            tFlows.tell(o);
+            jsonName(o, "unacked");
+            o.append("{");
+            bool more;
+            foreach (q, k; held)
+            {
+                if (more)
+                    o.append(",");
+                more = true;
+                jsonText(o, q);
+                o.append(":");
+                jsonNumber(o, k);
+            }
+        }
+        catch (Exception)
+        {
+        }
+        o.append("}}");
+    }
+
+    /// ditto, what every thread knows: the queues, the exchanges and the bindings. `names`: a byte for the
+    /// priorities of each queue told, four for the length of its name, the name.
+    package void amqpKnown(ref ByteBuffer o, ref ByteBuffer names) nothrow @trusted
+    {
+        import dreads.skinview : jsonField, jsonFlag, jsonNext, MOST;
+
+        static immutable string[4] KINDS = ["direct", "fanout", "topic", "headers"];
+        size_t n;
+        o.append(`{"queues":[`);
+        foreach (q, there; gQueues)
+        {
+            if (!there || ++n > MOST)
+                continue;
+            jsonNext(o);
+            o.append("{");
+            jsonField(o, "name", q);
+            immutable f = q in gQueueFlags ? gQueueFlags[q] : 0;
+            jsonFlag(o, "durable", (f & 2) != 0);
+            jsonFlag(o, "exclusive", (f & 4) != 0);
+            jsonFlag(o, "autoDelete", (f & 8) != 0);
+            jsonField(o, "consumers", consumersOf(q));
+            uint levels;
+            if (auto m = q in gQueueMeta)
+            {
+                levels = m.maxPrio;
+                if (m.maxPrio)
+                    jsonField(o, "priorities", m.maxPrio);
+                if (m.ttlSet)
+                    jsonField(o, "ttl", m.ttlMs);
+                if (m.expSet)
+                    jsonField(o, "expires", m.expMs);
+                if (m.maxLen)
+                    jsonField(o, "maxLength", m.maxLen - 1);
+                if (m.maxBytes)
+                    jsonField(o, "maxBytes", m.maxBytes - 1);
+                if (m.dlxSet)
+                    jsonField(o, "deadTo", m.dlx);
+                if (m.delLimit)
+                    jsonField(o, "deliveryLimit", m.delLimit - 1);
+                if (m.single)
+                    jsonFlag(o, "single", true);
+            }
+            o.append("}");
+            names.appendByte(cast(char) levels);
+            putU32(names, cast(uint) q.length);
+            names.append(q);
+        }
+        o.append("]");
+        jsonField(o, "queueCount", n);
+        n = 0;
+        o.append(`,"exchanges":[`);
+        foreach (x, t; gExchanges)
+        {
+            if (x.length == 0 || ++n > MOST)
+                continue;
+            jsonNext(o);
+            o.append("{");
+            jsonField(o, "name", x);
+            jsonField(o, "type", KINDS[t]);
+            o.append("}");
+        }
+        o.append(`],"bindings":[`);
+        n = 0;
+        foreach (x, ref all; gBindings)
+            foreach (ref b; all)
+            {
+                if (!b.alive || ++n > MOST)
+                    continue;
+                jsonNext(o);
+                o.append("{");
+                jsonField(o, "from", x);
+                jsonField(o, "to", b.queue);
+                jsonFlag(o, "exchange", b.toExchange);
+                jsonField(o, "key", b.key);
+                o.append("}");
+            }
+        o.append("]");
+        jsonField(o, "bindingCount", n);
+        o.append("}");
+    }
+}
+
 private string[string] gExchangeAE; // TLS: exchange -> alternate-exchange (replicated via op-1)
 /// Last op seq per exchange NAME. A deleted exchange is removed from gExchanges
 /// but keeps its seq here (tombstone) so a stale lower-seq declare is rejected.
@@ -1769,6 +1910,7 @@ public void amqpApplyCtl(scope const(ubyte)[] p) nothrow @trusted
             }
             gQueueOwner.remove(cast(string) ex); // exclusivity dies with the queue
             gQueueMeta.remove(cast(string) ex); // dlx/ttl die with the queue too
+            tFlows.forget(ex);
             gQueueOldArgs.remove(cast(string) ex);
             gQueueFlags.remove(cast(string) ex);
             gQueueLease.remove(cast(string) ex); // x-expires state dies too
@@ -1870,6 +2012,8 @@ private long tPubMemoMaxLen; // gQueueMeta.maxLen (bound+1 encoding; 0 = unset)
 private ubyte tPubMemoOverflow; // gQueueMeta.overflow, memoised with maxLen
 private long tPubMemoMaxBytes; // gQueueMeta.maxBytes (bound+1; 0 = unset)
 private ulong tPubMemoEpoch = ulong.max;
+private Flows.Flow* tPubMemoFlow;
+package Flows tFlows;
 
 /// True iff `q` names a queue that is currently declared (op 8, not yet op 9)
 /// on this shard. The registry is broadcast-replicated with LWW seq ordering,
@@ -3796,6 +3940,8 @@ private final class AmqpConn
     // frozen per-command gClock behind nowMs() would leave stale stamps)
     bool hbStarted;  // the sender fiber is spawned exactly once
     const(void)* aclAuth; // authenticated ACL user (AclUser*); null = legacy accept-any
+    ulong stamp; // the time that is put on the messages, taken anew for each read and every 64 of them
+    uint stamps;
     bool opened; // connection.open-ok sent; data-plane classes gated behind this when ACL configured
     // NEGOTIATED max frame size. Starts at the spec's frame-min-size (4096):
     // until tune-ok lands, a peer frame beyond that is a negotiation-phase
@@ -3895,6 +4041,19 @@ private bool refuse(AmqpConn c, ref ByteBuffer o, ushort chan, ushort code, usho
     channelClose(o, chan, code, t.data.asChars, cls, mth);
     c.chans.remove(chan);
     return true;
+}
+
+/// Has who is logged in here the right to do this? (See Does in acl.d.)
+pragma(inline, true)
+private bool may(AmqpConn c, Does what, scope const(char)[] name) nothrow @nogc @trusted
+{
+    return aclMayDo(cast(const(AclUser)*) c.aclAuth, what, name);
+}
+
+private bool denied(AmqpConn c, ref ByteBuffer o, ushort chan, scope const(char)[] name, ushort cls, ushort mth) nothrow
+{
+    return refuse(c, o, chan, 403, cls, mth, "ACCESS_REFUSED - access to '", name, "' in vhost '/' refused for user '",
+            c.loginUser[0 .. c.loginUserLen], "'");
 }
 
 private bool noQueue(AmqpConn c, ref ByteBuffer o, ushort chan, scope const(char)[] q, ushort cls, ushort mth) nothrow
@@ -4468,6 +4627,7 @@ public void serveAmqpClient(TCPConnection tcp, bool tls = false) nothrow
             }
         }
 
+        c.stamps = 0;
         size_t pos = 0;
         for (;;)
         {
@@ -4776,14 +4936,14 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 return noArgs(c, o, p);
         }
     }
-    // HANDSHAKE GATE: with an ACL configured (aclUserCount()>1), no class other
+    // HANDSHAKE GATE: where a client has to say who it is, no class other
     // than connection (10) may be dispatched until connection.open-ok has been
-    // sent. Legacy accept-any (aclUserCount()<=1) leaves the gate open (unchanged).
+    // sent. Else the gate is open.
     if (cls != 10 && !c.opened)
     {
-        import dreads.acl : aclUserCount;
+        import dreads.acl : aclLoginNeeded;
 
-        if (aclUserCount() > 1)
+        if (aclLoginNeeded())
         {
             connectionClose(c, o, 503, "COMMAND_INVALID - expected connection.open", cast(ushort) cls, 0);
             return true;
@@ -4805,7 +4965,7 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 // accept-any behavior; once ACL users exist, an unknown user,
                 // a disabled one, or a wrong password is a 403 ACCESS_REFUSED
                 // connection close (RabbitMQ's authentication_failure_close).
-                import dreads.acl : aclUser, aclCheckPassword, aclUserCount;
+                import dreads.acl : aclLogin, AclUser;
 
                 const(char)[] auser, apass;
                 if (saslMech == "AMQPLAIN")
@@ -4842,13 +5002,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                         apass = sr[z2 + 1 .. $];
                     }
                 }
-                auto au = aclUser(auser.length ? auser : "default");
-                // Legacy accept-any until the operator actually CONFIGURES
-                // users: a fresh dreads seeds only the nopass `default` user,
-                // and virtually every AMQP client sends guest/guest — refusing
-                // them on an unconfigured broker would break existing deploys.
-                immutable aclOff = aclUserCount() <= 1;
-                if (!aclOff && (au is null || !au.enabled || !aclCheckPassword(au, apass)))
+                AclUser* au;
+                if (!aclLogin(auser, apass, au))
                 {
                     // the polite 403-in-handshake is OPT-IN: only clients
                     // advertising the authentication_failure_close capability
@@ -5045,6 +5200,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
             if (passive)
             {
                 // existence probe: a passive declare never creates or type-checks
+                if (ex.length && !may(c, Does.look, ex))
+                    return denied(c, o, chan, ex, 40, 10);
                 if (ex.length == 0)
                     return refuse(c, o, chan, 403, 40, 10, "ACCESS_REFUSED - operation not permitted on the default exchange");
                 if (cast(string) ex !in gExchanges)
@@ -5056,6 +5213,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
             // [bug 22101] the default exchange cannot be (re)declared: 403
             if (ex.length == 0)
                 return refuse(c, o, chan, 403, 40, 10, "ACCESS_REFUSED - operation not permitted on the default exchange");
+            if (!may(c, Does.make, ex))
+                return denied(c, o, chan, ex, 40, 10);
             if (!validExType(typ))
                 return refuse(c, o, chan, 406, 40, 10, "PRECONDITION_FAILED - ", typ.length ? "unknown" : "invalid", " exchange type '", typ, "'");
             auto exArgsTbl = r.tableRaw();
@@ -5063,6 +5222,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 return refuse(c, o, chan, 406, 40, 10, "PRECONDITION_FAILED - invalid type '", typeIn(exArgsTbl, "alternate-exchange"),
                         "' for arg 'alternate-exchange' in exchange '", ex, "' in vhost '/'");
             auto aeName = tableGetStr(exArgsTbl, "alternate-exchange");
+            if (aeName.length && !may(c, Does.put, aeName)) // (messages will go on to it, with nobody asked)
+                return denied(c, o, chan, aeName, 40, 10);
             auto names = Names(true, ex, null);
             if (cast(string) ex in gExchanges)
             {
@@ -5090,20 +5251,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 c.chans.remove(chan);
                 return true;
             }
-            {
-                import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
-
-                if (aclUserCount() > 1) // per-op ACL on the exchange
-                {
-                    auto au = cast(const(AclUser)*) c.aclAuth;
-                    if (au !is null && !aclCanAccessKey(au, ex, false, true))
-                    {
-                        channelClose(o, chan, 403, "ACCESS_REFUSED - access to exchange refused", 40, 20);
-                        c.chans.remove(chan);
-                        return true;
-                    }
-                }
-            }
+            if (!may(c, Does.drop, ex))
+                return denied(c, o, chan, ex, 40, 20);
             if (reserved(ex))
                 return refuse(c, o, chan, 403, 40, 20, "ACCESS_REFUSED - deletion of system exchange '", ex, "' in vhost '/' not allowed");
             if ((dbits & 1) && exchangeHasLiveBindings(cast(string) ex))
@@ -5130,6 +5279,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
             auto bindArgs = r.tableRaw();
             if (dest.length == 0 || source.length == 0)
                 return refuse(c, o, chan, 403, 40, 30, "ACCESS_REFUSED - operation not permitted on the default exchange");
+            if (!may(c, Does.make, dest) || !may(c, Does.read, source))
+                return denied(c, o, chan, may(c, Does.make, dest) ? source : dest, 40, 30);
             foreach (x; [source, dest])
                 if (cast(string) x !in gExchanges)
                     return noExchange(c, o, chan, x, 40, 30);
@@ -5148,6 +5299,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
             cast(void) r.tableRaw();
             if (dest.length == 0 || source.length == 0)
                 return refuse(c, o, chan, 403, 40, 40, "ACCESS_REFUSED - operation not permitted on the default exchange");
+            if (!may(c, Does.make, dest) || !may(c, Does.read, source))
+                return denied(c, o, chan, may(c, Does.make, dest) ? source : dest, 40, 40);
             ctlBroadcast(7, source, dest, rk); // op 7: drop the e2e binding
             try
                 autoDeleteExchangeSweep([cast(string) source.idup]);
@@ -5202,6 +5355,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                         method(o, chan, 50, 11, (ref ByteBuffer b) @nogc nothrow { putShortStr(b, qq); putU32(b, 0); putU32(b, 1); });
                     return true;
                 }
+                if (!may(c, passive ? Does.look : Does.make, qq)) // (also one that the server names)
+                    return denied(c, o, chan, qq, 50, 10);
                 if (!passive && q.length != 0 && reserved(qq) && !queueExists(qq))
                     return refuse(c, o, chan, 403, 50, 10, "ACCESS_REFUSED - queue name '", qq, "' contains reserved prefix 'amq.*'");
                 bool legacy; // it exists, and not all it was declared with is known
@@ -5226,6 +5381,16 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     // and a routing-key without its exchange is meaningless —
                     // all inequivalent-arg 406s, like RabbitMQ.
                     immutable dk = tableStrKind(argsTbl, "x-dead-letter-exchange");
+                    if (dk > 0)
+                    {
+                        // messages will go on to it, with nobody asked: through the default exchange, to the queue
+                        // of that name (that of the routing key they came with, if none is told)
+                        auto to = tableGetStr(argsTbl, "x-dead-letter-exchange");
+                        if (to.length == 0)
+                            to = tableGetStr(argsTbl, "x-dead-letter-routing-key");
+                        if (to.length ? !may(c, Does.put, to) : !aclMayDoToAll(cast(const(AclUser)*) c.aclAuth, Does.put))
+                            return denied(c, o, chan, to, 50, 10);
+                    }
                     immutable rk2 = tableStrKind(argsTbl, "x-dead-letter-routing-key");
                     long mlV;
                     immutable mk = tableIntKind(argsTbl, "x-max-length", mlV);
@@ -5530,20 +5695,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     return noQueue(c, o, chan, q, 50, 20);
                 if (exclusiveDenied(c, chan, o, q, 50, 20))
                     return true;
-                {
-                    import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
-
-                    if (q.length && aclUserCount() > 1) // per-op ACL on the queue
-                    {
-                        auto au = cast(const(AclUser)*) c.aclAuth;
-                        if (au !is null && !aclCanAccessKey(au, q, false, true))
-                        {
-                            channelClose(o, chan, 403, "ACCESS_REFUSED - access to queue refused", 50, 20);
-                            c.chans.remove(chan);
-                            return true;
-                        }
-                    }
-                }
+                if (!may(c, Does.make, q) || !may(c, Does.read, ex))
+                    return denied(c, o, chan, may(c, Does.make, q) ? ex : q, 50, 20);
                 // headers exchange: a present x-match must be one of the four
                 // valid strings — anything else is a bind-time 406 (RabbitMQ)
                 try
@@ -5586,20 +5739,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 }
                 if (exclusiveDenied(c, chan, o, q, 50, 50))
                     return true; // another connection's exclusive queue: 405
-                {
-                    import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
-
-                    if (q.length && aclUserCount() > 1) // per-op ACL on the queue
-                    {
-                        auto au = cast(const(AclUser)*) c.aclAuth;
-                        if (au !is null && !aclCanAccessKey(au, q, false, true))
-                        {
-                            channelClose(o, chan, 403, "ACCESS_REFUSED - access to queue refused", 50, 50);
-                            c.chans.remove(chan);
-                            return true;
-                        }
-                    }
-                }
+                if (!may(c, Does.make, q) || !may(c, Does.read, ex))
+                    return denied(c, o, chan, may(c, Does.make, q) ? ex : q, 50, 50);
                 ctlBroadcast(4, ex, q, rk); // op 4: drop the matching binding
                 try
                     autoDeleteExchangeSweep([cast(string) ex.idup]);
@@ -5618,20 +5759,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     return true;
                 if (exclusiveDenied(c, chan, o, q, 50, 30))
                     return true; // another connection's exclusive queue: 405
-                {
-                    import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
-
-                    if (q.length && aclUserCount() > 1) // per-op ACL on the queue
-                    {
-                        auto au = cast(const(AclUser)*) c.aclAuth;
-                        if (au !is null && !aclCanAccessKey(au, q, false, true))
-                        {
-                            channelClose(o, chan, 403, "ACCESS_REFUSED - access to queue refused", 50, 30);
-                            c.chans.remove(chan);
-                            return true;
-                        }
-                    }
-                }
+                if (!may(c, Does.drop, q))
+                    return denied(c, o, chan, q, 50, 30);
                 static ByteBuffer pk; // TLS
                 queueKey(q, pk);
                 // stack-copy the key across gAmqpLen's yield (same hazard as
@@ -5666,20 +5795,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     return true;
                 if (exclusiveDenied(c, chan, o, q, 50, 40))
                     return true;
-                {
-                    import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
-
-                    if (q.length && aclUserCount() > 1) // per-op ACL on the queue
-                    {
-                        auto au = cast(const(AclUser)*) c.aclAuth;
-                        if (au !is null && !aclCanAccessKey(au, q, false, true))
-                        {
-                            channelClose(o, chan, 403, "ACCESS_REFUSED - access to queue refused", 50, 40);
-                            c.chans.remove(chan);
-                            return true;
-                        }
-                    }
-                }
+                if (!may(c, Does.drop, q))
+                    return denied(c, o, chan, q, 50, 40);
                 static ByteBuffer dk; // TLS
                 queueKey(q, dk);
                 // stack-copy: gAmqpLen's cross-shard hop YIELDS, and a
@@ -5776,20 +5893,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     return noQueue(c, o, chan, q, 60, 70);
                 if (exclusiveDenied(c, chan, o, q, 60, 70))
                     return true; // another connection's exclusive queue: 405
-                {
-                    import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
-
-                    if (aclUserCount() > 1) // per-op ACL: authorize READ on the queue
-                    {
-                        auto au = cast(const(AclUser)*) c.aclAuth;
-                        if (au !is null && !aclCanAccessKey(au, q, true, false))
-                        {
-                            channelClose(o, chan, 403, "ACCESS_REFUSED - read access to queue refused", 60, 70);
-                            c.chans.remove(chan);
-                            return true;
-                        }
-                    }
-                }
+                if (!may(c, Does.take, q))
+                    return denied(c, o, chan, q, 60, 70);
                 // a basic.get counts as "use": extend an x-expires lease
                 try
                     if (auto qm0 = (cast(string) q) in gQueueMeta)
@@ -5872,6 +5977,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                     recCopy.append(cast(const(char)[]) pay.data);
                     immutable remaining = gAmqpLen !is null ? gAmqpLen(getKey) : 0;
                     immutable gtag = c.nextTag++;
+                    if (auto flow = tFlows.of(q))
+                        flow.went++;
                     try
                         if (auto gch = chan in c.chans)
                             gch.lastTag = gtag; // multiple-settle window bound
@@ -5919,23 +6026,8 @@ private bool handleOpenFrame(AmqpConn c, ubyte ftype, ushort chan,
                 auto q = r.shortStr();
                 if (noCurrent(c, o, chan, q, 60, 20))
                     return true;
-                {
-                    import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
-
-                    // per-op ACL: authorize READ on the queue ONCE at consume setup
-                    // (never per delivery). The direct reply-to pseudo-queue is not
-                    // a real queue and is exempt.
-                    if (q != DIRECT_REPLY_Q && aclUserCount() > 1)
-                    {
-                        auto au = cast(const(AclUser)*) c.aclAuth;
-                        if (au !is null && !aclCanAccessKey(au, q, true, false))
-                        {
-                            channelClose(o, chan, 403, "ACCESS_REFUSED - read access to queue refused", 60, 20);
-                            c.chans.remove(chan);
-                            return true;
-                        }
-                    }
-                }
+                if (q != DIRECT_REPLY_Q && !may(c, Does.take, q))
+                    return denied(c, o, chan, q, 60, 20);
                 if (q == DIRECT_REPLY_Q)
                 {
                     // direct reply-to pseudo-queue: no-ack ONLY, at most one
@@ -6981,20 +7073,11 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
     // WRITE on the exchange being published to; for the default exchange ("")
     // authorize the routing key (= destination queue). Checked ONCE here on the
     // channel-resident operands, never per destination queue inside routeTo.
+    if (!may(c, Does.put, ch.pub.exchange.length ? ch.pub.exchange : ch.pub.rkey))
     {
-        import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
-
-        if (aclUserCount() > 1)
-        {
-            auto au = cast(const(AclUser)*) c.aclAuth;
-            auto target = ch.pub.exchange.length ? ch.pub.exchange : ch.pub.rkey;
-            if (au !is null && !aclCanAccessKey(au, target, false, true))
-            {
-                channelClose(o, chan, 403, "ACCESS_REFUSED - write access refused", 60, 40);
-                requeueAndDropChannel(c, chan);
-                return;
-            }
-        }
+        channelClose(o, chan, 403, "ACCESS_REFUSED - write access refused", 60, 40);
+        requeueAndDropChannel(c, chan);
+        return;
     }
     immutable mandatory = ch.pub.mandatory;
     // route to queues and RPUSH the framed record through the data plane. rec
@@ -7096,22 +7179,13 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
     // name directly. (Named exchanges authorize on the exchange itself, checked
     // above; CC/BCC route through that same exchange.)
     if (nCc && ch.pub.exchange.length == 0)
-    {
-        import dreads.acl : aclUserCount, aclCanAccessKey, AclUser;
-
-        if (aclUserCount() > 1)
-        {
-            auto au = cast(const(AclUser)*) c.aclAuth;
-            if (au !is null)
-                foreach (ck; ccKeys[0 .. nCc])
-                    if (!aclCanAccessKey(au, ck, false, true))
-                    {
-                        channelClose(o, chan, 403, "ACCESS_REFUSED - write access refused", 60, 40);
-                        requeueAndDropChannel(c, chan);
-                        return;
-                    }
-        }
-    }
+        foreach (ck; ccKeys[0 .. nCc])
+            if (!may(c, Does.put, ck))
+            {
+                channelClose(o, chan, 403, "ACCESS_REFUSED - write access refused", 60, 40);
+                requeueAndDropChannel(c, chan);
+                return;
+            }
     // direct reply-to: a request published with reply-to=amq.rabbitmq.reply-to
     // gets the property REWRITTEN to this channel's live reply token; without
     // an active reply consumer it is a channel 406 (RabbitMQ's fast-reply rule)
@@ -7199,7 +7273,9 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
         }
     }
     rec.clear();
-    buildRecord(*rec, cast(long) nowMs(), 0, ch.pub.rkey, effProps,
+    if (c.stamps++ % 64 == 0) // (to ask the system for every message was 5% of what one costs)
+        c.stamp = nowMs();
+    buildRecord(*rec, cast(long) c.stamp, 0, ch.pub.rkey, effProps,
             ch.pub.payload.data, ch.pub.exchange);
     if (ch.txMode)
     {
@@ -7251,6 +7327,7 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
         long mlP1;
         long mbP1;
         ubyte ovf;
+        Flows.Flow* flow;
         {
             import core.atomic : MemoryOrder, atomicLoad;
 
@@ -7262,6 +7339,7 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
                 mlP1 = tPubMemoMaxLen;
                 mbP1 = tPubMemoMaxBytes;
                 ovf = tPubMemoOverflow;
+                flow = tPubMemoFlow;
             }
             else
             {
@@ -7280,8 +7358,10 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
                     catch (Exception)
                     {
                     }
+                flow = exists ? tFlows.of(q) : null;
                 if (q.length <= tPubMemoQBuf.length)
                 {
+                    tPubMemoFlow = flow;
                     copyTo(tPubMemoQBuf[], q);
                     tPubMemoQLen = q.length;
                     tPubMemoExists = exists;
@@ -7294,6 +7374,8 @@ private void finishPublish(AmqpConn c, ushort chan, ref Channel ch, ref ByteBuff
         }
         if (!exists)
             return;
+        if (flow !is null)
+            flow.came++;
         static ByteBuffer kb3; // TLS
         queueKey(q, kb3);
         uint lvlP, mpP;
@@ -9319,7 +9401,8 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                     // basic.cancel) and exit, exactly like RabbitMQ. The queue
                     // was present when the consumer started (basic.consume 404s
                     // an unknown queue), so this fires only on a real delete.
-                    if (!queueExists(qq))
+                    // The same when its user has no right to it any more.
+                    if (!queueExists(qq) || !may(cc, Does.take, qq))
                     {
                         ByteBuffer cbuf;
                         method(cbuf, chn, 60, 30, (ref ByteBuffer b) @nogc nothrow {
@@ -9431,6 +9514,7 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                 // blocks, never per batch — and it turns a deep backlog into a
                 // few large writes instead of one write per 64 messages.
                 int burst = 0;
+                auto flow = tFlows.of(q);
                 bool late; // what came is no longer for this one
                 while (burst < 64)
                 {
@@ -9550,6 +9634,8 @@ private void startConsumer(AmqpConn c, ushort chan, scope const(char)[] q,
                         break;
                     }
                     immutable tg = cc.nextTag++;
+                    if (flow !is null)
+                        flow.went++;
                     try
                         if (auto tch2 = chn in cc.chans)
                             tch2.lastTag = tg; // multiple-settle window bound

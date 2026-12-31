@@ -102,8 +102,8 @@ dreads --port 6379 --dashboard yes            # http://127.0.0.1:6380
 
 Tabs: **overview** (live per-command rates + memory), **console**, **keys** (inspect any
 key by type), **pubsub** (channels + a batched live tail), **queues** (lists as RabbitMQ-
-style queues with real in/out rates), **streams** (groups / consumers / PEL), **lua
-playground** (examples + save-by-SHA), and **admin** (an ACL *builder* — no hand-writing
+style queues with real in/out rates), **streams** (groups / consumers / PEL), **brokers** (what there is
+in AMQP, MQTT, Kafka and SQS, and a look at the messages), **lua playground** (examples + save-by-SHA), and **admin** (an ACL *builder* — no hand-writing
 rules — plus memory bump/shrink). Themeable (desert / solarized / mocha / dracula, or
 upload your own — stored in the keyspace). Full guide + screenshots: **[DASHBOARD.md](DASHBOARD.md)**.
 
@@ -348,7 +348,7 @@ for only at the boundaries where another service or shard is involved.
   **per-field hash TTL** (`HEXPIRE` family); **DUMP/RESTORE/MIGRATE**;
   TTL/expiration with the full `SET` option set (including Valkey's
   `SET ... IFEQ|IFNE|IFDEQ|IFDNE`, `DELEX`, `DIGEST` and `DELIFEQ` compare-and-set) and opt-in active expiry;
-  from Redis 8.2 `KEEPREF`, `DELREF` and `ACKED` of `XADD` and `XTRIM`; from Redis 8.6 `XADD ... IDMP`/`IDMPAUTO` with `XCFGSET` and `XIDMPRECORD` (a message sent again is not
+  from Redis 8.2 `KEEPREF`, `DELREF` and `ACKED` of `XADD` and `XTRIM`; from Redis 8.6 `HOTKEYS` (which keys take the most time and traffic, over all shards) and `XADD ... IDMP`/`IDMPAUTO` with `XCFGSET` and `XIDMPRECORD` (a message sent again is not
   added again, also after a restart or on a new leader); from Redis 8.8 and 8.10 `MAXCOUNT` and `MAXSIZE` of `XREAD`/`XREADGROUP` (at most so many
   entries, or bytes, in a whole reply; of a group the bytes are counted as in RESP2), `INCREX` (a bounded increment with a TTL: a rate limiter in one command),
   `LMOVEM`/`BLMOVEM`, `XNACK` (a consumer gives messages back at once), `SUNIONCARD`, `SDIFFCARD` and `AGGREGATE COUNT`; the
@@ -463,7 +463,8 @@ already holds that port — `SO_REUSEPORT` is kept for instant restarts but can 
 longer silently co-bind and split traffic.
 
 **Who gets in.** `--requirepass SECRET` asks everyone for a password, and `--bind 127.0.0.1` listens on those
-addresses only (every port that has no option of its own for it, those of the other protocols included). An option
+addresses only (every port that has no option of its own for it, those of the other protocols included). Users,
+passwords and rights are the same for all protocols: [ACCESS.md](ACCESS.md). An option
 about access that dreads does not have (`aclfile`, `user`, `rename-command`) stops it from starting, instead of
 leaving it more open than it was meant to be.
 

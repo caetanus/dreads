@@ -282,8 +282,8 @@ public bool dispatchPlain(bool isGet)(const ref RVal cmd, ref Keyspace ks, ref B
 /// The words of a plain SET, and of GET and INCR. None has as many while every command is timed: dispatch does it.
 private __gshared size_t[2] gPlainArgs = [3, 2];
 
-/// Told of a command that took long, and how many ticks.
-public __gshared void function(const(RVal)[] cmd, ulong took) nothrow gSlowHook;
+/// Told of a command that took long, how many ticks, and how many bytes it was answered.
+public __gshared void function(const(RVal)[] cmd, ulong took, size_t answered) nothrow gSlowHook;
 
 /// The words from which on a command is timed: 0 for those that can take long whatever is asked (on how
 /// much data there is it depends), 100 for the others, which take long only for all they are given.
@@ -338,23 +338,31 @@ public bool dispatch(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref 
 {
     import dreads.slowlog : gSlowTicks, ticks;
 
+    version (KeyWatch)
+    {
+        import dreads.keywatch : keysDone, keysOf;
+
+        keysOf(cmd.type == RType.Array ? cmd.arr : null);
+        scope (exit)
+            keysDone();
+    }
     immutable timed = knownIdx < 0 || cmd.arr.length >= gTimedFrom.ofOp(knownIdx);
-    immutable from = timed ? ticks() : 0;
+    immutable from = timed ? ticks() : 0, at = timed ? o.length : 0;
     immutable keep = dispatchIn(cmd, ks, o, arena, applyTime, knownIdx);
     if (timed)
     {
         immutable took = ticks() - from;
         if (took > gSlowTicks)
-            wasSlow(cmd, took);
+            wasSlow(cmd, took, o.length > at ? o.length - at : 0);
     }
     return keep;
 }
 
 pragma(inline, false)
-public void wasSlow(const ref RVal cmd, ulong took) @nogc nothrow
+public void wasSlow(const ref RVal cmd, ulong took, size_t answered) @nogc nothrow
 {
     if (gSlowHook !is null && cmd.type == RType.Array && cmd.arr.length)
-        (cast(void function(const(RVal)[], ulong) nothrow @nogc) gSlowHook)(cmd.arr, took);
+        (cast(void function(const(RVal)[], ulong, size_t) nothrow @nogc) gSlowHook)(cmd.arr, took, answered);
 }
 
 public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, ref Arena arena,
@@ -5150,8 +5158,11 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             cmd2.arr = sub;
             auto outBefore = o.length;
             import dreads.det : detNow = now;
+            import dreads.hotkeys : tPartOf;
 
+            tPartOf++;
             cast(void) dispatch(cmd2, ks, o, arena, detNow());
+            tPartOf--;
             // effect = the rewritten command, but only when it did something
             auto rep = cast(const(char)[]) o.data[outBefore .. $];
             if (rep.length > 0 && rep[0] != '-' && rep != "$-1\r\n"
@@ -7558,6 +7569,8 @@ package void propagateSet(scope const(char)[] key, scope const(char)[] val, ulon
 /// dropped; RESTORE logs its own canonical DEL+rebuild+PEXPIREAT.
 private void applyRebuild(scope const(ubyte)[] cmds, ref Keyspace ks, ref Arena arena) @nogc nothrow
 {
+    import dreads.hotkeys : tPartOf;
+
     immutable now = detNow();
     size_t p = 0;
     RVal sub;
@@ -7567,7 +7580,9 @@ private void applyRebuild(scope const(ubyte)[] cmds, ref Keyspace ks, ref Arena 
         if (parseValue(cmds, p, arena, sub) != ParseStatus.ok)
             break;
         scratch.clear();
+        tPartOf++;
         cast(void) dispatch(sub, ks, scratch, arena, now);
+        tPartOf--;
     }
     propagationOverride.clear();
 }

@@ -44,6 +44,7 @@ package immutable Container[] gContainers = [
             Sub("set", -4)]),
     Container("function", [Sub("delete", 3), Sub("dump", 2), Sub("flush", -2), Sub("help", 2),
             Sub("kill", 2), Sub("list", -2), Sub("load", -3), Sub("restore", -3), Sub("stats", 2)]),
+    Container("hotkeys", [Sub("get", 2), Sub("help", 2), Sub("reset", 2), Sub("start", -2), Sub("stop", 2)]),
     Container("latency", [Sub("doctor", 2), Sub("graph", 3), Sub("help", 2), Sub("histogram", -2),
             Sub("history", 3), Sub("latest", 2), Sub("reset", -2)]),
     Container("memory", [Sub("doctor", 2), Sub("help", 2), Sub("malloc-stats", 2), Sub("purge", 2),

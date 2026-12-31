@@ -9,6 +9,7 @@
 /// monotonic clocks for dead-peer, hold replies until their flush.
 module dreads.amqp10;
 
+import dreads.acl : aclMayDo, aclMayDoToAll, AclUser, Does;
 import dreads.fair : letOthers;
 import dreads.tls : TlsLeg, legPump, legTake, legSend;
 
@@ -787,9 +788,11 @@ private final class A10Conn
     long lastReadMs; // MonoTime ms (dead-peer, 0-9-1 lesson: never gClock)
     bool hbStarted;
     ulong connId; // exclusivity token (shared generator with 0-9-1 conns)
+    string peer; // where it comes from
     uint maxFrame = uint.max; // the largest its client takes
     ushort maxChannel = A10_MAX_CHANNEL;
     string user = "guest"; // who it is
+    const(AclUser)* who; // and whose rights it has (null: there are no users at all)
     string bad; // what was wrong with the last frame
     A10Session[ushort] sessions; // keyed by the CLIENT channel
     ulong[] dispScratch; // disposition settle-id snapshot (read fiber only)
@@ -812,6 +815,42 @@ private final class A10Conn
             wlock = new TaskMutex;
         catch (Exception)
             assert(false);
+    }
+}
+
+private A10Conn[ulong] tA10; // this thread's, for the dashboard
+
+version (DreadsDashboard)
+{
+    /// This thread's connections and what they hold (see amqp.amqpLive).
+    package void a10Live(ref ByteBuffer o, ref long[string] held, ref size_t n)
+    {
+        import dreads.skinview : jsonField, jsonNext, MOST;
+
+        foreach (c; tA10)
+        {
+            size_t takes, has;
+            foreach (ref s; c.sessions)
+            {
+                foreach (ref l; s.links)
+                    takes += !l.clientSender;
+                has += s.unsettled.length;
+                foreach (ref u; s.unsettled)
+                    if (!u.stream)
+                        held[u.queue]++;
+            }
+            if (++n > MOST)
+                continue;
+            jsonNext(o);
+            o.append("{");
+            jsonField(o, "name", c.peer);
+            jsonField(o, "user", c.user);
+            jsonField(o, "proto", "1.0");
+            jsonField(o, "channels", c.sessions.length);
+            jsonField(o, "consumers", takes);
+            jsonField(o, "unacked", has);
+            o.append("}");
+        }
     }
 }
 
@@ -965,13 +1004,16 @@ private void a10Write(A10Conn c, scope const(ubyte)[] bytes) nothrow
 // SASL layer
 
 /// PLAIN initial-response: authzid NUL authcid NUL passwd (same as 0-9-1).
-private bool a10SaslCheck(scope const(ubyte)[] mech, scope const(ubyte)[] resp, ref string user) nothrow @trusted
+private bool a10SaslCheck(scope const(ubyte)[] mech, scope const(ubyte)[] resp, ref string user, ref const(AclUser)* who) nothrow @trusted
 {
-    import dreads.acl : aclUser, aclCheckPassword, aclUserCount;
+    import dreads.acl : aclLogin, aclLoginNeeded, AclUser, aclUser;
 
-    immutable any = aclUserCount() <= 1; // legacy accept-any (same gate as every other skin)
+    immutable any = !aclLoginNeeded();
     if (mech == cast(const(ubyte)[]) "ANONYMOUS")
+    {
+        who = aclUser("default");
         return any; // ACL configured: anonymous is refused
+    }
     if (mech != cast(const(ubyte)[]) "PLAIN")
         return false;
     const(char)[] auser, apass;
@@ -996,10 +1038,10 @@ private bool a10SaslCheck(scope const(ubyte)[] mech, scope const(ubyte)[] resp, 
         user = auser.idup;
     catch (Exception)
         return false;
-    if (any)
-        return true;
-    auto au = aclUser(auser.length ? auser : "default");
-    return au !is null && au.enabled && aclCheckPassword(au, apass);
+    AclUser* au;
+    immutable well = aclLogin(auser, apass, au);
+    who = au;
+    return well;
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,8 +1057,17 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
     auto c = new A10Conn(tcp);
     c.tlsLeg = leg; // ownership transferred from the 0-9-1 accept
     c.connId = a10NewConnId();
+    try
+    {
+        c.peer = tcp.peerAddress;
+        tA10[c.connId] = c;
+    }
+    catch (Exception)
+    {
+    }
     scope (exit)
     {
+        tA10.remove(c.connId);
         a10Flush(c);
         c.closing = true;
         wakeLinks(c);
@@ -1083,7 +1134,7 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
                     resp = r2.bytes;
             }
             immutable pass = mech.kind == A10Val.Kind.str
-                && a10SaslCheck(mech.bytes, resp, c.user);
+                && a10SaslCheck(mech.bytes, resp, c.user, c.who);
             outb.clear();
             {
                 auto f = a10FrameStart(outb, FRAME_TYPE_SASL, 0);
@@ -1113,12 +1164,13 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
     }
     else
     {
-        import dreads.acl : aclUserCount;
+        import dreads.acl : aclLoginNeeded, aclUser;
 
+        c.who = aclUser("default");
         // ACL configured: a bare (SASL-less) header MUST NOT reach the AMQP
         // layer unauthenticated. Offer the SASL header and hang up so the
-        // client renegotiates with credentials. (accept-any stays for <=1 user.)
-        if (aclUserCount() > 1)
+        // client renegotiates with credentials.
+        if (aclLoginNeeded())
         {
             a10Send(c, AMQP10_HDR_SASL[]);
             return;
@@ -1630,6 +1682,18 @@ private void a10HandleAttach(A10Conn c, ushort fchan, ref A10Dec fields,
                 cast(int) address.length, address.ptr,
                 cast(int) lk.exchange.length, lk.exchange.ptr,
                 cast(int) lk.rkey.length, lk.rkey.ptr);
+    }
+    if (address != "/management" && !lk.anonymous) // (of an anonymous one, each message says where it goes)
+    {
+        import dreads.amqp : a10QueueExists;
+
+        const name = lk.exchange.length ? lk.exchange : lk.rkey;
+        if (!aclMayDo(c.who, lk.clientSender ? Does.put : Does.take, name)
+            || lk.exchange.length == 0 && !a10QueueExists(name) && !aclMayDo(c.who, Does.make, name)) // (it would be made)
+        {
+            a10RefuseAttach(c, fchan, lk, "amqp:unauthorized-access", noRight(said, c, name));
+            return;
+        }
     }
     enum QP2 = "/queues/";
     immutable isV2Q = address.length > QP2.length && address[0 .. QP2.length] == QP2;
@@ -2154,6 +2218,11 @@ private void a10HandleTransfer(A10Conn c, ushort fchan, ref A10Dec fields,
                 condition = "amqp:unauthorized-access";
                 cast(void) say(said, "forbidden to publish to internal exchange '", exch, "' in vhost '/'");
             }
+            else if (!aclMayDo(c.who, Does.put, exch.length ? exch : rkey))
+            {
+                condition = "amqp:unauthorized-access";
+                cast(void) noRight(said, c, exch.length ? exch : rkey);
+            }
             if (condition.length)
             {
                 if (settled)
@@ -2162,6 +2231,8 @@ private void a10HandleTransfer(A10Conn c, ushort fchan, ref A10Dec fields,
                 return;
             }
         }
+        else if (!aclMayDo(c.who, Does.put, exch.length ? exch : rkey)) // (it had, when it attached)
+            return refuse("amqp:unauthorized-access", noRight(said, c, exch.length ? exch : rkey));
         transferRouted = a10Publish(exch, rkey,
                 cast(const(ubyte)[]) props.data, cast(const(ubyte)[]) bodyBuf.data, full);
     }
@@ -3184,6 +3255,11 @@ private void a10QueueInfoMap(ref ByteBuffer o, scope const(char)[] name,
     a10PatchU32(o, cntAt, n2);
 }
 
+private const(char)[] noRight(return ref ByteBuffer said, A10Conn c, scope const(char)[] name) nothrow
+{
+    return say(said, "access to '", name, "' in vhost '/' refused for user '", c.user, "'");
+}
+
 /// One management request: parse, execute against the shared topology, reply.
 private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) nothrow
 {
@@ -3252,6 +3328,14 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
         return true;
     }
 
+    bool may(Does what, scope const(char)[] name) nothrow
+    {
+        if (aclMayDo(c.who, what, name))
+            return true;
+        no("403", noRight(said, c, name));
+        return false;
+    }
+
     static const(char)[] strOf(A10Val v) @nogc nothrow
     {
         return v.kind == A10Val.Kind.str ? cast(const(char)[]) v.bytes : null;
@@ -3279,6 +3363,27 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
             rest = rest[0 .. $ - MSFX.length];
         }
         auto qn = a10UriDecode(rest, nb);
+        if (!may(subject == "PUT" ? Does.make : subject == "DELETE" ? Does.drop : Does.look, qn))
+            return;
+        if (subject == "PUT" && bodyIsMap)
+        {
+            // messages will go on from it with nobody asked (see queue.declare in amqp.d)
+            auto args = a10MapGet(bodyMapBytes, bodyMapCount, "arguments");
+            if (args.kind == A10Val.Kind.map)
+            {
+                auto dlx = a10MapGet(args.bytes, args.count, "x-dead-letter-exchange");
+                if (dlx.kind == A10Val.Kind.str)
+                {
+                    auto dead = strOf(dlx);
+                    if (dead.length == 0)
+                        dead = strOf(a10MapGet(args.bytes, args.count, "x-dead-letter-routing-key"));
+                    if (dead.length == 0 && !aclMayDoToAll(c.who, Does.put))
+                        return no("403", noRight(said, c, ""));
+                    if (dead.length && !may(Does.put, dead))
+                        return;
+                }
+            }
+        }
         if (subject == "PUT" && !purge)
         {
             ubyte flags = 2; // durable, unless it says no
@@ -3497,6 +3602,8 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
     else if (to.length > XPFX.length && to[0 .. XPFX.length] == XPFX)
     {
         auto xn = a10UriDecode(to[XPFX.length .. $], nb);
+        if (!may(subject == "PUT" ? Does.make : subject == "DELETE" ? Does.drop : Does.look, xn))
+            return;
         if (subject == "PUT")
         {
             const(char)[] typ = "direct";
@@ -3568,6 +3675,8 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
         }
         if (src.length == 0 || dq.length == 0 && dx.length == 0)
             return no("403", "operation not permitted on the default exchange");
+        if (!may(Does.make, dq.length ? dq : dx) || !may(Does.read, src))
+            return;
         if (!a10ExchangeExists(src) || dq.length == 0 && !a10ExchangeExists(dx))
             return no("400", noExchange(said, a10ExchangeExists(src) ? dx : src));
         if (dq.length && !a10QueueExists(dq))
@@ -3623,6 +3732,8 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
         auto srcD = a10UriDecode(src, sb3);
         auto dstD = a10UriDecode(dst, db3);
         auto keyD = a10UriDecode(key, kb3);
+        if (!may(Does.look, dstD) || !may(Does.look, srcD))
+            return;
         bodyOut.clear();
         // amqp-value LIST of binding maps
         bodyOut.appendByte(0xD0);
@@ -3721,6 +3832,8 @@ private void a10HandleMgmt(A10Conn c, ushort fchan, scope const(ubyte)[] msg) no
         auto srcD = a10UriDecode(src, sb2);
         auto dstD = a10UriDecode(dst, db2);
         auto keyD = a10UriDecode(key, kb2);
+        if (!may(Does.make, dstD) || !may(Does.read, srcD))
+            return;
         if (srcD.length && dstD.length)
             a10Unbind(srcD, dstD, keyD, dstIsX);
         a10MgmtRespond(c, fchan, "204", corrRaw, 0, null, "");
@@ -4505,6 +4618,9 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle, string rkey,
                 sleep(2.msecs);
             catch (Exception)
                 return;
+            import dreads.amqp : tFlows;
+
+            auto flow = tFlows.of(queue);
             while (!cc.closing)
             {
                 auto ps5 = ch5 in cc.sessions;
@@ -4524,6 +4640,12 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle, string rkey,
                         a10SendDetachError(cc, ch5, h5, "amqp:resource-deleted", noQueue(pay, queue));
                         return;
                     }
+                }
+                if (!aclMayDo(cc.who, Does.take, queue)) // (any more)
+                {
+                    pl5.detached = true;
+                    a10SendDetachError(cc, ch5, h5, "amqp:unauthorized-access", noRight(pay, cc, queue));
+                    return;
                 }
                 if (pl5.outCredit == 0 || ps5.window == 0)
                 {
@@ -4757,6 +4879,8 @@ private void a10StartDelivery(A10Conn c, ushort fchan, uint handle, string rkey,
                 immutable did = ps5.nextOutgoingId++;
                 pl5.deliveryCount++;
                 pl5.outCredit--;
+                if (flow !is null)
+                    flow.went++;
                 immutable settled = pl5.settles;
                 if (!settled)
                 try

@@ -25,6 +25,7 @@ import core.atomic : atomicOp, atomicLoad, atomicFence;
 import core.time : seconds, msecs;
 
 import dreads.listen : listenTCP, tryListenTCP;
+import dreads.skinview : skinAnswer, skinsStart;
 import vibe.core.net : TCPConnection, TCPListener;
 import vibe.core.stream : IOMode;
 import vibe.core.sync : createSharedManualEvent, ManualEvent;
@@ -70,7 +71,7 @@ private immutable string[] STREAM_CMDS = ["xadd", "xdel", "xread", "xrange", "xr
 // main one adds them up: numbers for a chart, each of them whole, not a consistent cut.
 private struct ShardPart
 {
-    align(64) ulong mem, clients, expired, evicted, cmds, str, list, stream, pub, channels, patterns;
+    align(64) ulong mem, clients, expired, evicted, cmds, str, list, stream, pub, channels, patterns, sqsSent, sqsGot;
     ulong[NUM_DBS] keys;
 }
 
@@ -101,6 +102,7 @@ package void snapshotShard(size_t channels, size_t patterns, uint me) @nogc noth
     import dreads.pubsub : gPubMessages;
     import dreads.alloc : gPolicyThreads, gThreadsPolicy;
     import dreads.shard : gShardCount, partKeyspace, siblingDb;
+    import dreads.sqs : tSqsGot, tSqsSent;
     import dreads.stats : gCmdStats;
 
     if (atomicLoad(gDashClients) <= 0 || me >= MAX_PARTS)
@@ -117,6 +119,8 @@ package void snapshotShard(size_t channels, size_t patterns, uint me) @nogc noth
     p.list = sumCalls(LIST_CMDS);
     p.stream = sumCalls(STREAM_CMDS);
     p.channels = channels;
+    p.sqsSent = tSqsSent;
+    p.sqsGot = tSqsGot;
     p.patterns = patterns;
     foreach (i, ref k; p.keys)
         if (gThreadsPolicy)
@@ -166,7 +170,7 @@ private size_t buildMetricsJson(scope char[] dst) @nogc nothrow
         ~ `"list":%llu,"stream":%llu,"pub":%llu,"channels":%zu,"patterns":%zu,`
         ~ `"mqtt":{"msgs":%llu,"subs":%lld,"drop":%llu},`
         ~ `"amqp":{"msgs":%llu,"consumers":%lld,"returned":%llu},`
-        ~ `"kafka":{"produced":%llu,"fetched":%llu},"db":[`,
+        ~ `"kafka":{"produced":%llu,"fetched":%llu},"sqs":{"sent":%llu,"received":%llu},"db":[`,
         cast(ulong) nowMs(), all.mem, cast(ulong) gConfig.maxmemory, cast(long) all.clients,
         cast(long) atomicLoad!(MemoryOrder.raw)(gBlockedClients), all.expired,
         all.evicted, all.cmds, keys, all.str, all.list,
@@ -178,7 +182,7 @@ private size_t buildMetricsJson(scope char[] dst) @nogc nothrow
         cast(long) atomicLoad!(MemoryOrder.raw)(gAmqpConsumers),
         cast(ulong) amqpRetTotal(),
         cast(ulong) atomicLoad!(MemoryOrder.raw)(gKafkaProduced),
-        cast(ulong) atomicLoad!(MemoryOrder.raw)(gKafkaFetched));
+        cast(ulong) atomicLoad!(MemoryOrder.raw)(gKafkaFetched), all.sqsSent, all.sqsGot);
     // snprintf returns the WOULD-HAVE-written length: on truncation n >= dst.length,
     // so `p = n` would point past the buffer and the next snprintf's `dst.length - p`
     // underflows to a huge size_t at an OOB pointer. Provably unreachable with today's
@@ -412,6 +416,7 @@ private void dashCmdDrainLoop() nothrow
             while (q.take(payload, tag, meta, kind))
             {
                 auto slot = cast(DashCmdSlot*) tag;
+                gRespProto = 2; // (or what the last client spoke)
                 arena.reset();
                 slot.reply.clear();
                 slot.status = 0;
@@ -582,6 +587,7 @@ public void startDashboard(ushort respPort) nothrow
         ? gConfig.dashboardPort : cast(ushort)(respPort + 1);
     try
     {
+        skinsStart();
         gDashStop = createSharedManualEvent();
         gDashPool = new shared TaskPool(1, "dash");
         gDashPool.runTask(&dashThreadEntry); // not runTaskH: see startShards
@@ -641,7 +647,7 @@ private size_t parseContentLength(scope const(char)[] req) @safe @nogc nothrow
 // binary-safe — values/scripts with spaces or newlines just work). Optional
 // password gate (X-Dashboard-Auth). Runs it through the writer bridge (which
 // applies the read/write/admin gate) and returns the raw RESP reply.
-private void handleExec(TCPConnection conn, scope ubyte[] buf, size_t n, scope const(char)[] req) @trusted
+private void handleExec(TCPConnection conn, scope ubyte[] buf, size_t n, scope const(char)[] req, bool skin = false) @trusted
 {
     import core.stdc.stdio : snprintf;
 
@@ -691,7 +697,11 @@ private void handleExec(TCPConnection conn, scope ubyte[] buf, size_t n, scope c
     }
 
     ByteBuffer reply;
-    immutable ok = runCommand(body_.data, 0, reply);
+    bool ok = true;
+    if (skin)
+        skinAnswer(cast(const(char)[]) body_.data, reply);
+    else
+        ok = runCommand(body_.data, 0, reply);
     auto payload = ok ? reply.data : cast(const(ubyte)[]) "-ERR dashboard bridge unavailable\r\n";
     char[128] hdr = void;
     immutable hn = snprintf(hdr.ptr, hdr.length,
@@ -736,6 +746,10 @@ private void onDashConn(TCPConnection conn) @trusted nothrow
         else if (path == "/api/exec")
         {
             handleExec(conn, buf[], n, req);
+        }
+        else if (path == "/api/skin")
+        {
+            handleExec(conn, buf[], n, req, true);
         }
         else
         {

@@ -113,3 +113,61 @@ public void appendErrorstats(ref ByteBuffer o) nothrow @nogc
         o.append(b[0 .. n]);
     }
 }
+
+/// What came to a queue of a skin and what went to its consumers, through this thread. For the dashboard:
+/// without one nothing is counted, and what is asked of it is a null.
+struct Flows
+{
+    struct Flow
+    {
+        ulong came, went;
+    }
+
+    private Flow*[string] all;
+
+    pragma(inline, true) Flow* of(scope const(char)[] queue) nothrow
+    {
+        import dreads.config : gConfig;
+
+        return gConfig.dashboard ? find(queue) : null;
+    }
+
+    pragma(inline, false) private Flow* find(scope const(char)[] queue) nothrow @trusted
+    {
+        if (auto f = cast(string) queue in all)
+            return *f;
+        if (all.length >= 65_536)
+            return null;
+        try
+            return all[queue.idup] = new Flow;
+        catch (Exception)
+            return null;
+    }
+
+    void forget(scope const(char)[] queue) nothrow @trusted
+    {
+        all.remove(cast(string) queue);
+    }
+
+    /// `{"queue":[came,went],...}`
+    void tell(B)(ref B o) nothrow @trusted
+    {
+        import dreads.skinview : jsonNumber, jsonText;
+
+        bool more;
+        o.append("{");
+        foreach (q, f; all)
+        {
+            if (more)
+                o.append(",");
+            more = true;
+            jsonText(o, q);
+            o.append(":[");
+            jsonNumber(o, f.came);
+            o.append(",");
+            jsonNumber(o, f.went);
+            o.append("]");
+        }
+        o.append("}");
+    }
+}

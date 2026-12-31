@@ -100,7 +100,7 @@ final class Amqp
     private ulong published, confirmed, nacked, seen; // (seen: the tags confirmed, for "all up to")
 
     /// Connect, again and again until `limit` (the server may be starting).
-    this(ushort port, Duration limit = 15.seconds)
+    this(ushort port, Duration limit = 15.seconds, string user = "guest", string pass = "guest")
     {
         evt = createManualEvent();
         writing = new TaskMutex;
@@ -115,7 +115,7 @@ final class Amqp
             scope (failure) cut(); // (or its fiber would read from the next one)
             sock.write(cast(const(ubyte)[]) "AMQP\0\0\x09\x01");
             await(10, 10);
-            frame(1, be(10, 2) ~ be(11, 2) ~ be(0, 4) ~ str("PLAIN") ~ be(12, 4) ~ "\0guest\0guest" ~ str("en_US"), 0);
+            frame(1, be(10, 2) ~ be(11, 2) ~ be(0, 4) ~ str("PLAIN") ~ be(2 + user.length + pass.length, 4) ~ "\0" ~ user ~ "\0" ~ pass ~ str("en_US"), 0);
             auto tune = await(10, 30);
             frame(1, be(10, 2) ~ be(31, 2) ~ tune[0 .. 6] ~ be(0, 2), 0);
             frame(1, be(10, 2) ~ be(40, 2) ~ str("/") ~ "\0\0", 0);
@@ -126,7 +126,7 @@ final class Amqp
         if (!there)
         {
             evt = LocalManualEvent.init; // (what a constructor that throws leaves behind is released twice)
-            throw new Exception(format("no AMQP on port %d", port));
+            throw new Exception(format("no AMQP on port %d for %s", port, user));
         }
     }
 
@@ -285,7 +285,7 @@ final class Amqp
     /// Wait until all that was published is confirmed. False if some was refused.
     bool settle()
     {
-        enforce(waitFor(() => confirmed + nacked >= published || closed !is null || ended), "publications not confirmed");
+        enforce(waitFor(() => confirmed + nacked >= published || closed !is null || ended), format("%d publications, %d confirmed", published, confirmed + nacked));
         if (closed !is null)
             throw closed;
         enforce(!ended, "connection closed");

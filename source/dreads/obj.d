@@ -20,6 +20,9 @@ import dreads.json : JNode, jfree, jcopy;
 import dreads.sugdict : SugDict;
 import emplace.map : Map;
 import emplace.hashmap : HashMap;
+
+version (KeyWatch)
+    import dreads.notify : keyTouched;
 import dreads.alloc : KeyspaceAllocator;
 import dreads.lazyfree : BatchSink, LazyFree;
 import emplace.vector : Vector;
@@ -1109,6 +1112,8 @@ public struct Keyspace
     @hotText
     RObj* lookup(scope const(char)[] k, bool touch = true) @nogc nothrow
     {
+        version (KeyWatch)
+            keyTouched(k, false);
         auto o = d.get(k);
         if (o is null)
             return null;
@@ -1251,6 +1256,8 @@ public struct Keyspace
     // into the hit path shifted its code (A/B: HSET/LPUSH +2..+4 instr/op)
     pragma(inline, false) private RObj* create(scope const(char)[] k, ObjType t) @nogc nothrow
     {
+        version (KeyWatch)
+            keyTouched(k, true);
         if (d.set(k, RObj.empty(t)))
             dbAdd(k);
         return d.get(k);
@@ -1259,6 +1266,8 @@ public struct Keyspace
     /// `v` under `k`, whatever was there; `v` is the keyspace's from here on.
     void put(scope const(char)[] k, ref RObj v) @nogc nothrow
     {
+        version (KeyWatch)
+            keyTouched(k, true);
         leaves(k);
         if (v.type == ObjType.hash && v.hash.hasFieldTTL)
         {
@@ -1272,6 +1281,8 @@ public struct Keyspace
     /// SET semantics: overwrites whatever type currently holds k.
     void setStr(scope const(char)[] k, scope const(char)[] v) @nogc nothrow
     {
+        version (KeyWatch)
+            keyTouched(k, true);
         auto o = RObj.ofStr(v);
         if (lruClock == 0) // (LFU: how often the key is used is not of the value)
             if (auto old = d.get(k))
@@ -1293,6 +1304,8 @@ public struct Keyspace
     RObj* setStrGet(bool seen = true)(scope const(char)[] k, scope const(char)[] v,
             out ulong oldTtl, out bool isNew) @nogc nothrow @trusted
     {
+        version (KeyWatch)
+            keyTouched(k, true);
         import core.lifetime : moveEmplace;
 
         bool existed;
@@ -1337,12 +1350,16 @@ public struct Keyspace
     /// SET of an int-encoded value (INCR on a missing key).
     void setInt(scope const(char)[] k, long v) @nogc nothrow
     {
+        version (KeyWatch)
+            keyTouched(k, true);
         if (d.set(k, RObj.ofInt(v)))
             dbAdd(k);
     }
 
     bool del(scope const(char)[] k) @nogc nothrow
     {
+        version (KeyWatch)
+            keyTouched(k, true);
         // an already-expired key must read as missing, not as deleted-now
         auto o = lookup(k);
         if (o is null)
@@ -1359,6 +1376,8 @@ public struct Keyspace
     /// the free-thread which chases + gathers its blocks for the loop to deallocate.
     bool unlink(scope const(char)[] k) @nogc nothrow
     {
+        version (KeyWatch)
+            keyTouched(k, true);
         auto o = lookup(k);
         if (o is null)
             return false;

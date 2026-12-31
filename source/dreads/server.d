@@ -31,7 +31,7 @@ import dreads.acl : AclUser, aclUser, aclInit, aclCheckPassword, aclGetOrCreate,
     aclEncodeCanonicalSetuser, aclApplyCanonical, aclCanAccessChannel, aclDbToken, aclSubExists, aclCmdDeniedChannel, aclEveryChannel,
     aclDeniedKey, aclCanRunCmdSub, aclCmdHasSubRule, aclIsContainer, aclLogAdd,
     aclLogReset, gAclLogSend, aclNewUser, aclFreeUser, aclLogCount, aclLogAt, gAclLogMaxLen, gAclActive, aclDeniedDb,
-    aclCanAccessDb, aclCanAccessKey, forEachCommandKey;
+    aclCanAccessDb, aclCanAccessKey, forEachCommandKey, streamsWord;
 import dreads.aclcat : CMD_NAME_MAX, cmdIx, gCmdCats;
 import dreads.cluster : isForeign;
 import dreads.cmdform : gFormChecked, isWord, refusedForm;
@@ -57,6 +57,7 @@ private bool heldByWritePause(scope const(char)[] uname, const ref RVal cmd) @no
 import dreads.config : applyDirective, gConfig, isRuntimeSettable, isCompatModeParam, parseMemory;
 import dreads.tls : SSL_CTX, TlsClientAuth, TlsConn, tlsServerCtx, gTlsCtx;
 import dreads.mem : Arena, ByteBuffer, copyTo;
+import dreads.hotkeys : gHotKeys, hotkeysCommand, hotkeysNote, hotkeysStart, hotkeysTick;
 import dreads.slowlog : gSlowEvery, gSlowTicks, slowlogNote, slowlogSettle, slowlogStart, ticks;
 import dreads.alloc : ConnAllocator, gThreadsPolicy;
 import emplace.vector : Vector;
@@ -2010,6 +2011,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             import dreads.commands : gSlowHook;
 
             gSlowHook = &slowHere;
+            hotkeysStart();
             slowlogStart(); // (what the log had is not looked at)
             laneSettle();
             outLimitsSettle();
@@ -2138,6 +2140,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
                 maintEvictionTick(); // clock pin + LRU clock + eviction + AOF fsync
             autoRewriteTick();
             idleTick();
+            hotkeysOver();
             releaseIdleMigrateConns(); // close MIGRATE sockets idle > 10s
         }, true);
         if (gConfig.amqpPort != 0)
@@ -5260,7 +5263,7 @@ private void shardDrainLoop() nothrow
                     immutable from = ticks();
                     debugCmd(cx, cmd.arr[1 .. $], reply); // SLEEP only (see router)
                     if (ticks() - from > gSlowTicks)
-                        slowHere(cmd.arr, ticks() - from);
+                        slowHere(cmd.arr, ticks() - from, 0);
                 }
                 else if (gConfig.maxmemory && refusedByMaxmemory(opcode, reply))
                 {
@@ -9833,7 +9836,18 @@ private immutable bool[gCmdCats.length] gPureDispatch = () {
                 "zrevrank", "zpopmin", "zpopmax", "zmpop", "zrandmember",
                 "xadd", "xcfgset", "xidmprecord", "xlen", "xrange", "xrevrange", "xdel", "xack", "xnack",
                 "setbit", "getbit", "bitcount", "bitpos", "pfadd", "pfcount",
-                "hscan", "sscan", "zscan", "ping", "echo"])
+                "hscan", "sscan", "zscan", "ping", "echo",
+                "bitfield", "bitfield_ro", "bitop", "delex", "delifeq", "digest", "lcs", "msetex", "pfmerge",
+                "geoadd", "geodist", "geohash", "geopos", "geosearch", "geosearchstore",
+                "georadius", "georadius_ro", "georadiusbymember", "georadiusbymember_ro",
+                "hexpire", "hexpireat", "hexpiretime", "hpexpire", "hpexpireat", "hpexpiretime",
+                "httl", "hpttl", "hpersist", "hgetdel", "hgetex", "hsetex",
+                "xackdel", "xautoclaim", "xclaim", "xdelex", "xpending", "xsetid", "xtrim",
+                "zdiff", "zdiffstore", "zinter", "zintercard", "zinterstore", "zlexcount", "zrangestore",
+                "zremrangebylex", "zremrangebyrank", "zremrangebyscore", "zunion", "zunionstore",
+                "json.arrappend", "json.arrindex", "json.arrinsert", "json.arrlen", "json.arrpop", "json.arrtrim",
+                "json.clear", "json.del", "json.get", "json.merge", "json.numincrby", "json.objkeys", "json.objlen",
+                "json.set", "json.strappend", "json.strlen", "json.toggle", "json.type"])
             if (c.name == name)
                 t[i] = true;
     return t;
@@ -11538,13 +11552,16 @@ version (DreadsDashboard)
     private void dashShardTimer() nothrow
     {
         import dreads.dashboard : snapshotShard;
-        import dreads.shard : tShard;
+        import dreads.alloc : gPolicyThreads;
+        import dreads.shard : gShardCount, tShard;
+        import dreads.skinview : skinsTell;
 
         if (!gConfig.dashboard)
             return;
         try
             cast(void) setTimer(gConfig.dashboardIntervalMs.msecs, () nothrow {
                 snapshotShard(gPubSub.channelCount(), gPubSub.patternCount(), gThreadsPolicy ? tThread : tShard);
+                skinsTell(gThreadsPolicy ? tThread : tShard, gThreadsPolicy ? gPolicyThreads : gShardCount > 1 ? gShardCount : 1);
             }, true);
         catch (Exception)
         {
@@ -12854,6 +12871,12 @@ private void aclInstall(scope const(ubyte)[] canon) nothrow
 // This thread's registry and connections. Returns the changed user's id.
 private ulong aclInstallOwn(scope const(ubyte)[] canon, ulong id) nothrow
 {
+    scope (exit)
+    {
+        import dreads.mqtt : mqttRightsChanged;
+
+        mqttRightsChanged(); // (the others ask before each message they hand out)
+    }
     Arena arena;
     RVal cmd;
     size_t pos = 0;
@@ -13119,9 +13142,17 @@ private bool aclDenies(ref Conn c, const ref RVal cmd,
     // anything — skip the per-command lookup entirely.
     if (c.authed && aclUnrestricted(c.user))
         return false;
-    char[32] lb = void;
-    if (name.length > lb.length)
-        return false; // >32-char names aren't ACL-catalogued; dispatch handles them
+    import dreads.acl : aclLogReason, aclTellRefusal, AclRefusal;
+
+    char[CMD_NAME_MAX] lb = void;
+    if (name.length > lb.length) // there is none so long
+    {
+        if (c.authed)
+            aclTellRefusal(o, c.user, AclRefusal("unknown", name), cmd.arr);
+        else
+            repError(o, "NOAUTH Authentication required.");
+        return true;
+    }
     foreach (i, ch; name)
         lb[i] = (ch >= 'A' && ch <= 'Z') ? cast(char)(ch + 32) : ch;
     auto lname = cast(const(char)[]) lb[0 .. name.length];
@@ -13144,24 +13175,12 @@ private bool aclDenies(ref Conn c, const ref RVal cmd,
         return true;
     }
     const no = aclRefusal(c.user, cidx, lname, cmd.arr, c.dbp.db);
-    if (expect(no.kind is null, true) || always(cidx))
+    if (expect(no.kind is null, true) || always(cidx) || no.whenRun && c.inMulti && !c.inExec)
         return false;
     statRejected(cidx);
-    aclLogViolation(c, no.kind, no.what, lname);
-    if (no.kind == "command")
-    {
-        static ByteBuffer eb; // TLS
-        eb.clear();
-        eb.append("NOPERM User ");
-        eb.append(c.user.name);
-        eb.append(" has no permissions to run the '");
-        eb.append(no.what);
-        eb.append("' command");
-        repError(o, cast(const(char)[]) eb.data);
-    }
-    else
-        repError(o, no.kind == "key" ? "NOPERM No permissions to access a key"
-                : no.kind == "channel" ? "NOPERM No permissions to access a channel" : "NOPERM No permissions to access database");
+    if (auto reason = aclLogReason(no.kind))
+        aclLogViolation(c, reason, no.what, lname);
+    aclTellRefusal(o, c.user, no, cmd.arr);
     return true;
 }
 
@@ -13370,17 +13389,32 @@ private bool laneAsked() @trusted nothrow @nogc
     return gExpressLaneState == 1;
 }
 
-/// (`gSlowEvery` may have changed)
+/// Which commands are timed, and which of them are told of, may have changed.
+private void timingSettle() nothrow
+{
+    slowlogSettle();
+    laneSettle();
+}
+
+/// Every second, on the main thread.
+private void hotkeysOver() nothrow
+{
+    if (hotkeysTick())
+        timingSettle();
+}
+
+/// (`gSlowEvery` or `gHotKeys` may have changed)
 private void laneSettle() @trusted nothrow @nogc
 {
     import dreads.commands : timeAll;
 
+    immutable every = gSlowEvery || gHotKeys;
     cast(void) gExpressLane; // (known now)
     if (gExpressLaneState != 2)
-        gExpressLaneState = gSlowEvery ? 3 : 1;
-    timeAll(gSlowEvery);
+        gExpressLaneState = every ? 3 : 1;
+    timeAll(every);
     foreach (i, ref t; gTimedNow)
-        t = gSlowEvery || gTimedHere[i];
+        t = every || gTimedHere[i];
 }
 
 // THE EXPRESS LANE. True when `cmd` is a pure data command AND every gate that
@@ -13494,7 +13528,7 @@ private bool handleTimed(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
     scope (exit)
         c.timing = false;
     immutable own = gTimedHere[op], pend = c.shardPendCount, multi = c.inMulti && execs is null;
-    immutable from = ticks();
+    immutable from = ticks(), at = o.length;
     tNoted = null;
     immutable keep = execs is null ? handleCommandFull(c, cmd, rawCmd, o, arena)
         : executeCommand(c, cmd, rawCmd, o, arena, op, execs);
@@ -13503,7 +13537,11 @@ private bool handleTimed(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
     if (took > gSlowTicks && !gCmdBlockingHop.ofOp(op) && op != cmdIx!"exec" && !(multi && !gAnsweredHere.ofOp(op))
             && c.shardPendCount <= pend && tNoted !is cmd.arr.ptr
             && op != cmdIx!"slowlog" && op != cmdIx!"commandlog" && (own || !sharded() || gAnsweredHere.ofOp(op) || !gUnitCmd[op]))
+    {
         slowlogNote(cmd.arr, took, c.addr[], c.clientName[]);
+        if (own || gReplicator is null || !cmdWriteByIdx(op) && !raftLogsByIdx(op)) // (others are told of when the log has them)
+            hotkeysNote(cmd.arr, took, o.length > at ? o.length - at : 0);
+    }
     return keep;
 }
 
@@ -13512,8 +13550,13 @@ private Conn* tSending; // TLS: whose staged commands run in inlineEnqueue
 private const(RVal)* tNoted; // TLS: the last one that dispatch found slow
 
 /// See dreads.commands.gSlowHook.
-private void slowHere(const(RVal)[] cmd, ulong took) nothrow
+private void slowHere(const(RVal)[] cmd, ulong took, size_t answered) nothrow
 {
+    import dreads.notify : gNotifyDb;
+    import dreads.obj : AMQP_SLOT;
+
+    if (gNotifyDb < AMQP_SLOT) // (not in the database of a skin)
+        hotkeysNote(cmd, took, answered);
     tNoted = cmd.ptr;
     auto c = tInDrain ? null : tSending !is null ? tSending : gCmdConn;
     if (c is null || c !is tSending && !c.inExec && (c.lastOpcode < 0 || !isWord(cmd[0].str, gCmdCats[c.lastOpcode].name)))
@@ -13785,14 +13828,16 @@ private bool connCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[] ra
                         }
                     }
                     const no = aclRefusal(du, tlname, targ, c.dbp.db);
-                    if (no.kind !is null)
+                    import dreads.aclcat : cmdIx;
+
+                    if (no.kind !is null && tci != cmdIx!"auth" && tci != cmdIx!"hello" && tci != cmdIx!"quit" && tci != cmdIx!"reset") // (for everybody)
                     {
                         de.append("User ");
                         de.append(du.name);
                         de.append(no.kind == "command" ? " has no permissions to run the '" : " has no permissions to access the '");
                         de.append(no.what);
                         de.append("' ");
-                        de.append(no.kind);
+                        de.append(no.whenRun ? "pattern" : no.kind);
                         repBulk(o, cast(const(char)[]) de.data);
                         return true;
                     }
@@ -14947,6 +14992,12 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
                 switchAof(c, at, o);
             return true;
         }
+    case "HOTKEYS":
+        {
+            if (hotkeysCommand(args, o))
+                timingSettle();
+            return true;
+        }
     case "RAFT":
         {
             raftCmd(cmd, rawCmd, o);
@@ -15205,6 +15256,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             if (gMonitors.get(connIdKey(c.id)) !is null)
                 return true; // (once is enough: Redis says nothing the second time)
             bool first;
+            monitorHandOut(); // what ran before this is for those who were here already
             if (gMonitors.length >= 64 || !monitorAdd(first))
             {
                 repError(o, "ERR too many monitors");
@@ -18265,15 +18317,8 @@ private bool serveBlockingSwitch(ref Conn c, scope const(char)[] uname,
     case "XREAD":
         {
             // only the BLOCK form is handled here; plain XREAD dispatches
-            ptrdiff_t blockAt = -1;
-            foreach (i, ref a; args)
-            {
-                if (eqICDebug(a.str, "BLOCK"))
-                {
-                    blockAt = cast(ptrdiff_t) i;
-                    break;
-                }
-            }
+            ptrdiff_t blockAt;
+            cast(void) streamsWord(args, blockAt);
             if (blockAt < 0)
                 return false;
             import dreads.commands : parseLong;
@@ -18295,14 +18340,8 @@ private bool serveBlockingSwitch(ref Conn c, scope const(char)[] uname,
             // fall through to the normal dispatch/raft path (a single attempt).
             import dreads.commands : parseLong;
 
-            ptrdiff_t blockAt = -1, streamsAt = -1;
-            foreach (i, ref a; args)
-            {
-                if (blockAt < 0 && eqICDebug(a.str, "BLOCK"))
-                    blockAt = cast(ptrdiff_t) i;
-                else if (streamsAt < 0 && eqICDebug(a.str, "STREAMS"))
-                    streamsAt = cast(ptrdiff_t) i;
-            }
+            ptrdiff_t blockAt;
+            immutable streamsAt = streamsWord(args, blockAt);
             // no BLOCK option (blockAt must precede STREAMS to be the keyword),
             // malformed, or inside a transaction ⇒ normal one-shot dispatch
             if (blockAt < 0 || streamsAt < 0 || blockAt > streamsAt
@@ -18404,12 +18443,8 @@ private bool xreadgroupWaits(ref Conn c, const(RVal)[] args, ulong* timeoutMs = 
 {
     if (c.inMulti || c.inExec)
         return false;
-    ptrdiff_t blockAt = -1, streamsAt = -1;
-    foreach (i, ref a; args)
-        if (blockAt < 0 && eqICDebug(a.str, "BLOCK"))
-            blockAt = cast(ptrdiff_t) i;
-        else if (streamsAt < 0 && eqICDebug(a.str, "STREAMS"))
-            streamsAt = cast(ptrdiff_t) i;
+    ptrdiff_t blockAt;
+    immutable streamsAt = streamsWord(args, blockAt);
     if (blockAt < 0 || streamsAt < 0 || blockAt > streamsAt)
         return false;
     auto after = args[streamsAt + 1 .. $];
@@ -19068,15 +19103,8 @@ private void xreadBlock(ref Conn c, const(RVal)[] args, size_t blockAt,
     ByteBuffer synth;
     synth.clear();
     // locate STREAMS to know where ids start
-    ptrdiff_t streamsAt = -1;
-    foreach (i, ref a; args)
-    {
-        if (eqICDebug(a.str, "STREAMS"))
-        {
-            streamsAt = cast(ptrdiff_t) i;
-            break;
-        }
-    }
+    ptrdiff_t same;
+    immutable streamsAt = streamsWord(args, same);
     if (streamsAt < 0 || (args.length - streamsAt - 1) % 2 != 0)
     {
         repError(o, "ERR syntax error");
@@ -19328,30 +19356,37 @@ private void monitorLoop() nothrow
 {
     import dreads.monitor : tMonitorBox;
 
-    ByteBuffer lines;
     int seen = tMonitorBox.event.emitCount;
     for (;;)
-    {
-        tMonitorBox.take(lines);
-        if (lines.length == 0)
-        {
+        if (!monitorHandOut())
             seen = tMonitorBox.event.waitUninterruptible(seen);
+}
+
+/// False: there was nothing.
+private bool monitorHandOut() nothrow
+{
+    import dreads.monitor : tMonitorBox;
+
+    static ByteBuffer lines; // TLS; nothing here yields, so it is empty again before anybody else comes
+    if (tMonitorBox is null)
+        return false;
+    tMonitorBox.take(lines);
+    if (lines.length == 0)
+        return false;
+    auto m = rcFromBytes(lines.data); // shared by them all
+    foreach (i; 0 .. gMonitors.capacity)
+    {
+        if (!gMonitors.slotLive(i))
             continue;
-        }
-        auto m = rcFromBytes(lines.data); // shared by them all
-        // (nothing here yields: the table stays as it is)
-        foreach (i; 0 .. gMonitors.capacity)
-        {
-            if (!gMonitors.slotLive(i))
-                continue;
-            auto key = gMonitors.keyAt(i);
-            auto s = connById(*cast(const(ulong)*) key.ptr);
-            if (!s.isNull)
-                connSink(cast(void*)&s.get(), m);
-        }
-        rcRelease(m);
-        lines.trim(1 << 16);
+        auto key = gMonitors.keyAt(i);
+        auto s = connById(*cast(const(ulong)*) key.ptr);
+        if (!s.isNull)
+            connSink(cast(void*)&s.get(), m);
     }
+    rcRelease(m);
+    lines.clear();
+    lines.trim(1 << 16);
+    return true;
 }
 
 /// CLIENT GETNAME/SETNAME/ID/INFO/NO-EVICT/NO-TOUCH/LIST (minimal).

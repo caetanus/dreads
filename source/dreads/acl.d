@@ -15,6 +15,7 @@ import dreads.hot : hotText;
 
 import dreads.aclcat : AclCat, gCmdCats, aclCatBit;
 import dreads.mem : mallocDup, freeSlice;
+import dreads.awssign : Signed;
 import dreads.resp : RVal;
 import emplace.vector : Vector;
 
@@ -37,12 +38,60 @@ struct KeyPat
     bool full; // `[...]` / `\` syntax: globMatchFull (set once, at creation)
 }
 
-/// A per-subcommand override (`+client|id`, `-config|set`). Overrides the base
-/// command bit for that one subcommand; later rules for the same pair win.
+/// Where the subcommands of each command are in gSubCmds.
+private struct Subs
+{
+    ushort start, count;
+}
+
+private immutable Subs[NCMD] gSubsOf = () {
+    import dreads.aclsub : gSubCmds;
+
+    Subs[NCMD] t;
+    foreach (c, ref cmd; gCmdCats)
+        foreach (i, ref s; gSubCmds)
+            if (s.container == cmd.name)
+            {
+                if (t[c].count == 0)
+                    t[c].start = cast(ushort) i;
+                assert(t[c].start + t[c].count == i, "the subcommands of a command are together");
+                t[c].count++;
+            }
+    return t;
+}();
+
+private enum size_t NSW = () {
+    import dreads.aclsub : gSubCmds;
+
+    return (gSubCmds.length + 63) / 64;
+}();
+
+/// Has the command at `cmd` subcommands?
+private bool hasSubs(int cmd) @nogc nothrow @safe
+{
+    return cmd >= 0 && gSubsOf[cmd].count != 0;
+}
+
+/// The place in gSubCmds of subcommand `sub` (lowercase) of the command at `cmd`, or -1.
+private int subIndex(int cmd, scope const(char)[] sub) @nogc nothrow @safe
+{
+    import dreads.aclsub : gSubCmds;
+
+    if (cmd < 0)
+        return -1;
+    immutable r = gSubsOf[cmd];
+    foreach (i; r.start .. r.start + r.count)
+        if (gSubCmds[i].sub == sub)
+            return i;
+    return -1;
+}
+
+/// A rule about the first argument of a command that has no subcommands (`-select|0`).
+/// Overrides the command's bit; later rules for the same pair win.
 struct SubRule
 {
-    int cmd; // aclCmdIndex of the container command
-    const(char)[] sub; // malloc'd, lowercase subcommand name
+    int cmd; // aclCmdIndex of the command
+    const(char)[] sub; // malloc'd, lowercase argument
     bool allow;
 }
 
@@ -50,6 +99,9 @@ struct SubRule
 struct AclPerm
 {
     ulong[NW] allowed; // per-command allow bits (index = position in gCmdCats)
+    // The same for each subcommand, by its place in gSubCmds: CONFIG SET is of @dangerous, CONFIG is not.
+    // A command that has them is asked about by these alone; its own bit is for those that do not exist.
+    ulong[NSW] allowedSubs;
     bool allKeys;
     bool allChannels;
     Vector!KeyPat keyPats;
@@ -65,7 +117,7 @@ struct AclPerm
     // grant like "+@read" prints as "+@read", not 40 expanded "+cmd"s).
     bool cmdBaseAll; // base is "+@all" (true) or "-@all" (false, the fresh default)
     Vector!(const(char)[]) cmdRules; // malloc'd delta tokens since the last base
-    Vector!SubRule subRules; // per-subcommand overrides (+client|id, …)
+    Vector!SubRule subRules; // about first arguments (+select|0)
 
     // database permissions (Valkey `db=`/`alldbs`/`resetdbs`). dreads has NUM_DBS
     // (16) databases, so the allowed-db set is a bitmask — zero-alloc. `allDbs`
@@ -91,6 +143,7 @@ struct AclPerm
     void reset() @nogc nothrow @trusted
     {
         allowed[] = 0;
+        allowedSubs[] = 0;
         allKeys = allChannels = false;
         foreach (i; 0 .. keyPats.length)
             freeSlice(keyPats[i].pat);
@@ -113,7 +166,7 @@ struct AclPerm
     {
         cmdBaseAll = all;
         clearCmdRules();
-        clearSubRules(); // +@all/-@all wipe per-subcommand overrides too
+        clearSubRules(); // +@all/-@all wipe them too
     }
 
     void addCmdRule(scope const(char)[] tok) @nogc nothrow @trusted
@@ -223,7 +276,7 @@ struct AclPerm
         return true;
     }
 
-    // record a per-subcommand override; drop any earlier one for the same pair
+    // record a rule about a first argument; drop any earlier one for the same pair
     void setSubRule(int cmd, scope const(char)[] sub, bool allow) @nogc nothrow @trusted
     {
         foreach (i; 0 .. subRules.length)
@@ -235,7 +288,7 @@ struct AclPerm
         subRules.put(SubRule(cmd, cast(const(char)[]) mallocDup(sub), allow));
     }
 
-    // a whole-command rule (+client / -client) supersedes its subcommand rules
+    // a whole-command rule (+select / -select) supersedes those about its arguments
     void dropSubRules(int cmd) @nogc nothrow @trusted
     {
         for (size_t i = 0; i < subRules.length;)
@@ -264,6 +317,18 @@ struct AclPerm
     }
 }
 
+/// Made of a password at `>password`, the only moment it is there to be read.
+struct Verifiers
+{
+    // SCRAM-SHA-256/512 (Kafka): one salt for both
+    ubyte[16] scramSalt;
+    uint scramIter;
+    ubyte[32] scram256Stored, scram256Server;
+    ubyte[64] scram512Stored, scram512Server;
+    ubyte[64] aws; // signatures of AWS (SQS): dreads.awssign
+    bool hasScram, hasAws;
+}
+
 /// An ACL user.
 struct AclUser
 {
@@ -272,14 +337,9 @@ struct AclUser
     bool enabled;
     bool nopass;
     Vector!(const(char)[]) passwords; // malloc'd hashes (Argon2id PHC or sha256 hex)
-    // SCRAM verifiers (Kafka SASL SCRAM-SHA-256/512) — derived at `>password`
-    // time, the only moment the plaintext exists. One credential per user
-    // (the LAST password set wins), one salt shared by both digests.
-    ubyte[16] scramSalt;
-    uint scramIter;
-    ubyte[32] scram256Stored, scram256Server;
-    ubyte[64] scram512Stored, scram512Server;
-    bool hasScram;
+    // Of each password (at the same place): what checks it where the client does not send it. It goes with it.
+    // Null: the password was given as a hash.
+    Vector!(Verifiers*) verifiers;
     AclPerm root;
     // `(rules)`: other sets of permissions, each on its own. A command is allowed that the root or one
     // of them allows whole. Each is a user without a name, of whom only `root` counts.
@@ -290,6 +350,8 @@ struct AclUser
         freeSlice(name);
         foreach (i; 0 .. passwords.length)
             freeSlice(passwords[i]);
+        foreach (i; 0 .. verifiers.length)
+            wipe(verifiers[i]);
         clearSelectors();
     }
 
@@ -308,7 +370,7 @@ struct AclUser
 
 // --- bitset helpers ----------------------------------------------------------
 
-private void bitSet(ref ulong[NW] bits, size_t i, bool on) @nogc nothrow @safe
+private void bitSet(size_t N)(ref ulong[N] bits, size_t i, bool on) @nogc nothrow @safe
 {
     if (on)
         bits[i >> 6] |= 1UL << (i & 63);
@@ -316,7 +378,7 @@ private void bitSet(ref ulong[NW] bits, size_t i, bool on) @nogc nothrow @safe
         bits[i >> 6] &= ~(1UL << (i & 63));
 }
 
-private bool bitGet(ref const ulong[NW] bits, size_t i) @nogc nothrow @safe
+private bool bitGet(size_t N)(ref const ulong[N] bits, size_t i) @nogc nothrow @safe
 {
     return (bits[i >> 6] & (1UL << (i & 63))) != 0;
 }
@@ -451,11 +513,17 @@ private void allowCategory(ref AclPerm p, uint catBit, bool allow) @nogc nothrow
     foreach (i, ref c; gCmdCats)
         if (c.cats & catBit)
             bitSet(p.allowed, i, allow);
+    import dreads.aclsub : gSubCmds;
+
+    foreach (i, ref s; gSubCmds)
+        if (s.cats & catBit)
+            bitSet(p.allowedSubs, i, allow);
 }
 
 private void allowAll(ref AclPerm p, bool allow) @nogc nothrow @safe
 {
     p.allowed[] = allow ? ulong.max : 0;
+    p.allowedSubs[] = p.allowed[0];
 }
 
 // --- rule parsing ------------------------------------------------------------
@@ -547,6 +615,13 @@ private bool applyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] er
         // sv256>:<b64 st512>:<b64 sv512> — verifiers verbatim, no re-derive
         import dreads.tls : b64dec;
 
+        auto v = lastVerifiers(u);
+        if (v is null)
+        {
+            err = "malformed";
+            return false;
+        }
+
         auto rest = tok[6 .. $];
         const(char)[][6] parts;
         size_t np, st;
@@ -577,30 +652,46 @@ private bool applyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] er
         auto salt = b64dec(parts[1], db[0 .. 24]);
         bool ok = salt !is null && salt.length == 16;
         if (ok)
-            u.scramSalt[] = salt[0 .. 16];
+            v.scramSalt[] = salt[0 .. 16];
         auto s256 = b64dec(parts[2], db[0 .. 48]);
         ok = ok && s256 !is null && s256.length == 32;
         if (ok)
-            u.scram256Stored[] = s256[0 .. 32];
+            v.scram256Stored[] = s256[0 .. 32];
         auto v256 = b64dec(parts[3], db[0 .. 48]);
         ok = ok && v256 !is null && v256.length == 32;
         if (ok)
-            u.scram256Server[] = v256[0 .. 32];
+            v.scram256Server[] = v256[0 .. 32];
         auto s512 = b64dec(parts[4], db[0 .. 80]);
         ok = ok && s512 !is null && s512.length == 64;
         if (ok)
-            u.scram512Stored[] = s512[0 .. 64];
+            v.scram512Stored[] = s512[0 .. 64];
         auto v512 = b64dec(parts[5], db[0 .. 80]);
         ok = ok && v512 !is null && v512.length == 64;
         if (ok)
-            u.scram512Server[] = v512[0 .. 64];
+            v.scram512Server[] = v512[0 .. 64];
         if (!ok)
         {
             err = "malformed";
             return false;
         }
-        u.scramIter = iter;
-        u.hasScram = true;
+        v.scramIter = iter;
+        v.hasScram = true;
+        return true;
+    }
+    if (tok.length > 5 && tok[0 .. 5] == "aws4=")
+    {
+        import dreads.tls : b64dec;
+
+        ubyte[96] db = void;
+        auto v = lastVerifiers(u);
+        auto k = tok.length == 5 + 88 ? b64dec(tok[5 .. $], db[]) : null;
+        if (v is null || k is null || k.length != 64)
+        {
+            err = "malformed";
+            return false;
+        }
+        v.aws[] = k[0 .. 64];
+        v.hasAws = true;
         return true;
     }
 
@@ -609,21 +700,32 @@ private bool applyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] er
     case '(':
         return addSelector(u, tok, err, logged);
     case '>':
-        u.nopass = false;
-        u.passwords.put(cast(const(char)[]) mallocDup(hashPassword(tok[1 .. $])));
         {
-            // SCRAM credential (Kafka drop-in): salt + verifiers for both
-            // digests, derived NOW — replay carries them via the scram= token
+            import dreads.awssign : keep;
             import dreads.tls : scramDerive, tlsRandBytes;
 
-            if (tlsRandBytes(u.scramSalt))
+            const pass = tok[1 .. $];
+            u.nopass = false;
+            foreach (i; 0 .. u.passwords.length)
+                if (verifyPassword(pass, u.passwords[i]))
+                {
+                    if (u.verifiers[i] !is null)
+                        return true; // it is there already, and once is enough: `<` has to take it away
+                    removePasswordAt(u, i);
+                    break;
+                }
+            addPassword(u, hashPassword(pass));
+            if (auto v = lastVerifiers(u))
             {
-                u.scramIter = 4096;
-                scramDerive(tok[1 .. $], u.scramSalt, u.scramIter, false,
-                        u.scram256Stored, u.scram256Server);
-                scramDerive(tok[1 .. $], u.scramSalt, u.scramIter, true,
-                        u.scram512Stored, u.scram512Server);
-                u.hasScram = true;
+                v.aws = keep(pass);
+                v.hasAws = true;
+                if (tlsRandBytes(v.scramSalt))
+                {
+                    v.scramIter = 4096;
+                    scramDerive(pass, v.scramSalt, v.scramIter, false, v.scram256Stored, v.scram256Server);
+                    scramDerive(pass, v.scramSalt, v.scramIter, true, v.scram512Stored, v.scram512Server);
+                    v.hasScram = true;
+                }
             }
         }
         return true;
@@ -640,7 +742,10 @@ private bool applyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] er
                 return false;
             }
             u.nopass = false;
-            u.passwords.put(cast(const(char)[]) mallocDup(h));
+            foreach (i; 0 .. u.passwords.length)
+                if (u.passwords[i] == h)
+                    return true;
+            addPassword(u, h);
             return true;
         }
     case '<':
@@ -655,9 +760,9 @@ private bool applyRule(AclUser* u, scope const(char)[] tok, ref const(char)[] er
         return false;
     case '!':
         {
-            // remove a password by its (SHA-256 hex) hash
+            // remove a password by its hash, as ACL GETUSER tells it
             auto h = tok[1 .. $];
-            if (!isSha256Hex(h))
+            if (!isSha256Hex(h) && !(h.length >= 7 && h[0 .. 7] == "$argon2"))
             {
                 err = BAD_HASH;
                 return false;
@@ -946,16 +1051,21 @@ private bool applyCmdRule(AclUser* u, scope const(char)[] spec, bool allow,
                 return false;
             }
         }
-        // both subcommands and first-args are enforced via the same SubRule
-        // (aclCanRunCmdSub matches arg[1]); the rule text is echoed verbatim.
+        // (the rule text is echoed verbatim)
         u.root.dropCmdRuleFor(lb[0 .. name.length], slow, false); // replace same key
-        u.root.setSubRule(idx, slow, allow);
+        immutable at = subIndex(idx, slow);
+        if (at >= 0)
+            bitSet(u.root.allowedSubs, at, allow);
+        else
+            u.root.setSubRule(idx, slow, allow);
         return true;
     }
     // a whole-command rule supersedes (engulfs) its subcommand overrides
     u.root.dropCmdRuleFor(lb[0 .. name.length], null, true);
     u.root.dropSubRules(idx);
     bitSet(u.root.allowed, idx, allow);
+    foreach (i; gSubsOf[idx].start .. gSubsOf[idx].start + gSubsOf[idx].count)
+        bitSet(u.root.allowedSubs, i, allow);
     return true;
 }
 
@@ -1036,12 +1146,12 @@ private bool applyKeyPatWithFlags(AclUser* u, scope const(char)[] spec,
             return false;
         }
     }
-    if (i >= spec.length || spec[i] != '~' || (!r && !w))
+    if (!r && !w)
     {
         err = "Syntax error";
         return false;
     }
-    return addKeyPat(u, spec[i + 1 .. $], r, w, err, logged);
+    return addKeyPat(u, i < spec.length ? spec[i + 1 .. $] : "", r, w, err, logged); // (`%RW` alone: the key with no name)
 }
 
 private void clearPasswords(AclUser* u) @nogc nothrow @trusted
@@ -1049,16 +1159,60 @@ private void clearPasswords(AclUser* u) @nogc nothrow @trusted
     foreach (i; 0 .. u.passwords.length)
         freeSlice(u.passwords[i]);
     u.passwords.clear();
+    foreach (i; 0 .. u.verifiers.length)
+        wipe(u.verifiers[i]);
+    u.verifiers.clear();
 }
 
-/// Remove the password hash at `idx` (order-agnostic swap-remove).
+/// What checks a password goes with it: one that was taken away opens no door at all.
 private void removePasswordAt(AclUser* u, size_t idx) @nogc nothrow @trusted
 {
     freeSlice(u.passwords[idx]);
-    immutable last = u.passwords.length - 1;
-    if (idx != last)
-        u.passwords[idx] = u.passwords[last];
+    wipe(u.verifiers[idx]);
+    foreach (i; idx .. u.passwords.length - 1) // (in the order they came: SCRAM is told of the last)
+    {
+        u.passwords[i] = u.passwords[i + 1];
+        u.verifiers[i] = u.verifiers[i + 1];
+    }
     u.passwords.popBack();
+    u.verifiers.popBack();
+}
+
+private void addPassword(AclUser* u, scope const(char)[] hash) @nogc nothrow @trusted
+{
+    u.passwords.put(cast(const(char)[]) mallocDup(hash));
+    u.verifiers.put(cast(Verifiers*) null);
+}
+
+/// Those of the last password, made if there are none; null: no password, or no memory.
+private Verifiers* lastVerifiers(AclUser* u) @nogc nothrow @trusted
+{
+    import core.stdc.stdlib : calloc;
+
+    if (u.verifiers.length == 0)
+        return null;
+    if (u.verifiers[u.verifiers.length - 1] is null)
+        u.verifiers[u.verifiers.length - 1] = cast(Verifiers*) calloc(1, Verifiers.sizeof);
+    return u.verifiers[u.verifiers.length - 1];
+}
+
+private void wipe(Verifiers* v) @nogc nothrow @trusted
+{
+    import core.stdc.stdlib : free;
+
+    if (v is null)
+        return;
+    (cast(ubyte*) v)[0 .. Verifiers.sizeof] = 0;
+    free(v);
+}
+
+/// What SCRAM is to be spoken with: of the last password it can be. Null: of none.
+const(Verifiers)* aclScram(const(AclUser)* u) @nogc nothrow @trusted
+{
+    foreach_reverse (i; 0 .. u.verifiers.length)
+        if (u.verifiers[i] !is null && u.verifiers[i].hasScram)
+            return u.verifiers[i];
+    return null;
 }
 
 private void freeKeyPats(AclUser* u) @nogc nothrow @trusted
@@ -1110,16 +1264,20 @@ bool aclCanRunCmd(const(AclUser)* u, int cmdIdx) @nogc nothrow @safe
     // its command permissions, and ACL DRYRUN ignores on/off entirely. So the
     // enablement flag must NOT gate command checks here.
     if (cmdIdx < 0)
-        return true;
+        return false; // what is not known is not allowed
     return bitGet(u.root.allowed, cast(size_t) cmdIdx);
 }
 
-/// Like aclCanRunCmd but honours per-subcommand overrides (`+client|id`): a
-/// matching subrule wins over the base command bit. `sub` is the (lowercase)
-/// subcommand arg, empty for a bare command. Fast path when the user has none.
+/// Like aclCanRunCmd, of its subcommand `sub` (or first argument; lowercase, empty for none).
 bool aclCanRunCmdSub(const(AclUser)* u, int cmdIdx, scope const(char)[] sub) @nogc nothrow @safe
 {
-    if (sub.length && u.root.subRules.length)
+    if (sub.length && hasSubs(cmdIdx))
+    {
+        immutable at = subIndex(cmdIdx, sub);
+        if (at >= 0)
+            return bitGet(u.root.allowedSubs, at);
+    }
+    else if (sub.length && u.root.subRules.length)
         foreach (i; 0 .. u.root.subRules.length)
         {
             auto sr = u.root.subRules[i];
@@ -1129,8 +1287,8 @@ bool aclCanRunCmdSub(const(AclUser)* u, int cmdIdx, scope const(char)[] sub) @no
     return aclCanRunCmd(u, cmdIdx);
 }
 
-/// True if the user has any per-subcommand rule for this command — the denial
-/// message then names the `command|subcommand` (as Valkey does for containers).
+/// True if the user has any rule about a first argument of this command — the denial
+/// message then names it.
 bool aclCmdHasSubRule(const(AclUser)* u, int cmdIdx) @nogc nothrow @safe
 {
     foreach (i; 0 .. u.root.subRules.length)
@@ -1170,10 +1328,10 @@ private bool rootMayKey(const(AclUser)* u, scope const(char)[] key, bool needRea
 
 /// Does the user lack access to any key this command touches? Locates key args
 /// via the generated spec tables (dreads.aclkeys): static index+range specs, and
-/// numkeys-based ones (ZUNIONSTORE, LMPOP, …). EVAL/FCALL are NOT here — their
-/// keys are checked transparently as each redis.call round-trips. A few
-/// keyword-positioned keys (GEORADIUS STORE, XREAD STREAMS, SORT BY/GET, MIGRATE
-/// KEYS) are still Phase 2.5. `arr` is the full command array (arr[0] = name).
+/// numkeys-based ones (ZUNIONSTORE, LMPOP, …), and those that the words of a command tell.
+/// EVAL/FCALL are NOT here — their keys are checked transparently as each redis.call
+/// round-trips. Neither are the keys SORT makes of what is in the list: see `sortReaches`.
+/// `arr` is the full command array (arr[0] = name).
 bool aclKeyDenied(const(AclUser)* u, scope const(char)[] name, scope const(RVal)[] arr) @trusted nothrow @nogc
 {
     return aclDeniedKey(u, name, arr) !is null;
@@ -1266,6 +1424,23 @@ package bool forEachCommandKey(alias fn)(scope const(char)[] name, scope const(R
     return forEachCommandKeyIx!fn(aclCmdIndex(name), name, arr); // -1 for keyword-only/unknown
 }
 
+/// Where STREAMS and BLOCK are among the arguments of XREAD or XREADGROUP (-1: not there). They are read in order, as
+/// the commands do: a group or a consumer may have either word for its name.
+package ptrdiff_t streamsWord(scope const(RVal)[] args, out ptrdiff_t blockAt) @trusted nothrow @nogc
+{
+    blockAt = -1;
+    for (size_t i = args.length && kwLit(args[0].str, "group") ? 3 : 0; i < args.length;)
+    {
+        const w = args[i].str;
+        if (kwLit(w, "streams"))
+            return i;
+        if (kwLit(w, "block") && blockAt < 0)
+            blockAt = i;
+        i += kwLit(w, "block") || kwLit(w, "count") || kwLit(w, "claim") || kwLit(w, "maxcount") || kwLit(w, "maxsize") ? 2 : 1;
+    }
+    return -1;
+}
+
 /// Has the command keys that its words tell (the switch below)?
 private immutable bool[gCmdCats.length] gKeysByWord = () {
     bool[gCmdCats.length] t;
@@ -1323,21 +1498,33 @@ private bool forEachCommandKeyIx(alias fn)(int ci, scope const(char)[] name, sco
     case "georadius", "georadiusbymember", "sort":
         // STORE and STOREDIST are distinct destinations, each LAST-wins (SORT/
         // GEORADIUS only write the last of each) — so a `STORE a STORE b` writes
-        // only b, and ACL/GETKEYS must report exactly the written key(s).
+        // only b, and ACL/GETKEYS must report exactly the written key(s). The words
+        // are read in order, as the command does: in `STORE store ALPHA` the key is
+        // "store", in `BY store ALPHA` there is none.
         const(char)[] store, storedist;
         bool hasStore, hasDist;
-        for (int i = 1; i + 1 < argc; i++)
+        immutable sorts = name == "sort";
+        for (int i = sorts ? 2 : name == "georadius" ? 6 : 5; i + 1 < argc;)
         {
-            if (kwLit(arr[i].str, "store"))
+            const w = arr[i].str;
+            if (kwLit(w, "store"))
             {
                 store = arr[i + 1].str;
                 hasStore = true;
+                i += 2;
             }
-            else if (kwLit(arr[i].str, "storedist"))
+            else if (!sorts && kwLit(w, "storedist"))
             {
                 storedist = arr[i + 1].str;
                 hasDist = true;
+                i += 2;
             }
+            else if (sorts ? kwLit(w, "by") || kwLit(w, "get") : kwLit(w, "count"))
+                i += 2;
+            else if (sorts && kwLit(w, "limit"))
+                i += 3;
+            else
+                i++;
         }
         if (hasStore && !fn(store, false, true))
             return false;
@@ -1345,18 +1532,20 @@ private bool forEachCommandKeyIx(alias fn)(int ci, scope const(char)[] name, sco
             return false;
         return true;
     case "xread", "xreadgroup":
-        for (int i = 1; i < argc; i++)
-            if (kwLit(arr[i].str, "streams"))
-            {
-                immutable nkeys = (argc - (i + 1)) / 2;
-                foreach (j; 0 .. nkeys)
-                    if (!fn(arr[i + 1 + j].str, true, false))
-                        return false;
-                break;
-            }
+        ptrdiff_t blockAt;
+        immutable at = streamsWord(arr[1 .. $], blockAt);
+        if (at >= 0)
+        {
+            auto after = arr[at + 2 .. $];
+            foreach (ref k; after[0 .. $ / 2])
+                if (!fn(k.str, true, false))
+                    return false;
+        }
         return true;
-    case "migrate":
-        for (int i = 1; i < argc; i++)
+    case "migrate": // host port key database timeout ... KEYS key...: with KEYS the first is empty, and none
+        if (argc > 3 && arr[3].str.length && !fn(arr[3].str, true, true))
+            return false;
+        for (int i = 6; i < argc; i += kwLit(arr[i].str, "auth2") ? 3 : kwLit(arr[i].str, "auth") ? 2 : 1)
             if (kwLit(arr[i].str, "keys"))
             {
                 foreach (j; i + 1 .. argc)
@@ -1680,6 +1869,87 @@ private const(char)[] deniedKeyIx(const(AclUser)* u, int idx, scope const(char)[
     return denied;
 }
 
+// --- the other protocols -----------------------------------------------------
+
+/// What an operation of another protocol does to the thing it names (a queue, an exchange, a topic, a group: asked
+/// about as a key; what is published to: as a channel). For a right to it, it is the command of the engine that does
+/// as much: whoever may not LPOP takes nothing out of a queue either, in no protocol.
+enum Does : ubyte
+{
+    put, take, read, make, drop, look, // of keys
+    publish, subscribe // of channels
+}
+
+private struct DoesAs
+{
+    string command;
+    bool read, write;
+}
+
+private static immutable DoesAs[Does.max + 1] DOES = [
+    Does.put: DoesAs("rpush", false, true), Does.take: DoesAs("lpop", true, false), Does.read: DoesAs("xread", true, false),
+    Does.make: DoesAs("hset", false, true), Does.drop: DoesAs("del", false, true), Does.look: DoesAs("exists", false, false), // (any of the two)
+    Does.publish: DoesAs("publish"), Does.subscribe: DoesAs("subscribe")];
+
+private static immutable int[Does.max + 1] DOES_AT = () {
+    int[Does.max + 1] at;
+    foreach (i, ref d; DOES)
+    {
+        at[i] = aclCmdIndex(d.command);
+        assert(at[i] >= 0);
+    }
+    return at;
+}();
+
+/// The one place where the other protocols ask. Command and name have to be of ONE set of permissions, as for a
+/// command (proof/acl). No user: there are none at all.
+pragma(inline, true)
+bool aclMayDo(const(AclUser)* u, Does what, scope const(char)[] name, bool pattern = false) @nogc nothrow @trusted
+{
+    // (most may do anything: no call for them)
+    return u is null || bitGet(u.root.allowed, DOES_AT[what])
+        && (what < Does.publish ? u.root.allKeys : u.root.allChannels && u.root.denyChanPats.length == 0)
+        || aclMayDoThis(u, what, name, pattern);
+}
+
+private bool aclMayDoThis(const(AclUser)* u, Does what, scope const(char)[] name, bool pattern) @nogc nothrow @trusted
+{
+    return mayDo(u, what, name, pattern) || mayDoBySelector(u, what, name, pattern);
+}
+
+/// The same of everything there is, whatever its name.
+bool aclMayDoToAll(const(AclUser)* u, Does what) @nogc nothrow @trusted
+{
+    static bool may(const(AclUser)* s, Does what) { return s.root.allKeys && bitGet(s.root.allowed, DOES_AT[what]); }
+
+    if (u is null || may(u, what))
+        return true;
+    foreach (i; 0 .. u.selectors.length)
+        if (may(u.selectors[i], what))
+            return true;
+    return false;
+}
+
+private bool mayDo(const(AclUser)* set, Does what, scope const(char)[] name, bool pattern) @nogc nothrow @trusted
+{
+    return bitGet(set.root.allowed, DOES_AT[what]) && (what >= Does.publish ? rootMayChannel(set, name, pattern)
+        : rootMayKey(set, name, DOES[what].read, DOES[what].write));
+}
+
+private bool mayDoBySelector(const(AclUser)* u, Does what, scope const(char)[] name, bool pattern) @nogc nothrow @trusted
+{
+    foreach (i; 0 .. u.selectors.length)
+        if (mayDo(u.selectors[i], what, name, pattern))
+            return true;
+    return false;
+}
+
+/// May they say who has which rights (also those of Kafka's own lists)?
+bool aclMayChangeRights(const(AclUser)* u) @nogc nothrow @trusted
+{
+    return u is null || u.root.allKeys && aclCanRunCmdSub(u, aclCmdIndex("acl"), "setuser");
+}
+
 // --- database (db=) permission checks ---------------------------------------
 
 /// Can this user touch database `dbid`? `allDbs` (the default) allows every db;
@@ -1855,11 +2125,224 @@ bool aclEveryChannel(const(AclUser)* u) @nogc nothrow @safe
     return u.root.allChannels && u.root.denyChanPats.length == 0;
 }
 
+/// What a command reaches, besides the names its key specs find: what has to be asked before it runs.
+/// EVERY command is in exactly one of these, or this does not compile: "it declares no key" must never be
+/// how a command nobody thought of gets through.
+private enum Reach : ubyte
+{
+    keys, /// the keys its specs (dreads.aclkeys) or its words tell; they are asked about one by one
+    server, /// the server, the connection or nothing: there is no key, the right to the command is all
+    space, /// a whole database or all of them: as documented, key patterns do not limit it, the command does
+    channels, /// Pub/Sub channels
+    asksItself, /// scripts: every call they make is asked about when it is made
+    index, /// a search index: all that its prefixes cover
+    inner, /// between shards and in the log: never for a client with limits
+}
+
+private immutable Reach[gCmdCats.length] gReach = () {
+    import dreads.aclkeys : gCmdKeyNumSpecs, gCmdKeySpecs;
+
+    Reach[gCmdCats.length] t;
+    bool[gCmdCats.length] told;
+    foreach (i, ref c; gCmdCats)
+    {
+        foreach (ref k; gCmdKeySpecs)
+            told[i] |= k.name == c.name;
+        foreach (ref k; gCmdKeyNumSpecs)
+            told[i] |= k.name == c.name;
+    }
+    void are(Reach r, string[] names)
+    {
+        foreach (n; names)
+        {
+            bool found;
+            foreach (i, ref c; gCmdCats)
+                if (c.name == n)
+                {
+                    assert(!told[i], n ~ " is told twice");
+                    t[i] = r;
+                    told[i] = found = true;
+                }
+            assert(found, n ~ " is no command");
+        }
+    }
+
+    are(Reach.keys, ["migrate", "xread", "xreadgroup", "xgroup", "xinfo", "object", "memory"]); // (forEachCommandKeyIx)
+    are(Reach.server, ["acl", "asking", "auth", "bgrewriteaof", "bgsave", "client", "cluster", "command", "commandlog",
+        "config", "debug", "discard", "dreads", "echo", "exec", "failover", "function", "hello", "hotkeys", "info",
+        "lastsave", "latency", "lolwut", "module", "monitor", "multi", "pfselftest", "ping", "psync", "quit",
+        "readonly", "readwrite", "replconf", "replicaof", "reset", "role", "save", "script", "select", "sentinel",
+        "shutdown", "slaveof", "slowlog", "sync", "time", "unwatch", "wait", "waitaof",
+        // the search engine's own words and settings, of no index
+        "ft._list", "ft.dictadd", "ft.dictdel", "ft.dictdump", "ft.config"]);
+    are(Reach.space, ["dbsize", "flushall", "flushdb", "keys", "randomkey", "scan", "swapdb"]);
+    are(Reach.channels, ["psubscribe", "publish", "pubsub", "punsubscribe", "spublish", "ssubscribe", "subscribe",
+        "sunsubscribe", "unsubscribe"]);
+    are(Reach.asksItself, ["eval", "eval_ro", "evalsha", "evalsha_ro", "fcall", "fcall_ro"]);
+    are(Reach.index, ["ft.create", "ft.search", "ft.dropindex", "ft.info", "ft.explain", "ft.explaincli", "ft.aggregate",
+        "ft.hybrid", "ft.alter", "ft.aliasadd", "ft.aliasupdate", "ft.aliasdel", "ft.aliaslist", "ft.tagvals",
+        "ft.synupdate", "ft.syndump", "ft.synadd", "ft.spellcheck", "ft.drop", "ft.profile", "ft.cursor"]);
+    are(Reach.inner, ["dreads.ftsearchpart", "dreads.ftinfopart", "dreads.ftstatspart",
+        "dreads.ftspellpart", "dreads.fthybpart", "dreads.ftaggpart"]);
+    foreach (i, ref c; gCmdCats)
+    {
+        assert(told[i], c.name ~ ": say in gReach what it reaches");
+        if (c.name.length > 7 && c.name[0 .. 7] == "dreads." || c.name == "qstats" || c.name == "qbytes") // (these have a key, to find its shard)
+            t[i] = Reach.inner;
+    }
+    return t;
+}();
+
+/// May the user read (and `write`) every key that begins with `prefix`? Only when a single pattern of theirs has
+/// them all: the pattern without its last `*` is the beginning of the prefix, and has nothing else to match.
+private bool rootMayPrefix(const(AclUser)* u, scope const(char)[] prefix, bool write) @nogc nothrow @trusted
+{
+    if (u.root.allKeys)
+        return true;
+    foreach (i; 0 .. u.root.keyPats.length)
+    {
+        auto kp = u.root.keyPats[i];
+        if (!kp.read || write && !kp.write)
+            continue;
+        const(char)[] p = kp.pat;
+        if (p.length == 0 || p[$ - 1] != '*')
+            continue;
+        while (p.length && p[$ - 1] == '*')
+            p = p[0 .. $ - 1];
+        bool plain = p.length <= prefix.length;
+        foreach (ch; p)
+            plain &= ch != '*' && ch != '?' && ch != '[' && ch != '\\';
+        if (plain && prefix[0 .. p.length] == p)
+            return true;
+    }
+    return false;
+}
+
+/// The search index a command is about, if the user lacks a key it may have.
+private AclRefusal refusedIndex(const(AclUser)* u, int idx, scope return const(char)[] name, scope return const(RVal)[] arr) @trusted nothrow @nogc
+{
+    import dreads.aclcat : cmdIx;
+    import dreads.ftindex : ftNewPrefixes, ftPrefixes;
+
+    // where the index (or an alias of it) is said
+    immutable at = idx == cmdIx!"ft.aliasadd" || idx == cmdIx!"ft.aliasupdate" || idx == cmdIx!"ft.cursor" ? 2 : 1;
+    if (arr.length <= at)
+        return AclRefusal.init; // it will be told the number of its arguments
+    const said = arr[at].str;
+    // (the documents go too)
+    bool write = idx == cmdIx!"ft.drop";
+    if (idx == cmdIx!"ft.dropindex")
+        foreach (ref a; arr[2 .. $])
+            write |= kwLit(a.str, "dd");
+    if (idx == cmdIx!"ft.create")
+    {
+        bool all = true;
+        ftNewPrefixes(arr[1 .. $], (scope const(char)[] p) { all &= rootMayPrefix(u, p, false); });
+        return all ? AclRefusal.init : AclRefusal("index", said);
+    }
+    bool all = true;
+    if (!ftPrefixes(said, (scope const(char)[] p) { all &= rootMayPrefix(u, p, write); }))
+        return AclRefusal("no index", said); // (another shard may have it already: it must not get there)
+    return all ? AclRefusal.init : AclRefusal("index", said);
+}
+
+/// SORT makes names of keys out of what is in the list (BY and GET), so no list of keys has them: whoever uses these
+/// words has to be allowed to read all keys, by the rules that give them the command. The words are read as `sortCmd`
+/// (dreads.miscops) does. Null: neither is there, or there is an error and nothing will be read.
+private string sortReaches(scope const(RVal)[] arr, out const(char)[] pattern) @trusted nothrow @nogc
+{
+    static bool star(scope const(char)[] s)
+    {
+        foreach (ch; s)
+            if (ch == '*')
+                return true;
+        return false;
+    }
+
+    string found;
+    for (size_t i = 2; i < arr.length;)
+    {
+        const w = arr[i].str;
+        immutable more = arr.length - i - 1;
+        if (kwLit(w, "asc") || kwLit(w, "desc") || kwLit(w, "alpha"))
+            i++;
+        else if (kwLit(w, "limit") && more >= 2)
+            i += 3;
+        else if (kwLit(w, "store") && more)
+            i += 2;
+        else if ((kwLit(w, "by") || kwLit(w, "get")) && more)
+        {
+            immutable by = kwLit(w, "by");
+            if (found is null && (!by || star(arr[i + 1].str))) // (BY without a star reads no key; GET is refused as it is)
+            {
+                found = by ? "BY" : "GET";
+                pattern = arr[i + 1].str;
+            }
+            i += 2;
+        }
+        else
+            return null;
+    }
+    return found;
+}
+
 /// Why a user may not run a command.
 struct AclRefusal
 {
-    string kind; // command, key, channel or database; null: he may
+    // command, key, channel, database or index; null: he may.
+    // "unknown" and "no index": there is no such thing, and it is not to be run to find out.
+    // "BY" and "GET", of SORT: it may be queued in a transaction, and fails there.
+    string kind;
     const(char)[] what; // good until the next call
+
+    bool whenRun() const @safe nothrow @nogc => kind == "BY" || kind == "GET";
+}
+
+/// What is answered to who may not. The one place that says it, for connections and for scripts.
+void aclTellRefusal(ref ByteBuffer o, const(AclUser)* u, const AclRefusal no, scope const(RVal)[] arr) @trusted nothrow @nogc
+{
+    import dreads.commands : unknownCmd;
+    import dreads.resp : repError, repUnknownSubcommand;
+
+    static ByteBuffer eb; // TLS
+    eb.clear();
+    switch (no.kind)
+    {
+    case "unknown":
+        return unknownCmd(o, arr[0].str, arr[1 .. $]);
+    case "unknown subcommand":
+        return repUnknownSubcommand(o, arr[0].str, arr[1].str);
+    case "command":
+        eb.append("NOPERM User ");
+        eb.append(u.name);
+        eb.append(" has no permissions to run the '");
+        eb.append(no.what);
+        eb.append("' command");
+        break;
+    case "no index":
+        eb.append("SEARCH_INDEX_NOT_FOUND Index not found: ");
+        eb.append(no.what.length > 128 ? no.what[0 .. 128] : no.what);
+        break;
+    case "index":
+        eb.append("NOPERM User does not have the required permissions to query the index");
+        break;
+    case "BY", "GET":
+        eb.append("ERR ");
+        eb.append(no.kind);
+        eb.append(" option of SORT denied due to insufficient ACL permissions.");
+        break;
+    default:
+        eb.append(no.kind == "database" ? "NOPERM No permissions to access " : "NOPERM No permissions to access a ");
+        eb.append(no.kind);
+        break;
+    }
+    repError(o, cast(const(char)[]) eb.data);
+}
+
+/// For the ACL LOG: null, it is no violation of a right.
+string aclLogReason(string kind) @safe nothrow @nogc
+{
+    return kind == "unknown" || kind == "unknown subcommand" || kind == "no index" || kind == "BY" || kind == "GET" ? null : kind == "index" ? "key" : kind;
 }
 
 /// All that a user's rules say of a command (`name` LOWERCASE) in database `db` (-1: any).
@@ -1873,7 +2356,7 @@ AclRefusal aclRefusal(const(AclUser)* u, int idx, scope return const(char)[] nam
 {
     char[32] sb = void;
     const(char)[] sub;
-    if (arr.length >= 2 && arr[1].str.length <= sb.length && (u.root.subRules.length || u.selectors.length
+    if (arr.length >= 2 && arr[1].str.length <= sb.length && (hasSubs(idx) || u.root.subRules.length || u.selectors.length
             || !aclCanRunCmd(u, idx)))
     {
         foreach (i, ch; arr[1].str)
@@ -1887,7 +2370,7 @@ AclRefusal aclRefusal(const(AclUser)* u, int idx, scope return const(char)[] nam
     size_t far(const ref AclRefusal x)
     {
         if (x.kind != "key")
-            return x.kind == "command" ? 0 : size_t.max;
+            return x.kind == "command" ? 0 : size_t.max; // (all keys were theirs)
         foreach (i; 1 .. arr.length)
             if (arr[i].str.ptr is x.what.ptr)
                 return i;
@@ -1908,8 +2391,14 @@ AclRefusal aclRefusal(const(AclUser)* u, int idx, scope return const(char)[] nam
 private AclRefusal rootRefusal(const(AclUser)* u, int idx, scope return const(char)[] name, scope const(char)[] sub,
         scope return const(RVal)[] arr, int db) @trusted nothrow @nogc
 {
+    import dreads.aclcat : cmdIx;
+
     static ByteBuffer obj; // TLS
 
+    if (idx < 0 || gReach[idx] == Reach.inner)
+        return AclRefusal("unknown", name);
+    if (arr.length >= 2 && hasSubs(idx) && (sub.length == 0 || subIndex(idx, sub) < 0))
+        return AclRefusal("unknown subcommand", name);
     if (!aclCanRunCmdSub(u, idx, sub))
     {
         obj.clear();
@@ -1923,7 +2412,19 @@ private AclRefusal rootRefusal(const(AclUser)* u, int idx, scope return const(ch
     }
     if (auto k = deniedKeyIx(u, idx, name, arr))
         return AclRefusal("key", k);
-    if (idx < 0 || gCmdCats[idx].cats & AclCat.pubsub)
+    if (gReach[idx] == Reach.index && !u.root.allKeys)
+    {
+        const no = refusedIndex(u, idx, name, arr);
+        if (no.kind !is null)
+            return no;
+    }
+    if ((idx == cmdIx!"sort" || idx == cmdIx!"sort_ro") && !u.root.allKeys && !rootMayPrefix(u, "", false))
+    {
+        const(char)[] pattern;
+        if (auto word = sortReaches(arr, pattern))
+            return AclRefusal(word, pattern);
+    }
+    if (gReach[idx] == Reach.channels)
         if (auto ch = aclCmdDeniedChannel(u, name, arr))
             return AclRefusal("channel", ch);
     if (db >= 0 && !u.root.allDbs)
@@ -2088,6 +2589,52 @@ bool aclDbToken(const(AclUser)* u, ref ByteBuffer tb) @trusted nothrow @nogc
 
 import dreads.resp : repArrayHeader, repBulk, RVal;
 
+/// (An older dreads knows but the last scram=, and passes over aws4=.)
+private void tellVerifiers(const(Verifiers)* v, ref ByteBuffer o) @trusted nothrow @nogc
+{
+    import dreads.tls : b64enc;
+
+    static ByteBuffer tb; // TLS
+    if (v.hasAws)
+    {
+        char[96] ab = void;
+        tb.clear();
+        tb.append("aws4=");
+        tb.append(b64enc(v.aws, ab));
+        repBulk(o, cast(const(char)[]) tb.data);
+    }
+    if (v.hasScram)
+    {
+
+        char[96] eb = void;
+        char[16] ib = void;
+        tb.clear();
+        tb.append("scram=");
+        size_t il = 0;
+        uint iv = v.scramIter;
+        char[10] tmp = void;
+        do
+        {
+            tmp[il++] = cast(char)('0' + iv % 10);
+            iv /= 10;
+        }
+        while (iv);
+        foreach_reverse (k; 0 .. il)
+            tb.append(tmp[k .. k + 1]);
+        tb.append(":");
+        tb.append(b64enc(v.scramSalt, eb));
+        tb.append(":");
+        tb.append(b64enc(v.scram256Stored, eb));
+        tb.append(":");
+        tb.append(b64enc(v.scram256Server, eb));
+        tb.append(":");
+        tb.append(b64enc(v.scram512Stored, eb));
+        tb.append(":");
+        tb.append(b64enc(v.scram512Server, eb));
+        repBulk(o, cast(const(char)[]) tb.data);
+    }
+}
+
 /// RESP-encode the canonical `ACL SETUSER <name> reset …` that fully rebuilds
 /// this user from scratch — the deterministic, idempotent propagation form for
 /// the AOF/raft log. Passwords go in verbatim as `#<stored-hash>` (already
@@ -2099,8 +2646,9 @@ void aclEncodeCanonicalSetuser(const(AclUser)* u, ref ByteBuffer o) @trusted not
     if (u.nopass)
         n++;
     n += u.passwords.length;
-    if (u.hasScram)
-        n++;
+    foreach (i; 0 .. u.verifiers.length)
+        if (u.verifiers[i] !is null)
+            n += u.verifiers[i].hasScram + u.verifiers[i].hasAws;
     n += u.root.allKeys ? 1 : u.root.keyPats.length;
     n += (u.root.allChannels ? 1 : u.root.chanPats.length) + u.root.denyChanPats.length;
     if (!u.root.allDbs)
@@ -2124,37 +2672,8 @@ void aclEncodeCanonicalSetuser(const(AclUser)* u, ref ByteBuffer o) @trusted not
         tb.append("#");
         tb.append(u.passwords[i]);
         repBulk(o, cast(const(char)[]) tb.data);
-    }
-    if (u.hasScram)
-    {
-        import dreads.tls : b64enc;
-
-        char[96] eb = void;
-        char[16] ib = void;
-        tb.clear();
-        tb.append("scram=");
-        size_t il = 0;
-        uint iv = u.scramIter;
-        char[10] tmp = void;
-        do
-        {
-            tmp[il++] = cast(char)('0' + iv % 10);
-            iv /= 10;
-        }
-        while (iv);
-        foreach_reverse (k; 0 .. il)
-            tb.append(tmp[k .. k + 1]);
-        tb.append(":");
-        tb.append(b64enc(u.scramSalt, eb));
-        tb.append(":");
-        tb.append(b64enc(u.scram256Stored, eb));
-        tb.append(":");
-        tb.append(b64enc(u.scram256Server, eb));
-        tb.append(":");
-        tb.append(b64enc(u.scram512Stored, eb));
-        tb.append(":");
-        tb.append(b64enc(u.scram512Server, eb));
-        repBulk(o, cast(const(char)[]) tb.data);
+        if (auto v = u.verifiers[i]) // right after the password they are of
+            tellVerifiers(v, o);
     }
     if (u.root.allKeys)
         repBulk(o, "~*");
@@ -2277,6 +2796,49 @@ bool aclCheckPassword(const(AclUser)* u, scope const(char)[] pass) @trusted noth
     return false;
 }
 
+// Who comes in, by whatever protocol. RESP has its own words for it (AUTH, HELLO) and the same rule: a connection
+// is of the user `default` for as long as that one asks for no password.
+
+/// Has a client to say who it is? Not while there is nobody but `default`, without a password: then any name and
+/// password will do, as the clients of the other protocols always send some.
+bool aclLoginNeeded() nothrow @nogc @trusted
+{
+    return aclUserCount() > 1 || !aclAnonymous();
+}
+
+/// May one that says nothing do what `default` may?
+bool aclAnonymous() nothrow @nogc @trusted
+{
+    auto d = aclUser("default");
+    return d is null || d.enabled && d.nopass; // (null: there are no users at all, in unit tests)
+}
+
+/// False: it does not come in. `u`: whose rights it has from now on.
+bool aclLogin(scope const(char)[] user, scope const(char)[] pass, out AclUser* u) nothrow @trusted
+{
+    if (!aclLoginNeeded())
+    {
+        u = aclUser("default");
+        return true;
+    }
+    auto x = aclUser(user.length ? user : "default");
+    if (x is null || !x.enabled || !aclCheckPassword(x, pass))
+        return false;
+    u = x;
+    return true;
+}
+
+/// The user that signed so, if it is one and that is a password of theirs; null: not.
+AclUser* aclSigned(ref const Signed r) nothrow @nogc @trusted
+{
+    auto u = aclUser(r.user);
+    if (u !is null && u.enabled)
+        foreach (i; 0 .. u.verifiers.length)
+            if (u.verifiers[i] !is null && u.verifiers[i].hasAws && r.by(u.verifiers[i].aws))
+                return u;
+    return null;
+}
+
 // --- global registry ---------------------------------------------------------
 
 import dreads.dict : Dict;
@@ -2373,6 +2935,15 @@ AclUser* aclUser(scope const(char)[] name) @nogc nothrow
     return pp ? *pp : null;
 }
 
+/// `default`, which is never deleted. Null: there are no users at all.
+AclUser* aclDefault() @nogc nothrow
+{
+    static AclUser* it; // TLS, as they are
+    if (it is null)
+        it = aclUser("default");
+    return it;
+}
+
 /// The user, creating a fresh disabled one if absent (ACL SETUSER semantics).
 AclUser* aclGetOrCreate(scope const(char)[] name, ulong id = 0) @trusted nothrow
 {
@@ -2420,6 +2991,9 @@ bool aclUnrestricted(const(AclUser)* u) @nogc nothrow @safe
     if (!u.root.allKeys || !aclEveryChannel(u) || !u.root.allDbs || u.root.subRules.length)
         return false;
     foreach (w; u.root.allowed)
+        if (w != ulong.max)
+            return false;
+    foreach (w; u.root.allowedSubs)
         if (w != ulong.max)
             return false;
     return true;
@@ -2847,7 +3421,6 @@ unittest // per-subcommand ACL: +@all -client +client|id
     assert(aclCanRunCmdSub(u, ci, "id")); // re-allowed subcommand
     assert(aclCanRunCmdSub(u, ci, "setname"));
     assert(!aclCanRunCmdSub(u, ci, "kill")); // no subrule → base (denied)
-    assert(aclCmdHasSubRule(u, ci)); // denial message names client|<sub>
     // a bare command still works via the base bit (config allowed by +@all)
     assert(aclCanRunCmdSub(u, aclCmdIndex("config"), "get"));
 
@@ -3008,4 +3581,55 @@ unittest
     assert(newest.updated == 3000);
     assert(gAclDeniedCmd == a0 + 3); // every attempt counted for metrics
     aclLogReset();
+}
+
+unittest // what checks a password goes with it, and is told in the log with it
+{
+    import dreads.awssign : keep;
+    import dreads.resp : parseValue, ParseStatus;
+    import dreads.mem : Arena;
+
+    auto u = aclNewUser("v"), w = aclNewUser("w");
+    const(char)[] err;
+    void rule(AclUser* x, string r) { assert(aclApplyRule(x, r, err), r); }
+
+    static size_t hasAws(const(AclUser)* x, string pass)
+    {
+        const k = keep(pass);
+        size_t n;
+        foreach (i; 0 .. x.verifiers.length)
+            n += x.verifiers[i] !is null && x.verifiers[i].hasAws && x.verifiers[i].aws == k;
+        return n;
+    }
+
+    rule(u, "on");
+    rule(u, ">a");
+    const first = *aclScram(u);
+    rule(u, ">b");
+    rule(u, ">a"); // again
+    assert(u.passwords.length == 2 && u.verifiers.length == 2 && hasAws(u, "a") == 1 && hasAws(u, "b") == 1);
+    const second = *aclScram(u);
+    assert(second.scram256Stored != first.scram256Stored);
+
+    ByteBuffer o;
+    aclEncodeCanonicalSetuser(u, o);
+    Arena ar;
+    size_t pos;
+    RVal v;
+    assert(parseValue(o.data, pos, ar, v) == ParseStatus.ok && pos == o.data.length);
+    foreach (ref r; v.arr[3 .. $])
+        assert(aclApplyRule(w, r.str, err, true), r.str);
+    assert(w.verifiers.length == 2 && hasAws(w, "a") == 1 && hasAws(w, "b") == 1 && aclScram(w).scram512Server == second.scram512Server);
+
+    rule(w, "<b");
+    assert(hasAws(w, "b") == 0 && hasAws(w, "a") == 1 && aclScram(w).scram256Stored == first.scram256Stored);
+    rule(w, "!" ~ w.passwords[0].idup);
+    assert(w.passwords.length == 0 && w.verifiers.length == 0 && aclScram(w) is null);
+    rule(u, "resetpass");
+    assert(aclScram(u) is null && u.verifiers.length == 0);
+    rule(u, ">c");
+    rule(u, "nopass");
+    assert(aclScram(u) is null);
+    aclFreeUser(u);
+    aclFreeUser(w);
 }

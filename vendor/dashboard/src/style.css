@@ -238,3 +238,8 @@ header .st { margin-left: auto; }
 .token.number { color: #d29922; }
 .token.function { color: var(--accent); }
 .token.operator, .token.punctuation { color: var(--fg2); }
+
+/* brokers */
+.scrollx { overflow-x: auto; }
+.qtable code { font-size: .8rem; white-space: pre-wrap; word-break: break-all; }
+.peek { max-height: 22rem; overflow-y: auto; }

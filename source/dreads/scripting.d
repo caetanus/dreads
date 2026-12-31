@@ -1262,7 +1262,7 @@ private int redisCallImpl(lua_State* L, bool raise) nothrow @nogc
                     "PUNSUBSCRIBE", "MULTI", "EXEC", "DISCARD", "WATCH",
                     "SCRIPT", "FUNCTION", "FCALL", "FCALL_RO", "EVAL",
                     "EVALSHA", "EVAL_RO", "EVALSHA_RO", "MONITOR", "SYNC",
-                    "PSYNC", "RESET", "AUTH", "HELLO", "ACL":
+                    "PSYNC", "RESET", "AUTH", "HELLO", "ACL", "HOTKEYS":
                 enum ns = "ERR This Redis command is not allowed from script";
                 lua_createtable(L, 0, 1);
                 lua_pushlstring(L, ns.ptr, ns.length);
@@ -1611,7 +1611,7 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
     // (SET, GET, …) and is checked transparently, keys and all.
     if (userId != 0 && arr.length > 0)
     {
-        import dreads.acl : aclLogAdd, aclRefusal, aclUserById, aclUnrestricted;
+        import dreads.acl : aclLogAdd, aclLogReason, AclRefusal, aclRefusal, aclTellRefusal, aclUserById, aclUnrestricted;
         import dreads.stream : nowMs;
 
         auto u = aclUserById(userId);
@@ -1637,34 +1637,20 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
 
             auto nm = arr[0].str;
             char[32] lbuf = void;
+            AclRefusal no = AclRefusal("unknown", nm); // (there is no name so long)
             if (nm.length <= lbuf.length)
             {
                 foreach (i, ch; nm)
                     lbuf[i] = (ch >= 'A' && ch <= 'Z') ? cast(char)(ch + 32) : ch;
-                auto lname = cast(const(char)[]) lbuf[0 .. nm.length];
-                const no = aclRefusal(u, lname, arr, ks.db);
-                if (no.kind !is null)
-                {
-                    logDenial(no.kind, no.what, u.name);
-                    reply.clear();
-                    static ByteBuffer eb; // TLS scratch for the message text
-                    eb.clear();
-                    if (no.kind == "command")
-                    {
-                        eb.append("NOPERM User ");
-                        eb.append(u.name);
-                        eb.append(" has no permissions to run the '");
-                        eb.append(no.what);
-                        eb.append("' command");
-                    }
-                    else
-                    {
-                        eb.append(no.kind == "database" ? "NOPERM No permissions to access " : "NOPERM No permissions to access a ");
-                        eb.append(no.kind);
-                    }
-                    repError(reply, cast(const(char)[]) eb.data);
-                    return 0;
-                }
+                no = aclRefusal(u, cast(const(char)[]) lbuf[0 .. nm.length], arr, ks.db);
+            }
+            if (no.kind !is null)
+            {
+                if (auto reason = aclLogReason(no.kind))
+                    logDenial(reason, no.what, u.name);
+                reply.clear();
+                aclTellRefusal(reply, u, no, arr);
+                return 0;
             }
         }
     }
@@ -1736,6 +1722,7 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
         }
 
     import dreads.commands : raftLogsByIdx;
+    import dreads.hotkeys : tPartOf;
     import dreads.replicator : gReplicator;
 
     if (!isWrite && !raftLogsByIdx(cidx)) // (GETEX: a read that may write)
@@ -1746,7 +1733,9 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
             if (gScriptEveryShard(cmd, effScratch.data, cast(ushort) ks.db, respLevel, reply, arena))
                 return 0;
         }
+        tPartOf++;
         dispatch(cmd, ks, reply, arena, clock);
+        tPartOf--;
         return 0;
     }
     import dreads.commands : propagationOverride;
@@ -1807,7 +1796,9 @@ package int executeScriptCommand(ref Keyspace ks, const ref RVal cmd,
     // standalone: dispatch with the frozen clock, then log the effect
     import dreads.commands : dispatchWrite, gWriteNoOp;
 
+    tPartOf++;
     dispatchWrite(cmd, ks, reply, arena, clock, cidx);
+    tPartOf--;
     auto rd = reply.data;
     if (rd.length > 0 && rd[0] != '-' && (isWrite || !propagationOverride.empty)
             && !gWriteNoOp)

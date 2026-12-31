@@ -129,6 +129,30 @@ final class Kafka
 
     void close() { w.close(); }
 
+    /// SASL PLAIN; was it taken?
+    bool login(string user, string pass)
+    {
+        call(17, 1, str("PLAIN"));
+        const token = "\0" ~ user ~ "\0" ~ pass;
+        return call(36, 0, be(token.length, 4) ~ token).i16 == 0;
+    }
+
+    /// Create a topic of one partition; the error.
+    int create(string topic)
+    {
+        auto r = call(19, 0, be(1, 4) ~ str(topic) ~ be(1, 4) ~ be(1, 2) ~ be(0, 4) ~ be(0, 4) ~ be(5000, 4));
+        enforce(r.i32 == 1 && r.text == topic, "a response to another request");
+        return r.i16;
+    }
+
+    /// ditto, delete
+    int remove(string topic)
+    {
+        auto r = call(20, 0, be(1, 4) ~ str(topic) ~ be(5000, 4));
+        enforce(r.i32 == 1 && r.text == topic, "a response to another request");
+        return r.i16;
+    }
+
     /// Ask and wait; what follows the correlation id.
     Reader call(int api, int ver, string body_)
     {

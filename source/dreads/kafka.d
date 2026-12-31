@@ -27,6 +27,7 @@ module dreads.kafka;
 import vibe.core.net : TCPConnection;
 import vibe.core.sync : TaskMutex;
 
+import dreads.acl : aclAnonymous, aclMayChangeRights, aclMayDo, aclMayDoToAll, AclUser, aclDefault, Does;
 import dreads.fair : letOthers;
 import dreads.mem : ByteBuffer, tByteBufferOom;
 import dreads.kafkagroup : KGOP_JOIN, KGOP_JOIN_POLL, KGOP_SYNC, KGOP_HEARTBEAT,
@@ -34,7 +35,8 @@ import dreads.kafkagroup : KGOP_JOIN, KGOP_JOIN_POLL, KGOP_SYNC, KGOP_HEARTBEAT,
     KG_ILLEGAL_GENERATION, KG_INCONSISTENT_PROTOCOL, KG_UNKNOWN_MEMBER,
     KG_REBALANCE_IN_PROGRESS, KG_MEMBER_ID_REQUIRED, KGOP_DROP, KGOP_SUBSCRIBED,
     KGOP_TXN_INIT, KGOP_TXN_ADD, KGOP_TXN_END, KGOP_TXN_OFFSETS;
-import std.digest.crc : crc32Of;
+import core.atomic : atomicLoad, atomicOp;
+import dreads.crc : crc32, crc32c;
 
 /// Data-plane hook installed by server.d: execute a synthesized RESP command
 /// (args[1] is the routing key) on the owner shard, reply RESP bytes.
@@ -139,7 +141,7 @@ private short maxApiVer(short apiKey) @nogc nothrow pure
     case API_CREATE_ACLS: return 1; // v2+ flexible
     case API_DELETE_ACLS: return 1; // v2+ flexible
     case API_DELETE_RECORDS: return 1; // v2+ flexible
-    case API_LIST_GROUPS: return 0; // v3+ flexible
+    case API_LIST_GROUPS: return 4; // v3+ flexible (v4: the states)
     case API_DELETE_GROUPS: return 1; // v2+ flexible
     case API_OFFSET_DELETE: return 0; // v0 only (KIP-496)
     case API_DESCRIBE_GROUPS: return 4; // v5+ flexible
@@ -170,6 +172,7 @@ private short flexibleSince(short apiKey) @nogc nothrow pure
     case API_LEAVE_GROUP: return 4;
     case API_SYNC_GROUP: return 4;
     case API_DESCRIBE_GROUPS: return 5;
+    case API_LIST_GROUPS: return 3;
     case API_API_VERSIONS: return 3;
     case API_CREATE_TOPICS: return 5;
     case API_INIT_PRODUCER_ID: return 2;
@@ -991,7 +994,8 @@ private void handleRequest(scope const(ubyte)[] req, ref ByteBuffer o,
     // The bare error shell is length-bounded (the librdkafka lesson: clients
     // read size-first, a short body underflows without desyncing) and the
     // connection drops right after, like a real SASL listener.
-    if (gKafkaRequireSasl && ctx !is null && !ctx.authed
+    // (also where `default`, whose rights one that says nothing has, asks for a password)
+    if (ctx !is null && !ctx.authed && (gKafkaRequireSasl || !aclAnonymous())
             && apiKey != API_API_VERSIONS && apiKey != API_SASL_HANDSHAKE
             && apiKey != API_SASL_AUTHENTICATE)
     {
@@ -1098,7 +1102,7 @@ private void handleRequest(scope const(ubyte)[] req, ref ByteBuffer o,
         row(o, API_CREATE_ACLS, 0, 1);
         row(o, API_DELETE_ACLS, 0, 1);
         row(o, API_DELETE_RECORDS, 0, 1);
-        row(o, API_LIST_GROUPS, 0, 0);
+        row(o, API_LIST_GROUPS, 0, 4);
         row(o, API_DELETE_GROUPS, 0, 1);
         row(o, API_OFFSET_DELETE, 0, 0);
         row(o, API_DESCRIBE_GROUPS, 0, 4);
@@ -1366,7 +1370,7 @@ public struct KafkaConnCtx
 private bool kafkaScramStep(scope const(ubyte)[] tok, KafkaConnCtx* ctx,
         ref ByteBuffer rtok) nothrow @trusted
 {
-    import dreads.acl : aclUser;
+    import dreads.acl : aclScram, aclUser;
     import dreads.tls : b64enc, b64dec, scramHmac, scramSha, tlsRandBytes;
 
     immutable dl = ctx.scram512 ? 64 : 32;
@@ -1406,17 +1410,18 @@ private bool kafkaScramStep(scope const(ubyte)[] tok, KafkaConnCtx* ctx,
                 || bare.length > ctx.cfbBuf.length)
             return false;
         auto au = aclUser(user);
-        if (au is null || !au.enabled || !au.hasScram)
+        const v = au is null || !au.enabled ? null : aclScram(au);
+        if (v is null)
             return false; // SCRAM needs a real user with a stored verifier
         if (ctx.scram512)
         {
-            ctx.scramStored[0 .. 64] = au.scram512Stored;
-            ctx.scramServer[0 .. 64] = au.scram512Server;
+            ctx.scramStored[0 .. 64] = v.scram512Stored;
+            ctx.scramServer[0 .. 64] = v.scram512Server;
         }
         else
         {
-            ctx.scramStored[0 .. 32] = au.scram256Stored;
-            ctx.scramServer[0 .. 32] = au.scram256Server;
+            ctx.scramStored[0 .. 32] = v.scram256Stored;
+            ctx.scramServer[0 .. 32] = v.scram256Server;
         }
         if (user.length <= ctx.principalBuf.length)
         {
@@ -1436,7 +1441,7 @@ private bool kafkaScramStep(scope const(ubyte)[] tok, KafkaConnCtx* ctx,
         ctx.cfbLen = cast(ushort) bare.length;
         // server-first: r=<nonce>,s=<b64 salt>,i=<iter>
         char[32] sb = void;
-        auto saltB = b64enc(au.scramSalt, sb);
+        auto saltB = b64enc(v.scramSalt, sb);
         char[192] sf = void;
         size_t o;
         sf[o .. o + 2] = "r=";
@@ -1449,7 +1454,7 @@ private bool kafkaScramStep(scope const(ubyte)[] tok, KafkaConnCtx* ctx,
         o += saltB.length;
         sf[o .. o + 3] = ",i=";
         o += 3;
-        uint iv = au.scramIter;
+        uint iv = v.scramIter;
         char[10] itmp = void;
         size_t il;
         do
@@ -1533,7 +1538,7 @@ private bool kafkaSaslStep(scope const(ubyte)[] tok, KafkaConnCtx* ctx,
 /// only the seeded default user => legacy accept-any).
 private bool kafkaPlainCheck(scope const(ubyte)[] tok, KafkaConnCtx* ctx) nothrow @trusted
 {
-    import dreads.acl : aclUser, aclCheckPassword, aclUserCount;
+    import dreads.acl : aclLogin, aclLoginNeeded, AclUser;
 
     auto sr = cast(const(char)[]) tok;
     size_t z1 = sr.length, z2 = sr.length;
@@ -1554,7 +1559,7 @@ private bool kafkaPlainCheck(scope const(ubyte)[] tok, KafkaConnCtx* ctx) nothro
         auser = sr[z1 + 1 .. z2];
         apass = sr[z2 + 1 .. $];
     }
-    if (aclUserCount() <= 1)
+    if (!aclLoginNeeded())
     {
         // legacy accept-any (no ACL users): the connection is UNAUTHENTICATED.
         // Do NOT record the client-claimed principal — otherwise an attacker
@@ -1564,15 +1569,8 @@ private bool kafkaPlainCheck(scope const(ubyte)[] tok, KafkaConnCtx* ctx) nothro
         ctx.authed = true;
         return true;
     }
-    auto au = aclUser(auser.length ? auser : "default");
-    if (au is null || !au.enabled)
-        return false;
-    bool ok;
-    try
-        ok = aclCheckPassword(au, apass);
-    catch (Exception)
-        ok = false;
-    if (!ok)
+    AclUser* au;
+    if (!aclLogin(auser, apass, au))
         return false;
     ctx.user = au;
     if (auser.length && auser.length <= ctx.principalBuf.length)
@@ -1637,69 +1635,145 @@ private void registerGroupName(scope const(char)[] group, scope const(char)[] pt
     gKafkaExec(a[], rb);
 }
 
-/// ListGroups (v0): every registered group. No filters at v0 — clients
-/// filter client-side.
+private shared ulong gGroupDrops; // groups that were deleted
+
+/// A group nobody has joined is one, too, once it has an offset: whoever commits outside of a generation
+/// makes it known. (Once for each thread, until some group is deleted.)
+private void registerSimpleGroup(scope const(char)[] group) nothrow @trusted
+{
+    static ulong[string] known; // TLS: group -> gGroupDrops then
+
+    immutable drops = atomicLoad(gGroupDrops);
+    if (auto at = cast(string) group in known)
+        if (*at == drops)
+            return;
+    if (gKafkaExec is null || group.length == 0)
+        return;
+    ByteBuffer rb;
+    string g = group.idup; // (what follows waits)
+    const(char)[][4] a = ["hsetnx", "kafka.groups", g, ""];
+    gKafkaExec(a[], rb);
+    if (known.length >= 4096)
+        known = null;
+    known[g] = drops;
+}
+
+/// What a group is doing, as the coordinator numbers it.
+private string groupState(int st) nothrow @nogc @safe
+{
+    return st == 1 ? "PreparingRebalance" : st == 2 ? "CompletingRebalance" : st == 3 ? "Stable" : "Empty";
+}
+
+private bool sameWord(scope const(char)[] a, scope const(char)[] b) @nogc nothrow pure @safe
+{
+    if (a.length != b.length)
+        return false;
+    foreach (i, ch; a)
+        if (((ch ^ b[i]) & ~0x20) || (ch != b[i] && (ch | 0x20) - 'a' > 25u))
+            return false;
+    return true;
+}
+
+/// ListGroups (v0-v4; v4: only those in the given states, and the state of each). Who may not see the cluster is told
+/// of the groups they may see.
 private void handleListGroups(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
 {
     auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
-    if (!authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_DESCRIBE))
-    {
-        if (ver >= 1)
-            putI32(o, 0); // throttle_time_ms (v1+)
-        putI16(o, E_CLUSTER_AUTH_FAILED); // error_code
-        putI32(o, 0); // zero groups
-        return;
-    }
-    static ByteBuffer rb;
-    if (ver >= 1)
-        putI32(o, 0); // throttle_time_ms (v1+)
-    putI16(o, E_NONE); // error_code
-    immutable gOff = o.length;
-    putI32(o, 0);
+    immutable flex = isFlexible(API_LIST_GROUPS, ver);
+    uint states = 0; // a bit for each; those of names nobody has: bit 31
+    if (ver >= 4)
+        foreach (_; 0 .. r.carrlen())
+        {
+            if (!r.ok)
+                break;
+            const want = r.cstr();
+            uint bit = 1u << 31;
+            foreach (st; 0 .. 4)
+                if (sameWord(want, groupState(st)))
+                    bit = 1u << st;
+            states |= bit;
+        }
+    immutable all = authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_DESCRIBE);
+    // (of this call alone: to ask for a state waits, and others run)
+    ByteBuffer known, req, rep, list;
     int ng = 0;
     if (gKafkaExec !is null)
     {
         const(char)[][2] a = ["hgetall", "kafka.groups"];
-        gKafkaExec(a[], rb);
-        auto d = cast(const(char)[]) rb.data;
-        if (d.length >= 4 && d[0] == '*')
+        gKafkaExec(a[], known);
+        size_t i = 0;
+        const d = cast(const(char)[]) known.data;
+        // the number after a `*` or `$`, and what follows the line
+        long number(char kind)
         {
-            size_t i2 = 1;
-            long cnt = 0;
-            while (i2 < d.length && d[i2] != '\r')
-                cnt = cnt * 10 + (d[i2++] - '0');
-            i2 += 2;
-            for (long e = 0; e + 1 < cnt && ng < 512; e += 2)
+            if (i >= d.length || d[i] != kind)
+                return -1;
+            long n = 0;
+            for (i++; i < d.length && d[i] >= '0' && d[i] <= '9'; i++)
+                n = n * 10 + (d[i] - '0');
+            i += 2;
+            return n;
+        }
+
+        const(char)[] text()
+        {
+            immutable n = number('$');
+            if (n < 0 || i + n + 2 > d.length)
             {
-                if (i2 >= d.length || d[i2] != '$')
-                    break;
-                i2++;
-                long fl = 0;
-                while (i2 < d.length && d[i2] != '\r')
-                    fl = fl * 10 + (d[i2++] - '0');
-                i2 += 2;
-                if (i2 + fl + 2 > d.length)
-                    break;
-                auto g = d[i2 .. i2 + cast(size_t) fl];
-                i2 += cast(size_t) fl + 2;
-                if (i2 >= d.length || d[i2] != '$')
-                    break;
-                i2++;
-                long vl = 0;
-                while (i2 < d.length && d[i2] != '\r')
-                    vl = vl * 10 + (d[i2++] - '0');
-                i2 += 2;
-                if (i2 + vl + 2 > d.length)
-                    break;
-                auto pt = d[i2 .. i2 + cast(size_t) vl];
-                i2 += cast(size_t) vl + 2;
-                putStr(o, g); // group_id
-                putStr(o, pt); // protocol_type
-                ng++;
+                i = d.length;
+                return null;
             }
+            i += n + 2;
+            return d[i - n - 2 .. i - 2];
+        }
+
+        immutable cnt = number('*');
+        for (long e = 0; e + 1 < cnt && i < d.length; e += 2)
+        {
+            const g = text(), type = text();
+            if (g.length == 0 || !all && !authorize(ctx, KRES_GROUP, g, KOP_DESCRIBE))
+                continue;
+            int st = 0;
+            if (ver >= 4)
+            {
+                req.clear();
+                req.appendByte(cast(char) KGOP_DESCRIBE);
+                putStr(req, g);
+                if (kgOp(g, cast(const(ubyte)[]) req.data, rep))
+                {
+                    auto rr = Rd(cast(const(ubyte)[]) rep.data);
+                    cast(void) rr.i16(); // (always NONE)
+                    st = rr.i8();
+                }
+                if (states && !(states & 1u << (st & 3)))
+                    continue;
+            }
+            if (flex)
+            {
+                putCStr(list, g);
+                putCStr(list, type);
+                if (ver >= 4)
+                    putCStr(list, groupState(st));
+                putUvarint(list, 0); // tags
+            }
+            else
+            {
+                putStr(list, g);
+                putStr(list, type);
+            }
+            ng++;
         }
     }
-    patchI32(o, gOff, ng);
+    if (ver >= 1)
+        putI32(o, 0); // throttle_time_ms
+    putI16(o, E_NONE); // error_code
+    if (flex)
+        putUvarint(o, ng + 1);
+    else
+        putI32(o, ng);
+    o.append(list.data);
+    if (flex)
+        putUvarint(o, 0); // tags
 }
 
 /// DeleteGroups (v0-v1): drop empty groups' coordinator state + registry
@@ -1735,6 +1809,7 @@ private void handleDeleteGroups(ref Rd r, short ver, ref ByteBuffer o) nothrow @
             errs[i] = E_GROUP_AUTH_FAILED; // per-group ACL denial (echoed below)
             continue;
         }
+        atomicOp!"+="(gGroupDrops, 1);
         static ByteBuffer req, rep; // TLS: consumed synchronously per hop
         req.clear();
         req.appendByte(cast(char) KGOP_DROP);
@@ -2451,6 +2526,8 @@ private void handleOffsetCommit(ref Rd r, short ver, ref ByteBuffer o) nothrow @
             auto meta = r.str(); // committed_metadata (nullable)
             if (topicErr == E_NONE && r.ok && part >= 0 && off >= 0)
             {
+                if (genId < 0)
+                    registerSimpleGroup(group);
                 storeGroupOffset(group, topic, part, off);
                 storeGroupMeta(group, topic, part, meta);
                 storeGroupEpoch(group, topic, part, cEpoch);
@@ -2741,6 +2818,8 @@ private void handleEndTxn(ref Rd r, short ver, ref ByteBuffer o) nothrow @truste
                 if (committed && ogrp.length <= 249)
                     offs ~= Offset(Part(t2.idup, p2), o2, m2.idup, hasM);
             }
+            if (offs.length)
+                registerSimpleGroup(ogrp);
             foreach (ref x; offs)
             {
                 storeGroupOffset(ogrp, x.of.topic, x.of.part, x.at);
@@ -3914,8 +3993,6 @@ private void handleDescribeGroups(ref Rd r, short ver, ref ByteBuffer o) nothrow
     if (ver >= 1)
         putI32(o, 0); // throttle_time_ms
     putI32(o, cast(int) ng); // groups count
-    static immutable string[4] stateNames = ["Empty", "PreparingRebalance",
-        "CompletingRebalance", "Stable"];
     foreach (i; 0 .. ng)
     {
         if (!authorize(ctx, KRES_GROUP, groups[i], KOP_DESCRIBE))
@@ -3950,7 +4027,7 @@ private void handleDescribeGroups(ref Rd r, short ver, ref ByteBuffer o) nothrow
         immutable dead = nmemb == 0 && st == 0 && !groupExists(groups[i]);
         putI16(o, E_NONE); // error_code
         putStr(o, groups[i]); // group_id
-        putStr(o, dead ? "Dead" : stateNames[st < 4 ? st : 0]); // group_state
+        putStr(o, dead ? "Dead" : groupState(st)); // group_state
         putStr(o, nmemb ? ptype : (dead ? "" : "consumer")); // protocol_type
         putStr(o, nmemb ? proto : ""); // protocol_data
         putI32(o, nmemb); // members
@@ -4102,7 +4179,6 @@ private void handleCreateTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     // REQUESTED TOPIC, so an empty array leaves the client with no topics array
     // at all (librdkafka: "CreateTopics_result_topics returned NULL"). Parse as
     // usual and answer every requested topic with the auth error instead.
-    immutable denied = !authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_CREATE);
     immutable ntopics = safeCount(r.i32());
     // STACK-local (not TLS static): registerTopic below hops cross-shard and
     // yields; a shared static would be clobbered by another connection's
@@ -4157,7 +4233,7 @@ private void handleCreateTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
         if (nt < names.length && r.ok)
         {
             names[nt] = name;
-            errs[nt] = denied ? E_CLUSTER_AUTH_FAILED
+            errs[nt] = !authorizeTopic(ctx, name, KOP_CREATE) ? E_CLUSTER_AUTH_FAILED
                 : (validTopic(name) ? terr : E_INVALID_TOPIC);
             immutable c = effNp > 0 ? effNp : cast(int) KAFKA_PARTITIONS;
             nparts[nt] = c > KAFKA_MAX_PARTITIONS ? KAFKA_MAX_PARTITIONS : c; // cap
@@ -4168,7 +4244,7 @@ private void handleCreateTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     }
     cast(void) r.i32(); // timeout_ms
     immutable validateOnly = ver >= 1 && r.ok && r.i8() != 0;
-    if (!validateOnly && !denied) // denied: answer the errors, create nothing
+    if (!validateOnly) // (one that is denied has its error)
         foreach (i; 0 .. nt)
             if (errs[i] == E_NONE)
             {
@@ -4758,11 +4834,40 @@ private bool aclCovers(byte rule, byte op, bool allow) @nogc nothrow pure @safe
     return op == KOP_DESCRIBE_CONFIGS && rule == KOP_ALTER_CONFIGS;
 }
 
+private const(AclUser)* userOf(KafkaConnCtx* ctx) nothrow @nogc @trusted
+{
+    // (one that never said who it is has the rights of `default`)
+    return ctx !is null && ctx.user !is null ? cast(const(AclUser)*) ctx.user : aclDefault();
+}
+
+/// Has the user the right to it? What is of the whole cluster is of everything there is.
+private bool mayByRights(KafkaConnCtx* ctx, byte rtype, scope const(char)[] name, byte op) nothrow @nogc @trusted
+{
+    Does what;
+    switch (op)
+    {
+    case KOP_READ: what = Does.read; break;
+    case KOP_WRITE: what = Does.put; break;
+    case KOP_DELETE: what = Does.drop; break;
+    case KOP_DESCRIBE: case KOP_DESCRIBE_CONFIGS: what = Does.look; break;
+    default: what = Does.make; break;
+    }
+    return rtype == KRES_CLUSTER ? aclMayDoToAll(userOf(ctx), what) : aclMayDo(userOf(ctx), what, name);
+}
+
+/// Of a topic by its name, or of all of them.
+private bool authorizeTopic(KafkaConnCtx* ctx, scope const(char)[] topic, byte op) nothrow @trusted
+{
+    return authorize(ctx, KRES_CLUSTER, "kafka-cluster", op) || authorize(ctx, KRES_TOPIC, topic, op);
+}
+
 /// True if op is authorized on (rtype,name) for principal. resourceName is the
 /// topic/group/txn id; cluster ops pass "kafka-cluster".
 private bool authorize(KafkaConnCtx* ctx, byte rtype, scope const(char)[] name,
         byte op) nothrow @trusted
 {
+    if (!mayByRights(ctx, rtype, name, op))
+        return false; // (the lists of Kafka, here below, only take away from what the user has)
     if (atomicLoad!(MemoryOrder.raw)(gKafkaAclActive) == 0)
         return true; // no ACLs configured: allow-all (legacy, zero cost)
     const(char)[] principal = ctx is null ? "ANONYMOUS" : ctx.principal;
@@ -4941,7 +5046,7 @@ private void handleCreateAcls(ref Rd r, short ver, ref ByteBuffer o) nothrow @tr
     // RESULT PER REQUESTED BINDING, so an empty array is an unparseable frame
     // (librdkafka: "parse failure for CreateAcls v1 at 8/8"). Parse the request
     // as usual and answer every binding with the auth error instead.
-    immutable denied = !authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_ALTER);
+    immutable denied = !aclMayChangeRights(userOf(ctx)) || !authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_ALTER);
     immutable n = safeCount(r.i32());
     auto bs = roomFor!KAclBinding(r, n);
     auto errs = new short[bs.length];
@@ -5050,7 +5155,7 @@ private void handleDeleteAcls(ref Rd r, short ver, ref ByteBuffer o) nothrow @tr
     // ACL administration requires cluster ALTER (super-users pass). Denial
     // answers EVERY requested filter (one filter_result per filter) with the
     // auth error and zero matches — an empty array would be unparseable.
-    immutable denied = !authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_ALTER);
+    immutable denied = !aclMayChangeRights(userOf(ctx)) || !authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_ALTER);
     immutable nf = safeCount(r.i32());
     auto filters = roomFor!KAclBinding(r, nf);
     size_t nfl;
@@ -5292,7 +5397,6 @@ private void handleDeleteTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
     // Denial answers EVERY requested topic (one result per topic is required);
     // an empty array would leave the client with no results to read.
-    immutable denied = !authorize(ctx, KRES_CLUSTER, "kafka-cluster", KOP_DELETE);
     immutable ntopics = safeCount(r.i32());
     auto names = roomFor!(const(char)[])(r, ntopics);
     size_t nt;
@@ -5308,7 +5412,7 @@ private void handleDeleteTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     auto derrs = new short[nt];
     foreach (i; 0 .. nt)
     {
-        if (denied)
+        if (!authorizeTopic(ctx, names[i], KOP_DELETE))
         {
             derrs[i] = E_CLUSTER_AUTH_FAILED; // answer the error, delete nothing
             continue;
@@ -5467,7 +5571,7 @@ private void handleMetadataFlex(ref Rd r, short ver, ref ByteBuffer o) nothrow @
                     break;
                 auto m = d[i .. i + cast(size_t) ln];
                 i += cast(size_t) ln + 2;
-                if (nt < topics.length && validTopic(m))
+                if (nt < topics.length && validTopic(m) && mayByRights(ctx, KRES_TOPIC, m, KOP_DESCRIBE))
                     topics[nt++] = m;
             }
         }
@@ -5536,7 +5640,7 @@ private void handleMetadataFlex(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     // Safe to yield here — only fiber-local state (o) is staged.
     if (gKafkaAutoCreate && allowAuto)
         foreach (k, t; topics[0 .. nt])
-            if (tauth[k] && validTopic(t))
+            if (tauth[k] && validTopic(t) && mayByRights(ctx, KRES_TOPIC, t, KOP_CREATE))
                 registerTopic(t);
 
     putI32(o, 0); // throttle_time_ms
@@ -6039,9 +6143,7 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
                 {
                     auto want = (cast(uint) msg[0] << 24) | (cast(uint) msg[1] << 16)
                         | (cast(uint) msg[2] << 8) | msg[3];
-                    auto dg = crc32Of(msg[4 .. $]); // ubyte[4], little-endian digest
-                    immutable uint got = (cast(uint) dg[3] << 24) | (cast(uint) dg[2] << 16)
-                        | (cast(uint) dg[1] << 8) | dg[0];
+                    immutable uint got = crc32(msg[4 .. $]);
                     if (got != want)
                     {
                         err = E_CORRUPT;
@@ -6427,6 +6529,7 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
 
 private void handleListOffsets(ref Rd r, short ver, ref ByteBuffer o) nothrow
 {
+    auto ctx = tKafkaCtx; // (taken before anything yields)
     cast(void) r.i32(); // replica_id
     byte isolation = 0;
     if (ver >= 2)
@@ -6448,6 +6551,7 @@ private void handleListOffsets(ref Rd r, short ver, ref ByteBuffer o) nothrow
         immutable nparts = safeCount(r.i32());
         if (!r.ok)
             break; // truncated mid-topic: don't emit a phantom (zeroed) topic entry
+        immutable seen = authorize(ctx, KRES_TOPIC, topic, KOP_DESCRIBE);
         putStr(o, topic);
         immutable partsCountOff = o.length; // backpatched to emittedParts below
         putI32(o, nparts);
@@ -6467,6 +6571,22 @@ private void handleListOffsets(ref Rd r, short ver, ref ByteBuffer o) nothrow
                 cast(void) r.i32(); // max_num_offsets (v0)
             if (!r.ok)
                 break; // truncated mid-partition: don't emit a phantom entry
+            if (!seen)
+            {
+                putI32(o, part);
+                putI16(o, E_TOPIC_AUTH_FAILED);
+                if (ver == 0)
+                    putI32(o, 0); // no offsets
+                else
+                {
+                    putI64(o, -1); // timestamp
+                    putI64(o, -1); // offset
+                    if (ver >= 4)
+                        putI32(o, -1); // leader_epoch
+                }
+                emittedParts++;
+                continue;
+            }
             immutable base = validTopic(topic) && part >= 0 ? partBase(topic, part) : 0;
             static ByteBuffer kb3build; // TLS scratch (pre-yield only)
             partKey(topic, part, kb3build);
@@ -6545,32 +6665,10 @@ unittest // wire helpers round-trip
 }
 
 // ---------------------------------------------------------------------------
-// RecordBatch v2 (magic 2) primitives: CRC-32C, LEB128 varints, zigzag.
+// RecordBatch v2 (magic 2) primitives (CRC-32C is in dreads.crc): LEB128 varints, zigzag.
 // These underpin record-headers support (Produce v3+/Fetch v4+). They ONLY add
 // new code — the v1 MessageSet path is untouched. See the produce/fetch v2
 // integration that consumes them.
-
-/// CRC-32C (Castagnoli, reflected poly 0x82F63B78) — the checksum a v2
-/// RecordBatch carries (distinct from the v1 message's CRC-32/IEEE `crc32Of`).
-private immutable uint[256] CRC32C_TABLE = () {
-    uint[256] t;
-    foreach (i; 0 .. 256)
-    {
-        uint c = cast(uint) i;
-        foreach (_; 0 .. 8)
-            c = (c & 1) ? (0x82F63B78U ^ (c >> 1)) : (c >> 1);
-        t[i] = c;
-    }
-    return t;
-}();
-
-private uint crc32c(scope const(ubyte)[] data) @nogc nothrow pure @safe
-{
-    uint crc = 0xFFFFFFFFU;
-    foreach (b; data)
-        crc = CRC32C_TABLE[(crc ^ b) & 0xFF] ^ (crc >> 8);
-    return crc ^ 0xFFFFFFFFU;
-}
 
 /// LEB128 unsigned varint append.
 private void putUVarint(ref ByteBuffer o, ulong v) @nogc nothrow
@@ -6734,6 +6832,20 @@ private void putInternalRecPid(ref ByteBuffer o, long pid, bool txn, long ts,
 /// Parse a stored list element into common fields, handling BOTH the internal
 /// v2 blob (0xFF tag) and a legacy v1 message blob `[i32 size][crc magic attrs
 /// ts key val]`. A partition may hold a mix (v1 produce + v2 produce).
+version (DreadsDashboard) /// A stored record, for the dashboard.
+package void kafkaRecordJson(scope const(ubyte)[] blob, ref ByteBuffer o) nothrow @trusted
+{
+    import dreads.skinview : jsonBody, jsonField, jsonFlag;
+
+    auto r = parseStoredRec(blob);
+    jsonField(o, "at", r.ts);
+    if (!r.keyNull)
+        jsonField(o, "key", cast(const(char)[]) r.key);
+    if (r.valNull)
+        jsonFlag(o, "gone", true); // (a tombstone)
+    jsonBody(o, cast(const(char)[]) r.val);
+}
+
 private KRec2 parseStoredRec(scope const(ubyte)[] b) @nogc nothrow
 {
     KRec2 r;
@@ -7531,9 +7643,7 @@ private void emitV1Record(ref ByteBuffer o, long offset, scope const(ubyte)[] bl
         putI64(m, rr.ok ? rr.ts : -1);
         putBytesI32(m, rr.key, rr.keyNull || !rr.ok);
         putBytesI32(m, rr.val, rr.valNull || !rr.ok);
-        auto dg = crc32Of(cast(const(ubyte)[]) m.data); // little-endian digest
-        immutable uint crc = (cast(uint) dg[3] << 24) | (cast(uint) dg[2] << 16) | (
-                cast(uint) dg[1] << 8) | dg[0];
+        immutable uint crc = crc32(cast(const(ubyte)[]) m.data);
         putI64(o, offset);
         putI32(o, cast(int)(4 + m.length)); // message size = crc(4) + body
         putI32(o, cast(int) crc); // crc (big-endian on the wire)
