@@ -9,7 +9,7 @@ import std.stdio : stderr;
 enum names = [
     "accept_burst", "acl_shards", "amqp_conformance", "amqp_ext_probe", "amqp10_answers", "amqp_answers", "mqtt_answers", "amqp_churn", "amqp_confirmed", "amqp_delete", "amqp_idle", "amqp_solo", "amqp_redeclare", "amqp_fights", "amqp_same_name", "amqp_seen", "amqp_stop", "amqp_topology", "amqp_tx", "amqp_full", "amqp_unacked",
     "aof_acl_sharded", "aof_crash", "aof_flushall_sharded", "aof_relayout", "aof_relayout_crash", "aof_rewrite", "blocking_many",
-    "cluster", "conformance", "dash_shards", "dash_skins", "management", "effects", "forms", "ft_agg_diff", "ft_diff", "ft_explain_diff",
+    "cluster", "conformance", "dash_shards", "dash_skins", "management", "effects", "forms", "ft_agg_diff", "ft_beside", "ft_diff", "ft_explain_diff",
     "ft_geo_diff", "ft_hl_diff", "ft_hybcur_diff", "ft_hybrid_diff", "ft_json_diff", "ft_lang_diff", "ft_phon_diff",
     "ft_shape_diff", "ft_stem_diff", "ft_text_diff", "ft_vec_diff", "ft_vec_persist", "function_persist", "glob_diff",
     "json_diff", "kafka_diff", "kafka_flex_fuzz", "kafka_fuzz", "kafka_golib_conformance", "kafka_many", "kafka_v2_fuzz",
