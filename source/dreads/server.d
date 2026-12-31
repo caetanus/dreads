@@ -1949,8 +1949,16 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             import dreads.notify : syncNotifyGate, gFtDirtyHook, gFtFlushHook, gFtClearHook;
             import dreads.ftindex : ftMarkDirty, ftFlush, ftOnClear;
 
-            gFtDirtyHook = &ftMarkDirty;
-            gFtFlushHook = &ftFlush;
+            // With the threads policy an index belongs to who holds its partition; events are told by whoever
+            // ran a command, also with none in hand: tShard is the thread then, a partition of somebody else's.
+            gFtDirtyHook = (int db, scope const(char)[] key) @nogc nothrow {
+                if (!gThreadsPolicy || tInPart)
+                    ftMarkDirty(db, key);
+            };
+            gFtFlushHook = () @nogc nothrow {
+                if (!gThreadsPolicy || tInPart)
+                    ftFlush();
+            };
             gFtClearHook = &ftOnClear;
             syncNotifyGate();
         }
