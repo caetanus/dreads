@@ -1930,7 +1930,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         {
             import dreads.scripting : gScriptMakeRoom;
 
-            gScriptMakeRoom = &freeMemoryIfNeeded;
+            gScriptMakeRoom = &roomNow;
         }
         gServerHook = (bool lastSave, scope const(RVal)[] args, ref ByteBuffer o) nothrow {
             if (!lastSave && args.length == 1 && eqICDebug(args[0].str, "TAP"))
@@ -5217,6 +5217,10 @@ private void shardDrainLoop() nothrow
             size_t pos = 0;
             bool aborted = false;
             ulong track;
+            immutable outer = tUnit;
+            unitRoom();
+            scope (exit)
+                tUnit = outer;
             if (cast(ShardMsg) kind == ShardMsg.execWatch)
             {
                 immutable n = *cast(const(uint)*) p.ptr;
@@ -15030,6 +15034,11 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             // The shard that will run the whole transaction (-1: not a single other
             // one) also checks its own watched keys, right before running it.
             immutable unitOwner = sharded() ? execUnitOwner(c, arena) : -1;
+            immutable outer = tUnit;
+            if (unitOwner < 0) // (what goes may be watched: before that is looked at)
+                unitRoom();
+            scope (exit)
+                tUnit = outer;
             if (gThreadsPolicy ? c.watching && partWatchChanged(c)
                     : c.watchedCount && !watchHolds(c, unitOwner))
             {
@@ -16200,6 +16209,23 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     return runDataCommand(c, cmd, rawCmd, o, arena, cidx);
 }
 
+/// A transaction on this thread: 1 room was made before it, -1 there was none, 0 none runs. No key goes
+/// while it runs: it may be one that it wrote.
+private byte tUnit;
+
+private void unitRoom() nothrow
+{
+    tUnit = 0;
+    if (gConfig.maxmemory != 0 && gReplicator is null)
+        tUnit = freeMemoryIfNeeded() ? 1 : -1;
+}
+
+/// Room for a write: in a transaction, what there was before it.
+private bool roomNow() nothrow
+{
+    return tUnit != 0 ? tUnit > 0 : freeMemoryIfNeeded();
+}
+
 /// The maxmemory gate, on the shard that holds the key: make room, or refuse the
 /// command (true: the error is in `o`).
 pragma(inline, false)
@@ -16209,10 +16235,10 @@ private bool refusedByMaxmemory(int cidx, ref ByteBuffer o) nothrow
 
     if (gThreadsPolicy)
     {
-        if (!tNoRoom || !cmdDenyOomByIdx(cidx)) // (see partsMakeRoom)
+        if ((tUnit != 0 ? tUnit > 0 : !tNoRoom) || !cmdDenyOomByIdx(cidx)) // (see partsMakeRoom)
             return false;
     }
-    else if (gReplicator !is null ? !raftRefuses(cidx, tShard) : !cmdDenyOomByIdx(cidx) || freeMemoryIfNeeded())
+    else if (gReplicator !is null ? !raftRefuses(cidx, tShard) : !cmdDenyOomByIdx(cidx) || roomNow())
         return false;
     repOom(cidx, o);
     return true;
