@@ -2,7 +2,7 @@
 
 One list of users (`ACL SETUSER`) and one place that decides, for all protocols. With no user but `default` and no
 password, everybody may do everything, whatever name and password their client sends. As soon as there is a
-password or a second user, every port asks who is there.
+password or a second user, every port for clients asks who is there.
 
 | protocol | who one is |
 |---|---|
@@ -13,6 +13,11 @@ password or a second user, every port asks who is there.
 
 SCRAM and SQS need something that is made of the password when it is set. It is not there for a password given as a
 hash (`#…`); for SQS, neither for one set before 0.13.14: set it again (`ACL SETUSER name >password`).
+
+The port between the nodes of a raft group (`raft-port`) knows no users. What arrives there is written to the log and
+carried out on every node, with every right. Give all nodes the same `raft-secret` (each message is then signed, and
+one that is not is thrown away with its connection), and let nobody but the nodes reach the port or listen between them: the
+messages are not encrypted, and one that was overheard can be sent again. Without a secret the server says so when it starts.
 
 ## Rights in the other protocols
 

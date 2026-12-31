@@ -433,6 +433,8 @@ for only at the boundaries where another service or shard is involved.
   **Raft replication** (`vendor/raft`): leader election, log replication,
   deterministic apply, failover, dynamic membership (joint consensus) and
   `InstallSnapshot` compaction, all verified on a live cluster.
+  `--raft-node-id 1 --raft-port 7001 --raft-peers "2@host2:7001,3@host3:7001" --raft-secret …` on each node;
+  without `--raft-secret` whoever reaches that port can write (see [ACCESS.md](ACCESS.md)).
 
 **Clients that know the shards.** With `--shard-port-base PORT`, shard *i* also listens on `PORT + i`, and a
 client that asks (`DREADS SHARDS`) learns where each one is and saves the hop. [clients/](clients) has such
