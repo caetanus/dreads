@@ -10034,7 +10034,7 @@ private double scoreNode(ref ScoreCtx c, QNode* nd, uint doc) @nogc nothrow @tru
                 QNode* only;
                 size_t live = 0;
                 foreach (k; ch.kids)
-                    if (k.set.length)
+                    if (k.set.length || c.global && exEst(c, k) > 0) // (or another shard has some)
                     {
                         live++;
                         only = k;
