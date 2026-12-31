@@ -162,12 +162,19 @@ private void look(Env e, Report rep, string mode, ushort port, Server srv)
     a("DEL", "huge");
 
     // in a transaction, and after a restart what left is not back
-    a("SET", "m", 1);
-    a("MULTI");
-    mig(a, "m");
-    a("SET", "after", 1);
-    rep.want("MULTI", a("EXEC").toString, "[OK, OK]");
-    rep.want("MULTI: there", b("GET", "m").toString, "1");
+    foreach (other; ["after", "{m}after"]) // (another shard's, and the same one's)
+        foreach (watch; [false, true])
+        {
+            a("SET", "m", other);
+            if (watch)
+                a("WATCH", "m");
+            a("MULTI");
+            mig(a, "m", "REPLACE");
+            a("SET", other, 1);
+            a("EXISTS", "m");
+            rep.want("MULTI " ~ other, a("EXEC").toString, "[OK, OK, :0]");
+            rep.want("MULTI: there", b("GET", "m").toString, other);
+        }
     if (srv)
     {
         srv.stop;
