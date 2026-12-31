@@ -2130,6 +2130,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             if (gThreadsPolicy)
             {
                 forEachPartition(() nothrow { maintEvictionTick(); });
+                runEvictionCycle();
                 aofWriteAll();
             }
             else
@@ -9780,6 +9781,8 @@ private void shardExecAsUnit(ref Conn c, ref ByteBuffer o, ref Arena arena, int 
         }
     }
     immutable watched = gThreadsPolicy && c.watching;
+    if (gThreadsPolicy && gConfig.maxmemory != 0)
+        cast(void) partsMakeRoom();
     if (gThreadsPolicy)
         cast(void) partsWaitScript(c.watchParts | (1UL << owner));
     if (watched)
@@ -10178,6 +10181,7 @@ private struct PartLock
     int waiters; // blocked clients parked on this partition (under the lock)
     shared ulong epoch; // effective writes (WATCH); written under the lock
     ulong aofSeq; // the AOF collection that took this partition's last records
+    ulong told; // the bytes of its keys that gDataUsed counts (under the lock)
 }
 
 private __gshared PartLock[T_PARTS] gPartLocks;
@@ -10896,6 +10900,8 @@ pragma(inline, true) private void partClose(uint p) @trusted nothrow
             aofNote(p);
         tAof = &gAofFallback;
     }
+    if (expect(gConfig.maxmemory != 0, false))
+        partTell(p);
     tShard = tThread;
     tInPart = false;
     if (!(tOuter & (1UL << p)))
@@ -11367,6 +11373,11 @@ private bool partMultiKey(ref Conn c, const ref RVal cmd, int op, ref ByteBuffer
         return false;
     if (c.shardPendCount > 0)
         flushShardPending(c, o);
+    if (gConfig.maxmemory != 0 && !partsMakeRoom() && isMset)
+    {
+        repOom(op, o);
+        return true;
+    }
     ulong mask = 0;
     for (size_t i = 0; i < args.length; i += step)
         mask |= 1UL << shardOfKey(args[i].str);
@@ -11448,7 +11459,7 @@ private bool partMultiKey(ref Conn c, const ref RVal cmd, int op, ref ByteBuffer
 private string notWithThreads() nothrow @nogc
 {
     with (gConfig)
-        return shards > 1 ? "shards > 1 (one or the other)" : raftNodeId != 0 ? "raft" : maxmemory != 0 ? "maxmemory"
+        return shards > 1 ? "shards > 1 (one or the other)" : raftNodeId != 0 ? "raft"
             : mqttPort || mqttWsPort || mqttWssPort || mqttTlsPort ? "a port for MQTT"
             : kafkaPort || kafkaTlsPort ? "a port for Kafka" : sqsPort ? "a port for SQS" : null;
 }
@@ -11482,6 +11493,105 @@ pragma(inline, false) private void partExecWait(uint p, ref Conn c) nothrow
     partLock(p);
 }
 
+// maxmemory: one limit for the whole keyspace, whatever its keys. Each partition adds what it grew or
+// shrank by to one sum, under its lock and only when that is worth telling; so the sum is near the truth,
+// and what it may lack is kept free. Room is made BEFORE a command takes its partition, in others, a few
+// keys at a time in each: no key goes amid a transaction or a script, and nobody ever waits for a
+// partition with another one held.
+private align(64) shared long gDataUsed;
+private bool tNoRoom; // TLS: over the limit when this thread last looked, and nothing could go
+private uint tEvictPart; // TLS
+
+private ulong tellEvery() nothrow @nogc
+{
+    immutable part = gConfig.maxmemory >> 13;
+    return part < 65_536 ? part : 65_536;
+}
+
+/// What `p`, which is held, has now.
+pragma(inline, false) private void partTell(uint p, bool exactly = false) @trusted nothrow @nogc
+{
+    import core.atomic : atomicOp;
+    import dreads.alloc : keyspaceBytesUsedBy;
+
+    immutable has = keyspaceBytesUsedBy(p);
+    immutable more = cast(long)(has - gPartLocks[p].told);
+    if (!exactly && (more < 0 ? -more : more) <= tellEvery())
+        return;
+    gPartLocks[p].told = has;
+    atomicOp!"+="(gDataUsed, more);
+}
+
+/// (a limit is set: from now on the sum counts)
+private void partsTellAll() nothrow
+{
+    foreach (uint p; 0 .. T_PARTS)
+    {
+        cast(void) partsWaitScript(1UL << p);
+        partBegin(p);
+        partTell(p, true);
+        partEnd(p);
+    }
+}
+
+private bool partsFull() nothrow @nogc
+{
+    immutable limit = gConfig.maxmemory, spare = tellEvery() * T_PARTS;
+    return limit != 0 && atomicLoad!(MemoryOrder.raw)(gDataUsed) > cast(long)(limit - spare);
+}
+
+/// Before a command, with no partition held. False: no room, and nothing that may go.
+pragma(inline, false) private bool partsMakeRoom() nothrow
+{
+    import core.time : MonoTime;
+
+    if (tOuter != 0 || tInPart || tScriptIn)
+        return !tNoRoom; // (part of something that began before)
+    tNoRoom = false;
+    if (!partsFull())
+        return true;
+    tNoRoom = true;
+    if (gConfig.maxmemoryPolicy == "noeviction")
+        return false;
+    refreshDetClock();
+    bool volatileOnly;
+    EvictBy by;
+    evictionMode(volatileOnly, by);
+    MonoTime until;
+    uint nothing = 0; // partitions in a row
+    for (uint round = 1; nothing < T_PARTS; round++)
+    {
+        immutable p = (tThread * (T_PARTS / 4 + 1) + tEvictPart++) % T_PARTS;
+        nothing++;
+        if (atomicLoad!(MemoryOrder.raw)(gScriptHolds) & (1UL << p))
+            continue;
+        partBegin(p);
+        foreach (_; 0 .. 8)
+        {
+            bool any = false;
+            foreach (ref d; myDbSlice())
+                any |= evictOneVictim(d, volatileOnly, by);
+            if (!any)
+                break;
+            nothing = 0;
+            partTell(p, true);
+            if (!partsFull())
+                break;
+        }
+        partEnd(p);
+        if (!partsFull())
+        {
+            tNoRoom = false;
+            return true;
+        }
+        if (round == 128)
+            until = MonoTime.currTime + 10.msecs;
+        else if (round > 128 && round % 32 == 0 && MonoTime.currTime > until)
+            break;
+    }
+    return false;
+}
+
 // Run one pure data command on partition `p`, from whatever thread this is.
 // partBegin/partEnd written out, because every cycle under the lock is paid by
 // the threads waiting for it: whatever is only this thread's business (the TLS
@@ -11498,6 +11608,9 @@ pragma(inline, true) private bool partExec(uint p, ref Conn c, const ref RVal cm
     import dreads.obj : gBlockedClients;
     import core.atomic : atomicLoad, MemoryOrder;
 
+    immutable limited = gConfig.maxmemory != 0;
+    if (expect(limited, false))
+        cast(void) partsMakeRoom();
     auto homeDb = c.dbp;
     c.dbp = partKeyspace(p, cast(uint) homeDb.db);
     tShard = p;
@@ -11523,6 +11636,8 @@ pragma(inline, true) private bool partExec(uint p, ref Conn c, const ref RVal cm
         if (atomicLoad!(MemoryOrder.raw)(gBlockedClients) != 0)
             kick = gPartLocks[p].waiters != 0;
     }
+    if (expect(limited, false))
+        partTell(p);
     partUnlock(p);
 
     c.dbp = homeDb;
@@ -11557,6 +11672,8 @@ private void inlineEnqueue(uint dst, scope const(ubyte)[] payload, void* tag, ul
         tDrainHandle(payload, tag, 0, cast(uint) k); // fills the pending, same thread
         return;
     }
+    if (expect(gConfig.maxmemory != 0, false))
+        cast(void) partsMakeRoom();
     partBegin(dst);
     tDrainHandle(payload, tag, 0, cast(uint) k); // replies staged for requester 0 = me
     partEnd(dst);
@@ -11692,6 +11809,8 @@ private void startPolicyThreads(ushort port) nothrow
                     gThreadCpus ~= cpu;
     }
     pinPolicyThread(0);
+    foreach (uint p; 0 .. T_PARTS)
+        partTell(p, true); // what the log had
     {
         import dreads.shard : gInlineEnqueue;
 
@@ -16068,7 +16187,12 @@ private bool refusedByMaxmemory(int cidx, ref ByteBuffer o) nothrow
 {
     import dreads.shard : tShard;
 
-    if (gReplicator !is null ? !raftRefuses(cidx, tShard) : !cmdDenyOomByIdx(cidx) || freeMemoryIfNeeded())
+    if (gThreadsPolicy)
+    {
+        if (!tNoRoom || !cmdDenyOomByIdx(cidx)) // (see partsMakeRoom)
+            return false;
+    }
+    else if (gReplicator !is null ? !raftRefuses(cidx, tShard) : !cmdDenyOomByIdx(cidx) || freeMemoryIfNeeded())
         return false;
     repOom(cidx, o);
     return true;
@@ -16995,11 +17119,6 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             names ~= lname;
             values ~= value;
         }
-        if (gThreadsPolicy && trial.maxmemory != 0) // (as at the start: what is used is not known here)
-        {
-            repError(o, "ERR CONFIG SET failed (possibly related to argument 'maxmemory') - not supported with threads > 1");
-            return;
-        }
         if (gThreadsPolicy && trial.appendonly != gConfig.appendonly)
         {
             repError(o, "ERR CONFIG SET failed (possibly related to argument 'appendonly') - with threads > 1 only at the start");
@@ -17022,6 +17141,8 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
                 gConfigSet.put(n, values[i]);
         }
         accessClock(); // (the policy may count uses now)
+        if (gThreadsPolicy && gConfig.maxmemory != 0)
+            partsTellAll();
         aofSyncPolicy();
         slowlogSettle();
         laneSettle();
@@ -18145,6 +18266,8 @@ private void runEvictionCycle() nothrow
         return; // eviction is skipped during a client pause
     if (tScriptHold)
         return;
+    if (gThreadsPolicy)
+        return cast(void) partsMakeRoom(); // (called again when no partition is held)
     bool volatileOnly;
     EvictBy by;
     evictionMode(volatileOnly, by);
