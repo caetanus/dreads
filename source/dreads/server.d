@@ -11486,13 +11486,7 @@ private string notWithThreads() nothrow @nogc
 
 private bool threadsRefused(int op, scope const(char)[] lname) @nogc nothrow
 {
-    switch (lname)
-    {
-    case "migrate":
-        return true;
-    default:
-        return lname.length > 3 && lname[0 .. 3] == "ft.";
-    }
+    return lname.length > 3 && lname[0 .. 3] == "ft.";
 }
 
 // Somebody has `p`: returns with it locked. (If it is a script that takes its time, the fiber
