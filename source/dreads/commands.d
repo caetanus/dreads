@@ -5232,6 +5232,15 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             }
             break;
         }
+    case cmdIx!"pubsub", cmdIx!"lastsave": // (from a script, as above)
+        {
+            import dreads.notify : gServerHook;
+
+            alias Fn = void delegate(bool, scope const(RVal)[], ref ByteBuffer) @nogc nothrow;
+            if (gServerHook !is null)
+                (cast(Fn) gServerHook)(letter(0) == 'L', args, o);
+            break;
+        }
     case cmdIx!"pfmerge":
         {
             import dreads.hll : pfmerge;

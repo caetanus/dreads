@@ -10,6 +10,7 @@ module dreads.notify;
 // server installs `gNotifyPublish` pointing at gPubSub.publish.
 
 import dreads.mem : ByteBuffer;
+import dreads.resp : RVal;
 
 /// Event-class bits. K/E select WHERE to publish; the rest are command classes.
 enum NClass : uint
@@ -85,6 +86,8 @@ __gshared void delegate() nothrow gNotifyRoom;
 // server installs it pointing at gPubSub/gShardPubSub.publish; returns the number
 // of clients the message reached. `shard` selects the sharded channel space.
 __gshared long delegate(scope const(char)[] chan, scope const(char)[] msg, bool shard) nothrow gPublishHook;
+/// PUBSUB, or LASTSAVE, from a script.
+__gshared void delegate(bool lastSave, scope const(RVal)[] args, ref ByteBuffer o) nothrow gServerHook;
 // Events are QUEUED here (length-prefixed chan,msg pairs) by notifyKeyspaceEvent,
 // which runs inside the @nogc command dispatch and so cannot publish directly.
 // The server drains this via flushPendingNotify() after the command, on the
