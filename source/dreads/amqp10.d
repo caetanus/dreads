@@ -804,6 +804,7 @@ private final class A10Conn
     TaskMutex wlock; // two writers (read-loop replies + delivery fibers)
     ByteBuffer output; // frames to be written (see a10Send)
     ByteBuffer going; // those that are being written
+    bool ended; // both have given their memory back, and nothing more is written
     bool owes; // it says of a transfer what became of it: the log is written first
     uint acked, ackFirst; // so many transfers accepted, from this one on: one disposition for all
     ushort ackChannel;
@@ -881,6 +882,24 @@ private void a10TeardownRequeue(A10Conn c) nothrow
     }
 }
 
+/// The buffers of a connection that is over go back on its own thread: left to the collector,
+/// they would go back on the one that collects (see amqp.releaseChannels).
+private void a10Release(A10Conn c) nothrow
+{
+    c.ended = true;
+    try
+    {
+        c.wlock.lock(); // (a write in progress, which the close has ended, still looks at them)
+        scope (exit)
+            c.wlock.unlock();
+        c.output.release();
+        c.going.release();
+    }
+    catch (Exception)
+    {
+    }
+}
+
 private void closeQuiet(TCPConnection tcp) nothrow
 {
     try
@@ -921,6 +940,8 @@ private long monoMs10() nothrow @trusted
 /// who delivers, when there is nothing more to deliver (or BATCH of them, whoever it is).
 private void a10Send(A10Conn c, scope const(ubyte)[] bytes) nothrow
 {
+    if (c.ended)
+        return;
     a10PutAcks(c);
     c.output.append(cast(const(char)[]) bytes);
     if (c.output.length >= BATCH)
@@ -957,6 +978,8 @@ private void a10Flush(A10Conn c) nothrow
 {
     import std.algorithm.mutation : swap;
 
+    if (c.ended)
+        return;
     a10PutAcks(c);
     if (c.output.empty)
         return;
@@ -1074,6 +1097,7 @@ public void amqp10Serve(TCPConnection tcp, bool saslLayer, TlsLeg* leg = null) n
         a10TeardownRequeue(c);
         c.gaveBack = true;
         closeQuiet(tcp);
+        a10Release(c);
         if (c.tlsLeg !is null)
         {
             c.tlsLeg.free(); // owning thread, after every sender is done
