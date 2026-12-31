@@ -9419,6 +9419,17 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
         gRespProto = c.resp3 ? 3 : 2; // other connections ran meanwhile; the merge frames in it
     }
 
+    // The search looks at the definition of the index here as well: with the threads policy another
+    // thread may drop it meanwhile, unless one partition is held.
+    void withDefs(scope void delegate() nothrow look) nothrow
+    {
+        if (!gThreadsPolicy)
+            return look();
+        partBegin(tThread);
+        look();
+        partEnd(tThread);
+    }
+
     // a text FT.SEARCH scores against the whole corpus: phase 1 gathers every
     // shard's statistics (document count, length, term frequencies), phase 2
     // hands their sums to the shards with the query
@@ -9428,7 +9439,9 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
         import dreads.ftindex : ftNeedsStats, ftMergeStats;
         import dreads.mem : Arena;
 
-        if (ftNeedsStats(cmd.arr[1 .. $]))
+        bool stats;
+        withDefs(() { stats = ftNeedsStats(cmd.arr[1 .. $]); });
+        if (stats)
         {
             scatter(cmdIx!"dreads.ftstatspart", cmd, rawCmd);
             const(ubyte)[][64] sreps;
@@ -9437,7 +9450,7 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
             ByteBuffer raw2;
             Arena sar;
             RVal cmd2;
-            ftMergeStats(cmd, sreps[0 .. n], raw2, sar, cmd2);
+            withDefs(() { ftMergeStats(cmd, sreps[0 .. n], raw2, sar, cmd2); });
             foreach (uint sIdx; 0 .. n)
                 releaseShardPending(pend[sIdx]);
             scatter(opcode, cmd2, raw2.data);
@@ -9456,13 +9469,15 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
         ByteBuffer raw1, raw2;
         Arena sar;
         RVal cmd1, cmd2;
-        if (ftHybStatsCmd(cmd, raw1, sar, cmd1))
+        bool stats;
+        withDefs(() { stats = ftHybStatsCmd(cmd, raw1, sar, cmd1); });
+        if (stats)
         {
             scatter(cmdIx!"dreads.ftstatspart", cmd1, raw1.data);
             const(ubyte)[][64] sreps;
             foreach (uint sIdx; 0 .. n)
                 sreps[sIdx] = pend[sIdx].data;
-            ftMergeStats(cmd, sreps[0 .. n], raw2, sar, cmd2);
+            withDefs(() { ftMergeStats(cmd, sreps[0 .. n], raw2, sar, cmd2); });
             foreach (uint sIdx; 0 .. n)
                 releaseShardPending(pend[sIdx]);
             scatter(opcode, cmd2, raw2.data);
@@ -9480,7 +9495,9 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
         import dreads.ftindex : ftMergeStats;
         import dreads.mem : Arena;
 
-        if (ftAggNeedsStats(cmd.arr[1 .. $]))
+        bool stats;
+        withDefs(() { stats = ftAggNeedsStats(cmd.arr[1 .. $]); });
+        if (stats)
         {
             ByteBuffer raw1, raw2;
             Arena sar;
@@ -9490,7 +9507,7 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
             const(ubyte)[][64] sreps;
             foreach (uint sIdx; 0 .. n)
                 sreps[sIdx] = pend[sIdx].data;
-            ftMergeStats(cmd, sreps[0 .. n], raw2, sar, cmd2);
+            withDefs(() { ftMergeStats(cmd, sreps[0 .. n], raw2, sar, cmd2); });
             foreach (uint sIdx; 0 .. n)
                 releaseShardPending(pend[sIdx]);
             scatter(opcode, cmd2, raw2.data);
@@ -9522,14 +9539,16 @@ merge:
         const(ubyte)[][64] reps;
         foreach (uint sIdx; 0 .. n)
             reps[sIdx] = pend[sIdx].data;
-        if (kind == BroadcastKind.ftSearch)
-            ftMergeSearch(cmd.arr[1 .. $], reps[0 .. n], o);
-        else if (kind == BroadcastKind.ftAggregate)
-            ftAggMerge(cmd.arr[1 .. $], reps[0 .. n], o);
-        else if (kind == BroadcastKind.ftHybrid)
-            ftHybridMerge(cmd.arr[1 .. $], reps[0 .. n], o);
-        else
-            ftInfoMerge(cmd.arr[1 .. $], reps[0 .. n], o);
+        withDefs(() {
+            if (kind == BroadcastKind.ftSearch)
+                ftMergeSearch(cmd.arr[1 .. $], reps[0 .. n], o);
+            else if (kind == BroadcastKind.ftAggregate)
+                ftAggMerge(cmd.arr[1 .. $], reps[0 .. n], o);
+            else if (kind == BroadcastKind.ftHybrid)
+                ftHybridMerge(cmd.arr[1 .. $], reps[0 .. n], o);
+            else
+                ftInfoMerge(cmd.arr[1 .. $], reps[0 .. n], o);
+        });
     }
     else
         mergeBroadcast(kind, pend[0 .. n], o);
@@ -11155,7 +11174,7 @@ private void partLock(uint p) @trusted nothrow @nogc
     {
         immutable v = atomicLoad!(MemoryOrder.raw)(*w);
         if (v == 0 && cas(w, 0, 1))
-            return;
+            return partMine(p);
         if (v == PART_SCRIPT)
             partHelpScript();
         if ((spins & 0xFFF) == 0xFFF)
@@ -11194,7 +11213,10 @@ private bool partLockUnlessScript(uint p) @trusted nothrow @nogc
         if (v == PART_SCRIPT)
             return false;
         if (v == 0 && cas(w, 0, 1))
+        {
+            partMine(p);
             return true;
+        }
         if ((spins & 0xFFF) == 0xFFF)
             Thread.yield();
         else
@@ -11216,6 +11238,7 @@ private void partTake(uint p) @trusted nothrow @nogc
             Thread.yield();
         else
             pause();
+    partMine(p);
     tOuter |= 1UL << p;
     atomicStore!(MemoryOrder.raw)(gScriptHolds, tOuter);
 }
@@ -11498,7 +11521,22 @@ private bool partTryLock(uint p) @trusted nothrow @nogc
     import core.atomic : cas, atomicLoad, MemoryOrder;
 
     auto w = &gPartLocks[p].w;
-    return atomicLoad!(MemoryOrder.raw)(*w) == 0 && cas(w, 0, 1);
+    immutable got = atomicLoad!(MemoryOrder.raw)(*w) == 0 && cas(w, 0, 1);
+    version (PartWatch)
+        if (got)
+            partMine(p);
+    return got;
+}
+
+/// The tests' watch over who holds what (see dreads.partwatch); nothing otherwise.
+pragma(inline, true) private void partMine(uint p) @nogc nothrow
+{
+    version (PartWatch)
+    {
+        import dreads.partwatch : tHeld;
+
+        tHeld |= 1UL << p;
+    }
 }
 
 @hotText
@@ -11506,6 +11544,12 @@ private void partUnlock(uint p) @trusted nothrow @nogc
 {
     import core.atomic : atomicStore, MemoryOrder;
 
+    version (PartWatch)
+    {
+        import dreads.partwatch : partGone;
+
+        partGone(p);
+    }
     atomicStore!(MemoryOrder.rel)(gPartLocks[p].w, 0);
 }
 
@@ -12594,6 +12638,12 @@ private void skinsListenHere(TCPListenOptions sopts, uint sid) nothrow @trusted
 
 private void policyThreadEntry(uint i, ushort port) nothrow
 {
+    version (PartWatch)
+    {
+        import dreads.partwatch : gPartWatch;
+
+        gPartWatch = true;
+    }
     import dreads.alloc : gAllocShard, setAllocShard;
 
     import dreads.shard : tShard;

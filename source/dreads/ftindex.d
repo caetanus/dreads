@@ -938,6 +938,12 @@ private ref FtShard me() @nogc nothrow @trusted
 {
     import dreads.shard : tShard;
 
+    version (PartWatch)
+    {
+        import dreads.partwatch : partHeld;
+
+        partHeld("search index");
+    }
     return gFt[tShard];
 }
 
