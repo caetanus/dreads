@@ -103,7 +103,7 @@ private void check(Report rep, string mode, ushort port, Server)
                 if (!got.canFind(w.want[j]))
                 {
                     late[w.name]++;
-                    example = format("%s: %s", w.waits[j].on(k), got);
+                    example ~= format("%s%s of %d: %s", example.length ? "; " : "", w.waits[j].on(k), j, got);
                     if (late.byValue.sum > 3)
                         return rep.fail(format("not woken, or not in turn: %s, e.g. %s", late, example));
                 }

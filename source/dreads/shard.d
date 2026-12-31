@@ -387,6 +387,7 @@ public struct ShardPending
     // after observing a cancel (within one tick), so the handshake completes and
     // the requester never releases a slot the owner may still touch.
     shared ubyte cancel;
+    bool onWay; /// of a blocking hop: counted in gBlockedOnWay until it is in the line (the owner clears it)
     ulong user; /// of a blocking hop: the id of who waits (0: nobody), whose rights the owner looks at
     // Acquire generation: bumped every acquireShardPending. Lets a same-thread
     // WATCHER of an in-flight slot (drainClientUnblock's deferred :1 reply)
