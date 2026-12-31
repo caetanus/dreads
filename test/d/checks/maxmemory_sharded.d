@@ -91,7 +91,7 @@ private void one(Env e, string mode, ushort port, Report rep)
         {
             auto ks = iota(60).map!(i => format("{t%d}%d", n, i)).array;
             auto t = ks.map!(k => q("SET", k, v)).array ~ (["EXISTS"] ~ ks);
-            if (n % 2)
+            if (n % 2 && shards == "1") // (elsewhere a script makes it more than one step)
                 t ~= q("EVAL", "redis.call('SET',KEYS[1],ARGV[1]) return redis.call('EXISTS',unpack(KEYS))", ks.length, ks, v);
             foreach (r; c.atomic(t).a[ks.length .. $])
                 rep.want("a transaction's own keys", r.toString, ":60");
