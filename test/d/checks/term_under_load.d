@@ -63,7 +63,7 @@ private void load(ushort port, int n, ref size_t acked)
 private void one(Env e, string mode, ushort port, Report rep)
 {
     immutable raft = mode.startsWith("raft");
-    auto s = new Server(e.bin, format("%s/term-%d", e.dir, port), port, [mode.startsWith("T") ? "--threads" : "--shards", mode[$ - 1 .. $]] ~ (raft
+    auto s = new Server(e.bin, format("%s/term-%d", e.dir, port), port, [mode.canFind("T") ? "--threads" : "--shards", mode[$ - 1 .. $]] ~ (raft
             ? ["--raft-node-id", "1", "--raft-peers", format("1@127.0.0.1:%d", port + 100), "--raft-port", (port + 100).to!string]
             : ["--appendonly", "yes"]));
     scope (exit) s.stop();

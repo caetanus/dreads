@@ -270,7 +270,7 @@ private void effects(Case[] all, ushort port, string mode, Server s, Report rep)
         auto r = o(words(x.cmd, key));
         if (r.err)
             rep.fail(x.cmd ~ ": " ~ r.toString);
-        if (w.atomic(q("PING")).nil != x.changes && !(mode[0] == 'T' && x.cmd.canFind(" k k:"))) // (it watches the partition)
+        if (w.atomic(q("PING")).nil != x.changes && !(mode.canFind('T') && x.cmd.canFind(" k k:"))) // (it watches the partition)
             rep.fail(format("%s: WATCH %s", what, x.changes ? "did not notice" : "aborted by nothing"));
         if (x.changes) // (another shard tells it: a moment later)
             eventually({ t("PING"); return t.told > 0; }, 500.msecs, 1.msecs);

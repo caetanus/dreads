@@ -6,6 +6,7 @@
 module checks.aof_config;
 
 import lib, raw, state;
+import threads : withThreads;
 static import std.file;
 import std.file : exists, mkdir, rmdir, write;
 import std.path : buildPath;
@@ -23,7 +24,7 @@ private void turnedOn(Client c, Report rep)
 
 private void one(Env e, string mode, ushort port, Report rep)
 {
-    auto off = ["--shards", mode], on = off ~ ["--appendonly", "yes"];
+    auto off = spread(mode), on = off ~ ["--appendonly", "yes"];
     auto s = new Server(e.bin, format("%s/aofcfg-%d", e.dir, port), port, off);
     scope (exit) s.stop();
     s.start(true).up;
@@ -114,7 +115,7 @@ private void one(Env e, string mode, ushort port, Report rep)
     s.start(true).up;
     c = new Client(port, 20.seconds);
     c("SET", "x", 1);
-    immutable last = mode == "1" ? "dreads.aof.rewrite" : "dreads.aof.2.rewrite"; // (one of the shards cannot)
+    immutable last = mode != "4" ? "dreads.aof.rewrite" : "dreads.aof.2.rewrite"; // (one of the shards cannot)
     mkdir(s.dir.buildPath(last));
     write(s.dir.buildPath(last, "f"), "");
     rep.want("without a file", c("CONFIG", "SET", "appendonly", "yes").err, true);
@@ -126,4 +127,4 @@ private void one(Env e, string mode, ushort port, Report rep)
     turnedOn(c, rep);
 }
 
-int run(Env e) { return eachMode(e, ["1", "4"], 1, &one); }
+int run(Env e) { return eachMode(e, e.withThreads("1", "4"), 1, &one); }

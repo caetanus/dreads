@@ -272,7 +272,6 @@ private final class Policy
         rep.want("SCAN", seen.length, 100);
         rep.want("KEYS", a("KEYS", "*").a.length, 100);
         rep.want("EVAL", a("EVAL", "return 1", 0).num, 1);
-        rep.want("appendonly is refused", a("CONFIG", "SET", "appendonly", "yes").s.canFind("only at the start"), true);
         rep.want("appendonly", a("CONFIG", "GET", "appendonly").a[1].s, "no");
         ck("a mixed transaction", a.atomic(q("SET", "x1", 1), q("MGET", "x1", "i5"), q("BLPOP", "nil", 0)), "[OK, [1, 5], nil]");
         a("SET", "e", 1, "PX", 60);
@@ -302,8 +301,8 @@ private bool noStart(Env e)
     import std.file : readText;
 
     auto rep = new Report;
-    immutable port = cast(ushort)(e.port + 9), p = (port + 1).to!string;
-    foreach (opts; [["--shards", "2"], ["--raft-node-id", "1", "--raft-peers", "1@127.0.0.1:" ~ p, "--raft-port", p]])
+    immutable port = cast(ushort)(e.port + 9);
+    foreach (opts; [["--shards", "2"]])
     {
         auto s = new Server(e.bin, e.dir.buildPath("no-start"), port, ["--threads", "4"] ~ opts).start(true);
         scope (exit) s.stop;

@@ -394,7 +394,7 @@ private void raft(Env e, string shards, ushort port, Report rep)
 
 int run(Env e)
 {
-    enum modes = ["1", "4", "off", "raft1", "raft4", "t4"], usual = modes[0 .. $ - 1];
+    enum modes = ["1", "4", "off", "raft1", "raft4", "t4", "raftT4"], usual = modes[0 .. $ - 2];
     bool ok = true;
     foreach (mode; e.args.length ? e.args[0].split(",") : usual)
     {

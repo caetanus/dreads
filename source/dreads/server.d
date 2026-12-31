@@ -1001,6 +1001,8 @@ private void switchAof(ref Conn c, size_t at, ref ByteBuffer o) nothrow
     immutable on = gConfig.appendonly;
     bool ask(bool on) nothrow
     {
+        if (gThreadsPolicy)
+            return aofSwitchThreads(on);
         if (!sharded())
             return aofSwitchHere(on);
         // to every shard; no client can send this one, CONFIG has no such subcommand
@@ -1030,7 +1032,7 @@ private void switchAof(ref Conn c, size_t at, ref ByteBuffer o) nothrow
 
         if (gAofPath is null)
             gAofPath = gConfig.appendfilename;
-        immutable uint n = gShardCount > 1 ? gShardCount : 1;
+        immutable uint n = gShardCount > 1 && !gThreadsPolicy ? gShardCount : 1;
         uint before;
         char[16] t = void;
         char[540] from = void, to = void;
@@ -1044,7 +1046,7 @@ private void switchAof(ref Conn c, size_t at, ref ByteBuffer o) nothrow
                 if (rename(from.ptr, to.ptr) != 0 && errno != ENOENT)
                     why = "cannot put the last append only file aside";
             }
-        if (why is null && !aofSetLayout(gAofPath, t[0 .. snprintf(t.ptr, t.length, "%u", n)]))
+        if (why is null && !aofSetLayout(gAofPath, t[0 .. snprintf(t.ptr, t.length, gThreadsPolicy ? "%u threads" : "%u", n)]))
             why = "cannot write beside the append only file";
         if (why is null && !ask(true))
         {
@@ -1086,6 +1088,33 @@ private bool aofSwitchHere(bool on) nothrow
     return false;
 }
 
+/// The same with threads, whose log is one. All partitions are held while gAofGroup changes, so a command has its
+/// record or is in the picture; who needs several looks at it again once it has them (partOuterLock).
+private bool aofSwitchThreads(bool on) nothrow
+{
+    if (on == gAofGroup)
+        return true;
+    if (!on)
+    {
+        aofExclusive(() nothrow {
+            gAofLog.flush();
+            gAofLog.close();
+            gAofGroup = false;
+        });
+        return true;
+    }
+    if (!gAofLog.open(gAofPath))
+        return false;
+    foreach (ref st; gScriptStages)
+        st.a.openStage();
+    foreach (ref st; gAofStages)
+        st.a.openStage();
+    if (startRewrite(true))
+        return true;
+    gAofLog.close();
+    return false;
+}
+
 private void aofSyncPolicy() nothrow
 {
     import dreads.aof : AofSync, gAofSync;
@@ -1096,14 +1125,20 @@ private void aofSyncPolicy() nothrow
 
 // BGREWRITEAOF of the log of this shard: returns once a child process has the picture;
 // a fiber then waits for the new file, to put it in the old one's place.
-private bool startRewrite() nothrow
+private bool startRewrite(bool begins = false) nothrow
 {
     import dreads.shard : gShardKs, tShard;
 
     bool ok;
     char[520] nb = void;
-    if (gAofGroup) // (the one log of the threads policy, with everybody out)
-        aofExclusive(() nothrow { ok = gAofLog.rewriteStart(gAofPath, gShardKs, true); });
+    if (gThreadsPolicy) // (the one log, with everybody out)
+        aofExclusive(() nothrow {
+            if (begins)
+                gAofGroup = true; // (before the picture: a change to the users is in it or finds the log on)
+            ok = gAofGroup && gAofLog.rewriteStart(gAofPath, gShardKs, true);
+            if (begins && !ok)
+                gAofGroup = false;
+        });
     else
         ok = myAof().rewriteStart(aofFileFor(gAofPath, tShard, nb[]), myDbSlice(), tShard == 0);
     if (ok && rewriteLog().rewriting)
@@ -1118,7 +1153,7 @@ private bool startRewrite() nothrow
                 {
                 }
             char[520] b = void;
-            if (gAofGroup)
+            if (gThreadsPolicy)
                 aofExclusive(() nothrow { cast(void) gAofLog.rewriteFinish(gAofPath); });
             else
                 cast(void) myAof().rewriteFinish(aofFileFor(gAofPath, tShard, b[]));
@@ -1128,7 +1163,7 @@ private bool startRewrite() nothrow
 
 private ref Aof rewriteLog() nothrow @nogc @trusted
 {
-    return gAofGroup ? gAofLog : myAof();
+    return gThreadsPolicy ? gAofLog : myAof();
 }
 
 private bool aofOn() nothrow @nogc @trusted
@@ -1184,7 +1219,7 @@ private ulong keyspaceSize() nothrow @nogc @trusted
 
 private bool aofRewriting() nothrow @nogc @trusted
 {
-    if (gAofGroup)
+    if (gThreadsPolicy)
         return gAofLog.rewriting;
     foreach (ref a; gAofs)
         if (a.rewriting)
@@ -1199,7 +1234,7 @@ public void aofInfo(out bool enabled, out bool rewriting, out bool lastOk, out l
     base = rewriteLog().baseSize < 0 ? 0 : rewriteLog().baseSize;
     enabled = gAofGroup || (gAofs.length && gAofs[0].enabled);
     rewriting = aofRewriting();
-    lastOk = !gAofGroup || gAofLog.lastRewriteOk || rewriting;
+    lastOk = !gThreadsPolicy || gAofLog.lastRewriteOk || rewriting;
     foreach (ref a; gAofs)
         if (!a.lastRewriteOk && !a.rewriting)
             lastOk = false;
@@ -6808,15 +6843,16 @@ private void amqpInstallHooks() nothrow
     {
         import dreads.amqp : gAmqpAlone;
 
-        gAmqpAlone = (scope const(char)[] key, bool on) nothrow {
-            import dreads.shard : shardOfSlot;
-            import dreads.slots : keyToSlot;
+        if (gConfig.raftNodeId == 0) // (else what is taken goes by the log, which needs the partition)
+            gAmqpAlone = (scope const(char)[] key, bool on) nothrow {
+                import dreads.shard : shardOfSlot;
+                import dreads.slots : keyToSlot;
 
-            if (on)
-                partOuterLock(1UL << cast(uint) shardOfSlot(keyToSlot(key)));
-            else
-                partOuterUnlock();
-        };
+                if (on)
+                    partOuterLock(1UL << cast(uint) shardOfSlot(keyToSlot(key)));
+                else
+                    partOuterUnlock();
+            };
         dryHooks();
     }
     gAmqpCtlFanout = (scope const(ubyte)[] ctl) nothrow {
@@ -10687,7 +10723,7 @@ private struct AofStage
 private __gshared AofStage[T_PARTS] gAofStages;
 private __gshared AofStage[T_PARTS] gScriptStages; // what the running script did, until it ends
 private __gshared Aof gAofLog; // the file; under gAofBusy
-private __gshared bool gAofGroup; // threads policy with appendonly (set at boot)
+private __gshared bool gAofGroup; // threads policy with appendonly; changes with every partition held
 private align(64) shared ulong gAofDirty; // partitions with records to collect
 private align(64) shared int gAofBusy; // the leader's lock
 private shared ulong gAofStarted; // collections begun / written out
@@ -10695,6 +10731,7 @@ private shared ulong gAofDone;
 private align(64) shared int gAofGate; // sections over several partitions, vs. the collection
 private enum int AOF_GATE_SHUT = 1 << 30;
 
+private bool tAofGate; // TLS: entered the gate
 private ulong tAofMask; // TLS: partitions this thread saw with records not collected
 private ulong tAofSeen; // TLS: newest collection whose records this thread saw
 
@@ -11447,17 +11484,24 @@ private void partOuterLock(ulong mask) @trusted nothrow @nogc
     }
     for (;;)
     {
-        if (gAofGroup)
+        tAofGate = gAofGroup;
+        if (tAofGate)
             aofGateEnter();
         auto m = mask;
         while (m != 0 && partLockUnlessScript(cast(uint) bsf(m)))
             m &= m - 1;
         if (m == 0)
-            break;
+        {
+            if (expect(tAofGate || !gAofGroup, true))
+                break;
+            for (auto got = mask; got != 0; got &= got - 1) // the log was turned on meanwhile
+                partUnlock(cast(uint) bsf(got));
+            continue;
+        }
         // a script has that one, and may want those that are held here
         for (auto got = mask & ((1UL << bsf(m)) - 1); got != 0; got &= got - 1)
             partUnlock(cast(uint) bsf(got));
-        if (gAofGroup)
+        if (tAofGate)
             aofGateLeave();
         while (atomicLoad!(MemoryOrder.raw)(gPartLocks[bsf(m)].w) == PART_SCRIPT)
             partHelpScript();
@@ -11475,7 +11519,7 @@ private void partOuterUnlock() @trusted nothrow
     tOuter = 0;
     for (; m != 0; m &= m - 1)
         partUnlock(cast(uint) bsf(m));
-    if (gAofGroup)
+    if (tAofGate)
         aofGateLeave();
     trackAfterPart();
     if (tKickMask != 0 || tPubStage.length != 0)
@@ -12150,8 +12194,7 @@ pragma(inline, false) private void roomAside(ref Conn c) nothrow
     immutable p = tShard;
     auto db = c.dbp;
     partUnlock(p);
-    if (gAofGroup)
-        tAof = &gAofFallback;
+    tAof = &gAofFallback;
     tShard = tThread;
     cast(void) partsMakeRoom();
     afterWait(c);
@@ -16017,7 +16060,8 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         immutable bk = broadcastKindOf(shardOpcode);
         if (gThreadsPolicy && bk != BroadcastKind.none && !c.inExec && partsWaitScript(ulong.max))
             afterWait(c);
-        if (gAofGroup && raftFansOut(shardOpcode)) // (a write that every partition does)
+        // (a write that every partition does: one record, if there is a log or it is just being turned on)
+        if (gThreadsPolicy && gReplicator is null && raftFansOut(shardOpcode))
         {
             if (c.shardPendCount > 0)
                 flushShardPending(c, o);
@@ -16535,7 +16579,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             import dreads.commands : parseLong;
 
             long local;
-            if (gReplicator is null && !myAof().enabled && cmd.arr.length > 1 && parseLong(cmd.arr[1].str, local) && local > 0)
+            if (gReplicator is null && !aofOn && cmd.arr.length > 1 && parseLong(cmd.arr[1].str, local) && local > 0)
             {
                 repError(o, "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.");
                 return true;
@@ -17892,11 +17936,6 @@ private void configCmd(const(RVal)[] args, ref ByteBuffer o) nothrow
             names ~= lname;
             values ~= value;
         }
-        if (gThreadsPolicy && trial.appendonly != gConfig.appendonly)
-        {
-            repError(o, "ERR CONFIG SET failed (possibly related to argument 'appendonly') - with threads > 1 only at the start");
-            return;
-        }
         foreach (i, n; names)
             if (n == "requirepass")
             {
@@ -18242,7 +18281,10 @@ private void reapsOut(int by) @nogc nothrow
     import core.atomic : atomicOp;
 
     if (gThreadsPolicy)
-        gReapsOut.atomicOp!"+="(by);
+    {
+        if (gReplicator.isLeader) // (the others hear of the leader's)
+            gReapsOut.atomicOp!"+="(by);
+    }
     else if (by > 0 || tReapsOut)
         tReapsOut += by;
 }
@@ -18637,13 +18679,19 @@ private bool maintExpireTick() @trusted nothrow
     static bool more; // TLS
     static MonoTime last;
     immutable begin = MonoTime.currTime, until = begin + (gThreadsPolicy ? 500 / T_PARTS : 500).usecs;
-    immutable sweeps = gSweepExpired && (gReplicator is null || (gThreadsPolicy ? atomicLoad!(MemoryOrder.raw)(gReapsOut) : cast(int) tReapsOut) < AT_ONCE / 2 || begin - last > 3.seconds);
+    if (gReplicator !is null && begin - last > 3.seconds) // (those will not come any more)
+    {
+        tReapsOut = 0;
+        atomicStore(gReapsOut, 0);
+    }
+    int reaps = gThreadsPolicy ? atomicLoad!(MemoryOrder.raw)(gReapsOut) : cast(int) tReapsOut;
+    if (reaps < 0) // (answers to who led before)
+        reaps = 0;
+    immutable sweeps = gSweepExpired && (gReplicator is null || reaps < AT_ONCE / 2);
     if (sweeps)
     {
         more = false;
         last = begin;
-        tReapsOut = 0;
-        atomicStore(gReapsOut, 0);
     }
     foreach (ref d; myDbSlice()) // drop-soon sweep across every database WE own
     {
@@ -18651,7 +18699,7 @@ private bool maintExpireTick() @trusted nothrow
         d.activeExpireCycle();
         d.activeSubExpireCycle(); // reap due hash-field TTLs (the "path pro resto")
         if (sweeps)
-            more |= d.sweepExpired(until, gReplicator is null ? size_t.max : AT_ONCE);
+            more |= d.sweepExpired(until, gReplicator is null ? size_t.max : AT_ONCE - reaps);
     }
     wakeReaps();
     flushPendingNotify(); // deliver the "expired"/"hexpired" events queued
@@ -18698,7 +18746,17 @@ private bool expireSlice() nothrow
     if (!gActiveExpire && !gSweepExpired)
         return false;
     bool more;
-    forEachPartition(() nothrow { more |= maintExpireTick(); });
+    static uint first; // TLS: another begins each time, there may not be room for the keys of all
+    foreach (i; 0 .. T_PARTS)
+    {
+        immutable p = (first + i) % T_PARTS;
+        if (atomicLoad!(MemoryOrder.raw)(gScriptHolds) & (1UL << p))
+            continue;
+        partBegin(p);
+        more |= maintExpireTick();
+        partEnd(p);
+    }
+    first++;
     return more;
 }
 
