@@ -45,7 +45,7 @@ import vibe.core.net : TCPConnection;
 import vibe.core.sync : LocalManualEvent, TaskMutex, createManualEvent;
 
 import dreads.mem : ByteBuffer;
-import dreads.acl : AclUser, aclUser, aclCheckPassword, aclCanAccessChannel;
+import dreads.acl : AclUser, aclUser, aclCheckPassword, aclMayDo, Does;
 import dreads.shard : tShard, ShardMsg, gShardCount;
 import dreads.alloc : MAX_SHARDS;
 
@@ -2850,6 +2850,29 @@ private void mqttLingerClose(MqttConn c) nothrow @trusted
     }
 }
 
+/// May its user have all it is subscribed to?
+private bool mayHold(MqttConn c) nothrow
+{
+    foreach (f; c.filters)
+        if (!aclMayDo(c.aclUser, Does.subscribe, f, mqttHasWildcard(f)))
+            return false;
+    return true;
+}
+
+/// Rights have changed: whoever is subscribed to what they may not have any more is disconnected (as with RESP).
+/// The sessions of those who are away are looked at when they come back.
+public void mqttRightsChanged() nothrow
+{
+    MqttConn[] all;
+    try
+        all = gLocalClients.values;
+    catch (Exception)
+        return;
+    foreach (c; all)
+        if (!c.offline && !mayHold(c))
+            closeTcp(c);
+}
+
 private void closeTcp(MqttConn c) nothrow
 {
     try
@@ -3534,7 +3557,7 @@ private void fireWill(MqttConn c) nothrow @trusted
     // defensive: never publish a will the authenticated user can't access (the
     // CONNECT path already drops it; this guards any other fire site). No-op
     // without ACL (c.aclUser is null).
-    if (c.aclUser !is null && !aclCanAccessChannel(c.aclUser, c.willTopic))
+    if (!aclMayDo(c.aclUser, Does.publish, c.willTopic))
     {
         c.willTopic = null;
         return;
@@ -5322,8 +5345,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             // abnormal disconnect, so it must clear the SAME channel ACL a live
             // PT_PUBLISH does. An unauthorized will topic is dropped (no-op when no
             // ACL is configured: c.aclUser is null -> allowed).
-            if (c.willTopic.length != 0 && c.aclUser !is null
-                    && !aclCanAccessChannel(c.aclUser, c.willTopic))
+            if (c.willTopic.length != 0 && !aclMayDo(c.aclUser, Does.publish, c.willTopic))
             {
                 c.willTopic = null; // never fire an unauthorized will
                 c.willPayload = null;
@@ -5442,6 +5464,16 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                     mqttSessionRead(c); // nobody held it: what the record says is the session
                 }
             }
+            // The rights are those of who has come, not of who left the session here: with a subscription in it that
+            // they may not make, nothing of it is theirs. It ends, and the next CONNECT begins a new one.
+            if (sessPresent && !mayHold(c))
+            {
+                c.willTopic = null;
+                c.sessionExpiry = 0; // (it is not left behind once more)
+                mqttSessionDel(c.clientId);
+                mqttConnack(o, c.protoVer, false, c.protoVer == 5 ? NOT_ALLOWED : 5);
+                return false;
+            }
             if (sessPresent && c.sessionExpiry != 0)
                 mqttSessionHold(c);
             c.offline = false;
@@ -5551,7 +5583,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             // ACL: a publish to a channel the user can't access is dropped the same
             // way (drop-but-ack) so an unauthorized device can't inject messages.
             immutable clientReserved = (topic.length != 0 && topic[0] == '$')
-                || (c.aclUser !is null && !aclCanAccessChannel(c.aclUser, topic));
+                || !aclMayDo(c.aclUser, Does.publish, topic);
             if (qos == 2)
             {
                 // dedup: a retransmit of an in-flight qos2 id is acked again
@@ -5776,9 +5808,7 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                 // MQTT conformance suite expects for an unauthorized subscription
                 // in both v3.1.1 and v5. A wildcard filter matches ACL patterns
                 // exactly; a literal one is glob-matched (so `&!pattern` applies).
-                if (c.aclUser !is null
-                    && !aclCanAccessChannel(c.aclUser, actualFilter,
-                            mqttHasWildcard(actualFilter)))
+                if (!aclMayDo(c.aclUser, Does.subscribe, actualFilter, mqttHasWildcard(actualFilter)))
                 {
                     granted[ng] = 0x80;
                     retainOk[ng] = false;

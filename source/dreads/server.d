@@ -11058,6 +11058,12 @@ private void aclInstall(scope const(ubyte)[] canon) nothrow
 // This thread's registry and connections. Returns the changed user's id.
 private ulong aclInstallOwn(scope const(ubyte)[] canon, ulong id) nothrow
 {
+    scope (exit)
+    {
+        import dreads.mqtt : mqttRightsChanged;
+
+        mqttRightsChanged(); // (the others ask before each message they hand out)
+    }
     Arena arena;
     RVal cmd;
     size_t pos = 0;

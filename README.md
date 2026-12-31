@@ -463,7 +463,8 @@ already holds that port — `SO_REUSEPORT` is kept for instant restarts but can 
 longer silently co-bind and split traffic.
 
 **Who gets in.** `--requirepass SECRET` asks everyone for a password, and `--bind 127.0.0.1` listens on those
-addresses only (every port that has no option of its own for it, those of the other protocols included). An option
+addresses only (every port that has no option of its own for it, those of the other protocols included). Users,
+passwords and rights are the same for all protocols: [ACCESS.md](ACCESS.md). An option
 about access that dreads does not have (`aclfile`, `user`, `rename-command`) stops it from starting, instead of
 leaving it more open than it was meant to be.
 

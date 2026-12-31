@@ -8,6 +8,7 @@
 // AOF for free.
 module dreads.sqs;
 
+import dreads.acl : aclMayDo, AclUser, Does;
 import dreads.fair : letOthers;
 import dreads.amqp : gManyLogs, settled;
 import dreads.listen : listenTCP;
@@ -151,14 +152,9 @@ private void onConn(TCPConnection conn) @trusted nothrow
             head = req[0 .. hend];
 
             immutable last = ciEq(header(head, "connection"), "close") || isHttp10(head);
-            {
-                import dreads.acl : aclAnonymous;
-
-                // one that says nothing has the rights of `default`, as everywhere
-                if (!aclAnonymous())
-                    return cast(void) writeErr(conn, 403, "AccessDeniedException",
-                        "This server asks for a password, and SQS clients cannot give it.", true);
-            }
+            const(AclUser)* who;
+            if (auto wrong = comesIn(head, req[hend .. $], who))
+                return cast(void) writeErr(conn, 403, wrong, "The request is not signed by a user of this server.", true);
             // action from X-Amz-Target: "AmazonSQS.SendMessage" (JSON protocol)
             auto tgt = header(head, "x-amz-target");
             size_t dot = 0;
@@ -168,7 +164,7 @@ private void onConn(TCPConnection conn) @trusted nothrow
 
             ByteBuffer out_;
             SqsErr err;
-            immutable ok = dispatch(action, req[hend .. $], out_, err,
+            immutable ok = dispatch(who, action, req[hend .. $], out_, err,
                 () => !conn.connected || conn.waitForDataEx(Duration.zero) == WaitForDataStatus.noMoreData);
             {
                 import dreads.amqp : gAmqpAofFlush;
@@ -206,24 +202,80 @@ private bool isHttp10(scope const(char)[] head) @safe @nogc nothrow
     return e >= 8 && head[e - 8 .. e] == "HTTP/1.0";
 }
 
-private bool dispatch(scope const(char)[] action, scope const(char)[] b, ref ByteBuffer o,
+/// Who sends a request: `who`, whose rights it has. Null: they do; otherwise the name of the error.
+private string comesIn(scope const(char)[] head, scope const(char)[] content, out const(AclUser)* who) @trusted nothrow
+{
+    import core.stdc.time : time;
+    import dreads.acl : aclAnonymous, aclLoginNeeded, aclSigned, aclUser;
+    import dreads.awssign : readSigned, Signed;
+
+    // Clients always sign, with whatever they have: where nobody has to say who they are it is not looked at.
+    if (!aclLoginNeeded() || header(head, "authorization").length == 0 && aclAnonymous())
+    {
+        who = aclUser("default");
+        return null;
+    }
+    Signed r;
+    if (auto wrong = readSigned(head, content, time(null), r))
+        return wrong == "MissingAuthenticationToken" ? "MissingAuthenticationTokenException"
+            : wrong == "RequestExpired" ? "RequestExpired" : "IncompleteSignatureException";
+    who = aclSigned(r);
+    return who is null ? "InvalidSignatureException" : null;
+}
+
+/// What a request does to the queue it names.
+private struct Need
+{
+    string action;
+    Does what;
+}
+
+// (one that is not here is refused, for `dispatch` does not know it either)
+private static immutable Need[] NEEDS = [
+    Need("CreateQueue", Does.make), Need("DeleteQueue", Does.drop), Need("SetQueueAttributes", Does.make), Need("PurgeQueue", Does.drop),
+    Need("SendMessage", Does.put), Need("SendMessageBatch", Does.put), Need("ReceiveMessage", Does.take), Need("DeleteMessage", Does.take),
+    Need("DeleteMessageBatch", Does.take), Need("ChangeMessageVisibility", Does.take), Need("ChangeMessageVisibilityBatch", Does.take),
+    Need("GetQueueUrl", Does.look), Need("GetQueueAttributes", Does.look),
+];
+
+private bool mayDo(const(AclUser)* u, scope const(char)[] action, scope const(char)[] b) @trusted
+{
+    if (u is null || action == "ListQueues") // (which tells of those they may see)
+        return true;
+    foreach (ref n; NEEDS)
+        if (n.action == action)
+        {
+            auto q = queueFromUrl(jsonStrRaw(b, "QueueUrl"));
+            if (action == "CreateQueue" || action == "GetQueueUrl")
+                q = jsonStrRaw(b, "QueueName");
+            return aclMayDo(u, n.what, q);
+        }
+    return false;
+}
+
+private bool dispatch(const(AclUser)* who, scope const(char)[] action, scope const(char)[] b, ref ByteBuffer o,
         ref SqsErr err, scope bool delegate() gone) @trusted
 {
+    if (!mayDo(who, action, b))
+    {
+        err = SqsErr(403, "AccessDeniedException", "The user has no right to do this with this queue.", true);
+        return false;
+    }
     stepIn();
     scope (exit)
         stepOut();
     if (action == "CreateQueue")
-        return opCreateQueue(b, o, err);
+        return opCreateQueue(who, b, o, err);
     if (action == "GetQueueUrl")
         return opGetQueueUrl(b, o);
     if (action == "ListQueues")
-        return opListQueues(b, o);
+        return opListQueues(who, b, o);
     if (action == "DeleteQueue")
         return opDeleteQueue(b, o);
     if (action == "GetQueueAttributes")
         return opGetQueueAttributes(b, o);
     if (action == "SetQueueAttributes")
-        return opSetQueueAttributes(b, o, err);
+        return opSetQueueAttributes(who, b, o, err);
     if (action == "ChangeMessageVisibility")
         return opChangeMessageVisibility(b, o, err);
     if (action == "ChangeMessageVisibilityBatch")
@@ -351,7 +403,7 @@ private static immutable Attribute[] ATTRIBUTES = [
 ];
 
 /// Take the request's Attributes into `args`, name and value in turn. False: one of them cannot be.
-private bool attributesOf(scope const(char)[] b, scope const(char)[] name, ref const(char)[][] args, ref SqsErr err) @trusted
+private bool attributesOf(const(AclUser)* who, scope const(char)[] b, scope const(char)[] name, ref const(char)[][] args, ref SqsErr err) @trusted
 {
     bool good = true;
     void no(string type, string msg)
@@ -380,6 +432,13 @@ private bool attributesOf(scope const(char)[] b, scope const(char)[] name, ref c
                         Queue q;
                         ok = q.redrive(v) && isFifo(q.dead[0 .. q.deadLen]) == isFifo(name) && queueExists(q.dead[0 .. q.deadLen]);
                     }
+                    if (n == "RedrivePolicy" && v.length && ok)
+                    {
+                        // it goes on without them: messages will be put into that queue too
+                        Queue q;
+                        if (q.redrive(v) && !aclMayDo(who, Does.put, q.dead[0 .. q.deadLen]))
+                            return no("AccessDeniedException", "The user has no right to put messages into that queue.");
+                    }
                     if (!ok)
                         return no("InvalidAttributeValue", "Invalid value for the parameter " ~ a.name ~ ".");
                     args ~= n;
@@ -399,7 +458,7 @@ private void appendNowSecs(ref ByteBuffer o) @trusted nothrow
     appendLong2(o, nowMs() / 1000);
 }
 
-private bool opCreateQueue(scope const(char)[] b, ref ByteBuffer o, ref SqsErr err) @trusted
+private bool opCreateQueue(const(AclUser)* who, scope const(char)[] b, ref ByteBuffer o, ref SqsErr err) @trusted
 {
     auto name = jsonStrRaw(b, "QueueName");
     if (name.length == 0 || !validName(name))
@@ -409,7 +468,7 @@ private bool opCreateQueue(scope const(char)[] b, ref ByteBuffer o, ref SqsErr e
     key.append(name);
     appendNowSecs(now);
     const(char)[][] args = ["hset", cast(const(char)[]) key.data];
-    if (!attributesOf(b, name, args, err))
+    if (!attributesOf(who, b, name, args, err))
         return false;
     static ByteBuffer rb;
     const(char)[][3] a = ["sadd", Q_REGISTRY, name];
@@ -445,7 +504,7 @@ private bool opCreateQueue(scope const(char)[] b, ref ByteBuffer o, ref SqsErr e
     return true;
 }
 
-private bool opSetQueueAttributes(scope const(char)[] b, ref ByteBuffer o, ref SqsErr err) @trusted
+private bool opSetQueueAttributes(const(AclUser)* who, scope const(char)[] b, ref ByteBuffer o, ref SqsErr err) @trusted
 {
     Queue q;
     if (!openQueue(b, q))
@@ -455,7 +514,7 @@ private bool opSetQueueAttributes(scope const(char)[] b, ref ByteBuffer o, ref S
     key.append(q.name);
     appendNowSecs(now);
     const(char)[][] args = ["hset", cast(const(char)[]) key.data];
-    if (!attributesOf(b, q.name, args, err))
+    if (!attributesOf(who, b, q.name, args, err))
         return false;
     args ~= ["LastModifiedTimestamp", cast(const(char)[]) now.data];
     static ByteBuffer rb;
@@ -583,7 +642,7 @@ private bool opGetQueueUrl(scope const(char)[] b, ref ByteBuffer o) @trusted
     return true;
 }
 
-private bool opListQueues(scope const(char)[] b, ref ByteBuffer o) @trusted
+private bool opListQueues(const(AclUser)* who, scope const(char)[] b, ref ByteBuffer o) @trusted
 {
     auto prefix = jsonStrRaw(b, "QueueNamePrefix");
     static ByteBuffer rb;
@@ -593,6 +652,8 @@ private bool opListQueues(scope const(char)[] b, ref ByteBuffer o) @trusted
     bool first = true;
     respEachBulk(cast(const(char)[]) rb.data, (scope const(char)[] name) {
         if (prefix.length && !(name.length >= prefix.length && name[0 .. prefix.length] == prefix))
+            return;
+        if (!aclMayDo(who, Does.look, name))
             return;
         if (!first)
             o.append(",");

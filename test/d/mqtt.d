@@ -58,6 +58,7 @@ struct How
     bool acks = true; /// acknowledge what comes
     ushort window, aliases; /// what is announced, if not 0
     string willTopic, willPayload; /// retained, QoS 1
+    string user, pass;
 }
 
 /// Big-endian.
@@ -152,7 +153,7 @@ final class Mqtt
 
     private string hello(string id)
     {
-        immutable flags = (how.keep ? 0 : 2) | (how.willTopic.length ? 0x2C : 0);
+        immutable flags = (how.keep ? 0 : 2) | (how.willTopic.length ? 0x2C : 0) | (how.user.length ? 0xC0 : 0);
         string b = str("MQTT") ~ cast(char)(how.v5 ? 5 : 4) ~ cast(char) flags ~ be(60, 2);
         if (how.v5)
         {
@@ -166,6 +167,8 @@ final class Mqtt
         b ~= str(id);
         if (how.willTopic.length)
             b ~= (how.v5 ? "\0" : "") ~ str(how.willTopic) ~ str(how.willPayload);
+        if (how.user.length)
+            b ~= str(how.user) ~ str(how.pass);
         return b;
     }
 
