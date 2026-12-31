@@ -9,8 +9,6 @@ int run(Env e)
     return each(e, "admin-words", PLAIN, (r, mode, port, srv) {
         foreach (x; SAID)
         {
-            if (mode == "T4" && x[0].startsWith("FCALL"))
-                continue; // (no scripts there)
             auto a = (new Client(port, 5.seconds))(x[0].split(" "));
             r.want(x[0], a.type == '*' ? a.a.map!(y => y.toString).array.sort.join(" ") : a.toString, x[1]);
         }

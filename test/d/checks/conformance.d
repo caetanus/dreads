@@ -1,7 +1,7 @@
 /// The checks of what our protocols promise, side by side on the same two servers (1 and 4 shards, the
 /// second with every protocol), each in a database of its own. ARGS: "redis" for those that compare us
-/// with a Redis 8 as well (docker image redis:8), "threads" for one with 4 threads instead of the 4 shards
-/// (not the search then), or the names of some.
+/// with a Redis 8 as well (docker image redis:8), "threads" for one with 4 threads instead of the 4 shards,
+/// or the names of some.
 module checks.conformance;
 
 import lib, refdiff;
@@ -23,7 +23,7 @@ int run(Env e)
 {
     immutable redis = e.args.canFind("redis"), threads = e.args.canFind("threads");
     auto named = e.args.filter!(a => a != "redis" && a != "threads").array;
-    bool wanted(string n) { return named.length ? named.canFind(n) : redis && !(threads && SEARCH.canFind(n)) || SKINS.canFind(n); }
+    bool wanted(string n) { return named.length ? named.canFind(n) : redis || SKINS.canFind(n); }
 
     Shared.four = e.port;
     Shared.one = cast(ushort)(e.port + 1);

@@ -172,7 +172,7 @@ int run(Env e)
         enum SELECTORS = q("~{k}own", "+llen", "(%R~{k}read* +@all -llen -strlen)", "(%W~{k}write* +@write)", "(+publish &news)");
         c(q("ACL", "SETUSER", "sel", "on", "nopass", "+multi", "+exec") ~ SELECTORS);
         c(q("ACL", "SETUSER", "selx", "on", "nopass", "+eval") ~ SELECTORS);
-        selectors(c, e.port, !mode.startsWith("t"), rep);
+        selectors(c, e.port, true, rep);
         whoMay(c, e.port, rep);
         rep.want("DRYRUN, a channel", c("ACL", "DRYRUN", "ch", "PUBLISH", "d", "m").toString, "User ch has no permissions to access the 'd' channel");
         rep.want("DRYRUN, another", c("ACL", "DRYRUN", "ch", "PUBLISH", "c1", "m").toString, "OK");
@@ -193,9 +193,9 @@ int run(Env e)
                 c = new Client(e.port);
             }
         }
-        selectors(c, e.port, !mode.startsWith("t"), rep);
+        selectors(c, e.port, true, rep);
         whoMay(c, e.port, rep);
-        allBut(c, e.port, !mode.startsWith("t"), rep); // (threads have no scripts)
+        allBut(c, e.port, true, rep);
         bad |= rep.end(mode);
     }
     return bad;

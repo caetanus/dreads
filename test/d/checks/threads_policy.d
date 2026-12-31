@@ -306,8 +306,7 @@ private bool noStart(Env e)
 
     auto rep = new Report;
     immutable port = cast(ushort)(e.port + 9), p = (port + 1).to!string;
-    foreach (opts; [["--shards", "2"], ["--maxmemory", "100mb"], ["--mqtt-port", p], ["--mqtt-ws-port", p], ["--kafka-port", p], ["--sqs-port", p],
-            ["--raft-node-id", "1", "--raft-peers", "1@127.0.0.1:" ~ p, "--raft-port", p]])
+    foreach (opts; [["--shards", "2"], ["--raft-node-id", "1", "--raft-peers", "1@127.0.0.1:" ~ p, "--raft-port", p]])
     {
         auto s = new Server(e.bin, e.dir.buildPath("no-start"), port, ["--threads", "4"] ~ opts).start(true);
         scope (exit) s.stop;

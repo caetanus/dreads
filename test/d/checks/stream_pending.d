@@ -306,7 +306,7 @@ private Client again(Server s)
 }
 
 /// A reader that finds nothing and waits: its consumer is made, told to who watches, and kept.
-private Client waits(Client c, Server s, bool threads, Report rep)
+private Client waits(Client c, Server s, Report rep)
 {
     static immutable wait = ["XREADGROUP", "GROUP", "g", "waits", "BLOCK", "0", "STREAMS", "w", ">"];
     static immutable counters = ["blocked_clients:1", "total_blocking_keys:1", "total_blocking_keys_on_nokey:1"];
@@ -318,7 +318,7 @@ private Client waits(Client c, Server s, bool threads, Report rep)
     string who() { return c("XINFO", "CONSUMERS", "w", "g").a.map!(x => x.a[1].s).join(" "); }
     if (!eventually(() => who == "waits"))
         rep.fail("a blocked reader makes no consumer");
-    if (!threads && !eventually(() => counters.all!(f => clients.contains(f)), 2.seconds))
+    if (!eventually(() => counters.all!(f => clients.contains(f)), 2.seconds))
         rep.fail(format("INFO has no %s", counters.filter!(f => !clients.contains(f))));
     if (!c.atomic(q("PING")).nil)
         rep.fail("a consumer made by a blocked reader does not abort WATCH");
@@ -326,16 +326,14 @@ private Client waits(Client c, Server s, bool threads, Report rep)
     rep.want("the blocked reader's consumer", who, "waits");
     auto b = new Client(s.port);
     b.post(wait.dup);
-    if (threads)
-        sleep(100.msecs); // (it does not count who waits)
-    else if (!eventually(() => clients.contains(counters[0])))
+    if (!eventually(() => clients.contains(counters[0])))
         rep.fail("the reader does not wait");
     c("XGROUP", "DESTROY", "w", "g");
     rep.want("who waited in a group that is gone", b.read().toString, "-NOGROUP No such key 'w' or consumer group 'g' in XREADGROUP with GROUP option");
     return c;
 }
 
-private void one(Server s, bool threads, ref Rnd rnd, Report rep)
+private void one(Server s, ref Rnd rnd, Report rep)
 {
     s.start(true).up;
     auto c = new Client(s.port);
@@ -345,10 +343,7 @@ private void one(Server s, bool threads, ref Rnd rnd, Report rep)
     c.many(q("XGROUP", "CREATE", "bare", "g", "0", "MKSTREAM"), q("XGROUP", "DESTROY", "bare", "g"),
             q("XGROUP", "CREATE", "bare2", "g", "0", "MKSTREAM"), q("XGROUP", "CREATECONSUMER", "bare2", "g", "idle"),
             q("XADD", "bare3", "9-9", "f", "v"), q("XDEL", "bare3", "9-9"), q("XADD", "big", "1-0", "f", "v"), q("XGROUP", "CREATE", "big", "g", "0"));
-    if (threads)
-        c.many(iota(2, 1501).map!(i => q("XADD", "big", format("%d-0", i), "f", i)).array);
-    else
-        c("EVAL", "for i=2,1500 do redis.call('XADD',KEYS[1],i..'-0','f',i) end", 1, "big");
+    c("EVAL", "for i=2,1500 do redis.call('XADD',KEYS[1],i..'-0','f',i) end", 1, "big");
     c("XREADGROUP", "GROUP", "g", "a", "COUNT", 1000, "STREAMS", "big", ">");
     c("XAUTOCLAIM", "big", "g", "b", 0, "300-0", "COUNT", 400);
     c("XTRIM", "big", "MAXLEN", 1200);
@@ -388,7 +383,7 @@ private void one(Server s, bool threads, ref Rnd rnd, Report rep)
             break;
         }
     deletes(c, rep);
-    c = waits(c, s, threads, rep);
+    c = waits(c, s, rep);
     claims(c, rep);
     if (!s.running)
         rep.fail("the server died");
@@ -405,7 +400,7 @@ int run(Env e)
         auto s = new Server(e.bin, format("%s/spend-%s", e.dir, mode), cast(ushort)(e.port + 200 * i), ["--appendonly", "yes"] ~ options(mode));
         scope (exit) s.stop();
         try
-            one(s, mode[0] == 'T', rnd, rep);
+            one(s, rnd, rep);
         catch (Exception x)
             rep.fail(x.msg);
         ok &= rep.end(rep.ok ? mode : format("%s (seed %d)", mode, seed)) == 0;

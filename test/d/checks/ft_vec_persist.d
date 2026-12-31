@@ -6,7 +6,7 @@
 /// above the number of documents), so the answers have to be identical, distances too.
 module checks.ft_vec_persist;
 
-import lib, state;
+import lib, raw, state, threads;
 import std.random : Random, uniform;
 
 private enum DIM = 8, QUERIES = 40; // (enough of them that most documents are an answer)
@@ -63,7 +63,7 @@ private void alone(Env e, string shards, ushort port, Report rep)
 {
     auto vs = Vectors(Random(1));
     auto wanted = iota(QUERIES).map!(_ => vs.next).array;
-    auto s = new Server(e.bin, format("%s/vpaof%s", e.dir, shards), port, "--shards", shards, "--appendonly", "yes");
+    auto s = new Server(e.bin, format("%s/vpaof%s", e.dir, shards), port, shards.spread ~ ["--appendonly", "yes"]);
     scope (exit) s.stop();
     Client c;
     void restart()
@@ -132,7 +132,7 @@ private void raft(Env e, string shards, ushort port, Report rep)
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, name; e.args.length ? e.args[0].split(",") : ["1", "4", "raft1", "raft4"])
+    foreach (i, name; e.args.length ? e.args[0].split(",") : ["1", "4", "raft1", "raft4"] ~ (e.bin.hasThreads ? ["T4"] : null))
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 10 * i);

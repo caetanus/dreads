@@ -42,8 +42,6 @@ private void one(Report rep, ushort port)
 
 int run(Env e)
 {
-    if (!e.args.length)
-        e.args = ["1,4"]; // (the threads have no Search)
     return each(e, "ft-options", PLAIN, (r, mode, port, srv) => one(r, port));
 }
 

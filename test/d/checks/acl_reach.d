@@ -9,8 +9,6 @@ private enum CREATE = ["ON", "HASH", "PREFIX", "1", "pay:", "SCHEMA", "who", "TE
 int run(Env e)
 {
     return each(e, "acl-reach", ALL, (Report rep, string mode, ushort port, Server srv) {
-        if (mode[0] == 'T')
-            return; // (no search there)
         writable(port);
         auto a = new Client(port);
         a("DEL", "up");

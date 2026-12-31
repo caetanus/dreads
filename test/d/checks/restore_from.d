@@ -189,10 +189,7 @@ int run(Env e)
             s.start(true).up;
             auto c = new Client(port);
             keys(c, rnd, rep);
-            if (mode[0] == 'T')
-                rep.want("it is there", c("PING").s, "PONG");
-            else
-                functions(c, { s.stop(); s.start().up; return new Client(port); }, rep);
+            functions(c, { s.stop(); s.start().up; return new Client(port); }, rep);
         }
         catch (Exception x)
             rep.fail(x.msg);

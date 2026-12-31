@@ -140,8 +140,6 @@ private void cases(ushort port, string mode, Report rep)
 
     foreach (w; ways)
     {
-        if (w.name == "script" && mode == "T4") // (no scripts there)
-            continue;
         prep(w.kind);
         auto a = new Reader(port);
         readAll(a, w.kind);
@@ -178,7 +176,6 @@ private void cases(ushort port, string mode, Report rep)
     a.many(keys.map!(k => [q("MULTI"), q("GET", k), q("EXEC")]).join);
     write(7);
     rep.want("read in a transaction", a.told(b), keys);
-    if (mode != "T4")
     {
         foreach (k; keys)
             a("EVAL", "return redis.call('GET',KEYS[1])", 1, k);

@@ -80,6 +80,14 @@ struct MVec(T)
         p[n++] = x;
     }
 
+    static if (is(T == ubyte))
+    void append(scope const(T)[] xs) @nogc nothrow @trusted
+    {
+        reserve(n + xs.length);
+        p[n .. n + xs.length] = xs[];
+        n += xs.length;
+    }
+
     void insertAt(size_t i, T x) @nogc nothrow @trusted
     {
         reserve(n + 1);
@@ -904,7 +912,8 @@ struct FtShard
     size_t nal, alcap;
     FtDict* dicts; // FT.DICTADD's dictionaries (every shard holds them all)
     size_t ndict, dictcap;
-    ByteBuffer dirty; // u32 len + key, the keys touched since the last flush
+    MVec!ubyte dirty; // u32 len + key, the keys touched since the last flush
+                      // (not a ByteBuffer: with --threads any thread may be here)
     size_t lastOff; // offset of the last queued key (cheap repeat dedupe)
     bool overflow; // too many dirty keys: rebuild everything instead
 }
@@ -1105,7 +1114,7 @@ private void unregisterIndex(FtIndex* ix) @nogc nothrow @trusted
         }
     if (sh.n == 0)
     {
-        sh.dirty.clear();
+        sh.dirty.n = 0;
         sh.overflow = false;
     }
     syncGate();
@@ -3386,7 +3395,7 @@ void ftMarkDirty(int db, scope const(char)[] key) @nogc nothrow @trusted
     auto sh = &me();
     if (sh.n == 0 || sh.overflow)
         return;
-    auto d = sh.dirty.data;
+    auto d = sh.dirty[];
     if (d.length >= 4 && sh.lastOff + 4 <= d.length)
     {
         immutable ll = *cast(uint*)(d.ptr + sh.lastOff);
@@ -3397,13 +3406,13 @@ void ftMarkDirty(int db, scope const(char)[] key) @nogc nothrow @trusted
     if (d.length > DIRTY_CAP)
     {
         sh.overflow = true;
-        sh.dirty.clear();
+        sh.dirty.n = 0;
         return;
     }
     sh.lastOff = d.length;
     uint l = cast(uint) key.length;
     sh.dirty.append((cast(ubyte*)&l)[0 .. 4]);
-    sh.dirty.append(key);
+    sh.dirty.append(cast(const(ubyte)[]) key);
 }
 
 /// Reindex everything marked dirty on this shard (after a command).
@@ -3415,7 +3424,7 @@ void ftFlush() nothrow @nogc @trusted
     if (sh.overflow)
     {
         sh.overflow = false;
-        sh.dirty.clear();
+        sh.dirty.n = 0;
         foreach (i; 0 .. sh.n)
             rebuild(sh.list[i]);
         return;
@@ -3423,7 +3432,7 @@ void ftFlush() nothrow @nogc @trusted
     if (sh.dirty.length == 0)
         return;
     auto ks = db0();
-    auto d = sh.dirty.data;
+    auto d = sh.dirty[];
     size_t p = 0;
     while (p + 4 <= d.length)
     {
@@ -3445,7 +3454,7 @@ void ftFlush() nothrow @nogc @trusted
             reindexKey(ix, key, o);
         }
     }
-    sh.dirty.clear();
+    sh.dirty.n = 0;
     sh.lastOff = 0;
 }
 
@@ -3455,7 +3464,7 @@ void ftOnClear() @nogc nothrow @trusted
     auto sh = &me();
     foreach (i; 0 .. sh.n)
         clearDocs(sh.list[i]);
-    sh.dirty.clear();
+    sh.dirty.n = 0;
     sh.overflow = false;
 }
 
@@ -3463,7 +3472,7 @@ void ftOnClear() @nogc nothrow @trusted
 void ftAfterLoad() @nogc nothrow @trusted
 {
     auto sh = &me();
-    sh.dirty.clear();
+    sh.dirty.n = 0;
     sh.overflow = false;
     foreach (i; 0 .. sh.n)
         rebuild(sh.list[i]);

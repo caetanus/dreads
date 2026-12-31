@@ -886,7 +886,8 @@ private bool setupAofThreads(const(char)[] path) nothrow
 {
     import dreads.aof : aofLayout, aofLoadSharded, aofRewrite, aofSetLayout, aofSwitch,
         AOF_ALL_OWNERS, gAofDamaged;
-    import dreads.shard : gShardKs;
+    import dreads.alloc : gDataSlot;
+    import dreads.shard : gShardKs, tShard;
 
     uint storedN;
     char[16] tag;
@@ -896,6 +897,16 @@ private bool setupAofThreads(const(char)[] path) nothrow
     immutable pure1 = storedN == 1 && tag[0 .. 8] == "threads\0";
     long total = 0;
     gAofDamaged = false;
+    import dreads.ftindex : ftAfterLoad, gFtLoading;
+    import dreads.notify : syncNotifyGate;
+
+    gFtLoading = true; // (the indexes are built once the keys are here)
+    syncNotifyGate();
+    scope (exit)
+    {
+        gFtLoading = false;
+        syncNotifyGate();
+    }
     foreach (uint i; 0 .. storedN)
     {
         if (!pure1 && !aofCanonical(aofFileFor(path, i, nb[])))
@@ -913,6 +924,16 @@ private bool setupAofThreads(const(char)[] path) nothrow
     }
     printf("dreads: AOF replayed %lld commands across %u partitions%s\n", total, T_PARTS,
             pure1 ? "".ptr : " (converted)".ptr);
+    gFtLoading = false;
+    syncNotifyGate();
+    foreach (uint p; 0 .. T_PARTS)
+    {
+        tShard = p;
+        gDataSlot = p;
+        ftAfterLoad();
+    }
+    tShard = 0;
+    gDataSlot = 0;
     gAofPath = path;
     if (!pure1)
     {
@@ -10453,11 +10474,12 @@ private void aofExclusive(scope void delegate() nothrow fn) nothrow @trusted
         partDeferred();
 }
 
-// FLUSHALL / FLUSHDB with a log: ONE record, in a place where everything staged
+// FLUSHALL / FLUSHDB, or a definition of the search, with a log: ONE record, in a place where everything staged
 // before it is ahead and everything after it behind, whatever the partition.
 private void partFlush(ref Conn c, const ref RVal cmd, int op, scope const(ubyte)[] raw,
         ref ByteBuffer o, ref Arena arena) nothrow @trusted
 {
+    import dreads.aclcat : cmdIx;
     import dreads.notify : gNotifyDb;
     import dreads.shard : partKeyspace;
 
@@ -10473,8 +10495,11 @@ private void partFlush(ref Conn c, const ref RVal cmd, int op, scope const(ubyte
             immutable bad = one.length == 0 || one.data[0] == '-';
             if (!bad)
             {
-                noteWriteAll();
-                wakeKeyActivity();
+                if (op == cmdIx!"flushall" || op == cmdIx!"flushdb" || op == cmdIx!"ft.dropindex" || op == cmdIx!"ft.drop")
+                {
+                    noteWriteAll();
+                    wakeKeyActivity();
+                }
                 if (p == 0)
                 {
                     gNotifyDb = cast(int) db;
@@ -10903,8 +10928,11 @@ private void partEndKeep(uint p, ref ByteBuffer answer) @trusted nothrow
 
 pragma(inline, true) private void partClose(uint p) @trusted nothrow
 {
+    import dreads.notify : gFtActive;
     import dreads.shard : tShard;
 
+    if (expect(gFtActive, false))
+        flushPendingNotify(); // the indexes of this partition, while it is held
     if (gWriteEpoch != tPartEpoch0) // this section wrote
     {
         partBumpEpoch(p);
@@ -11502,11 +11530,6 @@ private string notWithThreads() nothrow @nogc
 {
     with (gConfig)
         return shards > 1 ? "shards > 1 (one or the other)" : raftNodeId != 0 ? "raft" : null;
-}
-
-private bool threadsRefused(int op, scope const(char)[] lname) @nogc nothrow
-{
-    return lname.length > 3 && lname[0 .. 3] == "ft.";
 }
 
 // Somebody has `p`: returns with it locked. (If it is a script that takes its time, the fiber
@@ -12248,11 +12271,6 @@ version (DreadsDashboard)
             b[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
         auto lname = cast(const(char)[]) b[0 .. name.length];
         immutable op = aclCmdIndex(lname);
-        if (gThreadsPolicy && threadsRefused(op, lname))
-        {
-            repError(reply, "ERR this command is not supported with threads > 1");
-            return true;
-        }
         if (op < 0 || isScriptOp(op) || shardOwnerOf(cmd, op, lname) == -1
                 && broadcastKindOf(op) == BroadcastKind.none && op != cmdIx!"scan"
                 && op != cmdIx!"info" && op != cmdIx!"publish" && op != cmdIx!"spublish"
@@ -15377,13 +15395,6 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     immutable int shardOwner = sharded() ? shardOwnerOf(cmd, opcode, lname) : -1;
     if (gThreadsPolicy)
     {
-        if (threadsRefused(opcode, lname))
-        {
-            if (c.shardPendCount > 0)
-                flushShardPending(c, o);
-            repError(o, "ERR this command is not supported with threads > 1");
-            return true;
-        }
         if (shardOwner == SHARD_CROSSSLOT && partMultiKey(c, cmd, opcode, o, arena))
             return true;
     }
@@ -15415,7 +15426,7 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         immutable bk = broadcastKindOf(shardOpcode);
         if (gThreadsPolicy && bk != BroadcastKind.none && !c.inExec && partsWaitScript(ulong.max))
             afterWait(c);
-        if (gAofGroup && (shardOpcode == cmdIx!"flushall" || shardOpcode == cmdIx!"flushdb"))
+        if (gAofGroup && raftFansOut(shardOpcode)) // (a write that every partition does)
         {
             if (c.shardPendCount > 0)
                 flushShardPending(c, o);

@@ -24,7 +24,7 @@ private void one(Report rep, string mode, ushort port)
                 rep.want(line, got, x[0]);
             n++;
         }
-    foreach (x; mode == "T4" ? null : LOAD) // (the threads have no scripts)
+    foreach (x; LOAD)
     {
         c("FUNCTION", "FLUSH");
         rep.want("FUNCTION LOAD " ~ x[0], c("FUNCTION", "LOAD", x[0] ~ "\nredis.register_function('f',function() return 1 end)").toString, x[1]);

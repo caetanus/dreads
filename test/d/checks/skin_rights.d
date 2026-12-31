@@ -179,10 +179,8 @@ int run(Env e)
             rep.want("operations of amqp", format("%d, %d refused", done, refused), "630, 554 refused");
             done = refused = 0;
 
-            immutable others = mode[0] != 'T'; // (AMQP is all there is with threads)
             How as(string u) { How h = {user: u, pass: "p"}; return h; }
 
-            if (others)
             {
                 step = "kafka";
                 auto bk = new Kafka(ka);
@@ -258,7 +256,7 @@ int run(Env e)
             auto one = new Receiver(am, "minelive1", 10, 0, "root", "p"); // (makes it)
             one.cut;
             auto live1 = new Receiver(am, "minelive1", 10, 0, "gone", "p");
-            auto mqtt = others ? new Mqtt(mq, "live", as("gone")).sub("mine/live", 1) : null;
+            auto mqtt = new Mqtt(mq, "live", as("gone")).sub("mine/live", 1);
             live.consume("minelive", 10);
             boss.publish("", "minelive", "before");
             rep.want("it consumes", live.expect(1), true);
@@ -269,23 +267,20 @@ int run(Env e)
             sleep(300.msecs);
             boss.publish("", "minelive", "after");
             boss.publish("", "minelive1", "after");
-            if (others)
-                new Mqtt(mq, "say", as("root")).pub("mine/live", "after").cut;
+            new Mqtt(mq, "say", as("root")).pub("mine/live", "after").cut;
             sleep(300.msecs);
             rep.want("after " ~ how[0] ~ ": what it got", live.got.length, 1);
             rep.want("... what is left", boss.queue("minelive", Decl(passive: true)) + boss.queue("minelive1", Decl(passive: true)), 2);
-            rep.want("... by mqtt", others ? mqtt.got.length : 0, 0);
+            rep.want("... by mqtt", mqtt.got.length, 0);
             foreach (x; ["minelive", "minelive1"])
                 boss.deleteQueue(x);
             live.cut;
             live1.cut;
-            if (others)
-                mqtt.cut;
+            mqtt.cut;
 
             root("ACL", "SETUSER", "gone", "on", ">p", "+lpop", "+subscribe", "+publish", "~mine*", "&mine*");
         }
 
-        if (others)
         {
             // a session is not to be had by whoever knows its name
             How kept = {user: "root", pass: "p", keep: 3600};
@@ -317,8 +312,8 @@ int run(Env e)
                         return x.code == 403;
                     return false;
                 }, 5.seconds), true);
-        }, ["--appendonly", "yes", "--amqp-port", at(1)] ~ (mode_[0] == 'T' ? []
-            : ["--mqtt-port", at(2), "--kafka-port", at(3), "--kafka-host", "127.0.0.1"])) != 0;
+        }, ["--appendonly", "yes", "--amqp-port", at(1), "--mqtt-port", at(2),
+            "--kafka-port", at(3), "--kafka-host", "127.0.0.1"]) != 0;
     }
     return bad;
 }

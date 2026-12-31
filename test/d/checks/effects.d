@@ -288,7 +288,7 @@ private void effects(Case[] all, ushort port, string mode, Server s, Report rep)
 private void everyWay(Case[] all, ushort port, string mode)
 {
     foreach (i, x; all)
-        foreach (way; ["plain", "multi", "script"][0 .. mode[0] == 'T' || x.cmd[0] == 'B' && x.cmd.canFind("k 1") ? 2 : 3])
+        foreach (way; ["plain", "multi", "script"][0 .. x.cmd[0] == 'B' && x.cmd.canFind("k 1") ? 2 : 3])
         {
             immutable key = format("%s%d", way, i);
             auto cmd = words(x.cmd, key);

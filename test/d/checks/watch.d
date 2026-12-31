@@ -87,9 +87,9 @@ private void changes(ushort port, string mode, Report rep)
     auto ks = N.iota.map!(i => format("k%d", i)).array;
     foreach (c; CASES)
     {
-        // threads: no scripts there, and it counts per partition: a change to another key may
+        // threads: it counts per partition: a change to another key may
         // abort too (never the other way round)
-        if (mode == "T4" && ["script", "write that did nothing", "other key written"].canFind(c.name))
+        if (mode == "T4" && ["write that did nothing", "other key written"].canFind(c.name))
             continue;
         string[] bad;
         void look(string k, Client a, Client b)
