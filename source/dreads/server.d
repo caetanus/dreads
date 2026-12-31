@@ -9980,6 +9980,7 @@ version (DreadsDashboard)
     private void dashShardTimer() nothrow
     {
         import dreads.dashboard : snapshotShard;
+        import dreads.shard : gShardCount, tShard;
         import dreads.skinview : skinsTell;
 
         if (!gConfig.dashboard)
@@ -9987,7 +9988,7 @@ version (DreadsDashboard)
         try
             cast(void) setTimer(gConfig.dashboardIntervalMs.msecs, () nothrow {
                 snapshotShard(gPubSub.channelCount(), gPubSub.patternCount());
-                skinsTell();
+                skinsTell(tShard, gShardCount > 1 ? gShardCount : 1);
             }, true);
         catch (Exception)
         {
@@ -16377,8 +16378,13 @@ private bool serveBlockingSwitch(ref Conn c, scope const(char)[] uname,
     case "XREAD":
         {
             // only the BLOCK form is handled here; plain XREAD dispatches
-            ptrdiff_t blockAt;
-            cast(void) streamsWord(args, blockAt);
+            ptrdiff_t blockAt = -1;
+            foreach (ref a; args)
+                if (eqICDebug(a.str, "BLOCK")) // (most have none; and it may be the name of a stream)
+                {
+                    cast(void) streamsWord(args, blockAt);
+                    break;
+                }
             if (blockAt < 0)
                 return false;
             import dreads.commands : parseLong;

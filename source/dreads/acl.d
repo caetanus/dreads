@@ -1428,15 +1428,24 @@ package bool forEachCommandKey(alias fn)(scope const(char)[] name, scope const(R
 /// the commands do: a group or a consumer may have either word for its name.
 package ptrdiff_t streamsWord(scope const(RVal)[] args, out ptrdiff_t blockAt) @trusted nothrow @nogc
 {
+    import dreads.words : is_, wordOf;
+
     blockAt = -1;
-    for (size_t i = args.length && kwLit(args[0].str, "group") ? 3 : 0; i < args.length;)
+    immutable n = args.length;
+    auto p = args.ptr; // (`i` is below `n` at each use)
+    for (size_t i = n && p[0].str.length == 5 && wordOf(p[0].str).is_!"GROUP" ? 3 : 0; i < n;)
     {
-        const w = args[i].str;
-        if (kwLit(w, "streams"))
+        const w = wordOf(p[i].str);
+        if (w.is_!"STREAMS")
             return i;
-        if (kwLit(w, "block") && blockAt < 0)
-            blockAt = i;
-        i += kwLit(w, "block") || kwLit(w, "count") || kwLit(w, "claim") || kwLit(w, "maxcount") || kwLit(w, "maxsize") ? 2 : 1;
+        if (w.is_!"BLOCK")
+        {
+            if (blockAt < 0)
+                blockAt = i;
+            i += 2;
+        }
+        else
+            i += w.is_!"COUNT" || w.is_!"CLAIM" || w.is_!"MAXCOUNT" || w.is_!"MAXSIZE" ? 2 : 1;
     }
     return -1;
 }

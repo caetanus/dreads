@@ -35,6 +35,7 @@ private __gshared Told[MAX_THREADS] gTold;
 private __gshared Mutex gToldLock;
 private shared ulong gLookedAt; // when somebody asked, MonoTime ms
 private shared ulong[MAX_THREADS] gToldAt;
+private shared uint gThreads = 1; // how many there are to tell
 
 /// Before anybody can ask. (Not a module constructor: they would go in a circle.)
 package void skinsStart()
@@ -47,16 +48,17 @@ private ulong now() @nogc nothrow
     return MonoTime.currTime.ticks / (MonoTime.ticksPerSecond / 1000);
 }
 
-/// Each thread, at the dashboard's interval.
-package void skinsTell() nothrow @trusted
+/// Each thread, at the dashboard's interval: it is the one number `me` of `all`.
+package void skinsTell(uint me, uint all) nothrow @trusted
 {
     import dreads.amqp : amqpKnown, amqpLive;
     import dreads.mqtt : mqttKnown, mqttLive;
-    import dreads.shard : tShard;
     import dreads.sqs : tSqsFlows;
 
+    if (me == 0)
+        atomicStore(gThreads, all < MAX_THREADS ? all : MAX_THREADS);
     immutable asked = atomicLoad(gLookedAt);
-    if (asked == 0 || now() - asked > LOOKED_MS || tShard >= MAX_THREADS)
+    if (asked == 0 || now() - asked > LOOKED_MS || me >= MAX_THREADS)
         return;
     Told mine;
     mine.live.append(`{"amqp":`);
@@ -66,7 +68,7 @@ package void skinsTell() nothrow @trusted
     mine.live.append(`,"sqs":`);
     tSqsFlows.tell(mine.live);
     mine.live.append("}");
-    if (tShard == 0)
+    if (me == 0)
     {
         mine.known.append(`{"amqp":`);
         amqpKnown(mine.known, mine.names);
@@ -76,31 +78,29 @@ package void skinsTell() nothrow @trusted
     }
     try
         synchronized (gToldLock)
-            foreach (i, ref to; gTold[tShard].tupleof)
+            foreach (i, ref to; gTold[me].tupleof)
             {
                 to.clear();
                 to.append(mine.tupleof[i].data);
             }
     catch (Exception)
         return;
-    atomicStore(gToldAt[tShard], now());
+    atomicStore(gToldAt[me], now());
 }
 
 /// Ask the threads, and wait for all of them to have told (a new one to look waits an interval).
 private void awaitTold() @trusted
 {
-    import dreads.shard : gShardCount, sharded;
     import vibe.core.core : sleep;
 
     immutable at = now();
     immutable before = atomicLoad(gLookedAt);
     atomicStore(gLookedAt, at);
     immutable fresh = before != 0 && at - before <= LOOKED_MS;
-    immutable n = sharded() ? gShardCount < MAX_THREADS ? gShardCount : MAX_THREADS : 1;
     foreach (_; 0 .. 100)
     {
         bool all = true;
-        foreach (ref t; gToldAt[0 .. n])
+        foreach (ref t; gToldAt[0 .. atomicLoad(gThreads)])
             all = all && (fresh ? atomicLoad(t) != 0 : atomicLoad(t) >= at);
         if (all)
             return;
@@ -410,8 +410,6 @@ package void skinAnswer(scope const(char)[] what, ref ByteBuffer o) @trusted
 
 private void tellThreads(ref ByteBuffer o)
 {
-    import dreads.shard : gShardCount, sharded;
-
     awaitTold();
     synchronized (gToldLock)
     {
@@ -419,7 +417,7 @@ private void tellThreads(ref ByteBuffer o)
         o.append(gTold[0].known.empty ? cast(const(ubyte)[]) "{}" : gTold[0].known.data);
         jsonName(o, "threads");
         o.append("[");
-        foreach (ref t; gTold[0 .. sharded() ? gShardCount < MAX_THREADS ? gShardCount : MAX_THREADS : 1])
+        foreach (ref t; gTold[0 .. atomicLoad(gThreads)])
             if (!t.live.empty)
             {
                 jsonNext(o);
