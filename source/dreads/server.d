@@ -3146,6 +3146,7 @@ private enum TrackMsg : ubyte // [u8 this][u64 a][u64 writer]{[u32 length | EXPI
     lost, // tracker `a`: the REDIRECT target is gone
     find, // is connection `a` here? (answered)
     listen, // the sender has BCAST connections (answered)
+    read, // the connection with the tag `a`, of the thread asked, read these
 }
 
 private enum uint EXPIRED = 1u << 31;
@@ -3447,6 +3448,13 @@ private bool trackReceive(scope const(ubyte)[] p, uint from, out bool yes) nothr
         tBcastShards[from] = tBcastAny = yes = true;
         trackStart();
         return true;
+    case TrackMsg.read:
+        trackStart();
+        foreach (k, ref _; keys)
+            trackReadKey(a, k);
+        trackTrim(100);
+        flushTracking(0);
+        break;
     }
     return false;
 }
@@ -3952,19 +3960,49 @@ private void trackRead(ulong tag, scope const(RVal)[] arr) nothrow @trusted
         lc[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
     trackStart();
     forEachCommandKey!((scope const(char)[] key, bool nr, bool) @nogc nothrow @trusted {
-        if (!nr)
-            return true;
-        auto readers = gInvalTable.emplace(key);
-        if (readers.add(tag))
-        {
-            ++tReadersTotal;
-            // most of them left since: forget all, who is still here reads it again
-            if (readers.length > 64 && readers.length > 2 * atomicLoad!(MemoryOrder.raw)(gTrackers))
-                trackForgetTold(key);
-        }
+        if (nr)
+            trackReadKey(tag, key);
         return true;
     })(cast(const(char)[]) lc[0 .. arr[0].str.length], arr);
     trackTrim(100);
+}
+
+private void trackReadKey(ulong tag, scope const(char)[] key) @nogc nothrow @trusted
+{
+    auto readers = gInvalTable.emplace(key);
+    if (!readers.add(tag))
+        return;
+    ++tReadersTotal;
+    // most of them left since: forget all, who is still here reads it again
+    if (readers.length > 64 && readers.length > 2 * atomicLoad!(MemoryOrder.raw)(gTrackers))
+        trackForgetTold(key);
+}
+
+/// Threads policy: a script read for the connection `tag`. With raft the main thread serves every script,
+/// but the table with what a connection read is that of its own thread, which is told. Whoever changes
+/// the key later is the main thread too: that message comes behind this one.
+private void trackScriptRead(ulong tag, scope const(RVal)[] arr) nothrow @trusted
+{
+    immutable side = cast(uint)(tag >> TRACK_SHARD);
+    if (side == tThread)
+        return trackRead(tag, arr);
+    char[32] lc = void;
+    if (arr.length == 0 || arr[0].str.length > lc.length)
+        return;
+    foreach (i, ch; arr[0].str)
+        lc[i] = ch >= 'A' && ch <= 'Z' ? cast(char)(ch + 32) : ch;
+    static ByteBuffer m; // TLS: nothing yields before it is copied
+    trackHead(m, TrackMsg.read, tag, 0);
+    forEachCommandKey!((scope const(char)[] key, bool nr, bool) @nogc nothrow @trusted {
+        immutable uint n = cast(uint) key.length;
+        if (nr)
+        {
+            m.append((cast(const(ubyte)*)&n)[0 .. 4]);
+            m.append(key);
+        }
+        return true;
+    })(cast(const(char)[]) lc[0 .. arr[0].str.length], arr);
+    trackSend(side, m.data);
 }
 
 /// INFO: this side's share.
@@ -11314,7 +11352,7 @@ private int scriptCallInParts(const ref RVal cmd, bool isWrite, ushort db, ulong
     else if (gWriteEpoch != epoch0) // (ahead of the log: noted already)
         signalWritten(db, *ks, cmd);
     else if ((track & TRACK_READS) && !isWrite && reply.length && reply.data[0] != '-')
-        trackRead(track & ~TRACK_READS, cmd.arr);
+        trackScriptRead(track & ~TRACK_READS, cmd.arr);
     tScriptInPart = false;
     partEnd(cast(uint) owner);
     return st;
