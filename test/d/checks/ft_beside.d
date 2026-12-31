@@ -1,5 +1,6 @@
 /// A search index while many clients write its documents and others run commands that touch none:
-/// nobody dies of it, and at the end the index has every document as it is. [MODE,...]
+/// nobody dies of it, and at the end the index has every document as it is. Then an index comes and
+/// goes while others ask of it: each is answered from it, or told that there is none. [MODE,...]
 ///
 /// Who ran a command tells its events, and a server whose index is brought up to date at that
 /// moment must not do so to a part of the index that another thread is at.
@@ -56,7 +57,50 @@ private void beside(Report rep, ushort port)
     }
 }
 
+private void comesAndGoes(Report rep, ushort port)
+{
+    auto c = new Client(port);
+    c.many(iota(DOCS).map!(d => q("HSET", format("e:%d", d), "t", "some words here", "n", d)).array);
+    immutable end = clock + LOAD;
+    int turns;
+    auto from = new int[OTHERS], none = new int[OTHERS];
+
+    void change()
+    {
+        auto x = new Client(port);
+        for (; clock < end; turns++)
+        {
+            auto a = x("FT.CREATE", "iy", "PREFIX", 1, "e:", "SCHEMA", "t", "TEXT", "n", "NUMERIC");
+            auto b = x("FT.ALTER", "iy", "SCHEMA", "ADD", "m", "TAG");
+            auto d = x("FT.DROPINDEX", "iy");
+            if (a.err || b.err || d.err)
+                return rep.fail(format("create, alter, drop: %s, %s, %s", a, b, d));
+        }
+    }
+
+    void look(int n)
+    {
+        auto x = new Client(port);
+        while (clock < end)
+            foreach (a; x.many(q("FT.SEARCH", "iy", "words", "LIMIT", 0, 3), q("FT.INFO", "iy"),
+                    q("FT.AGGREGATE", "iy", "words", "GROUPBY", 1, "@n", "REDUCE", "COUNT", 0)))
+                if (!a.err)
+                    from[n]++;
+                else if (a.toString.canFind("Index not found"))
+                    none[n]++;
+                else
+                    return rep.fail("asked of it: " ~ a.toString);
+    }
+
+    void delegate()[] jobs = [&change];
+    foreach (n; 0 .. OTHERS)
+        (int n) { jobs ~= () => look(n); }(n);
+    together(rep, jobs);
+    if (turns < 5 || from.sum == 0)
+        rep.fail(format("too little was done: %d times, answered %s, without it %s", turns, from, none));
+}
+
 int run(Env e)
 {
-    return each(e, "ftbeside", ALL, (Report r, string mode, ushort port, Server srv) { beside(r, port); });
+    return each(e, "ftbeside", ALL, (Report r, string mode, ushort port, Server srv) { beside(r, port); comesAndGoes(r, port); });
 }
