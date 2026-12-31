@@ -565,6 +565,14 @@ final class Server
     bool ends(Duration limit) { return !running || !pid.wait(limit).isNull; }
 }
 
+/// "4" (shards), "T4" (threads) or one for each node: "4/T4/1".
+private string[] modeOf(string shards, int node)
+{
+    auto each = shards.split("/");
+    auto m = each[node % $];
+    return m[0] == 'T' ? ["--threads", m[1 .. $]] : ["--shards", m];
+}
+
 /// Raft nodes on `port`, `port` + 1, ... (raft on + 100). An option "+N" is a node's own port + N.
 final class Raft
 {
@@ -586,7 +594,7 @@ final class Raft
                 if (j != i)
                     peers ~= format("%d@127.0.0.1:%d", j + 1, via is null ? port + j + 100 : via(i, j, cast(ushort)(port + j + 100)));
             nodes ~= new Server(e.bin, e.dir.buildPath(format("%s-%d", name, port + i)), cast(ushort)(port + i),
-                    [shards[0] == 'T' ? "--threads" : "--shards", shards.stripLeft('T'), "--raft-node-id", (i + 1).to!string, "--raft-port",
+                    modeOf(shards, i) ~ ["--raft-node-id", (i + 1).to!string, "--raft-port",
                         (port + i + 100).to!string, "--raft-peers", peers.join(","),
                         "--raft-election-timeout", usual ? "50" : "20"]
                     ~ opts.map!(o => o.startsWith("+") ? (port + i + o[1 .. $].to!int).to!string : o).array);

@@ -7556,6 +7556,60 @@ private void raftGather(immutable(size_t)[] pends, immutable(ubyte)[] owners,
     shardReply(to, o.data, cast(void*) clientPend);
 }
 
+/// `cmd`, a command of the log or a transaction, as a transaction in which no command has keys of two shards.
+/// False: it is that already.
+private bool unitByKeys(const ref RVal cmd, ref ByteBuffer o) nothrow
+{
+    ByteBuffer cmds;
+    size_t n;
+    bool any;
+    void add(const ref RVal q, scope const(ubyte)[] raw) nothrow
+    {
+        immutable op = opcodeOf(q);
+        immutable step = op >= 0 && shardOwnerOf(q, op, gCmdCats[op].name) == SHARD_CROSSSLOT ? keyStep(op) : 0;
+        if (step == 0 || (q.arr.length - 1) % step != 0)
+        {
+            n++;
+            repBulk(cmds, cast(const(char)[]) raw);
+            return;
+        }
+        any = true;
+        ByteBuffer b;
+        for (size_t i = 1; i < q.arr.length; i += step)
+        {
+            b.clear();
+            repArrayHeader(b, 1 + step);
+            repBulk(b, q.arr[0].str);
+            foreach (ref a; q.arr[i .. i + step])
+                repBulk(b, a.str);
+            n++;
+            repBulk(cmds, cast(const(char)[]) b.data);
+        }
+    }
+
+    if (!isRaftUnit(cmd))
+        add(cmd, null);
+    else if (cmd.arr.length > 2)
+    {
+        Arena a;
+        foreach (ref x; cmd.arr[2 .. $])
+        {
+            RVal q;
+            size_t pos = 0;
+            if (parseCommand(cast(const(ubyte)[]) x.str, pos, a, q) != ParseStatus.ok)
+                return false;
+            add(q, cast(const(ubyte)[]) x.str);
+        }
+    }
+    if (!any)
+        return false;
+    repArrayHeader(o, 2 + n);
+    repBulk(o, "MULTI");
+    repBulk(o, ""); // (the watched keys were looked at)
+    o.append(cmds.data);
+    return true;
+}
+
 // The shard with all of its keys (commands without keys go along), or -1.
 private int raftUnitOwner(const ref RVal unit) nothrow
 {
@@ -8010,6 +8064,11 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
     auto lname = cast(const(char)[]) lb[0 .. name.length];
     immutable opcode = aclCmdIndex(lname);
     immutable rslot = commandRouteSlot(opcode, cast(string) lname, cmd.arr);
+    // From a node that divides the keys differently (one shard, or threads): keys of several of our shards.
+    // Nobody waits here for what it says: a node with shards takes no such command itself.
+    ByteBuffer apart;
+    if (rslot == ROUTE_CROSSSLOT && clientPend is null && unitByKeys(cmd, apart))
+        return raftShardedApply(apart.data, db, clock, reqShard, null, reply);
     // keyless or crossslot → apply on shard 0 (this thread) directly
     int owner = (rslot < 0 || rslot == ROUTE_CROSSSLOT)
         ? cast(int) tShard : cast(int) shardOfSlot(cast(ushort) rslot);
@@ -8018,6 +8077,8 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
         owner = raftUnitOwner(cmd);
         if (owner < 0)
         {
+            if (clientPend is null && unitByKeys(cmd, apart))
+                return raftShardedApply(apart.data, db, clock, reqShard, null, reply);
             raftApplyParts(cmd, db, clock, reqShard, clientPend, proto);
             return 1;
         }
