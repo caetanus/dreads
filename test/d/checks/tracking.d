@@ -180,11 +180,18 @@ private void cases(ushort port, string mode, Report rep)
     rep.want("read in a transaction", a.told(b), keys);
     if (mode != "T4")
     {
-        foreach (k; keys)
-            a("EVAL", "return redis.call('GET',KEYS[1])", 1, k);
-        rep.want("read by a script, told too soon", a.told(b), string[].init);
+        // several connections: with threads each may be another thread's
+        auto readers = 8.iota.map!(_ => new Reader(port)).array ~ a;
+        foreach (r; readers)
+            foreach (k; keys)
+                r("EVAL", "return redis.call('GET',KEYS[1])", 1, k);
+        foreach (r; readers)
+            rep.want("read by a script, told too soon", r.told(b), string[].init);
         write(7);
-        rep.want("read by a script", a.told(b), keys);
+        foreach (r; readers)
+            rep.want("read by a script", r.told(b), keys);
+        foreach (r; readers[0 .. $ - 1])
+            r.c.close();
         a("CLIENT", "TRACKING", "ON", "NOLOOP");
         readAll(a);
         foreach (k; keys)
