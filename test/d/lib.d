@@ -566,7 +566,7 @@ final class Server
 }
 
 /// "4" (shards), "T4" (threads) or one for each node: "4/T4/1".
-private string[] modeOf(string shards, int node)
+string[] modeOf(string shards, size_t node)
 {
     auto each = shards.split("/");
     auto m = each[node % $];
