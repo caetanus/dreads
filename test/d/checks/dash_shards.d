@@ -160,7 +160,7 @@ private void check(Report rep, ushort port, string mode, Server srv)
     if (!said.ok)
     {
         note(srv.ends(5.seconds) ? "died with PUBSUB TAP amid publishes" : "a client was cut off with PUBSUB TAP amid publishes");
-        rep.fail("PUBSUB TAP amid publishes");
+        rep.fail("PUBSUB TAP amid publishes: " ~ said.why);
         return;
     }
     srv.stop(SIGTERM);
@@ -217,9 +217,11 @@ private void tapping(ushort port, Client[] cs, Report rep)
         auto c = new Client(port);
         c.many(q("SUBSCRIBE", "end"));
         c.many(q("SUBSCRIBE", format("ch%d", 2 * (i % 4))));
+        size_t heard;
+        scope (failure)
+            rep.fail(format("listener %d had %d messages, %.1f s after the end", i, heard, clock - end));
         while (c.read.a[2] != "bye")
-        {
-        }
+            heard++;
     }
 
     void delegate()[] jobs = [&poll];
