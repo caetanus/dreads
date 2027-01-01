@@ -34,10 +34,25 @@ private void wr32(scope ubyte* p, uint v) @nogc nothrow @trusted
 struct Segment
 {
     private ubyte* buf;
-    private uint cap; // bytes allocated
-    private uint head; // byte offset of the first entry
-    private uint tail; // one past the last entry's trailer (== used end)
+    private size_t head; // byte offset of the first entry
+    private size_t tail; // one past the last entry's trailer (== used end)
     private uint cnt; // number of entries
+    private uint blocks; // what is allocated, in blocks of MIN bytes
+
+    private enum size_t MIN = 64;
+
+    private @property size_t cap() const @nogc nothrow pure @safe { return blocks * MIN; }
+
+    private @property void cap(size_t bytes) @nogc nothrow pure @safe { blocks = cast(uint)(bytes / MIN); }
+
+    /// The least that holds `need` bytes, from `from` bytes on.
+    private static size_t roomFor(size_t from, size_t need) @nogc nothrow pure @safe
+    {
+        size_t n = from ? from : MIN;
+        while (n < need)
+            n *= 2;
+        return n;
+    }
 
     // Copyable like emplace.Deque (so DList/RObj stay copyable — the RObj union is
     // never actually copied, only moved, but the type must remain copyable). A copy
@@ -56,18 +71,18 @@ struct Segment
     @property size_t length() const @nogc nothrow { return cnt; }
     @property bool empty() const @nogc nothrow { return cnt == 0; }
     /// Live payload+overhead bytes (what the quicklist caps a node by).
-    @property uint usedBytes() const @nogc nothrow { return tail - head; }
+    @property size_t usedBytes() const @nogc nothrow { return tail - head; }
 
     /// Bytes a value of length `n` will occupy (payload + the two length fields).
-    static uint entryCost(size_t n) @nogc nothrow { return cast(uint)(OVH + n); }
+    static size_t entryCost(size_t n) @nogc nothrow { return OVH + n; }
 
-    pragma(inline, true) private void ensureTail(uint need) @nogc nothrow @trusted
+    pragma(inline, true) private void ensureTail(size_t need) @nogc nothrow @trusted
     {
         if (tail + need > cap)
             makeTail(need);
     }
 
-    pragma(inline, false) private void makeTail(uint need) @nogc nothrow @trusted
+    pragma(inline, false) private void makeTail(size_t need) @nogc nothrow @trusted
     {
         // Reclaiming the dead front gap may be enough — cheaper than growing.
         immutable live = tail - head;
@@ -84,9 +99,7 @@ struct Segment
         // crashes in its internal deallocate (region reclaim is not realloc-safe).
         // allocate/deallocate are the paths every other large value uses. Copying to
         // the front of the fresh block also closes any dead front gap for free.
-        uint nc = cap ? cap * 2 : 64;
-        while (nc < live + need)
-            nc *= 2;
+        immutable nc = roomFor(cap * 2, live + need);
         auto nblk = KeyspaceAllocator.instance.allocate(nc);
         assert(nblk.ptr !is null, "packed segment grow failed");
         auto nb = cast(ubyte*) nblk.ptr;
@@ -133,9 +146,7 @@ struct Segment
             }
             else
             {
-                uint nc = cap ? cap * 2 : 64;
-                while (nc < live + need)
-                    nc *= 2;
+                immutable nc = roomFor(cap * 2, live + need);
                 auto nblk = KeyspaceAllocator.instance.allocate(nc);
                 assert(nblk.ptr !is null, "packed segment alloc failed");
                 auto nb = cast(ubyte*) nblk.ptr;
@@ -197,7 +208,7 @@ struct Segment
     /// cache-streaming path LRANGE/opApply use; do NOT random-index in a loop.
     int opApply(scope int delegate(const(char)[] v) @nogc nothrow dg) const @nogc nothrow @trusted
     {
-        uint off = head;
+        size_t off = head;
         foreach (_; 0 .. cnt)
         {
             immutable len = rd32(buf + off);
@@ -212,7 +223,7 @@ struct Segment
     /// The same from the last to the first.
     int walkBack(scope int delegate(const(char)[] v) @nogc nothrow dg) const @nogc nothrow @trusted
     {
-        uint off = tail;
+        size_t off = tail;
         foreach (_; 0 .. cnt)
         {
             immutable len = rd32(buf + off - HDR);
@@ -224,9 +235,9 @@ struct Segment
     }
 
     /// Where entry `i` begins (`i` == length: the end), from the end that is nearer.
-    private uint offOf(size_t i) const @nogc nothrow @trusted
+    private size_t offOf(size_t i) const @nogc nothrow @trusted
     {
-        uint off;
+        size_t off;
         if (i <= cnt / 2)
         {
             off = head;
@@ -244,7 +255,7 @@ struct Segment
 
     /// Makes the `was` bytes at `at` be `now` bytes; what is in them is then to be written. The shorter side
     /// moves. Returns where they are.
-    private uint splice(uint at, uint was, uint now) @nogc nothrow @trusted
+    private size_t splice(size_t at, size_t was, size_t now) @nogc nothrow @trusted
     {
         immutable before = at - head, behind = tail - at - was;
         if (now <= was)
@@ -275,9 +286,7 @@ struct Segment
             return at;
         }
         immutable live = tail - head + d;
-        uint nc = cap ? cap : 64;
-        while (nc < live)
-            nc *= 2;
+        immutable nc = roomFor(cap, live);
         auto nblk = KeyspaceAllocator.instance.allocate(nc);
         assert(nblk.ptr !is null, "packed segment grow failed");
         auto nb = cast(ubyte*) nblk.ptr;
@@ -291,7 +300,7 @@ struct Segment
         return before;
     }
 
-    private void write(uint at, scope const(char)[] v) @nogc nothrow @trusted
+    private void write(size_t at, scope const(char)[] v) @nogc nothrow @trusted
     {
         immutable len = cast(uint) v.length;
         wr32(buf + at, len);
@@ -311,7 +320,7 @@ struct Segment
     /// Puts `v` before or behind the first entry that is `pivot`; whether there is one.
     bool insertAround(scope const(char)[] pivot, scope const(char)[] v, bool before) @nogc nothrow @trusted
     {
-        uint off = head;
+        size_t off = head;
         foreach (_; 0 .. cnt)
         {
             immutable len = rd32(buf + off);
@@ -332,7 +341,7 @@ struct Segment
         immutable n = cnt;
         size_t gone;
         // What stays goes together in runs: [run, off) forwards, [off, run) backwards; `to`: where the next goes.
-        uint off = back ? tail : head, run = off, to = off;
+        size_t off = back ? tail : head, run = off, to = off;
         foreach (_; 0 .. n)
         {
             immutable len = rd32(buf + (back ? off - HDR : off)), size = OVH + len;
@@ -383,9 +392,7 @@ struct Segment
     private void fit() @nogc nothrow @trusted
     {
         immutable live = tail - head;
-        uint nc = 64;
-        while (nc < live)
-            nc *= 2;
+        immutable nc = roomFor(0, live);
         auto nblk = KeyspaceAllocator.instance.allocate(nc);
         if (nblk.ptr is null)
             return;
@@ -402,7 +409,7 @@ struct Segment
     int walkRange(size_t start, size_t cnt,
             scope int delegate(const(char)[] v) @nogc nothrow dg) const @nogc nothrow @trusted
     {
-        uint off = offOf(start);
+        size_t off = offOf(start);
         immutable end = start + cnt <= this.cnt ? start + cnt : this.cnt;
         foreach (_; start .. end)
         {
@@ -415,42 +422,30 @@ struct Segment
         return 0;
     }
 
-    /// The backing block's address — an epoch token for cursor-resumable walks
-    /// (any grow/slide/rebuild changes it or `head`). Never dereference.
-    @property const(void)* bufPtr() const @nogc nothrow @trusted
-    {
-        return cast(const(void)*) buf;
-    }
-
-    /// Cursor-resumable walkRange (the Kafka-fetch seek killer): (off, idx) is
-    /// an in/out byte-cursor hint — `off` MUST be the byte offset of entry
-    /// `idx`, as returned by a previous call whose epoch the CALLER validated
-    /// (DList.walkRangeHinted does). An unusable hint (idx > start, or off
-    /// outside [head, tail)) falls back to a head seek. On return the hint
-    /// points one past the last entry REACHED, so a sequential reader pays
-    /// O(cnt) per call instead of O(start + cnt). Early stop by dg (nonzero)
-    /// leaves the hint AT the undelivered entry — the natural resume point.
-    int walkCursor(ref uint off, ref size_t idx, size_t start, size_t cnt2,
+    /// walkRange that goes on where one before it ended: `off` is how far from the first
+    /// entry on entry `idx` begins, as an earlier call left it; whether that still holds
+    /// is for the caller to know (DList.walkRangeHinted). Without (idx > start) it goes from
+    /// the end that is nearer. Left behind: the same for the first entry not delivered.
+    int walkCursor(ref size_t off, ref size_t idx, size_t start, size_t cnt2,
             scope int delegate(const(char)[] v) @nogc nothrow dg) const @nogc nothrow @trusted
     {
-        if (idx > start || off < head || off >= tail)
+        size_t at = head + off;
+        if (idx > start || start - idx > cnt - start)
         {
-            off = head;
-            idx = 0;
+            at = offOf(start);
+            idx = start;
         }
-        while (idx < start && off < tail)
-        {
-            off += OVH + rd32(buf + off);
-            idx++;
-        }
+        for (; idx < start; idx++)
+            at += OVH + rd32(buf + at);
+        scope (exit)
+            off = at - head;
         immutable end = start + cnt2 <= this.cnt ? start + cnt2 : this.cnt;
         while (idx < end)
         {
-            immutable len = rd32(buf + off);
-            auto r = dg((cast(const(char)*) buf + off + HDR)[0 .. len]);
-            if (r)
+            immutable len = rd32(buf + at);
+            if (auto r = dg((cast(const(char)*) buf + at + HDR)[0 .. len]))
                 return r;
-            off += OVH + len;
+            at += OVH + len;
             idx++;
         }
         return 0;

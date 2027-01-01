@@ -22,7 +22,13 @@ public struct DList
     // Lifetime queue counters (native queue metrics; free — DList still fits the
     // RObj union's SmallZSet-sized slack). `seg.length` is the live depth.
     private ulong enq_;
-    private ulong deq_;
+    // Which list this is, for a ListSeekHint; 0: nobody holds one, or none holds any more.
+    private ulong mark_;
+
+    this(this) @nogc nothrow
+    {
+        mark_ = 0; // another list
+    }
 
     @property size_t length() const @nogc nothrow @trusted
     {
@@ -48,7 +54,7 @@ public struct DList
 
     @property ulong dequeued() const @nogc nothrow
     {
-        return deq_;
+        return enq_ - seg.length; // (each in and not out is there)
     }
 
     /// Release the packed block. The RObj union free() dispatch calls this (the
@@ -57,6 +63,7 @@ public struct DList
     void free() @nogc nothrow @trusted
     {
         seg.free();
+        mark_ = 0;
     }
 
     /// Off-loop lazyfree: record the one backing block, freeing NOTHING. The RObj
@@ -70,6 +77,7 @@ public struct DList
     {
         seg.pushFront(v);
         enq_++;
+        mark_ = 0;
     }
 
     void pushBack(scope const(char)[] v) @nogc nothrow @trusted
@@ -95,14 +103,12 @@ public struct DList
     {
         assert(seg.length > 0);
         seg.popFront();
-        deq_++;
     }
 
     void popBack() @nogc nothrow @trusted
     {
         assert(seg.length > 0);
         seg.popBack();
-        deq_++;
     }
 
     // Redis index (negative counts from the tail) -> logical [0, len); -1 if OOB.
@@ -123,7 +129,7 @@ public struct DList
         return seg[cast(size_t) i];
     }
 
-    // These three count as in and out too: a ListSeekHint is stale after them.
+    // A ListSeekHint is stale after these three: the first counts as in and out.
 
     /// LSET
     bool setAt(long idx, scope const(char)[] v) @nogc nothrow @trusted
@@ -133,7 +139,6 @@ public struct DList
             return false;
         seg.replace(cast(size_t) i, v);
         enq_++;
-        deq_++;
         return true;
     }
 
@@ -143,6 +148,7 @@ public struct DList
         if (!seg.insertAround(pivot, v, before))
             return -1;
         enq_++;
+        mark_ = 0;
         return cast(long) seg.length;
     }
 
@@ -151,9 +157,7 @@ public struct DList
     {
         // (-(rcount + 1) + 1: there is no -long.min)
         immutable most = rcount == 0 ? size_t.max : rcount > 0 ? cast(size_t) rcount : cast(size_t)(-(rcount + 1)) + 1;
-        immutable gone = seg.remove(v, most, rcount < 0);
-        deq_ += gone;
-        return cast(long) gone;
+        return cast(long) seg.remove(v, most, rcount < 0);
     }
 
     /// From the last to the first.
@@ -178,42 +182,99 @@ public struct DList
         return seg.opApply(dg);
     }
 
-    /// walkRange with a caller-held resume cursor: a sequential reader (Kafka
-    /// fetch) pays O(cnt) per call instead of O(start+cnt). The hint is valid
-    /// only if nothing moved bytes or shifted indices since it was taken:
-    /// pushBack keeps both (grow changes bufPtr or head, which walkCursor
-    /// detects); any front/rebuild mutation changes bufPtr or the lifetime
-    /// counters. A stale hint degrades to a plain head walk, never to wrong
-    /// bytes.
+    /// walkRange that goes on where one before it ended (Kafka's fetch): O(cnt), not
+    /// O(start + cnt). The hint holds while the list is the same one and only got more at
+    /// its back: what is before an entry is then as it was, wherever the block has gone.
+    /// Otherwise it is not used.
     int walkRangeHinted(ref ListSeekHint h, long start, size_t cnt,
-            scope int delegate(const(char)[] v) @nogc nothrow dg) const @nogc nothrow @trusted
+            scope int delegate(const(char)[] v) @nogc nothrow dg) @nogc nothrow @trusted
     {
+        import core.atomic : atomicOp;
+
+        static shared ulong marks;
+
         immutable n = cast(long) seg.length;
-        long s = start < 0 ? start + n : start;
+        immutable s = start < 0 ? start + n : start;
         if (s < 0 || s >= n)
             return 0;
-        if (h.buf !is seg.bufPtr || h.enq != enq_ || h.deq != deq_)
-        {
-            h.off = 0;
-            h.idx = size_t.max; // force the head fallback inside walkCursor
-        }
-        immutable r = seg.walkCursor(h.off, h.idx, cast(size_t) s, cnt, dg);
-        h.buf = seg.bufPtr;
-        h.enq = enq_;
-        h.deq = deq_;
-        return r;
+        if (mark_ == 0)
+            mark_ = atomicOp!"+="(marks, 1);
+        if (h.mark != mark_ || h.gone != dequeued)
+            h = ListSeekHint(mark_, dequeued, 0, size_t.max);
+        return seg.walkCursor(h.off, h.idx, cast(size_t) s, cnt, dg);
     }
 }
 
-/// Resume cursor for DList.walkRangeHinted. Plain data; zero-init = no hint
-/// (the first call does the head walk and primes it).
+/// For DList.walkRangeHinted: where entry `idx` of the list `mark` begins, after `gone`
+/// entries had left it. Plain data; zero-init: none.
 public struct ListSeekHint
 {
-    const(void)* buf;
-    uint off;
+    ulong mark;
+    ulong gone;
+    size_t off;
     size_t idx;
-    ulong enq;
-    ulong deq;
+}
+
+static assert(DList.sizeof == 48); // (the allocator's next size is 64)
+
+unittest // a hint holds while the list only got more at its back, and is told from another list's
+{
+    DList l;
+    scope (exit)
+        l.free();
+    void fill(int from, int to, int size)
+    {
+        char[64] b;
+        foreach (i; from .. to)
+        {
+            b[] = cast(char)('a' + i % 26);
+            l.pushBack(b[0 .. size + i % 7]);
+        }
+    }
+
+    // reads `n` from `at` with the hint, and wants what there is; true: it went on from there
+    bool same(ref ListSeekHint h, size_t at, size_t n)
+    {
+        immutable held = h.mark != 0 && h.mark == l.mark_ && h.gone == l.dequeued && h.idx == at;
+        size_t i = at;
+        l.walkRangeHinted(h, at, n, (const(char)[] v) @nogc nothrow {
+            bool ok;
+            assert(l.at(i++, ok) == v && ok);
+            return 0;
+        });
+        assert(i == (at + n < l.length ? at + n : l.length));
+        return held;
+    }
+
+    ListSeekHint h;
+    fill(0, 100, 10);
+    assert(!same(h, 0, 30));
+    assert(same(h, 30, 30));
+    fill(100, 400, 20); // (the block grows)
+    assert(same(h, 60, 200));
+    l.popFront();
+    assert(!same(h, 260, 10));
+    fill(400, 500, 20);
+    assert(same(h, 270, 10));
+    l.popBack();
+    l.pushBack("another one");
+    assert(!same(h, 280, 10));
+    l.pushFront("before all");
+    assert(!same(h, 290, 10));
+    assert(l.setAt(3, "set to something longer"));
+    assert(!same(h, 300, 10));
+    assert(l.insertAround("before all", "after the first", false) > 0);
+    assert(!same(h, 310, 10));
+    // the same place, the same numbers, other values
+    l.free();
+    l = DList.init;
+    fill(0, 100, 10);
+    h = ListSeekHint.init;
+    same(h, 0, 50);
+    l.free();
+    l = DList.init;
+    fill(0, 100, 11);
+    assert(!same(h, 50, 30));
 }
 
 unittest // push/pop both ends
