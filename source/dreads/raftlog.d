@@ -185,7 +185,7 @@ final class RaftLog : Storage
             // the first awaitDurable(recoveredLastIndex) blocks forever (durable_
             // starts at 0) and deadlocks the raft loop on restart.
         {
-            writeSeq_ = snapIdx_ + len;
+            askedSeq_ = writeSeq_ = snapIdx_ + len;
             durability_ = new Durability(fileno(logF), writeSeq_, gConfig.fsyncBackend == "io_uring",
                     () nothrow { fsyncDir(base_[0 .. baseLen_]); });
         }
@@ -563,15 +563,41 @@ nothrow:
         }
         if (durability_ !is null)
         {
-            fflush(logF); // ensure the batch is in the OS before the fsync
             writeSeq_ += batch.length;
-            durability_.requestSync(writeSeq_); // async: caller awaits before reply
+            if (!held_)
+                askSync(); // async: caller awaits before reply
         }
         // else (off/normal): leave the batch in the stdio buffer — it flushes in
         // ~BUFSIZ chunks or via the periodic fsync (normal) / clean close. This
         // turns N tiny write syscalls per group-commit cycle into ~N/BUFSIZ,
         // which is the bulk of the single-node raft-pipeline overhead. truncate/
         // rotate/recover flush explicitly before touching the fd directly.
+    }
+
+    /// Between hold() and release() what is appended is not asked to be on disk yet: entries
+    /// that come one by one make one write and one sync. (Asked for at the first, the sync
+    /// began with that one alone, and all the others waited for another.) Nobody may wait for
+    /// the disk, nor the task yield, in between.
+    void hold() nothrow @nogc
+    {
+        held_ = true;
+    }
+
+    void release() nothrow /// ditto
+    {
+        held_ = false;
+        if (durability_ !is null && writeSeq_ != askedSeq_)
+            askSync();
+    }
+
+    private bool held_;
+    private ulong askedSeq_; // the last one that was asked to be on disk
+
+    private void askSync() nothrow
+    {
+        fflush(logF); // in the OS before the sync
+        askedSeq_ = writeSeq_;
+        durability_.requestSync(writeSeq_);
     }
 
     void truncateFrom(Index from)

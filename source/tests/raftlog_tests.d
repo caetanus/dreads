@@ -99,6 +99,24 @@ version (unittest)
         back.awaitDurable(3);
         back.testDurableBaseline().expect.to.equal(back.writeSeq);
         back.allDurable.expect.to.equal(true);
+
+        // Held, entries that come one by one ask for the disk once, when all are there.
+        import core.thread : Thread;
+        import core.time : msecs;
+
+        immutable before = back.writeSeq;
+        back.hold();
+        foreach (i; 4 .. 7)
+        {
+            LogEntry[1] one = [LogEntry(3, i, pay("e"))];
+            back.append(one[]);
+        }
+        Thread.sleep(30.msecs);
+        back.testDurableBaseline().expect.to.equal(before);
+        back.allDurable.expect.to.equal(false);
+        back.release();
+        back.awaitWritten(back.writeSeq);
+        back.testDurableBaseline().expect.to.equal(before + 3);
         back.close();
     }
 

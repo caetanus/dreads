@@ -1451,6 +1451,9 @@ private final class RaftWorker
                     ulong meta;
                     uint kind;
                     ulong n = 0;
+                    log.hold(); // (all of them: one sync)
+                    scope (failure)
+                        log.release();
                     // (no more than so many: who fills the queue as fast as this empties it would keep
                     // the batch from its end, and the leader from being heard)
                     while (n < PROP_CAP / 4 && rep.propQ.take(buf, tag, meta, kind))
@@ -1469,6 +1472,7 @@ private final class RaftWorker
                         else if (tag !is null)
                             waiting.put(idx, cast(Pending*) tag);
                     }
+                    log.release();
                     node.flush();
                     auto rd = node.takeReady();
                     processReadyLocked(rd); // (publishes lastIndex, before this:)
