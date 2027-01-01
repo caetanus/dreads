@@ -2871,6 +2871,26 @@ public void mqttRightsChanged() nothrow
             closeTcp(c);
 }
 
+/// For INFO: how much waits for the clients of this thread's sessions, sent and not acknowledged
+/// or not sent yet. (Counted when it is asked for: the deliveries do not pay for it.)
+public ulong mqttWaitingBytes() nothrow @trusted
+{
+    ulong n;
+    try
+        foreach (c; gLocalClients)
+        {
+            if (atomicLoad(c.redirect) || c.taken)
+                continue; // (another thread has it)
+            n += c.obox.length + c.wbox.length + c.heldBytes;
+            foreach (ref f; c.flights)
+                n += f.pkt.length;
+        }
+    catch (Exception)
+    {
+    }
+    return n;
+}
+
 version (DreadsDashboard)
 {
     /// For the dashboard: this thread's sessions, with their client or waiting for it.

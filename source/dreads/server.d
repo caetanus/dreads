@@ -1943,6 +1943,13 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         import dreads.scripting : gScriptPersist;
 
         gBlockingKeysHook = &blockingKeys;
+        {
+            import dreads.commands : gMqttWaitingHook;
+            import dreads.mqtt : mqttWaitingBytes;
+
+            // (to go over a table allocates nothing)
+            gMqttWaitingHook = cast(typeof(gMqttWaitingHook)) &mqttWaitingBytes;
+        }
         gAclApplyHook = &aclApplyLogged; // apply-path (replay/commit) ACL
         gAclLogSend = &aclLogSend;
         tAclHome = true;
@@ -9940,7 +9947,7 @@ private void mergeBroadcast(BroadcastKind kind, ShardPending*[] pend, ref ByteBu
 // Everything else (versions, config mirrors, paused state) keeps the base value.
 private immutable string[] INFO_SUM_FIELDS = [
     "aof_current_size", "aof_base_size",
-    "connected_clients", "mem_clients_normal", "expired_keys",
+    "connected_clients", "mem_clients_normal", "mem_mqtt_waiting", "expired_keys",
     "total_commands_processed", "instantaneous_ops_per_sec", "keyspace_hits", "keyspace_misses",
     "expired_fields", "evicted_keys", "total_error_replies",
     "migrate_cached_sockets", "acl_access_denied_auth", "acl_access_denied_cmd",

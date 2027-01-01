@@ -210,6 +210,10 @@ public __gshared ScriptApplyHook gScriptApplyHook;
 public alias ScriptCountHook = size_t function() nothrow @nogc;
 public __gshared ScriptCountHook gScriptCountHook;
 
+/// The bytes of MQTT messages that wait for their clients on this thread: no value of a key, nor
+/// room of a connection, so nothing else counts them.
+public __gshared ulong function() nothrow @nogc gMqttWaitingHook;
+
 /// How many keys the blocked clients wait for (the server knows).
 public __gshared void function(out long total, out long onNoKey) nothrow @nogc gBlockingKeysHook;
 
@@ -3332,7 +3336,8 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             ib.append("# Memory\r\n");
             putMemory(ib, usedMemory(), memoryPeak()); // (its place and extent: see mergeInfoTexts)
             n = snprintf(b.ptr, b.length,
-                    "mem_clients_normal:%llu\r\nmaxmemory_policy:%.*s\r\n", connBytesUsed(),
+                    "mem_clients_normal:%llu\r\nmem_mqtt_waiting:%llu\r\nmaxmemory_policy:%.*s\r\n", connBytesUsed(),
+                    gMqttWaitingHook !is null ? gMqttWaitingHook() : 0,
                     cast(int) gConfig.maxmemoryPolicy.length, gConfig.maxmemoryPolicy.ptr);
             ib.append(b[0 .. n]);
             n = snprintf(b.ptr, b.length, "number_of_cached_scripts:%zu\r\n",

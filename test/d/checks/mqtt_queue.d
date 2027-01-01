@@ -5,7 +5,7 @@
 /// was away comes after, all of it and in order, though it is more than the send window, with its
 /// subscription identifier and what is left of its expiry. The same when the server was stopped
 /// in between, 1 and 4 shards, or the raft leader was; and with --mqtt-durable-queue yes when it
-/// was killed.
+/// was killed. INFO tells how much waits.
 module checks.mqtt_queue;
 
 import lib, mqtt, raw, threads;
@@ -134,6 +134,33 @@ private void owed(ushort p, Report rep, ushort delegate() meanwhile)
         x.cut();
 }
 
+/// INFO says how much waits for clients that are away or do not acknowledge, and that it is gone.
+private void counted(ushort resp, ushort p, Report rep)
+{
+    import state : info;
+
+    enum SIZE = 10_000, N = 30;
+    auto c = new Client(resp);
+    long waits() { return c.info("memory", "mem_mqtt_waiting").to!long; }
+    rep.want("nothing waits", waits, 0);
+    auto slow = session(p, "slow", false).sub("w/#", 1);
+    session(p, "away", true).sub("w/#", 1).drop();
+    auto a = new Mqtt(p, "feeds");
+    a.pubs("w/x", iota(N).map!(i => "x".replicate(SIZE)).array);
+    slow.expect(N);
+    immutable n = waits; // (and the topics and headers)
+    if (n < 2 * N * SIZE || n > 2 * N * (SIZE + 100))
+        rep.fail(format("%d bytes wait, INFO says %d", 2 * N * SIZE, n));
+    slow.ackAll();
+    auto back = session(p, "away", true);
+    back.expect(N);
+    back.ping();
+    if (!eventually(() => waits == 0, 3.seconds))
+        rep.fail(format("all is acknowledged, INFO says %d bytes wait", waits));
+    foreach (x; [slow, back, a])
+        x.cut();
+}
+
 /// End it: with SIGKILL if `kills`, after `written` (what is owed is written on the server's own time, and nothing tells when).
 private void end(Server s, bool kills, Duration written, Report rep)
 {
@@ -151,6 +178,8 @@ private void alone(Env e, string mode, ushort port, Report rep)
             (port + 10).to!string] ~ (kills ? ["--mqtt-durable-queue", "yes"] : null));
     scope (exit) s.stop();
     s.start(true).up;
+    if (!kills && !stops)
+        counted(port, cast(ushort)(port + 10), rep);
     owed(cast(ushort)(port + 10), rep, {
         if (kills || stops)
         {
