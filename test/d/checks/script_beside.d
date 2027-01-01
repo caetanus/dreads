@@ -1,6 +1,7 @@
 /// Scripts are kept by their own thread, values by the shards': neither may end up in the other's memory. [MODE,...]
 ///
-/// Scripts are loaded and forgotten while values of the same sizes are written and read back.
+/// Scripts are loaded and forgotten while values of the same sizes are written and read back. Meanwhile
+/// FUNCTION is asked what there is, which that thread answers, and every key's place is looked at.
 module checks.script_beside;
 
 import lib, raw, state, threads;
@@ -50,8 +51,23 @@ private void one(Env e, string mode, ushort port, Report rep)
                 }
             });
         }(k);
+    long asked;
+    foreach (k; 0 .. 3)
+        (int k) {
+            ts ~= guard(rep, () {
+                auto c = new Client(port);
+                while (clock < until)
+                {
+                    foreach (i, r; c.many([q("FUNCTION", "STATS"), q("FUNCTION", "LIST"), q("FUNCTION", "DUMP"), q("DBSIZE"), q("SCAN", 0)]))
+                        if (r.err)
+                            throw new Exception(format("%d: %s", i, r));
+                    asked++;
+                }
+            });
+        }(k);
     foreach (t; ts)
         t.join;
+    rep.want("FUNCTION went on", asked > 50, true);
     note(format("%d scripts loaded, %d values read back", loads, reads));
     rep.want("both went on", loads > 500 && reads > 500, true);
     rep.want("the server is up", new Client(port)("PING").toString.canFind("PONG"), true);

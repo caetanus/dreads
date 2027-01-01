@@ -17226,7 +17226,10 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
         // keyless: runs on the partition this thread's default db points at,
         // which any other thread may be using
         import dreads.shard : tShard;
-
+        // (not FUNCTION: it has no keys, and it waits for the scripts' thread, which a fiber may
+        // not do with a partition)
+        if (cidx == cmdIx!"function")
+            return runDataCommand(c, cmd, rawCmd, o, arena, cidx);
         return partExec(tShard, c, cmd, rawCmd, o, arena, cidx);
     }
     return runDataCommand(c, cmd, rawCmd, o, arena, cidx);
