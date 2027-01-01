@@ -23,7 +23,7 @@ module dreads.raftq;
 // order "publish tail" vs "load parked" (and the mirror on the consumer side)
 // so a wakeup is never lost. Backpressure (a full ring) is the symmetric case.
 
-import core.atomic : atomicFence, atomicLoad, atomicStore, MemoryOrder;
+import core.atomic : atomicOp, atomicFence, atomicLoad, atomicStore, MemoryOrder;
 import core.stdc.stdlib : calloc, free, malloc;
 
 import vibe.core.sync : createSharedManualEvent, ManualEvent;
@@ -233,7 +233,7 @@ final class CrossQueue
     private shared(ManualEvent) notEmpty; // consumer parks here when ring empty
     private shared(ManualEvent) notFull; // producer parks here when ring full
     private shared bool consumerParked;
-    private shared bool producerParked;
+    private shared uint producersParked; // (fibers of one thread)
 
     this(size_t capPow2)
     {
@@ -260,11 +260,14 @@ final class CrossQueue
             // our recheck and the wait can't be missed; the seq_cst fence orders
             // our parked publish before the recheck of full().
             const ec = notFull.emitCount;
-            atomicStore(producerParked, true);
+            atomicOp!"+="(producersParked, 1);
             atomicFence(); // seq_cst
             if (ring.full())
                 notFull.waitUninterruptible(ec);
-            atomicStore(producerParked, false);
+            atomicOp!"-="(producersParked, 1); // (the others still wait)
+            version (unittest) // (a test makes this moment longer)
+                foreach (_; 0 .. tPause)
+                    atomicFence();
         }
     }
 
@@ -345,7 +348,7 @@ final class CrossQueue
     private void wakeProducer() nothrow
     {
         atomicFence(); // seq_cst: order the freed slot before the load
-        if (atomicLoad(producerParked))
+        if (atomicLoad(producersParked) != 0)
             notFull.emit();
     }
 
@@ -517,4 +520,61 @@ version (unittest)
     }
     assert(r.push(big, null, 0)); // teardown frees one never popped
     r.teardown();
+}
+
+version (unittest) private uint tPause;
+
+unittest // bursts of fibers that wait for room: none is forgotten when a burst ends
+{
+    import core.thread : Thread;
+    import core.time : msecs, seconds;
+    import std.format : format;
+    import vibe.core.core : exitEventLoop, runEventLoop, runTask, setTimer;
+
+    enum FIBERS = 8, EACH = 2, ROUNDS = 20_000;
+    static uint ended, round;
+    auto q = new CrossQueue(2);
+    shared bool over;
+    tPause = 100;
+    auto consumer = new Thread({
+        ByteBuffer b;
+        void* tag;
+        ulong meta;
+        uint kind;
+        for (uint n; !atomicLoad(over); n++)
+        {
+            q.take(b, tag, meta, kind);
+            foreach (_; 0 .. n * 7 % 150)
+                atomicFence();
+        }
+    });
+    static void burst(CrossQueue q) nothrow
+    {
+        ended = 0;
+        foreach (_; 0 .. FIBERS)
+            runTask((CrossQueue q) nothrow {
+                foreach (i; 0 .. EACH)
+                    q.put(null, null, i);
+                if (++ended < FIBERS)
+                    return;
+                if (++round == ROUNDS)
+                    return exitEventLoop();
+                burst(q);
+            }, q);
+    }
+
+    uint before = uint.max;
+    auto watch = setTimer(1.seconds, () nothrow { // a whole second in one round: somebody sleeps for ever
+        if (round == before)
+            exitEventLoop();
+        before = round;
+    }, true);
+    consumer.start();
+    burst(q);
+    runEventLoop();
+    watch.stop();
+    atomicStore(over, true);
+    consumer.join();
+    tPause = 0;
+    assert(round == ROUNDS, format("round %d: %d of %d fibers ended, and the queue has room", round, ended, FIBERS));
 }
