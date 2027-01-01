@@ -6,7 +6,6 @@
 // are (enforced loosely — we unmask when the mask bit is set).
 module dreads.ws;
 
-import vibe.core.net : TCPConnection;
 import dreads.mem : ByteBuffer;
 
 enum ubyte WS_CONT = 0x0, WS_TEXT = 0x1, WS_BIN = 0x2, WS_CLOSE = 0x8,
@@ -15,10 +14,16 @@ enum ubyte WS_CONT = 0x0, WS_TEXT = 0x1, WS_BIN = 0x2, WS_CLOSE = 0x8,
 /// Per-connection WS state (malloc'd; owning-thread lifecycle like TlsLeg).
 struct WsCodec
 {
-    ByteBuffer inbuf; // raw socket bytes awaiting a complete frame
+    ByteBuffer inbuf; // a header or a control frame that has not come whole
     ByteBuffer pin; // decoded application (MQTT) bytes not yet consumed
     ByteBuffer ctlOut; // pong/close frames to flush (produced during decode)
-    bool closed;
+    bool closed; // nothing more is read: `bye` is to be said once what came before is answered
+    private bool open; // a message whose last frame has not come
+    private ulong left; // of the data frame being read
+    private ubyte[4] mask;
+    private uint at; // how far into the mask
+    private ushort why; // the code of the close frame, 0 = none
+    private bool ours; // it broke the protocol, and may be sending still
 
     static WsCodec* create() @trusted @nogc nothrow
     {
@@ -37,90 +42,112 @@ struct WsCodec
         cfree(&this);
     }
 
-    /// Feed raw socket bytes; decode every complete frame into `pin` (data) or
-    /// `ctlOut` (a pong for a ping / an echo close). False = a protocol error or
-    /// a close frame arrived (caller tears the connection down after flushing
-    /// ctlOut). Partial trailing frames stay buffered.
+    /// Feed raw socket bytes. What a data frame holds goes into `pin` as it comes (whoever reads it
+    /// has a limit for packets; a frame may announce any size), a pong for each ping into `ctlOut`.
+    /// False once the other side closed or broke the protocol (RFC 6455, 5): the bytes before that
+    /// are in `pin` and count, the rest is not looked at, and `bye` ends the conversation.
     bool feed(scope const(ubyte)[] raw) @trusted @nogc nothrow
     {
-        inbuf.append(raw);
-        auto d = cast(const(ubyte)[]) inbuf.data;
+        if (closed)
+            return false;
+        immutable kept = !inbuf.empty;
+        if (kept)
+            inbuf.append(raw);
+        auto d = kept ? cast(const(ubyte)[]) inbuf.data : raw;
         size_t pos = 0;
-        for (;;)
+        while (!closed)
         {
-            if (d.length - pos < 2)
+            auto r = d[pos .. $];
+            if (left)
+            {
+                immutable n = cast(size_t)(left < r.length ? left : r.length);
+                if (n == 0)
+                    break;
+                auto sp = pin.freeSpace(n);
+                foreach (i; 0 .. n)
+                    sp[i] = r[i] ^ mask[(at + i) & 3];
+                pin.grow(n);
+                at = (at + n) & 3;
+                left -= n;
+                pos += n;
+                continue;
+            }
+            if (r.length < 2)
                 break;
-            immutable b0 = d[pos];
-            immutable b1 = d[pos + 1];
-            immutable opcode = b0 & 0x0F;
-            immutable masked = (b1 & 0x80) != 0;
-            size_t hlen = 2;
-            ulong plen = b1 & 0x7F;
-            if (plen == 126)
+            immutable kind = r[0] & 0x0F;
+            immutable last = (r[0] & 0x80) != 0, control = kind >= WS_CLOSE;
+            ulong size = r[1] & 0x7F;
+            // a reserved bit, a frame that is not masked, a control frame in pieces or a long one
+            if ((r[0] & 0x70) || !(r[1] & 0x80) || control && (!last || size > 125)
+                    || (control ? kind > WS_PONG : kind > WS_BIN) || !control && (kind == WS_CONT) != open)
             {
-                if (d.length - pos < 4)
-                    break;
-                plen = (cast(ulong) d[pos + 2] << 8) | d[pos + 3];
-                hlen = 4;
-            }
-            else if (plen == 127)
-            {
-                if (d.length - pos < 10)
-                    break;
-                plen = 0;
-                foreach (k; 0 .. 8)
-                    plen = (plen << 8) | d[pos + 2 + k];
-                hlen = 10;
-            }
-            if (plen > 64 * 1024 * 1024)
-                return false; // absurd frame: drop the connection
-            size_t maskAt = pos + hlen;
-            size_t dataAt = maskAt + (masked ? 4 : 0);
-            if (d.length < dataAt + plen)
-                break; // frame not fully arrived yet
-            // unmask the payload in place into a scratch view
-            immutable start = pin.length;
-            if (opcode == WS_BIN || opcode == WS_TEXT || opcode == WS_CONT)
-            {
-                auto sp = pin.freeSpace(cast(size_t) plen);
-                if (masked)
-                {
-                    foreach (i; 0 .. cast(size_t) plen)
-                        sp[i] = d[dataAt + i] ^ d[maskAt + (i & 3)];
-                }
-                else
-                    sp[0 .. cast(size_t) plen] = d[dataAt .. dataAt + cast(size_t) plen];
-                pin.grow(cast(size_t) plen);
-            }
-            else if (opcode == WS_PING)
-            {
-                // reply pong with the same (unmasked) payload
-                ubyte[8] h = void;
-                size_t hn = encodeHeader(h, WS_PONG, cast(size_t) plen);
-                ctlOut.append(h[0 .. hn]);
-                auto sp = ctlOut.freeSpace(cast(size_t) plen);
-                if (masked)
-                    foreach (i; 0 .. cast(size_t) plen)
-                        sp[i] = d[dataAt + i] ^ d[maskAt + (i & 3)];
-                else
-                    sp[0 .. cast(size_t) plen] = d[dataAt .. dataAt + cast(size_t) plen];
-                ctlOut.grow(cast(size_t) plen);
-            }
-            else if (opcode == WS_CLOSE)
-            {
-                ubyte[2] h = [0x88, 0x00]; // FIN + close, empty
-                ctlOut.append(h[]);
-                closed = true;
-                pos = dataAt + cast(size_t) plen;
+                end(1002);
                 break;
             }
-            // WS_PONG: ignore
-            cast(void) start;
-            pos = dataAt + cast(size_t) plen;
+            if (kind == WS_TEXT)
+            {
+                end(1003); // (MQTT 5, 6.0: binary only)
+                break;
+            }
+            immutable size_t head = size == 126 ? 4 : size == 127 ? 10 : 2;
+            if (r.length < head + 4)
+                break;
+            if (head > 2)
+            {
+                size = 0;
+                foreach (x; r[2 .. head])
+                    size = size << 8 | x;
+            }
+            if (control && r.length < head + 4 + size)
+                break;
+            mask[] = r[head .. head + 4];
+            pos += head + 4;
+            if (!control)
+            {
+                open = !last;
+                at = 0;
+                left = size;
+                if (left >> 63)
+                    end(1002);
+                continue;
+            }
+            ubyte[125] held = void;
+            auto what = held[0 .. cast(size_t) size];
+            foreach (i, ref x; what)
+                x = r[head + 4 + i] ^ mask[i & 3];
+            pos += what.length;
+            if (kind == WS_PING)
+            {
+                ubyte[10] h = void;
+                ctlOut.append(h[0 .. encodeHeader(h, WS_PONG, what.length)]);
+                ctlOut.append(what);
+            }
+            else if (kind == WS_CLOSE) // (its code goes back to it)
+                end(what.length >= 2 ? cast(ushort)(what[0] << 8 | what[1]) : 0, false);
         }
-        if (pos > 0)
+        if (closed)
+            inbuf.clear();
+        else if (kept)
             inbuf.consume(pos);
+        else if (pos < d.length)
+            inbuf.append(d[pos .. $]);
         return !closed;
+    }
+
+    private void end(ushort code, bool fault = true) @safe @nogc nothrow
+    {
+        closed = true;
+        ours = fault;
+        why = code;
+    }
+
+    /// The last frame, into `ctlOut`. True if the other side does not expect it: to close at once,
+    /// with bytes of its not read, would be a reset, and it would not hear why.
+    bool bye() @trusted @nogc nothrow
+    {
+        ubyte[4] h = [0x80 | WS_CLOSE, why ? 2 : 0, cast(ubyte)(why >> 8), cast(ubyte) why];
+        ctlOut.append(h[0 .. why ? 4 : 2]);
+        return ours;
     }
 
     /// Move decoded application bytes into the MQTT input buffer.
@@ -141,25 +168,6 @@ void wsEncodeBinary(ref ByteBuffer out_, scope const(ubyte)[] payload) @trusted 
     immutable hn = encodeHeader(h, WS_BIN, payload.length);
     out_.append(h[0 .. hn]);
     out_.append(payload);
-}
-
-private size_t encodeHeader(ref ubyte[8] h, ubyte opcode, size_t len) @trusted @nogc nothrow
-{
-    h[0] = cast(ubyte)(0x80 | opcode); // FIN + opcode
-    if (len < 126)
-    {
-        h[1] = cast(ubyte) len;
-        return 2;
-    }
-    else if (len < 65_536)
-    {
-        h[1] = 126;
-        h[2] = cast(ubyte)(len >> 8);
-        h[3] = cast(ubyte)(len & 0xFF);
-        return 4;
-    }
-    // caller passes ubyte[8]; 64-bit needs 10 — handled by the 10-byte overload
-    return 2;
 }
 
 private size_t encodeHeader(ref ubyte[10] h, ubyte opcode, size_t len) @trusted @nogc nothrow
@@ -187,103 +195,49 @@ private size_t encodeHeader(ref ubyte[10] h, ubyte opcode, size_t len) @trusted 
     }
 }
 
-/// Perform the RFC 6455 upgrade handshake on `req` (the already-read HTTP head).
-/// Echoes `Sec-WebSocket-Protocol: <proto>` when the client offered it. Returns
-/// false if the request is not a valid WS upgrade.
-bool wsHandshake(TCPConnection conn, scope const(char)[] req, scope const(char)[] wantProto) @trusted nothrow
+/// Answer the request for an upgrade to MQTT (RFC 6455, 4.2), `req` being all of its head. The
+/// caller sends `resp` over the connection's transport in any case. False = it is a refusal.
+bool wsHandshakeResponse(scope const(char)[] req, ref ByteBuffer resp) @trusted nothrow
 {
     import std.digest.sha : sha1Of;
     import std.base64 : Base64;
 
-    auto key = wsHeader(req, "sec-websocket-key");
-    if (key.length == 0)
-        return false;
-    auto upg = wsHeader(req, "upgrade");
-    if (upg.length == 0)
-        return false;
-    try
-    {
-        enum GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-        char[128] cat = void;
-        if (key.length + GUID.length > cat.length)
-            return false;
-        cat[0 .. key.length] = key;
-        cat[key.length .. key.length + GUID.length] = GUID;
-        auto sha = sha1Of(cast(const(ubyte)[]) cat[0 .. key.length + GUID.length]);
-        char[32] accBuf = void;
-        auto acc = Base64.encode(sha[], accBuf[]);
+    enum GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    enum REST = "Content-Length: 0\r\nConnection: close\r\n\r\n";
 
-        static ByteBuffer resp;
-        resp.clear();
-        resp.append("HTTP/1.1 101 Switching Protocols\r\n");
-        resp.append("Upgrade: websocket\r\nConnection: Upgrade\r\n");
-        resp.append("Sec-WebSocket-Accept: ");
-        resp.append(cast(const(char)[]) acc);
-        resp.append("\r\n");
-        // offer the requested subprotocol only if the client listed it
-        auto offered = wsHeader(req, "sec-websocket-protocol");
-        if (wantProto.length && offered.length && wsListHas(offered, wantProto))
+    resp.clear();
+    auto key = wsHeader(req, "sec-websocket-key");
+    if (req.length < 4 || req[0 .. 4] != "GET " || key.length != 24 || !wsListHas(wsHeader(req, "upgrade"), "websocket"))
+    {
+        resp.append("HTTP/1.1 400 Bad Request\r\n" ~ REST);
+        return false;
+    }
+    if (wsHeader(req, "sec-websocket-version") != "13")
+    {
+        resp.append("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n" ~ REST);
+        return false;
+    }
+    char[24 + GUID.length] both = void;
+    both[0 .. 24] = key;
+    both[24 .. $] = GUID;
+    char[28] accept = void;
+    Base64.encode(sha1Of(cast(const(ubyte)[]) both[])[], accept[]);
+    resp.append("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ");
+    resp.append(accept[]);
+    resp.append("\r\n");
+    // one of the names it offered: what is not named back makes a browser leave
+    auto offered = wsHeader(req, "sec-websocket-protocol");
+    static immutable string[2] names = ["mqtt", "mqttv3.1"]; // (the second is that of MQTT 3.1)
+    foreach (name; names)
+        if (wsListHas(offered, name))
         {
             resp.append("Sec-WebSocket-Protocol: ");
-            resp.append(wantProto);
+            resp.append(name);
             resp.append("\r\n");
+            break;
         }
-        resp.append("\r\n");
-        conn.write(resp.data);
-        return true;
-    }
-    catch (Exception)
-        return false;
-}
-
-/// Build the RFC 6455 upgrade response into `resp` instead of writing it — the
-/// caller routes it over the right transport (raw, or through the TLS leg for
-/// wss). Returns false if `req` is not a valid WS upgrade.
-bool wsHandshakeResponse(scope const(char)[] req, scope const(char)[] wantProto,
-        ref ByteBuffer resp) @trusted nothrow
-{
-    import std.digest.sha : sha1Of;
-    import std.base64 : Base64;
-
-    auto key = wsHeader(req, "sec-websocket-key");
-    auto upg = wsHeader(req, "upgrade");
-    if (key.length == 0 || upg.length == 0)
-        return false;
-    try
-    {
-        enum GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-        char[128] cat = void;
-        if (key.length + GUID.length > cat.length)
-            return false;
-        cat[0 .. key.length] = key;
-        cat[key.length .. key.length + GUID.length] = GUID;
-        auto sha = sha1Of(cast(const(ubyte)[]) cat[0 .. key.length + GUID.length]);
-        char[32] accBuf = void;
-        auto acc = Base64.encode(sha[], accBuf[]);
-        resp.clear();
-        resp.append("HTTP/1.1 101 Switching Protocols
-");
-        resp.append("Upgrade: websocket
-Connection: Upgrade
-");
-        resp.append("Sec-WebSocket-Accept: ");
-        resp.append(cast(const(char)[]) acc);
-        resp.append("
-");
-        auto offered = wsHeader(req, "sec-websocket-protocol");
-        if (wantProto.length && offered.length && wsListHas(offered, wantProto))
-        {
-            resp.append("Sec-WebSocket-Protocol: ");
-            resp.append(wantProto);
-            resp.append("
-");
-        }
-        resp.append("
-");
-        return true;
-    }
-    catch (Exception)
-        return false;
+    resp.append("\r\n");
+    return true;
 }
 
 /// True once `buf` holds a complete HTTP header block (ends with CRLFCRLF).
@@ -326,7 +280,10 @@ private const(char)[] wsHeader(return scope const(char)[] req, scope const(char)
             size_t vs = colon + 1;
             while (vs < line.length && (line[vs] == ' ' || line[vs] == '\t'))
                 vs++;
-            return line[vs .. $];
+            size_t ve = line.length;
+            while (ve > vs && (line[ve - 1] == ' ' || line[ve - 1] == '\t'))
+                ve--;
+            return line[vs .. ve];
         }
         i = le;
         while (i < req.length && (req[i] == '\r' || req[i] == '\n'))
@@ -350,7 +307,7 @@ private bool wsListHas(scope const(char)[] list, scope const(char)[] want) @trus
         size_t e = i;
         while (e > s && (list[e - 1] == ' ' || list[e - 1] == '\t'))
             e--;
-        if (e - s == want.length && list[s .. e] == want)
+        if (ciEq(list[s .. e], want))
             return true;
     }
     return false;
@@ -416,6 +373,17 @@ version (unittest)
     clientFrame(ping, WS_PING, cast(const(ubyte)[]) "hi");
     assert(ws.feed(cast(const(ubyte)[]) ping.data));
     assert(ws.ctlOut.length >= 2 && (cast(const(ubyte)[]) ws.ctlOut.data)[0] == 0x8A);
+
+    // what ends it: the bytes before count, nothing after
+    ByteBuffer last;
+    clientFrame(last, WS_BIN, cast(const(ubyte)[]) "word");
+    clientFrame(last, WS_TEXT, cast(const(ubyte)[]) "x");
+    clientFrame(last, WS_BIN, cast(const(ubyte)[]) "no");
+    ws.ctlOut.clear();
+    assert(!ws.feed(cast(const(ubyte)[]) last.data) && cast(const(char)[]) ws.pin.data == "word");
+    assert(!ws.feed(cast(const(ubyte)[]) last.data) && ws.pin.length == 4);
+    assert(ws.bye() && cast(const(ubyte)[]) ws.ctlOut.data == [0x88, 2, 1003 >> 8, 1003 & 0xFF]);
+    last.release();
 
     // a binary frame we encode round-trips through a fresh decoder
     ByteBuffer enc;
