@@ -1017,7 +1017,8 @@ public struct Keyspace
             auto moved = (*bucket)[last];
             (*bucket)[slot] = moved;
             if (auto mr = subReg.get(moved.key)) // relocated container learns its new slot
-                mr.slot = slot;
+                if (mr.at == at) // (an entry left behind is not the one it goes by)
+                    mr.slot = slot;
         }
         bucket.popBack();
         freeKeyBytes(victim);
@@ -1066,7 +1067,9 @@ public struct Keyspace
                     continue; // stale/relocated entry self-heals
                 subReg.del(ent.key); // this registration is now consumed
                 auto o = d.get(ent.key);
-                if (o is null)
+                // (what replaces a value, SET or SUNIONSTORE, does not look in here: the name may be of another
+                // value by now, and of another type)
+                if (o is null || o.type != ent.type)
                     continue;
                 final switch (ent.type)
                 {
@@ -1294,13 +1297,11 @@ public struct Keyspace
         version (PartWatch)
             partTouched(&this, k);
         leaves(k);
-        if (v.type == ObjType.hash && v.hash.hasFieldTTL)
-        {
-            timed = 2;
-            fieldTimes = true;
-        }
+        immutable fieldAt = v.type == ObjType.hash && v.hash.hasFieldTTL ? v.hash.minFieldTTL : 0;
         if (d.set(k, v))
             dbAdd(k);
+        if (fieldAt != 0)
+            retimeSubExpire(k, ObjType.hash, fieldAt);
     }
 
     /// SET semantics: overwrites whatever type currently holds k.
