@@ -240,7 +240,7 @@ int run(Env e)
         auto rep = new Report;
         string[] done;
         // (AOF=no in the environment: to see it fail)
-        auto s = new Server(e.bin, e.dir.buildPath(format("aofcrash-%s", part)), e.port, mode[0] == 't' ? "--threads" : "--shards", mode[1 .. $],
+        auto s = new Server(e.bin, e.dir.buildPath(format("aofcrash-%s", part)), e.port, mode[0].among('t', 'T') ? "--threads" : "--shards", mode[1 .. $],
                 "--appendonly", environment.get("AOF", "yes"));
         scope (exit) s.stop();
         try
