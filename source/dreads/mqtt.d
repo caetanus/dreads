@@ -4339,12 +4339,12 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
                 break;
             }
         }
-        if (!gotHeaders
-                || !wsHandshakeResponse(cast(const(char)[]) reqbuf.data, "mqtt", respbuf))
+        if (!gotHeaders)
         {
             closeTcp(c);
             return;
         }
+        immutable agreed = wsHandshakeResponse(cast(const(char)[]) reqbuf.data, respbuf);
         c.wsCodec = WsCodec.create();
         if (c.wsCodec is null)
         {
@@ -4366,7 +4366,7 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
             {
             }
         }
-        if (!sent)
+        if (!sent || !agreed)
         {
             closeTcp(c);
             return;
@@ -4400,6 +4400,17 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
         immutable bool wsHavePre = c.wsCodec !is null && !c.wsCodec.pin.empty;
         if (wsHavePre)
             c.wsCodec.drainInto(inb);
+        else if (c.wsCodec !is null && c.wsCodec.closed)
+        {
+            // What came before the close frame has been done. It left without a DISCONNECT, as when
+            // TCP ends: its session is kept and its will is said.
+            immutable linger = c.wsCodec.bye();
+            sendTo(c, null);
+            if (linger)
+                mqttLingerClose(c);
+            cast(void) mqttParkOrEnd(c, false);
+            return;
+        }
         else
         {
         // read at least one byte; a keepalive-exceeded silence closes the conn
@@ -4461,11 +4472,7 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
                 static ByteBuffer plain;
                 plain.clear();
                 legDrainInto(c.tlsLeg, plain);
-                if (!c.wsCodec.feed(cast(const(ubyte)[]) plain.data))
-                {
-                    sendTo(c, null); // flush the close echo
-                    return;
-                }
+                c.wsCodec.feed(cast(const(ubyte)[]) plain.data);
             }
             else
             {
@@ -4478,11 +4485,7 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
                 }
                 if (rn <= 0)
                     return;
-                if (!c.wsCodec.feed(wsread[0 .. cast(size_t) rn]))
-                {
-                    sendTo(c, null); // flush the close echo, then end
-                    return;
-                }
+                c.wsCodec.feed(wsread[0 .. cast(size_t) rn]);
             }
             if (!c.wsCodec.ctlOut.empty)
                 sendTo(c, null); // flush pong(s)
@@ -4580,6 +4583,11 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
                 c.discReason = PROTOCOL;
                 if (!outb.empty) // flush any acks built before the close
                     answer(c, outb.data);
+                if (c.wsCodec !is null)
+                {
+                    cast(void) c.wsCodec.bye();
+                    sendTo(c, null);
+                }
                 // After a server DISCONNECT, LINGER: keep the read side open briefly
                 // so the peer can read the DISCONNECT (and its in-flight writes are
                 // drained, not RST) before we close [flow_control2 / Receive Maximum].
