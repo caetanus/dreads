@@ -14075,6 +14075,8 @@ private void flushBeforeBlock(ref Conn c, ref ByteBuffer o) nothrow
 {
     if (c.remoteBlock)
         return; // synthetic conn: `o` is the hop reply staging, nothing to flush
+    if (c.inExec)
+        return; // nothing waits in there, and `o` has a part of its reply: no message may come behind that
     if (o.empty && c.pendingInval.empty)
         return;
     try

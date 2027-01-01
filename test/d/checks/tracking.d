@@ -242,6 +242,35 @@ private void cases(ushort port, string mode, Report rep)
         rep.want("RESP2 after RESP3", c("ECHO", "x").toString, "x");
         c.close();
     }
+    // no message inside the reply of EXEC, also with a command in it that would wait, for a key of any shard
+    {
+        auto c = new Client(port, 5.seconds);
+        c("HELLO", 3);
+        c("CLIENT", "TRACKING", "ON");
+        foreach (round; 0 .. 60)
+        {
+            string[][] all = [q("MULTI")];
+            foreach (i; 0 .. 12)
+            {
+                auto k = format("in%d:%d", round, i);
+                all ~= [q("GET", k), q("SET", k, 1), q("BZPOPMIN", "none" ~ k, "0.01"), q("ECHO", i)];
+            }
+            c.post(all ~ q("EXEC"));
+            R r;
+            for (size_t n; n < all.length + 1;)
+            {
+                r = c.read;
+                if (!r.push)
+                    n++;
+            }
+            rep.want("answers in EXEC", r.a.length, 48);
+            if (r.a.length != 48)
+                break;
+            foreach (i; 0 .. 12)
+                rep.want("in its place", r.a[i * 4 + 3].toString, i.to!string);
+        }
+        c.close();
+    }
     // OPTIN: only what it asks for
     prep("s");
     a = new Reader(port, "OPTIN");
