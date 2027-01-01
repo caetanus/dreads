@@ -234,12 +234,43 @@ private string race(ushort port, Report rep)
     return format("race: %d EXECs done of %d", done[].sum, tries[].sum);
 }
 
+/// With raft a transaction is some time under way. Who begins to watch its key meanwhile would
+/// be refused for sure, and whoever sent it is back first: of two clients after one key, the
+/// same one could win each time. Each gets its share.
+private string turns(ushort port, Report rep)
+{
+    enum PAIRS = 5;
+    int[2][PAIRS] won;
+    immutable end = clock + 1.5;
+    void work(int pair, int who)
+    {
+        auto c = new Client(port);
+        auto k = format("turn%d", pair);
+        while (clock < end)
+        {
+            auto v = c.many(q("WATCH", k), q("GET", k))[1];
+            won[pair][who] += !c.atomic(q("SET", k, v.nil ? 1 : v.num + 1)).nil;
+        }
+    }
+
+    void delegate()[] jobs;
+    foreach (i; 0 .. PAIRS * 2)
+        (int i) { jobs ~= { work(i / 2, i % 2); }; }(i);
+    together(rep, jobs);
+    foreach (ref w; won)
+        if (w[].minElement * 10 < w[].sum)
+            rep.fail(format("turns: of two clients after one key, one hardly gets through: %s", won));
+    return format("turns: %s", won);
+}
+
 int run(Env e)
 {
     return each(e, "watch", ALL, (rep, mode, port, srv) {
         changes(port, mode, rep);
         order(port, rep);
         note(race(port, rep));
+        if (mode.startsWith("raft"))
+            note(turns(port, rep));
         if (srv is null)
             return;
         // what a transaction wrote is there after a kill

@@ -175,7 +175,8 @@ private void check(Report rep, ushort port, ushort am, ushort mq, ushort ka, ush
         foreach (t; v["threads"].array)
             foreach (s; t["mqtt"]["sessions"].array)
                 ses[s["name"].str] = s;
-        return "here" in ses && "away" in ses && ses["away"]["away"].boolean && v["known"]["mqtt"]["count"].integer == 1;
+        // (each thread tells at its own time: one may have told between the two SUBSCRIBEs)
+        return "here" in ses && "away" in ses && ses["here"]["filterCount"].integer == 2 && ses["away"]["away"].boolean && v["known"]["mqtt"]["count"].integer == 1;
     }
 
     eventually(&sessions, 5.seconds);
