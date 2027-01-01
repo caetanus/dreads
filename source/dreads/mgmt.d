@@ -942,12 +942,18 @@ private void asClient(ref Question q, scope void delegate(Broker) dg)
     scope (exit)
         tOurs.remove(port);
     auto b = new Broker(gConfig.amqpPort, q.user, q.pass, (p) { port = p; tOurs[p] = true; });
-    scope (exit)
-    {
-        b.close();
-        leaves(port);
-    }
-    dg(b);
+    // Not in a scope (exit): `leaves` waits, and what is thrown must be held here meanwhile. Of the
+    // exceptions on their way in a thread the runtime shows the collector only the first: with
+    // another fiber's under way, ours was collected, and the server died when it went on.
+    Exception thrown;
+    try
+        dg(b);
+    catch (Exception e)
+        thrown = e;
+    b.close();
+    leaves(port);
+    if (thrown !is null)
+        throw thrown;
 }
 
 /// Returns when the server, too, has seen our connection end: who asks next is not told of it.

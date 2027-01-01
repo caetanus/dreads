@@ -4392,6 +4392,14 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
         mqttTeardown(c, writer);
     ByteBuffer inb;
     ByteBuffer outb;
+    // A session may be kept for long: not with the room its last packets took.
+    bool parkOrEnd(bool cleanDisc) nothrow
+    {
+        inb.release();
+        outb.release();
+        return mqttParkOrEnd(c, cleanDisc);
+    }
+
     readloop: for (;;)
     {
         // MQTT-over-WS: decoded bytes from a prior read (or the handshake tail)
@@ -4408,7 +4416,7 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
             sendTo(c, null);
             if (linger)
                 mqttLingerClose(c);
-            cast(void) mqttParkOrEnd(c, false);
+            cast(void) parkOrEnd(false);
             return;
         }
         else
@@ -4430,7 +4438,7 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
         {
             // socket death / keepalive lapse: park the session (model A). A
             // reconnect rebinds a fresh socket and we resume; expiry ends us.
-            if (mqttParkOrEnd(c, false))
+            if (parkOrEnd(false))
             {
                 inb.clear();
                 outb.clear();
@@ -4446,7 +4454,7 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
         }();
         if (avail == 0)
         {
-            if (mqttParkOrEnd(c, false))
+            if (parkOrEnd(false))
             {
                 inb.clear();
                 outb.clear();
@@ -4466,7 +4474,7 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
             {
                 if (!legPump(c.tlsLeg, c.tcp))
                 {
-                    if (mqttParkOrEnd(c, false)) { inb.clear(); outb.clear(); continue readloop; }
+                    if (parkOrEnd(false)) { inb.clear(); outb.clear(); continue readloop; }
                     return;
                 }
                 static ByteBuffer plain;
@@ -4480,7 +4488,7 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
                     rn = c.tcp.read(wsread[0 .. (avail < wsread.length ? cast(size_t) avail : wsread.length)], IOMode.once);
                 catch (Exception)
                 {
-                    if (mqttParkOrEnd(c, false)) { inb.clear(); outb.clear(); continue readloop; }
+                    if (parkOrEnd(false)) { inb.clear(); outb.clear(); continue readloop; }
                     return;
                 }
                 if (rn <= 0)
@@ -4497,7 +4505,7 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
             // sendTo(null) flushes handshake cipher under the wlock.
             if (!legPump(c.tlsLeg, c.tcp) || !sendTo(c, null))
             {
-                if (mqttParkOrEnd(c, false))
+                if (parkOrEnd(false))
                 {
                     inb.clear();
                     outb.clear();
@@ -4516,7 +4524,7 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
             c.tcp.read(space[0 .. cast(size_t) avail]);
         catch (Exception)
         {
-            if (mqttParkOrEnd(c, false))
+            if (parkOrEnd(false))
             {
                 inb.clear();
                 outb.clear();
@@ -4596,7 +4604,7 @@ public void serveMqttClient(TCPConnection tcp, bool tls = false, bool ws = false
                 // Park the session (model A): a persistent session is held ALIVE
                 // for a reconnect; a clean DISCONNECT fires no will, an abnormal
                 // one fires it after will-delay. Non-persistent => real teardown.
-                if (mqttParkOrEnd(c, cleanDisc))
+                if (parkOrEnd(cleanDisc))
                 {
                     inb.clear();
                     outb.clear();
