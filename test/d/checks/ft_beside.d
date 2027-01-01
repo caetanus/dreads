@@ -61,6 +61,7 @@ private void comesAndGoes(Report rep, ushort port)
 {
     auto c = new Client(port);
     c.many(iota(DOCS).map!(d => q("HSET", format("e:%d", d), "t", "some words here", "n", d)).array);
+    c("ACL", "SETUSER", "some", "on", "nopass", "+@all", "~e:*");
     immutable end = clock + LOAD;
     int turns;
     auto from = new int[OTHERS], none = new int[OTHERS];
@@ -81,12 +82,14 @@ private void comesAndGoes(Report rep, ushort port)
     void look(int n)
     {
         auto x = new Client(port);
+        if (n % 2) // its commands on an index are looked into first
+            x("AUTH", "some", "x");
         while (clock < end)
-            foreach (a; x.many(q("FT.SEARCH", "iy", "words", "LIMIT", 0, 3), q("FT.INFO", "iy"),
+            foreach (a; x.many(q("FT.PROFILE", "iy", "SEARCH", "QUERY", "words"), q("ACL", "DRYRUN", "some", "FT.INFO", "iy"), q("FT.SEARCH", "iy", "words", "LIMIT", 0, 3), q("FT.INFO", "iy"),
                     q("FT.AGGREGATE", "iy", "words", "GROUPBY", 1, "@n", "REDUCE", "COUNT", 0)))
                 if (!a.err)
                     from[n]++;
-                else if (a.toString.canFind("Index not found"))
+                else if (a.toString.canFind("Index not found") || a.toString.canFind("no permissions") || a.toString.canFind("NOPERM"))
                     none[n]++;
                 else
                     return rep.fail("asked of it: " ~ a.toString);
