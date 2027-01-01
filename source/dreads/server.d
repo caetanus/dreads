@@ -5656,8 +5656,21 @@ private void shardDrainLoop() nothrow
         {
             if (gThreadsPolicy)
             {
-                immutable ulong at = gReplicator.appliedIndex;
-                raftAnswer(cast(uint) meta, tag, (cast(const(ubyte)*)&at)[0 .. 8]);
+                ulong last = 0; // [u32 bucket] of each key
+                for (size_t i = 0; i + 4 <= p.length; i += 4)
+                    last = larger(last, unitUnderWay(*cast(const(uint)*)(p.ptr + i)));
+                static void tell(uint to, void* t) nothrow
+                {
+                    immutable ulong at = gReplicator.appliedIndex;
+                    raftAnswer(to, t, (cast(const(ubyte)*)&at)[0 .. 8]);
+                }
+                if (last)
+                    runTask(function (ulong last, uint to, size_t t) nothrow {
+                        gReplicator.awaitSettled(last);
+                        tell(to, cast(void*) t);
+                    }, last, cast(uint) meta, cast(size_t) tag);
+                else
+                    tell(cast(uint) meta, tag);
             }
             else if (p.length > 1)
             {
@@ -8503,13 +8516,20 @@ private int raftApplyInParts(scope const(ubyte)[] raw, ushort db, ulong clock, u
     return 1;
 }
 
-/// How far this node has applied the log.
-private ulong raftPlace() nothrow @trusted
+/// How far this node has applied the log, when no transaction on these keys is under way
+/// any more (see unitUnderWay).
+private ulong raftPlace(scope const(RVal)[] keys) nothrow @trusted
 {
     import dreads.shard : acquireShardPending, releaseShardPending, shardEnqueue, tShard;
 
     auto p = acquireShardPending();
-    shardEnqueue(0, null, cast(void*) p, tShard, ShardMsg.raftWatch);
+    ByteBuffer b;
+    foreach (ref k; keys)
+    {
+        immutable uint bucket = cast(uint) watchBucket(k.str);
+        b.append((&bucket)[0 .. 1]);
+    }
+    shardEnqueue(0, b.data, cast(void*) p, tShard, ShardMsg.raftWatch);
     awaitShardPending(p);
     immutable at = p.data.length == 8 ? *cast(const(ulong)*) p.data.ptr : 0;
     releaseShardPending(p);
@@ -15955,7 +15975,7 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
                 atomicStore(gWatchUsed, true);
                 if (c.shardPendCount > 0) // its own writes on their way through the raft log
                     flushShardPending(c, o);
-                immutable place = gReplicator is null ? 0 : raftPlace(); // before the samples
+                immutable place = gReplicator is null ? 0 : raftPlace(cmd.arr[1 .. $]); // before the samples
                 afterWait(c);
                 foreach (ref k; cmd.arr[1 .. $])
                 {
