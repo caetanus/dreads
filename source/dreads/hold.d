@@ -18,6 +18,7 @@ import dreads.obj : gPauseUntilMs;
 
 public enum ubyte GATE_PAUSE = 1; // CLIENT PAUSE window open
 public enum ubyte GATE_SCRIPT = 2; // a script holds this shard
+public enum ubyte GATE_HELD = 4; // a connection of this shard has commands held back by a pause
 
 /// Non-zero = commands take the slow path. The ONE word the hot path reads, so
 /// the script hold costs a normal command nothing beyond the pause test.
@@ -71,6 +72,18 @@ public void scriptHoldBegin(long maxMs, uint gen = 0) nothrow
     tHoldMaxMs = maxMs;
     if (maxMs != 0)
         tHoldSince = MonoTime.currTime;
+}
+
+private uint tHeldConns; // who has commands held back
+
+/// A connection has its first command held back (`more`), or none any more.
+public void pauseHolds(bool more) @nogc nothrow @safe
+{
+    tHeldConns += more ? 1 : -1;
+    if (tHeldConns != 0)
+        tSlowGate |= GATE_HELD;
+    else
+        tSlowGate &= ~cast(int) GATE_HELD;
 }
 
 public void scriptHoldEnd() nothrow

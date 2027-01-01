@@ -3688,6 +3688,9 @@ private bool trackPush(ulong id, Dict!Unit* keys, bool own = false) nothrow @tru
     auto t = &s.get();
     if (!t.subMode) // (a redirect target that has not subscribed; RESP2 without one)
         return true;
+    // (it may have been RESP3, or subscribed, before)
+    if (!t.resp3 && (t.trackRedir == 0 && t.tracking || t.sub.subCount + t.shardSub.subCount == 0))
+        return true;
     // (a blocked one has only the reply of its own command to come)
     if (t.inChunk && (own || !t.blocked))
     {
@@ -13756,7 +13759,7 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
                 c.inChunk = outerChunk;
             c.pauseReplayBuf.clear();
             c.pauseReplayBuf.append(c.pausedBuf.data);
-            c.pausedBuf.clear();
+            heldNoMore(*c);
             auto buf = c.pauseReplayBuf.data;
             size_t p = 0;
             while (keep && p < buf.length)
@@ -13805,10 +13808,19 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
             }
         }
 
+        scope (exit)
+            heldNoMore(*c);
         while (keep && tcp.connected)
         {
             import core.time : msecs;
             import vibe.core.net : WaitForDataStatus;
+
+            // (the pause may have ended amid what came together: what is held goes first)
+            if (c.pausedBuf.length && (gPauseUntilMs == 0 || nowMs() >= gPauseUntilMs))
+            {
+                replayPaused();
+                continue;
+            }
 
             // No separate "park": the socket keeps draining even under a pause, so
             // a flooding client hits the overflow guard in handleCommand (a bounded
@@ -15881,6 +15893,9 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
     // MULTI queuing is NOT barriered (commands still return QUEUED under a pause);
     // the transaction is instead held as a unit at EXEC iff it queued a write.
     // A pause is rare — keep it off the branch predictor's hot path (expect false).
+    // What comes behind a command that is held is held too, whatever it is: replies go in the order of the commands.
+    if (expect(tSlowGate != 0, false) && c.pausedBuf.length != 0)
+        return holdBack(c, rawCmd);
     if (expect(tSlowGate != 0, false) && gPauseUntilMs != 0 && opcode != cmdIx!"client" && c.id != gPauseIssuer)
     {
         if (nowMs() >= gPauseUntilMs)
@@ -15895,12 +15910,7 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             else
                 barrier = gPauseAll || heldByWritePause(uname, cmd);
             if (barrier)
-            {
-                c.pausedBuf.append(rawCmd);
-                if (c.pausedBuf.length > gConfig.clientQueryBufferLimit)
-                    return false; // guard: a client flooding the barrier is disconnected
-                return true; // barriered
-            }
+                return holdBack(c, rawCmd);
         }
     }
 
@@ -19538,6 +19548,26 @@ private void releaseIdleMigrateConns() nothrow
             m.drop();
 }
 
+/// A command that waits for the end of CLIENT PAUSE. False: the client is to go, it sent too much.
+private bool holdBack(ref Conn c, scope const(ubyte)[] rawCmd) nothrow
+{
+    import dreads.hold : pauseHolds;
+
+    if (c.pausedBuf.length == 0)
+        pauseHolds(true);
+    c.pausedBuf.append(rawCmd);
+    return c.pausedBuf.length <= gConfig.clientQueryBufferLimit;
+}
+
+private void heldNoMore(ref Conn c) nothrow
+{
+    import dreads.hold : pauseHolds;
+
+    if (c.pausedBuf.length != 0)
+        pauseHolds(false);
+    c.pausedBuf.clear();
+}
+
 /// Commands of the server itself, sent as a client sends them.
 private struct InnerConn
 {
@@ -19553,7 +19583,7 @@ private struct InnerConn
             auto r = once(parts);
             if (expect(c.pausedBuf.length == 0, true))
                 return r;
-            c.pausedBuf.clear();
+            heldNoMore(c);
             immutable now = nowMs();
             immutable ec = gPauseEvt.emitCount;
             if (now < gPauseUntilMs)

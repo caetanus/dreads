@@ -1610,8 +1610,18 @@ public void xreadgroup(ref Keyspace ks, const(RVal)[] args, ref ByteBuffer o, re
     logReadAt(propagationOverride, args, count, lim, noack, minIdle, rest, now);
     if (!lim.on)
     {
+        immutable at = o.length;
         repStreamsHeader(o, withData);
-        cast(void) readGroups(ks, rest, gname, cname, count, lim, noack, minIdle, now, o, arena);
+        immutable from = o.length;
+        immutable had = readGroups(ks, rest, gname, cname, count, lim, noack, minIdle, now, o, arena);
+        if (had != withData) // (a stream named twice: the first time took everything)
+        {
+            ByteBuffer own;
+            own.append(o.data[from .. $]);
+            o.truncate(at);
+            repStreamsHeader(o, had);
+            o.append(own.data);
+        }
         return;
     }
     ByteBuffer streams; // (how many there are is known after)
