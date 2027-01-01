@@ -316,6 +316,8 @@ final class Replicator
     /// How many were ever proposed here. They are settled in this order, so the last
     /// `unapplied` of them are the ones under way. Main thread only.
     package ulong proposed;
+    private LocalManualEvent settledEvt; // one of them was; emitted while somebody waits
+    private uint settleWaiters;
 
     // Applier bookkeeping (main loop only).
     package ulong appliedIndex;
@@ -982,12 +984,36 @@ final class Replicator
         }
     }
 
-    private void settled(Pending* slot) nothrow @nogc
+    private void settled(Pending* slot) nothrow
     {
         if (slot.write)
         {
             slot.write = false;
             unapplied--;
+            if (settleWaiters)
+                settledEvt.emit();
+        }
+    }
+
+    /// (main thread) Until the first `upTo` proposals of this node are settled, or a
+    /// second has gone: without a majority they are not.
+    package void awaitSettled(ulong upTo) nothrow
+    {
+        if (!settledEvt)
+            settledEvt = createManualEvent();
+        settleWaiters++;
+        scope (exit)
+            settleWaiters--;
+        immutable end = MonoTime.currTime + 1.seconds;
+        for (;;)
+        {
+            immutable ec = settledEvt.emitCount;
+            if (proposed - unapplied >= upTo)
+                return;
+            immutable left = end - MonoTime.currTime;
+            if (left <= 0.seconds)
+                return;
+            cast(void) settledEvt.waitUninterruptible(left, ec);
         }
     }
 
