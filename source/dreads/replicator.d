@@ -1246,6 +1246,9 @@ final class Replicator
             import dreads.commands : dispatch;
             import dreads.aof : aofIsSelect;
 
+            import dreads.aof : LogLoad;
+
+            auto loads = LogLoad(true);
             auto curKs = keys; // a `SELECT <n>` re-points into gDbs
             size_t pos = 0;
             while (pos < data.length)

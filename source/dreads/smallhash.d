@@ -318,6 +318,22 @@ struct SmallHash
     /// Lazy reap: remove every field whose deadline is <= `nowMs` (field and value
     /// gone, TTL entry gone). Returns how many fields were reaped. The @nogc analog
     /// of key-level lazy expiry in `Keyspace.lookup`.
+    bool anyDue(ulong nowMs) @nogc nothrow @trusted
+    {
+        return fieldTTL !is null && fieldTTL.length != 0 && minDeadline <= nowMs;
+    }
+
+    /// Each field that reapExpired would take out.
+    void eachDue(ulong nowMs, scope void delegate(scope const(char)[]) @nogc nothrow dg) @nogc nothrow @trusted
+    {
+        fieldTTL.opApply((const(char)[] f, ref ulong at) @nogc nothrow {
+            if (at <= nowMs)
+                dg(f);
+            return 0;
+        });
+    }
+
+    /// ditto: they go
     size_t reapExpired(ulong nowMs) @nogc nothrow @trusted
     {
         if (fieldTTL is null || fieldTTL.length == 0 || minDeadline > nowMs)

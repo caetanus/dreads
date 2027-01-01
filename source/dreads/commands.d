@@ -20,7 +20,7 @@ import dreads.amqpdry : listGrew;
 import dreads.hashopts : hashFields, HashForm, HashOpts, hashOpts, hashTime;
 import dreads.notify : notifyKeyspaceEvent, notifyKeyspaceEventDb, NClass, gNotifyDb;
 import dreads.obj : gKeysFound, gKeysMissed, dbNumber, Keyspace, ObjType, RObj, gDbs, NUM_DBS, RESP_DBS, gExpiredFields, gImportMode,
-    gImportSourceActive;
+    gImportSourceActive, tLogLoads, tLogTellsFields;
 import dreads.resp;
 import dreads.cmdform : flushArgsOk;
 import dreads.stream : FieldPair, Refs, Stream, StreamID;
@@ -682,7 +682,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repInt(o, 0);
                 break;
             }
-            if (absMs <= cast(long) detNow() && !gImportMode)
+            if (absMs <= cast(long) detNow() && !gImportMode && !tLogLoads)
             {
                 // already past: Valkey deletes right away and counts the expiry.
                 // EXCEPT under import-mode, where a past deadline is STORED (the key
@@ -1137,7 +1137,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             else if (absMs >= 0)
             {
                 immutable ulong newAt = absMs == 0 ? 1 : cast(ulong) absMs;
-                if (absMs <= cast(long) detNow() && !gImportMode) // as EXPIRE does: it goes now
+                if (absMs <= cast(long) detNow() && !gImportMode && !tLogLoads) // as EXPIRE does: it goes now
                 {
                     import dreads.obj : gExpiredKeys;
 
@@ -2001,7 +2001,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             Vector!size_t affected; // fields set (HPEXPIREAT) or deleted (HDEL) — for propagation
             repArrayHeader(o, fields.length);
             // import mode pauses the delete: a past field TTL is stored, not reaped
-            immutable bool effPast = pastTime && !gImportMode;
+            immutable bool effPast = pastTime && !gImportMode && !tLogTellsFields;
             foreach (idx, ref a; fields)
             {
                 auto exist = obj is null ? null : obj.hash.get(a.str);
@@ -2191,7 +2191,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             auto fields = opt.fields;
             immutable now = detNow();
             // import mode pauses the delete (a past field TTL is stored, not reaped)
-            immutable bool pastTime = op == 1 && absMs <= cast(long) now && !gImportMode;
+            immutable bool pastTime = op == 1 && absMs <= cast(long) now && !gImportMode && !tLogTellsFields;
             immutable ulong newAt = (op == 1 && absMs > 0) ? cast(ulong) absMs : 1;
             // reply: the field values (HMGET-shaped), reaped fields already gone
             repArrayHeader(o, fields.length);
@@ -2283,7 +2283,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             auto pairs = opt.fields;
             immutable now = detNow();
-            immutable pastTime = opt.hasTtl && opt.absMs <= cast(long) now && !gImportMode;
+            immutable pastTime = opt.hasTtl && opt.absMs <= cast(long) now && !gImportMode && !tLogTellsFields;
             immutable absMs = opt.absMs <= 0 ? 1 : cast(ulong) opt.absMs;
             bool wrong;
             auto obj = ks.lookupTyped(args[0].str, ObjType.hash, wrong);

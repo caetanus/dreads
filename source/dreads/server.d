@@ -65,6 +65,7 @@ import emplace.smartptr : Shared, Weak;
 import dreads.info : Role;
 import dreads.notify : flushPendingNotify, gNotifyFlags, gNotifyGate, gNotifyDb, NClass, notifyKeyspaceEvent, tEvicting;
 import dreads.stream : nowMs;
+import dreads.smallhash : SmallHash;
 import dreads.obj : Keyspace, gDbs, NUM_DBS, RESP_DBS,
     ObjType, gBlockedClients, gConnectedClients,
     gImportSourceActive;
@@ -873,6 +874,14 @@ private bool setupAof(const(char)[] path) nothrow
             return false;
         }
     }
+    foreach (uint i; 0 .. n)
+    {
+        setAllocShard(i);
+        tShard = i;
+        dropOverdue(slice(i), gAofs[i]);
+    }
+    setAllocShard(0);
+    tShard = 0;
     startAofSyncer();
     return true;
 }
@@ -962,6 +971,14 @@ private bool setupAofThreads(const(char)[] path) nothrow
         printf("dreads: AOF rewrite failed\n");
         return false;
     }
+    foreach (uint p; 0 .. T_PARTS)
+    {
+        tShard = p;
+        gDataSlot = p;
+        dropOverdue(gShardKs[p * NUM_DBS .. (p + 1) * NUM_DBS], gAofLog);
+    }
+    tShard = 0;
+    gDataSlot = 0;
     foreach (ref st; gScriptStages)
         st.a.openStage();
     foreach (ref st; gAofStages)
@@ -2139,7 +2156,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     }
     {
         import dreads.obj : gActiveExpire, gActiveEviction, gSweepExpired, gTrackInvalidateHook,
-            gExpireReapHook;
+            gExpireReapHook, gFieldsGoHook;
         import dreads.rand : seedRand;
         import dreads.stream : nowMs;
 
@@ -2219,6 +2236,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         // Master-authoritative expiry: the data layer asks this hook how a
         // key's DELETE side effect propagates (see expireReap / obj.gExpireReapHook).
         gExpireReapHook = &expireReap;
+        gFieldsGoHook = &fieldsGo;
         // Active expiry runs on its OWN fast 200ms timer (Valkey sweeps ~10x/s;
         // a 1s cadence left keys logically-expired-but-present far too long). Kept
         // separate from the 1s cron below so the fsync/eviction/lru work does NOT
@@ -8699,11 +8717,12 @@ private void snapshotApplyLocal(scope const(ubyte)[] data) nothrow
 private size_t applyHere(scope const(ubyte)[] data) nothrow
 {
     import dreads.obj : gApplying;
-    import dreads.aof : aofIsSelect;
+    import dreads.aof : aofIsSelect, LogLoad;
 
     Arena ar;
     ByteBuffer sink;
     size_t pos = 0, db = 0, refused = 0;
+    auto loads = LogLoad(true);
     gApplying = true;
     scope (exit)
         gApplying = false;
@@ -18522,6 +18541,50 @@ private void configInfo(const(RVal)[] pats, ref ByteBuffer o) nothrow
 // ---------------------------------------------------------------------------
 
 import dreads.mem : usedMemory; // jemalloc accounting (shared with INFO)
+
+/// Of the hash `key` some fields are about to go because their time is up: without raft that is for the log to say.
+private void fieldsGo(scope const(char)[] key, ref SmallHash h, ulong now) @nogc nothrow
+{
+    import dreads.obj : tLogLoads;
+
+    if (gReplicator !is null || tLogLoads || !myAof().enabled)
+        return;
+    static ByteBuffer del, names; // TLS
+    del.clear();
+    names.clear();
+    size_t n = 2;
+    h.eachDue(now, (scope const(char)[] f) { n++; repBulk(names, f); });
+    repArrayHeader(del, n);
+    repBulk(del, "HDEL");
+    repBulk(del, key);
+    del.append(names.data);
+    myAof().append(del.data);
+}
+
+/// A log has been read and is open again: what has run out meanwhile goes, and the log is told.
+private void dropOverdue(Keyspace[] dbs, ref Aof log) nothrow
+{
+    import dreads.det : freezeClock, refreshWall;
+    import dreads.notify : gNotifyDb;
+    import dreads.obj : gExpireReapHook, gFieldsGoHook;
+
+    auto hook = gExpireReapHook;
+    auto fields = gFieldsGoHook;
+    auto db = gNotifyDb;
+    tAof = &log;
+    gExpireReapHook = &expireReap;
+    gFieldsGoHook = &fieldsGo;
+    freezeClock(refreshWall());
+    foreach (ref ks; dbs)
+    {
+        gNotifyDb = ks.db;
+        ks.dropOverdue();
+    }
+    gNotifyDb = db;
+    gExpireReapHook = hook;
+    gFieldsGoHook = fields;
+    tAof = null;
+}
 
 private size_t gEvictCursor; // TLS: eviction walks THIS shard's keyspace only
 

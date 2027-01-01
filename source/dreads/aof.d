@@ -75,6 +75,45 @@ import dreads.scripting : evalCommand;
 // rewrite (sticky per file; a mid-file format flip would corrupt replay).
 public enum ubyte[8] AOF_IR_MAGIC = cast(ubyte[8]) "#AOFIR2\n";
 
+/// From this record on the log has an HDEL for every field of a hash that ran out (as it always had a DEL
+/// for every key). Older versions do not know the command and go on.
+public enum LOG_TELLS_FIELDS = "*1\r\n$13\r\nDREADS.FIELDS\r\n";
+private enum TELLS = cast(immutable(ubyte)[]) ("\0\0\0" ~ cast(char)(3 + LOG_TELLS_FIELDS.length) ~ "\0\0\0" ~ LOG_TELLS_FIELDS);
+
+/// Is it that one? Then it holds from here on.
+private bool tellsFields(ref const RVal cmd) @nogc nothrow
+{
+    import dreads.obj : tLogTellsFields;
+
+    if (cmd.type != RType.Array || cmd.arr.length != 1 || cmd.arr[0].str != "DREADS.FIELDS")
+        return false;
+    return tLogTellsFields = true;
+}
+
+/// For as long as a log or a snapshot is read.
+public struct LogLoad
+{
+    import dreads.obj : tLogLoads, tLogTellsFields;
+
+    private bool loads, tells;
+    @disable this(this);
+
+nothrow @nogc:
+    /// `fields`: it is known to have those of the fields too.
+    this(bool fields)
+    {
+        loads = tLogLoads, tells = tLogTellsFields;
+        tLogLoads = true;
+        tLogTellsFields = fields;
+    }
+
+    ~this()
+    {
+        tLogLoads = loads;
+        tLogTellsFields = tells;
+    }
+}
+
 /// FNV-1a over the command table's names in order: opcode validity fingerprint.
 public enum ulong aofCmdTableHash = ()
 {
@@ -224,6 +263,7 @@ public struct Aof
                     hdr[8 + k] = cast(ubyte)(aofCmdTableHash >> ((7 - k) * 8));
                 if (fwrite(hdr.ptr, 1, 16, f) == 16)
                     irMode = true;
+                cast(void) fwrite(TELLS.ptr, 1, TELLS.length, f);
                 cast(void) fflush(f);
                 syncDirOf(zpath.ptr); // (its name is there after a power loss too)
             }
@@ -238,6 +278,8 @@ public struct Aof
                         irMode = true;
                     fclose(probe);
                 }
+                if (irMode)
+                    cast(void) fwrite(TELLS.ptr, 1, TELLS.length, f);
             }
         }
         if (f !is null)
@@ -1020,7 +1062,7 @@ private bool writeCompact(FILE* f, Keyspace[] dbs, scope const(ubyte)[] defs) no
     hdr[0 .. 8] = AOF_IR_MAGIC[];
     foreach (k; 0 .. 8)
         hdr[8 + k] = cast(ubyte)(aofCmdTableHash >> ((7 - k) * 8));
-    if (fwrite(hdr.ptr, 1, 16, f) != 16)
+    if (fwrite(hdr.ptr, 1, 16, f) != 16 || fwrite(TELLS.ptr, 1, TELLS.length, f) != TELLS.length)
         return false;
     immutable now = nowMs();
     ByteBuffer buf;
@@ -1631,6 +1673,7 @@ public long aofLoad(scope const(char)[] path, ref Keyspace ks) nothrow
     Arena arena;
     long count = 0;
     bool corrupt = false;
+    auto loads = LogLoad(false);
     Keyspace* curKs = &ks; // a `SELECT <n>` re-points this into gDbs
 
     bool trustOps;
@@ -1689,6 +1732,8 @@ public long aofLoad(scope const(char)[] path, ref Keyspace ks) nothrow
                         break;
                     }
                     int selDb;
+                    if (tellsFields(cmd))
+                        continue;
                     if (aofIsSelect(cmd, selDb))
                     {
                         cur = selDb == 0 ? &ks : &gDbs[selDb];
@@ -1884,6 +1929,7 @@ public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
     Arena arena;
     long count = 0;
     bool corrupt = false;
+    auto loads = LogLoad(false);
     size_t curDb = 0;
 
     bool trustOps;
@@ -1979,6 +2025,8 @@ public long aofLoadSharded(scope const(char)[] path, Keyspace[] dbs,
                         break;
                     }
                     int selDb;
+                    if (tellsFields(cmd))
+                        continue;
                     if (aofIsSelect(cmd, selDb))
                     {
                         cur = cast(size_t) selDb;

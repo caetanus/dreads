@@ -162,6 +162,13 @@ public ulong gExpiredFields; // TLS: per-shard tally (see gExpiredKeys)
 /// JUSTIFIED __gshared exception: CONFIG-SET mirror, word-size bool gate.
 public __gshared bool gImportMode;
 
+/// A log or a snapshot is being read: no key runs out by itself. What ran out back then is in there as a DEL, and
+/// a deadline that is over by now may have been put off, or taken back, further down. TLS: of the thread that reads.
+public bool tLogLoads;
+/// The same for the fields of a hash: only from where the log says so on (see LOG_TELLS_FIELDS), for
+/// before v0.13.16 nothing was written when a field ran out.
+public bool tLogTellsFields;
+
 /// The CURRENT command's client is in `CLIENT IMPORT-SOURCE ON` — set per command
 /// by the serve loop (mirrors gRespProto/gCmdConn). Only such a client may VISIT
 /// an expired-but-kept key while import-mode is on; normal clients see it as gone.
@@ -216,6 +223,9 @@ public __gshared void function(scope const(char)[] key) nothrow @nogc gTrackInva
 /// Null (unit tests / pre-install) = behave as before: delete locally.
 public alias ExpireReapHook = bool function(scope const(char)[] key, ubyte db) @nogc nothrow;
 public __gshared ExpireReapHook gExpireReapHook;
+
+/// Fields of the hash `key` have run out at `now` and are about to go: the server puts it in the log.
+public __gshared void function(scope const(char)[] key, ref SmallHash h, ulong now) @nogc nothrow gFieldsGoHook;
 
 /// Set by the replicator around apply of a committed entry. When true, a lazy
 /// expiry is happening during DETERMINISTIC re-execution (the injected clock is
@@ -1074,7 +1084,7 @@ public struct Keyspace
                 final switch (ent.type)
                 {
                 case ObjType.hash:
-                    immutable n = o.hash.reapExpired(now);
+                    immutable n = fieldsGo(ent.key, o.hash, now);
                     if (n > 0)
                     {
                         reaped += n;
@@ -1109,6 +1119,24 @@ public struct Keyspace
         return reaped;
     }
 
+    private static size_t fieldsGo(scope const(char)[] key, ref SmallHash h, ulong now) @nogc nothrow
+    {
+        if (!h.anyDue(now))
+            return 0;
+        if (gFieldsGoHook !is null)
+            gFieldsGoHook(key, h, now);
+        return h.reapExpired(now);
+    }
+
+    /// After a log was read: all that has run out by now goes, as if it had been read.
+    void dropOverdue() @nogc nothrow
+    {
+        if (timed == 0)
+            return;
+        sweepAt = 0;
+        cast(void) sweepExpired(MonoTime.max, size_t.max);
+    }
+
     private void freeExpiresIndex() @nogc nothrow
     {
         // bucket entries own their key bytes — release them before the trees
@@ -1140,7 +1168,7 @@ public struct Keyspace
         auto o = d.get(k);
         if (o is null)
             return null;
-        if (o.expired())
+        if (o.expired() && !tLogLoads)
         {
             if (!gImportMode)
             {
@@ -1177,11 +1205,11 @@ public struct Keyspace
         }
         // Lazy field expiry: reap any expired hash fields before the key is used
         // (the per-field analog of the key-level check above). The absolute field
-        // deadlines are replicated via HPEXPIREAT, so every node reaps off its own
-        // copy — no HDEL is propagated, exactly like key TTL.
-        if (o.type == ObjType.hash && o.hash.hasFieldTTL && !gImportMode)
+        // deadlines are replicated via HPEXPIREAT, so every node of a raft group reaps off
+        // its own copy; without raft the log is told, by an HDEL.
+        if (o.type == ObjType.hash && o.hash.hasFieldTTL && !gImportMode && !tLogTellsFields)
         {
-            immutable reaped = o.hash.reapExpired(detNow());
+            immutable reaped = fieldsGo(k, o.hash, detNow());
             if (reaped > 0)
             {
                 gExpiredFields += reaped;

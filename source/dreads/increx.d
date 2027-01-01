@@ -8,7 +8,7 @@ import dreads.det : detNow = now;
 import dreads.dict : canonicalInt, fmtLong;
 import dreads.mem : ByteBuffer;
 import dreads.notify : NClass, notifyKeyspaceEvent;
-import dreads.obj : gExpiredKeys, gImportMode, Keyspace, ObjType, RObj;
+import dreads.obj : gExpiredKeys, gImportMode, tLogLoads, Keyspace, ObjType, RObj;
 import dreads.resp : gRespProto, repArrayHeader, repBulk, repError, repInt, RVal;
 import dreads.words : is_, wordOf;
 
@@ -201,7 +201,7 @@ private void run(K)(ref Keyspace ks, scope const(char)[] key, ref Asked a, ref B
     say(o, moved);
 
     // a time that is over: the key goes, or does not come to be
-    if (a.absMs != 0 && a.absMs <= cast(long) detNow() && !gImportMode && !(a.enx && obj !is null && obj.expireAtMs != 0))
+    if (a.absMs != 0 && a.absMs <= cast(long) detNow() && !gImportMode && !tLogLoads && !(a.enx && obj !is null && obj.expireAtMs != 0))
     {
         if (obj is null)
             return;
