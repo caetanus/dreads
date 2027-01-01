@@ -1947,7 +1947,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         }
         {
             import dreads.notify : syncNotifyGate, gFtDirtyHook, gFtFlushHook, gFtClearHook;
-            import dreads.ftindex : ftMarkDirty, ftFlush, ftOnClear;
+            import dreads.ftindex : ftMarkDirty, ftFlush, ftOnClear, gFtLook;
 
             // With the threads policy an index belongs to who holds its partition; events are told by whoever
             // ran a command, also with none in hand: tShard is the thread then, a partition of somebody else's.
@@ -1960,6 +1960,9 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
                     ftFlush();
             };
             gFtClearHook = &ftOnClear;
+            gFtLook = (scope void delegate() nothrow @nogc look) @trusted nothrow @nogc {
+                (cast(void function(scope void delegate() nothrow) nothrow @nogc)&withDefs)(look);
+            };
             syncNotifyGate();
         }
         gNotifyPublish = (scope const(char)[] chan, scope const(char)[] msg) nothrow{
@@ -9419,17 +9422,6 @@ private void broadcastCommand(ref Conn c, int opcode, uint db, const ref RVal cm
         gRespProto = c.resp3 ? 3 : 2; // other connections ran meanwhile; the merge frames in it
     }
 
-    // The search looks at the definition of the index here as well: with the threads policy another
-    // thread may drop it meanwhile, unless one partition is held.
-    void withDefs(scope void delegate() nothrow look) nothrow
-    {
-        if (!gThreadsPolicy)
-            return look();
-        partBegin(tThread);
-        look();
-        partEnd(tThread);
-    }
-
     // a text FT.SEARCH scores against the whole corpus: phase 1 gathers every
     // shard's statistics (document count, length, term frequencies), phase 2
     // hands their sums to the shards with the query
@@ -9556,6 +9548,32 @@ merge:
         releaseShardPending(pend[sIdx]);
 }
 
+/// The definition of a search index is about to be looked at outside the command that runs on it: to put the
+/// answers together, to see what a user may. With the threads policy every partition has one, and another thread
+/// may drop it meanwhile, so one is held: any that this thread has already, or else one of its own. (A script's
+/// are changed by the thread that serves it alone: that one does not wait for them, with raft it never could.)
+/// `look` must not yield.
+private void withDefs(scope void delegate() nothrow look) nothrow
+{
+    import core.bitop : bsf;
+    import dreads.alloc : gDataSlot;
+    import dreads.shard : tShard;
+
+    if (!gThreadsPolicy || tInPart)
+        return look();
+    immutable shard = tShard, slot = gDataSlot, ours = tOuter | tScriptParts;
+    immutable p = ours != 0 ? cast(uint) bsf(ours) : tThread;
+    if (ours == 0)
+        partLock(p);
+    tShard = p;
+    gDataSlot = p;
+    look();
+    tShard = shard;
+    gDataSlot = slot;
+    if (ours == 0)
+        partUnlock(p);
+}
+
 /// FT.PROFILE on a sharded server: the inner command runs scattered like any
 /// FT.SEARCH / FT.AGGREGATE / FT.HYBRID, then the profile wraps its reply.
 private void ftProfileSharded(ref Conn c, const ref RVal cmd, ref ByteBuffer o, ref Arena arena) nothrow
@@ -9567,7 +9585,9 @@ private void ftProfileSharded(ref Conn c, const ref RVal cmd, ref ByteBuffer o, 
     if (c.shardPendCount > 0)
         flushShardPending(c, o); // (or what was asked before is answered inside the profile)
     RVal[] inner;
-    if (!ftProfileInner(cmd.arr[1 .. $], arena, o, inner))
+    bool good;
+    withDefs(() { good = ftProfileInner(cmd.arr[1 .. $], arena, o, inner); });
+    if (!good)
         return;
     // the inner command as a request (raw RESP + its value)
     ByteBuffer raw;
@@ -9597,7 +9617,7 @@ private void ftProfileSharded(ref Conn c, const ref RVal cmd, ref ByteBuffer o, 
     immutable t0 = MonoTime.currTime;
     broadcastCommand(c, hop, cast(uint) c.dbp.db, ic, raw.data, bk, res);
     immutable ms = cast(double)(MonoTime.currTime - t0).total!"usecs" / 1000.0;
-    ftProfileWrap(cmd.arr[1 .. $], res.data, ms, o, arena);
+    withDefs(() { ftProfileWrap(cmd.arr[1 .. $], res.data, ms, o, arena); });
 }
 
 /// FT.TAGVALS across shards: every array's bulks, sorted and deduped (an

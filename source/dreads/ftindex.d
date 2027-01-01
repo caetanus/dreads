@@ -966,17 +966,30 @@ private FtIndex* findIndex(scope const(char)[] name) @nogc nothrow @trusted
     return null;
 }
 
+/// Runs what looks at a definition outside the command on the index (see withDefs in dreads.server).
+package __gshared void function(scope void delegate() nothrow @nogc look) nothrow @nogc gFtLook;
+
 /// The prefixes of the keys an index (or alias) has; "" for all keys. False: there is no such index.
 bool ftPrefixes(scope const(char)[] name, scope void delegate(scope const(char)[]) @nogc nothrow each) @nogc nothrow @trusted
 {
-    auto ix = findIndex(name);
-    if (ix is null)
-        return false;
-    if (ix.prefixes.length == 0)
-        each("");
-    foreach (p; ix.prefixes)
-        each(p);
-    return true;
+    bool found;
+    void look() @nogc nothrow
+    {
+        auto ix = findIndex(name);
+        if (ix is null)
+            return;
+        found = true;
+        if (ix.prefixes.length == 0)
+            each("");
+        foreach (p; ix.prefixes)
+            each(p);
+    }
+
+    if (gFtLook is null)
+        look();
+    else
+        gFtLook(&look);
+    return found;
 }
 
 /// The same of an FT.CREATE that has not run (`args` as it gets them). Whatever it will refuse may be told anything.
