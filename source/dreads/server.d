@@ -11328,8 +11328,22 @@ private void partTake(uint p) @trusted nothrow @nogc
     atomicStore!(MemoryOrder.raw)(gScriptHolds, tOuter);
 }
 
+private void partSleep() nothrow
+{
+    import core.time : usecs;
+    import vibe.core.core : sleep;
+
+    try
+        sleep(200.usecs);
+    catch (Exception)
+    {
+    }
+}
+
 /// This thread needs a partition that a script has, and cannot go back to its event loop.
 /// The script may need this thread.
+/// (With raft the script may need the event loop of the main thread, to have its writes in the log: there the
+/// fiber sleeps instead, and the others run.)
 pragma(inline, false) private void partHelpScript() @trusted nothrow @nogc
 {
     import dreads.alloc : gDataSlot;
@@ -11340,17 +11354,28 @@ pragma(inline, false) private void partHelpScript() @trusted nothrow @nogc
     import dreads.shard : tShard;
 
     assert(tOuter == 0 && !tScriptIn, "a partition is held: the script may be waiting for it");
-    assert(gReplicator is null || tThread != 0, "raft: the script needs this thread's event loop");
     immutable shard = tShard, slot = gDataSlot, proto = gRespProto, ndb = gNotifyDb, nothing = gWriteNoOp;
     immutable inPart = tInPart, hold = tTrackHold, clock = gClock;
     auto aof = tAof;
     auto conn = gCmdConn, sending = tSending;
     tSending = null;
     tShard = tThread;
-    alias Serve = bool function(uint) nothrow @nogc;
-    immutable served = (cast(Serve)&scriptServeWaiting)(tThread);
+    immutable sleeps = gReplicator !is null && tThread == 0;
+    immutable imported = gImportSourceActive;
+    bool served = true;
+    if (sleeps)
+    {
+        alias Sleep = void function() nothrow @nogc;
+        (cast(Sleep)&partSleep)();
+    }
+    else
+    {
+        alias Serve = bool function(uint) nothrow @nogc;
+        served = (cast(Serve)&scriptServeWaiting)(tThread);
+    }
     tShard = shard;
     tSending = sending;
+    gImportSourceActive = imported;
     if (!served)
         return;
     gDataSlot = slot;
