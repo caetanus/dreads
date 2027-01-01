@@ -7,6 +7,7 @@ module checks.dash_shards;
 import core.sys.posix.signal : SIGTERM;
 import lib;
 import modes;
+import state : info;
 import std.json : JSONValue, parseJSON;
 import std.path : buildPath;
 import vibe.core.net : connectTCP, TCPConnection;
@@ -155,6 +156,9 @@ private void check(Report rep, ushort port, string mode, Server srv)
     size_t tapped; // (each poll takes what is there)
     eventually(() => (tapped += panel(port, "PUBSUB", "TAP").count("tap")) >= 8, 2.seconds, 20.msecs);
     rep.want("tap", tapped, 8);
+    // (without the log: what is written here, over 1 GB in 3 s, uses up the fast part of a disk, and then no
+    // client is answered for seconds, as is right; the log is not what this looks at)
+    ask(port, q("CONFIG", "SET", "appendonly", "no"));
     auto said = new Report;
     tapping(port, cs, said);
     if (!said.ok)
@@ -163,6 +167,9 @@ private void check(Report rep, ushort port, string mode, Server srv)
         rep.fail("PUBSUB TAP amid publishes: " ~ said.why);
         return;
     }
+    ask(port, q("CONFIG", "SET", "appendonly", "yes"));
+    if (!eventually(() => cs[0].info("persistence", "aof_enabled") == "1" && cs[0].info("persistence", "aof_rewrite_in_progress") == "0"))
+        rep.fail("the log did not come back");
     srv.stop(SIGTERM);
     srv.start.up;
     // (the dashboard comes up after the server)
