@@ -1155,12 +1155,13 @@ public struct Keyspace
                     : gExpireReapHook(k, cast(ubyte) db);
                 if (reapNow)
                 {
-                    disarmExpire(k, o.expireAtMs);
-                    disarmSubExpire(k);
-                    d.del(k);
+                    // (told before it goes: SCAN and the eviction ask with the key's own bytes)
                     notifyKeyspaceEvent(NClass.expired, "expired", k);
                     if (gTrackInvalidateHook !is null)
                         gTrackInvalidateHook(k); // invalidate client-side caches
+                    disarmExpire(k, o.expireAtMs);
+                    disarmSubExpire(k);
+                    d.del(k);
                     gExpiredKeys++;
                 }
                 return null;
@@ -1186,10 +1187,10 @@ public struct Keyspace
                     gTrackInvalidateHook(k); // the key changed: WATCH, client-side caches
                 if (o.hash.length == 0)
                 {
+                    notifyKeyspaceEvent(NClass.generic, "del", k); // (before it goes, as above)
                     disarmExpire(k, o.expireAtMs);
                     disarmSubExpire(k);
                     d.del(k);
-                    notifyKeyspaceEvent(NClass.generic, "del", k);
                     return null;
                 }
             }

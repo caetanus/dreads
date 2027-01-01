@@ -18669,8 +18669,8 @@ private bool evictOneVictim(ref Keyspace ks, bool volatileOnly, EvictBy by) noth
     noteEvicted(victim);
     if (auto v = ks.d.get(victim))
         ks.disarmExpire(victim, v.expireAtMs);
+    noteWriteKey(victim); // (`victim` is the key's own bytes)
     ks.d.del(victim);
-    noteWriteKey(victim);
     return true;
 }
 
