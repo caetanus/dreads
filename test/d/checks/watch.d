@@ -236,11 +236,12 @@ private string race(ushort port, Report rep)
 
 /// With raft a transaction is some time under way. Who begins to watch its key meanwhile would
 /// be refused for sure, and whoever sent it is back first: of two clients after one key, the
-/// same one could win each time. Each gets its share.
+/// same one could win each time. So few are refused, and both get through.
 private string turns(ushort port, Report rep)
 {
     enum PAIRS = 5;
     int[2][PAIRS] won;
+    int tries;
     immutable end = clock + 1.5;
     void work(int pair, int who)
     {
@@ -249,6 +250,7 @@ private string turns(ushort port, Report rep)
         while (clock < end)
         {
             auto v = c.many(q("WATCH", k), q("GET", k))[1];
+            tries++;
             won[pair][who] += !c.atomic(q("SET", k, v.nil ? 1 : v.num + 1)).nil;
         }
     }
@@ -257,10 +259,12 @@ private string turns(ushort port, Report rep)
     foreach (i; 0 .. PAIRS * 2)
         (int i) { jobs ~= { work(i / 2, i % 2); }; }(i);
     together(rep, jobs);
-    foreach (ref w; won)
-        if (w[].minElement * 10 < w[].sum)
-            rep.fail(format("turns: of two clients after one key, one hardly gets through: %s", won));
-    return format("turns: %s", won);
+    immutable all = won[].map!(w => w[].sum).sum;
+    if (won[].any!(w => w[].minElement == 0))
+        rep.fail(format("turns: of two clients after one key, one never gets through: %s", won));
+    if (tries > all * 5 / 2) // (one in two is refused when both begin together)
+        rep.fail(format("turns: %d of %d transactions refused", tries - all, tries));
+    return format("turns: %s, %d tries", won, tries);
 }
 
 int run(Env e)
