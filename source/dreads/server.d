@@ -1630,6 +1630,16 @@ private void askOwners(ulong owners, bool verify, const(ByteBuffer)* recs,
     }
 }
 
+/// What the log's shard sends on to the owner of some keys to watch: with how far the
+/// log is applied.
+private void watchPlaced(ref ByteBuffer b, scope const(ubyte)[] recs) nothrow @trusted
+{
+    immutable ulong place = gReplicator.appliedIndex;
+    b.appendByte(2);
+    b.append((&place)[0 .. 1]);
+    b.append(recs);
+}
+
 /// WATCH key [key ...]
 private void watchKeys(ref Conn c, scope const(RVal)[] keys) nothrow @trusted
 {
@@ -1637,6 +1647,14 @@ private void watchKeys(ref Conn c, scope const(RVal)[] keys) nothrow @trusted
     import dreads.slots : keyToSlot;
 
     immutable db = cast(ushort) c.dbp.db;
+    if (!sharded() && gReplicator !is null)
+    {
+        ulong last = 0;
+        foreach (ref k; keys)
+            last = larger(last, unitUnderWay(cast(uint) watchBucket(k.str)));
+        if (last)
+            gReplicator.awaitSettled(last);
+    }
     immutable first = c.watched.length;
     ulong remote = 0;
     next: foreach (ref k; keys)
@@ -5643,16 +5661,22 @@ private void shardDrainLoop() nothrow
             }
             else if (p.length > 1)
             {
-                immutable ulong place = gReplicator.appliedIndex;
+                ulong last = 0;
+                size_t at = 1;
+                WatchedKey k;
+                while (nextWatched(p, at, k))
+                    last = larger(last, unitUnderWay(cast(uint) watchBucket(k.key)));
                 ByteBuffer b; // on the stack: an enqueue may yield
-                b.appendByte(2);
-                b.append((&place)[0 .. 1]);
-                b.append(p[1 .. $]);
-                if (!shardTryEnqueue(p[0], b.data, tag, meta, ShardMsg.watch))
-                    runTask(function (immutable(ubyte)[] m, uint to, size_t t, ulong rq) nothrow {
-                        shardEnqueue(to, m, cast(void*) t, rq, ShardMsg.watch);
+                watchPlaced(b, p[1 .. $]);
+                if (last || !shardTryEnqueue(p[0], b.data, tag, meta, ShardMsg.watch))
+                    runTask(function (immutable(ubyte)[] recs, ulong last, uint to, size_t t, ulong rq) nothrow {
+                        if (last)
+                            gReplicator.awaitSettled(last);
+                        ByteBuffer m;
+                        watchPlaced(m, recs);
+                        shardEnqueue(to, m.data, cast(void*) t, rq, ShardMsg.watch);
                         shardWake(to);
-                    }, b.data.idup, cast(uint) p[0], cast(size_t) tag, meta);
+                    }, p[1 .. $].idup, last, cast(uint) p[0], cast(size_t) tag, meta);
                 shardWake(p[0]);
             }
         }
@@ -7789,6 +7813,24 @@ private bool unitMayRun(scope const(ubyte)[] raw) nothrow @trusted
             }, () {})(q.arr);
     }
     return true;
+}
+
+private ulong larger(ulong a, ulong b) @nogc nothrow pure @safe
+{
+    return a > b ? a : b;
+}
+
+/// (leader, main thread) The last transaction under way that writes to a key of this
+/// group, by its number (0: none). A client that begins to watch such a key now would
+/// be refused for sure: it waits for that one first (awaitSettled). So it reads what
+/// that one wrote, and begins no later than whoever sent it, who would otherwise always
+/// be back first and win again.
+private ulong unitUnderWay(uint bucket) nothrow @nogc @trusted
+{
+    if (tUnitWrites is null || !gReplicator.isLeader)
+        return 0;
+    immutable n = tUnitWrites[bucket % WATCH_BUCKETS];
+    return n > gReplicator.proposed - gReplicator.unapplied ? n : 0;
 }
 
 // In a snapshot: WATCH <all> <each bucket>, in binary.
@@ -15935,6 +15977,7 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
             if (c.pendingCount > 0) // its own writes on their way through the raft log
                 flushPending(c, o);
             watchKeys(c, cmd.arr[1 .. $]);
+            afterWait(c);
             repSimple(o, "OK");
         }
         return true;
