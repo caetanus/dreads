@@ -195,8 +195,12 @@ public ParseStatus parseCommand(scope const(ubyte)[] buf, ref size_t pos, ref Ar
         return ParseStatus.incomplete;
     if (buf[pos] == '*')
         return parseArray!true(buf, pos, arena, cmd, 0);
-    // a command in a line, as somebody types it: logs have it as it came
-    immutable st = parseValue(buf, pos, arena, cmd);
+    // a command in a line, as somebody typed it: logs have it as it came. With a quote in it, it is from a
+    // version that knew nothing of them (up to 0.13.1; the others write it as RESP): a character like any other
+    import std.algorithm.comparison : among;
+
+    immutable st = buf[pos].among('+', '-', ':', '$') ? parseValue(buf, pos, arena, cmd) : parseInline!false(
+            buf, pos, arena, cmd);
     return st == ParseStatus.ok && (cmd.type != RType.Array || cmd.arr.length == 0) ? ParseStatus.protocolError : st;
 }
 
@@ -217,6 +221,13 @@ unittest
     assert(parseCommand(cast(const(ubyte)[]) "*3\r\n+SET\r\n-a\r\n+b\r\n", pos, a, c) == ParseStatus.ok && c.arr[2].str == "b");
     pos = 0;
     assert(parseCommand(cast(const(ubyte)[]) "SET a b\r\n", pos, a, c) == ParseStatus.ok && c.arr.length == 3 && c.arr[2].str == "b");
+    // what versions without quotes wrote
+    foreach (t; [`don't`, `"a`, `"\x41\n"`, `'a'b`, `"`])
+    {
+        pos = 0;
+        assert(parseCommand(cast(const(ubyte)[])("SET a " ~ t ~ "\r\n"), pos, a, c) == ParseStatus.ok && pos == t.length + 8);
+        assert(c.arr.length == 3 && c.arr[2].str == t);
+    }
 }
 
 @hotText
@@ -372,7 +383,7 @@ public void repProtocolError(ref ByteBuffer o, scope const(ubyte)[] buf) @nogc n
 // into the buffer. Capped like Redis to reject an unbounded line with no newline.
 private enum MAX_INLINE = 64 * 1024;
 
-private ParseStatus parseInline(scope const(ubyte)[] buf, ref size_t pos,
+private ParseStatus parseInline(bool quotes = true)(scope const(ubyte)[] buf, ref size_t pos,
         ref Arena arena, out RVal val) @nogc nothrow
 {
     size_t nl = pos;
@@ -389,14 +400,15 @@ private ParseStatus parseInline(scope const(ubyte)[] buf, ref size_t pos,
         return c == ' ' || c == '\t';
     }
 
-    foreach (c; buf[pos .. stop])
-        if (c == '"' || c == '\'')
-        {
-            immutable st = parseQuoted(buf[pos .. stop], arena, val);
-            if (st == ParseStatus.quoted)
-                pos = nl + 1;
-            return st;
-        }
+    static if (quotes)
+        foreach (c; buf[pos .. stop])
+            if (c == '"' || c == '\'')
+            {
+                immutable st = parseQuoted(buf[pos .. stop], arena, val);
+                if (st == ParseStatus.quoted)
+                    pos = nl + 1;
+                return st;
+            }
 
     size_t count = 0, i = pos;
     while (i < stop) // count whitespace-separated tokens

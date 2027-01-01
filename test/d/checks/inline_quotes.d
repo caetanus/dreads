@@ -1,5 +1,7 @@
 /// Commands typed as a line, with quotes: what they mean, by whichever shard, in a transaction, and after a
-/// restart, that has them from the log. [MODE,...]
+/// restart, that has them from the log. And a log of up to v0.13.1, which took a quote for a character like any
+/// other and wrote the line as it came. (Up to v0.13.16 such a line was left out, and with one quote alone the
+/// server never came up.) [MODE,...]
 module checks.inline_quotes;
 
 import lib, raw;
@@ -58,4 +60,31 @@ private void one(Env e, string mode, ushort port, Report rep)
     s.start;
     s.up;
     all("after a restart");
+    s.stop;
+
+    import std.file : mkdirRecurse, rmdirRecurse, exists, write;
+
+    auto dir = e.dir.buildPath("inline-old-" ~ mode);
+    if (dir.exists)
+        dir.rmdirRecurse;
+    dir.mkdirRecurse;
+    write(dir.buildPath("dreads.aof"), "*2\r\n$6\r\nSELECT\r\n$1\r\n0\r\nSET a 1\r\nset q \"\\x41\\n\"\r\nSET one don't\r\n"
+            ~ "RPUSH l a \"b c\" 'd\r\n\"SET\" no 1\r\nSET \"k\" 'v'\r\n*3\r\n$3\r\nSET\r\n$4\r\nlast\r\n$1\r\n2\r\n");
+    auto old = new Server(e.bin, dir, port);
+    old.opts = s.opts;
+    old.start;
+    old.up;
+    scope (exit) old.stop;
+    void had(string when)
+    {
+        auto r = new Client(port);
+        rep.want(when, [r("GET", "a"), r("GET", "q"), r("GET", "one"), r("LRANGE", "l", "0", "-1"), r("GET", `"k"`), r("GET", "last"), r("DBSIZE")].map!(x => x.toString).array,
+            ["1", `"\x41\n"`, "don't", `[a, "b, c", 'd]`, "'v'", "2", ":6"]);
+    }
+
+    had("a log of old");
+    old.stop;
+    old.start;
+    old.up;
+    had("the same, once more");
 }
