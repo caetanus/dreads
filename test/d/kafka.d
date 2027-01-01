@@ -217,11 +217,11 @@ final class Kafka
     }
 
     /// One request for some partitions, each from an offset; what came, by partition.
-    Fetched[int] fetch(string topic, long[int] from, int wait = 100)
+    Fetched[int] fetch(string topic, long[int] from, int wait = 100, int most = 1 << 20)
     {
         string parts;
         foreach (p, at; from)
-            parts ~= be(p, 4) ~ be(at, 8) ~ be(1 << 20, 4);
+            parts ~= be(p, 4) ~ be(at, 8) ~ be(most, 4);
         auto r = call(FETCH, 3, be(-1, 4) ~ be(wait, 4) ~ be(1, 4) ~ be(50 << 20, 4) ~ be(1, 4) ~ str(topic) ~ be(from.length, 4) ~ parts);
         r.i32; // throttle
         enforce(r.i32 == 1 && r.text == topic, "a response to another fetch");
