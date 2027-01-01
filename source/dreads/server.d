@@ -6615,38 +6615,34 @@ private int kafkaFetchDirect(scope const(char)[] key, long from, int maxN,
     auto obj = ks.lookupTyped(key, ObjType.list, wrong);
     if (wrong || obj is null || maxN <= 0 || from < 0)
         return 0;
-    // Per-thread resume-cursor cache: a sequential consumer fetching offsets
-    // 0, 16384, 32768... would otherwise pay an O(from) head seek per fetch
-    // (quadratic over the partition — a 12M-record drain never finishes).
-    // Keyed by key hash; epoch-validated inside walkRangeHinted, so a stale
-    // or colliding entry degrades to the head walk, never to wrong bytes.
-    static struct FetchCursor
-    {
-        ulong kh;
-        ListSeekHint h;
-    }
-
-    static FetchCursor[64] tFetchCur; // TLS
+    // Where each reader goes on: one that reads on and on would otherwise pay O(from) for
+    // each fetch, quadratic over the partition. It is found by the partition and the offset
+    // where the last fetch ended, so any number of readers have theirs; what is found holds
+    // or is not used (walkRangeHinted).
+    static ListSeekHint[256] tFetchCur; // TLS
     ulong kh = 1469598103934665603UL;
     foreach (ch; key)
     {
         kh ^= ch;
         kh *= 1099511628211UL;
     }
-    auto ce = &tFetchCur[cast(size_t)(kh & 63)];
-    if (ce.kh != kh)
+    static ref ListSeekHint place(ulong kh, size_t at) @nogc nothrow
     {
-        ce.kh = kh;
-        ce.h = ListSeekHint.init;
+        immutable x = (kh ^ at) * 0x9E37_79B9_7F4A_7C15UL;
+        return tFetchCur[cast(size_t)(x >> 56)];
     }
+
+    auto h = place(kh, cast(size_t) from);
     int cnt = 0;
-    cast(void) obj.list.walkRangeHinted(ce.h, from, cast(size_t) maxN,
+    cast(void) obj.list.walkRangeHinted(h, from, cast(size_t) maxN,
             (const(char)[] v) @nogc nothrow {
         if (sink(cast(const(ubyte)[]) v) != 0)
             return 1; // sink asked to stop (budget filled)
         cnt++;
         return 0;
     });
+    if (cnt)
+        place(kh, h.idx) = h;
     return cnt;
 }
 
