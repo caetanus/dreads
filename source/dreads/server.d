@@ -10451,7 +10451,11 @@ private void flushShardPending(ref Conn c, ref ByteBuffer o,
     // commands still sitting in staging), and the whole batch travels in one
     // cross-core cache-line handoff instead of one per command.
     if (gThreadsPolicy && (!c.inExec || gReplicator !is null) && partsWaitScript(c.shardTouch))
+    {
         afterWait(c);
+        if (!inCommand) // (the end of a batch: nobody would take it back, and the connection may end)
+            gCmdConn = null;
+    }
     auto t = c.shardTouch;
     c.shardTouch = 0;
     while (t)
@@ -13709,6 +13713,8 @@ private void serveClient(TCPConnection tcp, bool tlsMode = false) nothrow
             atomicOp!"-="(gBlockedClients, 1);
         }
         waitPurgeConn(c); // drop any lingering block-waiter entries (no dangling c)
+        if (gCmdConn is c)
+            gCmdConn = null;
         if (c.clusterProxy !is null)
         {
             import dreads.cluster : ClientProxy, proxyClose;
