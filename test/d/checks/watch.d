@@ -47,7 +47,8 @@ private Case[] CASES()
 /// What EXEC says to a transaction on the watched key `k`, when that is not as it must be.
 private string wrong(const Case c, string k, Client a, Client b)
 {
-    string[] on(const string[] cmd) { return cmd.map!(x => x == "K" ? k : x == "{K}b" ? "{" ~ k ~ "}b" : x).array; }
+    int life = 40; // (ms: what runs out is written "40")
+    string[] on(const string[] cmd) { return cmd.map!(x => x == "K" ? k : x == "{K}b" ? "{" ~ k ~ "}b" : x == "40" ? life.to!string : x).array; }
 
     immutable expires = c.name.startsWith("ran out");
     for (int tries;; tries++)
@@ -61,16 +62,18 @@ private string wrong(const Case c, string k, Client a, Client b)
                 a(on(x));
         if (a("WATCH", k) != "OK")
             return "WATCH refused";
-        // what runs out in 40 ms must still be there when WATCH is answered: on a busy machine
-        // it may not be, and then there is nothing to notice
-        if (!expires || clock - t0 < .03)
+        // what runs out must still be there when WATCH is answered: where the disk takes its time
+        // (raft: each write waits for it) it may not be, and then there is nothing to notice
+        if (!expires || clock - t0 < life * .00075)
             break;
         a("UNWATCH");
         if (tries == 50)
-            return "machine too slow for this case";
+            return format("machine too slow for this case (%d ms)", life);
+        if (tries % 5 == 4 && life < 1000)
+            life *= 2;
     }
     if (expires)
-        sleep(60.msecs); // (to look whether it is gone would be to read it)
+        sleep((life + 20).msecs); // (to look whether it is gone would be to read it)
     foreach (x; c.after)
     {
         auto r = b(on(x));
