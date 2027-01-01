@@ -74,6 +74,9 @@ final class Report
     /// Nothing failed.
     bool ok() { return bad.length == 0; }
 
+    /// What failed, in one line.
+    string why() { return bad.join("; "); }
+
     /// Print the outcome; the exit code.
     int end(string name)
     {
