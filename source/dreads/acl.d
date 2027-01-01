@@ -1680,8 +1680,8 @@ private bool[gCmdCats.length] buildMultiKey()
         if (i < 0)
             continue;
         seen[i]++;
-        // last<0 = variadic to end; step>1 = strided (MSET) — both multi-key.
-        if (ks.last < 0 || ks.step > 1 || seen[i] > 1)
+        // last<0 = variadic to end; last>0 = that many more (LCS); step>1 = strided (MSET)
+        if (ks.last != 0 || ks.step > 1 || seen[i] > 1)
             t[i] = true;
     }
     foreach (ref ks; gCmdKeyNumSpecs) // numkeys N k1..kN
