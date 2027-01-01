@@ -153,6 +153,8 @@ private void standalone(Env e, string name, ushort port, Report rep)
     order(port, rep);
     fairness(e, port, rep);
     auto c = new Client(port), k = new Client(port);
+    if (name.startsWith("onecpu"))
+        turns(port, rep);
     unending(port, shards, c, k, rep);
 
     // a blocked client never sees what a script pushed and took back
@@ -199,6 +201,28 @@ private void standalone(Env e, string name, ushort port, Report rep)
         rep.fail("it does not stop");
     else
         rep.want("exit code", s.code, 0);
+}
+
+/// ... and not by luck: with one CPU each of them has its turn after a script or two. (With --threads up to
+/// v0.13.15 200 SETs took many seconds, for the key was free only for an instant between two scripts.)
+private void turns(ushort port, Report rep)
+{
+    double[] took;
+    foreach (_; 0 .. 5)
+    {
+        auto w = new Busy(port, 8, 16, eval("for i=1,20 do redis.call('GET',KEYS[1]) end return 1", ["fair"]));
+        scope (exit) w.end(rep, "turns");
+        sleep(100.msecs);
+        Client[4] cs;
+        foreach (ref c; cs)
+            c = new Client(port);
+        immutable t = clock;
+        foreach (i; 0 .. 200)
+            rep.want("SET among scripts", cs[i % 4]("SET", "fair", i).toString, "OK");
+        took ~= clock - t;
+    }
+    if (took.sort[3] > 1.5)
+        rep.fail(format("200 SETs, one after the other, among a queue of scripts took %(%.1f, %) s", took));
 }
 
 /// A script without end: the server answers PING, holds the key's clients, obeys KILL.

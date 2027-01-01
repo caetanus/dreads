@@ -42,6 +42,9 @@ public __gshared void function() nothrow gHoldReleased;
 /// Hops put aside during a hold and not replayed yet (the server's count).
 public __gshared bool function() nothrow gHoldBacklog;
 
+/// Threads policy: lets those who have been waiting for the last script go before the next one.
+public __gshared void function() nothrow gPartsTurn;
+
 private uint tHoldGen; // which script holds (or last held) this shard
 private uint tHoldWaiters; // fibers in scriptHoldWait
 private MonoTime tLastTurn;
@@ -113,6 +116,8 @@ public void scriptHoldTurn() nothrow
 {
     import vibe.core.core : yield;
 
+    if (gPartsTurn !is null)
+        gPartsTurn();
     scriptHoldEnd(); // its requester may not have run yet
     immutable now = MonoTime.currTime;
     bool backlog = gHoldBacklog !is null && gHoldBacklog();

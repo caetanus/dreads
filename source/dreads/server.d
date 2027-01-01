@@ -22,7 +22,7 @@ import vibe.core.core : runEventLoop, runTask, setTimer, yield;
 import dreads.listen : listenTCP, tryListenTCP;
 import vibe.core.net : TCPConnection, connectTCP, TCPListenOptions;
 import vibe.core.stream : IOMode;
-import vibe.core.sync : LocalManualEvent, TaskMutex, createManualEvent;
+import vibe.core.sync : LocalManualEvent, ManualEvent, TaskMutex, createManualEvent, createSharedManualEvent;
 import vibe.core.task : Task;
 
 import dreads.acl : AclUser, aclUser, aclInit, aclCheckPassword, aclGetOrCreate,
@@ -11296,7 +11296,11 @@ private void partLock(uint p) @trusted nothrow @nogc
         if (v == PART_SCRIPT)
             partHelpScript();
         if ((spins & 0xFFF) == 0xFFF)
+        {
+            if (v == PART_SCRIPT)
+                atomicStore!(MemoryOrder.raw)(gPartSpun, true);
             Thread.yield(); // more threads than cores: let the holder run
+        }
         else
             pause();
     }
@@ -11317,6 +11321,48 @@ private enum int PART_SCRIPT = 2; // PartLock.w: a script has it, for as long as
 private align(64) shared ulong gScriptHolds; // the partitions it has
 private ulong tScriptParts; // TLS: ditto, on the script's thread, between two of its calls
 private bool tScriptIn; // TLS: a call of it is being served
+
+// Between two scripts the partitions are free for an instant only, and with an endless queue of scripts a client
+// that looks now and then may miss it for seconds. So who has waited for a while says so, is woken when a script
+// ends, and the next script lets it go first (partsTurn).
+private align(64) shared int gPartWaiters; // the fibers that are waiting so
+private shared uint gPartWaited; // how many have got through since the start
+private shared bool gPartSpun; // somebody without its event loop is waiting, too
+private __gshared shared(ManualEvent) gPartsFree;
+
+private void partsTurn() nothrow
+{
+    import core.atomic : atomicExchange;
+    import core.time : MonoTime, msecs, usecs;
+    import vibe.core.core : sleep;
+
+    immutable n = atomicLoad(gPartWaiters);
+    immutable spun = atomicLoad!(MemoryOrder.raw)(gPartSpun) && atomicExchange(&gPartSpun, false);
+    if ((n <= 0 && !spun) || tOuter != 0 || tInPart)
+        return;
+    immutable had = atomicLoad(gPartWaited);
+    immutable until = MonoTime.currTime + 5.msecs; // (one that does not come is not waited for)
+    do
+    {
+        try
+            sleep(50.usecs);
+        catch (Exception)
+        {
+        }
+        if (atomicLoad(gPartWaiters) <= 0 || cast(int)(atomicLoad(gPartWaited) - had) >= n)
+            return;
+    }
+    while (MonoTime.currTime < until);
+}
+
+/// Sleep until a script ends, as one of gPartWaiters.
+private void partsSleep() nothrow
+{
+    immutable ec = gPartsFree.emitCount;
+    if (atomicLoad(gScriptHolds) == 0)
+        return;
+    cast(void) gPartsFree.waitUninterruptible(5.msecs, ec);
+}
 
 /// False: a script has it.
 private bool partLockUnlessScript(uint p) @trusted nothrow @nogc
@@ -11434,18 +11480,33 @@ pragma(inline, true) private bool partsWaitScript(ulong mask) nothrow
 
 pragma(inline, false) private bool partsWaitSlow(ulong mask) nothrow
 {
-    import core.atomic : pause;
+    import core.atomic : atomicOp, pause;
     import core.time : MonoTime, msecs, usecs;
     import vibe.core.core : sleep;
 
     assert(tOuter == 0 && !tInPart);
-    bool slept;
+    bool slept, waits; // `waits`: it is one of gPartWaiters
+    scope (exit)
+        if (waits)
+        {
+            cast(void) atomicOp!"+="(gPartWaited, 1);
+            cast(void) atomicOp!"-="(gPartWaiters, 1);
+        }
     while (gReplicator !is null && tThread == 0) // (which serves the script, but not from here)
     {
-        try
-            sleep(200.usecs);
-        catch (Exception)
+        if (waits)
+            partsSleep();
+        else
         {
+            try
+                sleep(200.usecs);
+            catch (Exception)
+            {
+            }
+            waits = slept;
+            slept = true;
+            if (waits)
+                cast(void) atomicOp!"+="(gPartWaiters, 1);
         }
         if ((atomicLoad!(MemoryOrder.raw)(gScriptHolds) & mask) == 0)
         {
@@ -11470,11 +11531,20 @@ pragma(inline, false) private bool partsWaitSlow(ulong mask) nothrow
                 pause();
             }
         while (MonoTime.currTime < until);
-        try
-            sleep(1.msecs);
-        catch (Exception)
+        if (waits)
+            partsSleep();
+        else if (slept)
         {
+            waits = true;
+            cast(void) atomicOp!"+="(gPartWaiters, 1);
+            partsSleep();
         }
+        else
+            try
+                sleep(1.msecs);
+            catch (Exception)
+            {
+            }
         slept = true;
     }
 }
@@ -11568,6 +11638,8 @@ private void scriptPartsDone() nothrow @trusted
         partUnlock(cast(uint) bsf(m));
     if (gAofGroup)
         aofGateLeave();
+    if (atomicLoad(gPartWaiters) > 0)
+        gPartsFree.emit();
 }
 
 /// Scripts under the threads policy: what dreads.scripting asks of the server.
@@ -11591,6 +11663,12 @@ private void installScriptPartHooks() nothrow
         return BroadcastKind.none;
     }
 
+    {
+        import dreads.hold : gPartsTurn;
+
+        gPartsFree = createSharedManualEvent();
+        gPartsTurn = &partsTurn;
+    }
     gScriptInParts = &scriptCallInParts;
     if (gConfig.raftNodeId != 0)
         gScriptShardPropose = (scope const(ubyte)[] raw, ushort db, ref ByteBuffer reply) nothrow {
