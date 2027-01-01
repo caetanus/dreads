@@ -112,6 +112,7 @@ int run(Env e)
             live(rep, am, ma);
             define(rep, am, ma);
             atOnce(rep, am, ma);
+            noes(rep, ma);
             rights(rep, port, ma);
         }, ["--amqp-port", at(2), "--management-port", at(6)]) != 0;
     }
@@ -271,6 +272,37 @@ private void atOnce(Report rep, ushort am, ushort ma)
     rep.want("at once", right, 200);
     rep.want("none is left", http(ma, "GET", "/queues?columns=name").json.array.filter!(x => x["name"].str.startsWith("c")).array.length, 0);
     rep.want("nor a connection", http(ma, "GET", "/connections").body_, "[]");
+}
+
+/// Many refused at once, while the server's collector has much to do: each is told why.
+private void noes(Report rep, ushort ma)
+{
+    import core.time : MonoTime;
+
+    immutable end = MonoTime.currTime + 3.seconds;
+    size_t told;
+    void no(int i)
+    {
+        immutable name = format("none%d", i);
+        while (MonoTime.currTime < end)
+        {
+            auto r = http(ma, "POST", "/bindings/%2F/e/amq.direct/q/" ~ name, `{"routing_key":"k"}`);
+            if (r.code != 404 && r.code != 400)
+                return rep.fail(format("a binding of %s: %d %s", name, r.code, r.body_));
+            told++;
+        }
+    }
+
+    void look()
+    {
+        while (MonoTime.currTime < end)
+            http(ma, "GET", "/definitions");
+    }
+
+    auto all = 16.iota.map!(i => guard(rep, { no(i); })).array ~ 8.iota.map!(_ => guard(rep, { look(); })).array;
+    foreach (t; all)
+        t.join;
+    rep.want("refused at once, often enough", told > 100, true);
 }
 
 /// It changes nothing that who asks may not change.
