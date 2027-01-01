@@ -177,6 +177,9 @@ private void one(Report rep, string mode, ushort port, Server s, uint seed)
     // the waits: it wakes when something is old enough, whether anybody writes or not
     c("XGROUP", "CREATE", "w", "g", "$", "MKSTREAM");
     c("XADD", "w", "1-1", "f", "v");
+    // (given out no earlier than this: with raft the time is that of the entry, and until the answer
+    // comes, with the log on the disk, a good part of the 300 ms may be over)
+    auto due = clock;
     c("XREADGROUP", "GROUP", "g", "ann", "STREAMS", "w", ">");
     foreach (block; [0, 5000])
     {
@@ -186,8 +189,9 @@ private void one(Report rep, string mode, ushort port, Server s, uint seed)
         rep.want("given after a wait", r.toString.startsWith("[[w, [[1-1, [f, v], :"), true);
         if (rep.ok && r.a[0].a[1].a[0].a[2].num < 300)
             rep.fail("given before its time: " ~ r.toString);
-        if (took < .2 || took > 1.5)
-            rep.fail(format("BLOCK %d CLAIM 300 took %.0f ms", block, took * 1e3));
+        due += .3;
+        if (t + took < due - .002 || took > 1.5)
+            rep.fail(format("BLOCK %d CLAIM 300 took %.0f ms, %.0f ms from when it could be given", block, took * 1e3, (t + took - due) * 1e3));
     }
     immutable t = clock;
     rep.want("nothing old enough", c("XREADGROUP", "GROUP", "g", "bob", "BLOCK", 200, "CLAIM", 60_000, "STREAMS", "w", ">").toString, "nil");
