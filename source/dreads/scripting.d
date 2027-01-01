@@ -334,17 +334,21 @@ private struct BridgeCtx
 package ulong gPendingScriptUser;
 private ulong gPoolScriptUser; // Lua-thread-local copy, taken from the request
 
-/// Server hook: which user is about to run a script (0 to disable enforcement).
+/// Server hook: which user is about to run a script (0 to disable enforcement). To be called right before the
+/// script, with no wait in between: another connection of the thread may say its own there.
 public void scriptSetPendingUser(ulong userId) nothrow @nogc
 {
     gPendingScriptUser = userId;
 }
 
+/// Nobody has this id: a script of which it was not said whose it is may do nothing.
+public enum ulong SCRIPT_NOBODY = ulong.max;
+
 // Pointer to the EVAL/FCALL caller's tot-cmds counter. Each redis.call a script
 // makes is a processed command on the caller (Redis counts it in the client's
-// command stats). Set right before the script runs, cleared right after; the pool
-// request captures it, like gPendingScriptUser. The Conn outlives the script: its
-// fiber is waiting for the reply.
+// command stats). Set right before the script runs, and taken by it (or it would
+// be there for the next, when the Conn may be gone). The Conn outlives the script:
+// its fiber is waiting for the reply.
 package ulong* gScriptCallerCmds;
 
 /// Server hook: the caller's tot-cmds counter for the script about to run (null off).
@@ -2482,6 +2486,10 @@ public void luaExecOnPool(LuaReqKind kind, scope const(RVal)[] args, bool bySha,
 {
     import dreads.replicator : gReplicator;
 
+    auto callerCmds = gScriptCallerCmds; // (these first: making room may wait)
+    immutable callerTrack = gScriptCallerTrack;
+    gScriptCallerCmds = null;
+    gScriptCallerTrack = 0;
     if (gScriptInParts !is null)
         tScriptNoRoom = false;
     // (a script with flags is refused as a whole where there is no room)
@@ -2498,9 +2506,8 @@ public void luaExecOnPool(LuaReqKind kind, scope const(RVal)[] args, bool bySha,
     slot.clientResp = gRespProto; // this thread's TLS: this connection's level
     slot.shard = tShard;
     slot.noRoom = tScriptNoRoom;
-    slot.callerCmds = gScriptCallerCmds;
-    slot.callerTrack = gScriptCallerTrack;
-    gScriptCallerTrack = 0;
+    slot.callerCmds = callerCmds;
+    slot.callerTrack = callerTrack;
     encodeCmd(slot.args, args);
     slot.ready = false;
     slot.releaseGen = 0;
@@ -2611,7 +2618,9 @@ private bool routeToPool(LuaReqKind kind, scope const(RVal)[] args, ref Keyspace
     auto dbi = cast(size_t) ks.db;
     if (dbi >= NUM_DBS)
         dbi = 0;
-    luaExecOnPool(kind, args, bySha, readOnly, cast(ushort) dbi, detNow(), gPendingScriptUser, o);
+    immutable user = gPendingScriptUser;
+    gPendingScriptUser = SCRIPT_NOBODY; // taken
+    luaExecOnPool(kind, args, bySha, readOnly, cast(ushort) dbi, detNow(), user, o);
     return true;
 }
 

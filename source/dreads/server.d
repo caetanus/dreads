@@ -3284,12 +3284,16 @@ private ulong takeHopTrack() @nogc nothrow
     return t;
 }
 
-/// The script `c` is about to run reads for it, and writes for it.
-private void trackScript(ref Conn c) nothrow
+/// `c` runs a script now: its permissions, its reads and writes, its count of commands. Nothing may wait
+/// between this and the script.
+private void scriptIsOf(ref Conn c) nothrow
 {
-    import dreads.scripting : gScriptCallerTrack;
+    import dreads.acl : gAclActive;
+    import dreads.scripting : gLuaPoolUp, gScriptCallerTrack, SCRIPT_NOBODY, scriptSetCallerCmds;
     import dreads.shard : tShard;
 
+    scriptSetPendingUser(!gAclActive ? 0 : c.user is null ? SCRIPT_NOBODY : c.user.id);
+    scriptSetCallerCmds(gLuaPoolUp ? &c.totCmds : null);
     gScriptCallerTrack = c.tracking ? trackTag(c) | cast(ulong) tShard << TRACK_SHARD : 0;
 }
 
@@ -10438,6 +10442,8 @@ private void flushShardPending(ref Conn c, ref ByteBuffer o,
         shardWake, tShard;
     import core.bitop : bsf;
 
+    immutable inCommand = gCmdConn is (() @trusted => &c)();
+    bool waited;
     // Ship every owner's staged batch as ONE ring slot, then wake — once each.
     // The push must come first (a wake with an empty ring is a lost signal for
     // commands still sitting in staging), and the whole batch travels in one
@@ -10469,6 +10475,7 @@ private void flushShardPending(ref Conn c, ref ByteBuffer o,
             auto ec = p.done.emitCount;
             if (p.ready)
                 break;
+            waited = true;
             try
                 p.done.wait(ec);
             catch (Exception)
@@ -10486,6 +10493,8 @@ private void flushShardPending(ref Conn c, ref ByteBuffer o,
     }
     c.shardPendCount = 0;
     c.raftStaged = false;
+    if (waited && inCommand) // (others had their turn meanwhile)
+        afterWait(c);
 }
 
 // Ship a same-slot transaction to its key-owner shard as ONE unit (phase
@@ -15941,10 +15950,8 @@ private bool handleCommandFull(ref Conn c, const ref RVal cmd, scope const(ubyte
     // (Key/channel-pattern checks are a follow-up; command-level only for now.)
     if (gAclActive && c.user !is null)
     {
-        // Ride the caller's identity into the script bridge: a redis.call inside
-        // EVAL/FCALL re-checks THIS user's permissions on the writer thread, so
-        // `+eval -set` can't smuggle a SET through a script. Invisible to Lua.
-        scriptSetPendingUser(c.user.id);
+        // (a redis.call inside EVAL/FCALL checks THIS user's permissions again, see scriptIsOf:
+        // `+eval -set` can't smuggle a SET through a script)
         immutable at = o.length;
         if (aclDenies(c, cmd, name, o))
         {
@@ -17030,12 +17037,12 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
     case "FCALL_RO":
         // Sharded: a function runs from HERE, like EVAL. It must not hop: the
         // owner's drain fiber would wait for a script that may need that drain.
-        trackScript(c);
+        if (c.shardPendCount > 0)
+            flushShardPending(c, o);
+        scriptIsOf(c);
         if (!sharded())
             break;
         {
-            if (c.shardPendCount > 0)
-                flushShardPending(c, o);
             immutable fcPrev = gTotalErrorReplies;
             immutable fcOut = o.length;
             immutable fcKeep = dispatch(cmd, *c.dbp, o, arena, 0, opcode);
@@ -17059,15 +17066,13 @@ private bool executeCommand(ref Conn c, const ref RVal cmd, scope const(ubyte)[]
             // at boot) or through raft consensus, one entry per write. A
             // script that fails halfway keeps its earlier writes in the log,
             // exactly like it keeps them in the dataset.
-            import dreads.scripting : scriptLastWrote, scriptSetCallerCmds;
+            import dreads.scripting : scriptLastWrote;
 
             immutable evalPrev = gTotalErrorReplies;
             immutable evalOut = o.length;
-            scriptSetCallerCmds(&c.totCmds); // each redis.call counts on the caller
-            trackScript(c);
+            scriptIsOf(c);
             evalCommand(args, *c.dbp, o, arena, bySha, readOnly);
             immutable wrote = scriptLastWrote();
-            scriptSetCallerCmds(null);
             propagationOverride.clear();
             // commandstats/errorstats for the EVAL itself: a Lua-level error is a
             // real leaf error; an error propagated from a redis.call already

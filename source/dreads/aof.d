@@ -1418,6 +1418,9 @@ private void replayCommand(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer s
                 up[i] = c >= 'a' && c <= 'z' ? cast(char)(c - 32) : c;
             if (up == "EVAL")
             {
+                import dreads.scripting : scriptSetPendingUser;
+
+                scriptSetPendingUser(0);
                 evalCommand(cmd.arr[1 .. $], ks, sink, arena, false);
                 return;
             }
