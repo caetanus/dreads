@@ -1,5 +1,5 @@
 /// Two keys that do not live together: a command on both answers what one shard answers, or that it cannot
-/// (CROSSSLOT); never as if one of them were not there. Every command of two keys or more, alone, in a
+/// (CROSSSLOT); never as if one of them were not there. With a {tag} they do, and all is answered. Every command of two keys or more, alone, in a
 /// transaction and in a script. [MODE,...]
 module checks.cross_keys;
 
@@ -28,9 +28,17 @@ private enum string[] CASES = [
         "JSON.SET A $ 1;JSON.SET B $ 2|JSON.MGET A B $", "|JSON.MSET A $ 1 B $ 2"
     ];
 
+/// The last turns are of keys with a tag.
+private enum APART = 6, TOGETHER = 2;
+
+private string name(string w, int turn)
+{
+    return turn < APART ? format("%s%d", w, turn) : format("{t%d}%s", turn, w);
+}
+
 private string[] command(string s, int turn)
 {
-    return s.split(" ").map!(w => w == "A" || w == "B" || w == "D" ? format("%s%d", w, turn) : w).array;
+    return s.split(" ").map!(w => w == "A" || w == "B" || w == "D" ? name(w, turn) : w).array;
 }
 
 int run(Env e)
@@ -43,7 +51,7 @@ int run(Env e)
             foreach (s; CASES)
             {
                 string[] said;
-                foreach (turn; 0 .. mode == "1" ? 1 : 6) // (by chance two keys may live together)
+                foreach (turn; 0 .. mode == "1" ? 1 : APART + TOGETHER) // (by chance two without a tag may live together)
                 {
                     c("FLUSHALL");
                     auto two = s.findSplit("|");
@@ -62,10 +70,10 @@ int run(Env e)
                     else
                         a = c("EVAL" ~ ["return redis.call(unpack(ARGV))", "0"] ~ cmd).toString;
                     asked++;
-                    if (a.canFind("CROSSSLOT"))
+                    if (a.canFind("CROSSSLOT") && turn < APART)
                         continue;
                     whole++;
-                    a = a.replace(format("A%d", turn), "A").replace(format("B%d", turn), "B");
+                    a = a.replace(name("A", turn), "A").replace(name("B", turn), "B");
                     if (mode == "1")
                         alone[how ~ s] = a;
                     else if (!said.canFind(a))
@@ -75,7 +83,7 @@ int run(Env e)
                     }
                 }
             }
-        if (asked < CASES.length * 3 || whole == 0 || mode == "1" && whole != asked)
+        if (asked < CASES.length * 3 || whole < CASES.length * 3 || mode == "1" && whole != asked)
             r.fail(format("%d asked, %d answered", asked, whole));
     });
 }
