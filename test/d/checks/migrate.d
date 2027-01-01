@@ -95,25 +95,41 @@ private void look(Env e, Report rep, string mode, ushort port, Server srv)
     rep.want("AUTH2", locks(["REPLACE", "AUTH2", "default", "secret"]), "OK");
     rep.want("AUTH2: left", a("EXISTS", "pw").toString, ":0");
 
-    // several at once, each over a connection of its own
-    clear;
+    // several at once, each over a connection of its own; then once more while somebody holds the writes
+    // back again and again: one that is half done waits, as any write does
     immutable big = "z".replicate(100_000);
-    foreach (i; 0 .. 200)
-        a("SET", format("a%d", i), format("%d-%s", i, big));
-    void delegate()[] each;
-    foreach (w; 0 .. 4)
-        each ~= ((int w) => () {
-            auto c = new Client(port, 30.seconds);
-            for (int i = w; i < 200; i += 4)
-                if (auto r = mig(c, format("a%d", i)))
-                    if (r != "OK")
-                        rep.fail("at once: " ~ r);
-        })(w);
-    together(rep, each);
-    foreach (i; 0 .. 200)
-        if (b("GET", format("a%d", i)).toString != format("%d-%s", i, big))
-            rep.fail(format("at once: a%d is not what it was", i));
-    rep.want("at once: left", a("DBSIZE").toString, ":0");
+    foreach (what; ["at once", "at once, writes held back"])
+    {
+        clear;
+        foreach (i; 0 .. 200)
+            a("SET", format("a%d", i), format("%d-%s", i, big));
+        void delegate()[] each;
+        foreach (w; 0 .. 4)
+            each ~= ((int w) => () {
+                auto c = new Client(port, 30.seconds);
+                for (int i = w; i < 200; i += 4)
+                    if (auto r = mig(c, format("a%d", i)))
+                        if (r != "OK")
+                            rep.fail(what ~ ": " ~ r);
+            })(w);
+        bool gone;
+        auto holding = what == "at once" ? Task.init : guard(rep, () {
+            auto c = new Client(port);
+            while (!gone)
+            {
+                c("CLIENT", "PAUSE", 30, "WRITE");
+                sleep(40.msecs);
+            }
+        });
+        together(rep, each);
+        gone = true;
+        if (holding != Task.init)
+            holding.join();
+        foreach (i; 0 .. 200)
+            if (b("GET", format("a%d", i)).toString != format("%d-%s", i, big))
+                rep.fail(format("%s: a%d is not what it was", what, i));
+        rep.want(what ~ ": left", a("DBSIZE").toString, ":0");
+    }
 
     // no write is lost: what is added is here or there
     clear;
