@@ -19595,7 +19595,7 @@ private struct Migration
         try
         {
             immutable fd = cast(int) __traits(getMember, to.conn, "m_socket").value;
-            auto t = createTimer(() nothrow { cast(void) shutdown(fd, SHUT_RDWR); });
+            auto t = createTimer(() @trusted nothrow { cast(void) shutdown(fd, SHUT_RDWR); });
             scope (exit)
                 t.stop();
             for (auto d = cast(const(ubyte)[]) out_.data; d.length;)
