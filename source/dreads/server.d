@@ -3691,8 +3691,8 @@ private bool trackPush(ulong id, Dict!Unit* keys, bool own = false) nothrow @tru
     // (it may have been RESP3, or subscribed, before)
     if (!t.resp3 && (t.trackRedir == 0 && t.tracking || t.sub.subCount + t.shardSub.subCount == 0))
         return true;
-    // (a blocked one has only the reply of its own command to come)
-    if (t.inChunk && (own || !t.blocked))
+    // (a blocked one has only the reply of its own command to come; but in EXEC that is part of a reply)
+    if (t.inChunk && (own || !t.blocked || t.inExec))
     {
         buildInvalFrame(t.pendingInval, t.resp3, keys);
         if (expect(t.pendingInval.length >= gOutFloor, false))

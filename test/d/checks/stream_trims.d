@@ -24,6 +24,16 @@ int run(Env e)
         }
         r.want("questions asked", n, 198);
 
+        // one stream named twice: the first time takes everything, and only that is answered
+        c("FLUSHALL");
+        c("XADD", "x", "1-1", "f", "v");
+        c("XGROUP", "CREATE", "x", "g", 0);
+        r.want("a stream twice", c("XREADGROUP", "GROUP", "g", "c", "STREAMS", "x", "x", ">", ">").toString, "[[x, [[1-1, [f, v]]]]]");
+        sleep(30.msecs);
+        auto again = c("XREADGROUP", "GROUP", "g", "d", "CLAIM", 20, "STREAMS", "x", "x", ">", ">");
+        r.want("a stream twice, CLAIM", again.a.length, 1);
+        r.want("and after it", c("ECHO", "y").toString, "y");
+
         // of a long stream, the newest without looking at all of it; and ACKED in one that has many held
         enum LONG = 50_000;
         c("FLUSHALL");

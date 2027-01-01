@@ -227,6 +227,21 @@ private void cases(ushort port, string mode, Report rep)
             rep.fail(format("%s: %s", how, t));
     }
     a.c.close();
+    // what goes back to RESP2 is told nothing, and its answers stay in their places
+    {
+        auto c = new Client(port, 2.seconds);
+        c("HELLO", 3);
+        c("CLIENT", "TRACKING", "ON");
+        c("HELLO", 2);
+        foreach (k; keys)
+            c("GET", k);
+        foreach (k; keys)
+            b("SET", k, 9);
+        b("FLUSHALL");
+        sleep(20.msecs);
+        rep.want("RESP2 after RESP3", c("ECHO", "x").toString, "x");
+        c.close();
+    }
     // OPTIN: only what it asks for
     prep("s");
     a = new Reader(port, "OPTIN");

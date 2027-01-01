@@ -51,5 +51,16 @@ int run(Env e)
         rep.want("in a transaction", (() { boss("MULTI"); boss("CLIENT", "PAUSE", 100); boss("CLIENT", "UNPAUSE"); return boss("EXEC").toString; })(), "[OK, OK]");
         writes("b");
         answers("none is held");
+        // answers in the order of the commands, also of those that come behind one that is held
+        foreach (round; 0 .. 20)
+        {
+            boss("CLIENT", "PAUSE", 15, round % 2 ? "WRITE" : "ALL");
+            foreach (i, c; cs)
+                foreach (j; 0 .. 4)
+                    c.post([["SET", format("o%d:%d", i, j), "1"], ["ECHO", format("%d.%d", i, j)], ["CLIENT", "GETNAME"]]);
+            foreach (i, c; cs)
+                foreach (j; 0 .. 4)
+                    rep.want("in order", [c.read.toString, c.read.toString, c.read.toString], ["OK", format("%d.%d", i, j), "nil"]);
+        }
     });
 }
