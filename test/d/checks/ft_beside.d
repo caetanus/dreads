@@ -105,5 +105,13 @@ private void comesAndGoes(Report rep, ushort port)
 
 int run(Env e)
 {
+    import std.file : exists, rmdirRecurse;
+
+    // (raft's writes wait for the disk; what is looked at here does not)
+    if ("/dev/shm".exists)
+        e.dir = format("/dev/shm/dreads-ftbeside-%d", e.port);
+    scope (exit)
+        if (e.dir.startsWith("/dev/shm/") && e.dir.exists)
+            e.dir.rmdirRecurse;
     return each(e, "ftbeside", ALL, (Report r, string mode, ushort port, Server srv) { beside(r, port); comesAndGoes(r, port); });
 }
