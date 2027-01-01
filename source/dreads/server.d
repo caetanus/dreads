@@ -971,18 +971,20 @@ private bool setupAofThreads(const(char)[] path) nothrow
         printf("dreads: AOF rewrite failed\n");
         return false;
     }
-    foreach (uint p; 0 .. T_PARTS)
-    {
-        tShard = p;
-        gDataSlot = p;
-        dropOverdue(gShardKs[p * NUM_DBS .. (p + 1) * NUM_DBS], gAofLog);
-    }
-    tShard = 0;
-    gDataSlot = 0;
     foreach (ref st; gScriptStages)
         st.a.openStage();
     foreach (ref st; gAofStages)
         st.a.openStage();
+    foreach (uint p; 0 .. T_PARTS) // (by the stages: the log's own buffer grows in one allocator only, see take)
+    {
+        tShard = p;
+        gDataSlot = p;
+        dropOverdue(gShardKs[p * NUM_DBS .. (p + 1) * NUM_DBS], gAofStages[p].a);
+        gAofLog.take(gAofStages[p].a);
+    }
+    tShard = 0;
+    gDataSlot = 0;
+    gAofLog.flush();
     gAofGroup = true;
     startAofSyncer();
     return true;

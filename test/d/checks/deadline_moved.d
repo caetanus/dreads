@@ -91,5 +91,30 @@ int run(Env e)
                     r.fail(format("after %s, %s: %s, not %s", how, what[k], now[k], had[k]));
             }
         }
+
+        // thousands that run out while the server is down: gone at once, and the log goes on
+        foreach (round; 0 .. 3)
+        {
+            auto d = new Client(port, 20.seconds);
+            d("DEL", "up");
+            immutable before = d("DBSIZE").num;
+            d.many(iota([6000, 300, 120][round]).map!(i => q("SET", format("gone%d:%d", round, i), "v", "PX", 1500)).array);
+            srv.stop(9);
+            sleep(1600.msecs);
+            srv.start(false).up;
+            port.writable;
+            auto ts = iota(6).map!((n) => guard(r, {
+                auto w = new Client(port, 20.seconds);
+                foreach (i; 0 .. 40)
+                    w.many(iota(50).map!(k => q("SET", format("big%d:%d", n, k), replicate("x", 100 + i * 500))).array);
+            })).array;
+            foreach (t; ts)
+                t.join;
+            auto w = new Client(port, 20.seconds);
+            w("DEL", "up");
+            if (!mode.startsWith("raft")) // (there they go when somebody looks, or the sweep comes by)
+                r.want("keys", w("DBSIZE").num, before + (round == 0 ? 300 : 0));
+            r.want("none of them", w("EXISTS", format("gone%d:7", round)).num, 0);
+        }
     }, "--appendonly", "yes");
 }
