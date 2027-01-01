@@ -19451,8 +19451,23 @@ private struct InnerConn
     private Arena arena;
     private ByteBuffer raw, reply;
 
-    /// What `parts` is answered; it stays until the next one. Empty: held back by CLIENT PAUSE.
+    /// What `parts` is answered; it stays until the next one. CLIENT PAUSE holds it back as it does any client's.
     const(char)[] ask(scope const(char)[][] parts...) nothrow
+    {
+        for (;;)
+        {
+            auto r = once(parts);
+            if (expect(c.pausedBuf.length == 0, true))
+                return r;
+            c.pausedBuf.clear();
+            immutable now = nowMs();
+            immutable ec = gPauseEvt.emitCount;
+            if (now < gPauseUntilMs)
+                cast(void) gPauseEvt.waitUninterruptible(msecs(gPauseUntilMs - now), ec);
+        }
+    }
+
+    private const(char)[] once(scope const(char)[][] parts) nothrow
     {
         afterWait(c); // (whoever ran since had another connection)
         raw.clear();
@@ -19598,7 +19613,7 @@ private struct Migration
         ttl.append(r[1] == '-' ? "0" : r[1 .. $ - 2]);
         r = k.own.ask("DUMP", k.name);
         if (r.length == 0 || r[0] == '-')
-            trouble = r.length ? "ERR DUMP is not supported for this value type" : "ERR CLIENT PAUSE is in effect";
+            trouble = "ERR DUMP is not supported for this value type";
         size_t at = 1;
         while (at < r.length && r[at] != '\n')
             at++;
@@ -19629,8 +19644,7 @@ private struct Migration
             return Gone.yes;
         if (r.length > 1 && (r[0] == '*' || r[0] == '_' || r[0] == '$'))
             return Gone.changed;
-        trouble = r.length ? "ERR the key was copied and is still here: it could not be deleted"
-            : "ERR the key was copied and is still here: writes are paused";
+        trouble = "ERR the key was copied and is still here: it could not be deleted";
         return Gone.no;
     }
 
