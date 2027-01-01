@@ -7,6 +7,7 @@
 /// answered with OK is lost; the three nodes end up the same, and still take writes.
 module checks.raft_failover;
 
+import threads : hasThreads;
 import lib;
 import core.atomic;
 import core.sys.posix.signal : SIGCONT, SIGSTOP;
@@ -145,7 +146,7 @@ int run(Env e)
             e.dir.rmdirRecurse;
     e.dir.mkdirRecurse;
     bool ok = true;
-    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"]) // one after the other: they measure time
+    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"] ~ (e.bin.hasThreads ? ["T4"] : null)) // one after the other: they measure time
         ok &= one(e, s, cast(ushort)(e.port + 10 * i));
     return !ok;
 }

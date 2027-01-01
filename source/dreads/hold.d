@@ -27,6 +27,8 @@ public bool tScriptHold;
 /// This thread is replaying a MULTI/EXEC: a script in it must not let anybody in,
 /// even before its first call.
 public bool tExecRunning;
+/// Raft leader with threads: the log stands still for a script, which runs ahead of it.
+public bool tFenced;
 /// Raft follower: the hold also stops committed entries from being applied.
 public bool tHoldApply;
 

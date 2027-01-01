@@ -48,7 +48,6 @@ private void check(Report rep, string mode, ushort port, Server srv)
     all("rules change under way", "-NOPERM", x => x("GET", "k23"));
     cs[4]("ACL", "SETUSER", "u", "+get");
     all("and back", "nil", x => x("GET", "k23"));
-    if (mode != "T4") // (no scripts there)
     {
         enum may = "return {redis.acl_check_cmd('GET',KEYS[1]) and 1 or 0, redis.acl_check_cmd('GET','other') and 1 or 0, redis.acl_check_cmd('DEL','other') and 1 or 0}";
         foreach (x; lim)

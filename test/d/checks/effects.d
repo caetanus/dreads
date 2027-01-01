@@ -270,7 +270,7 @@ private void effects(Case[] all, ushort port, string mode, Server s, Report rep)
         auto r = o(words(x.cmd, key));
         if (r.err)
             rep.fail(x.cmd ~ ": " ~ r.toString);
-        if (w.atomic(q("PING")).nil != x.changes && !(mode[0] == 'T' && x.cmd.canFind(" k k:"))) // (it watches the partition)
+        if (w.atomic(q("PING")).nil != x.changes && !(mode.canFind('T') && x.cmd.canFind(" k k:"))) // (it watches the partition)
             rep.fail(format("%s: WATCH %s", what, x.changes ? "did not notice" : "aborted by nothing"));
         if (x.changes) // (another shard tells it: a moment later)
             eventually({ t("PING"); return t.told > 0; }, 500.msecs, 1.msecs);
@@ -288,7 +288,7 @@ private void effects(Case[] all, ushort port, string mode, Server s, Report rep)
 private void everyWay(Case[] all, ushort port, string mode)
 {
     foreach (i, x; all)
-        foreach (way; ["plain", "multi", "script"][0 .. mode[0] == 'T' || x.cmd[0] == 'B' && x.cmd.canFind("k 1") ? 2 : 3])
+        foreach (way; ["plain", "multi", "script"][0 .. x.cmd[0] == 'B' && x.cmd.canFind("k 1") ? 2 : 3])
         {
             immutable key = format("%s%d", way, i);
             auto cmd = words(x.cmd, key);
@@ -369,7 +369,7 @@ private void one(Env e, string mode, ushort port, bool external, Report rep)
 
 int run(Env e)
 {
-    auto known = withThreads(e, MODES);
+    auto known = withThreads(e, MODES) ~ (e.bin.hasThreads ? ["raftT4"] : null);
     bool ok = true;
     foreach (i, mode; e.args.length ? e.args[0].split(",") : known)
     {

@@ -6,6 +6,7 @@
 module checks.amqp_tx;
 
 import lib, amqp;
+import raw : spread;
 
 private enum MANY = 120_000;
 
@@ -265,7 +266,7 @@ int run(Env e)
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * i), at = cast(ushort)(port + 10);
-        auto s = new Server(e.bin, format("%s/amqp_tx%s", e.dir, shards), port, "--shards", shards, "--amqp-port", at.to!string);
+        auto s = new Server(e.bin, format("%s/amqp_tx%s", e.dir, shards), port, spread(shards) ~ ["--amqp-port", at.to!string]);
         scope (exit) s.stop();
         try
         {

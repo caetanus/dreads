@@ -5,7 +5,7 @@
 /// [MODE,...] [BINARY that writes first]
 module checks.skin_dbs;
 
-import lib;
+import lib, raw, threads;
 import amqp : Amqp, Decl;
 import checks.sqs_conformance : Sqs;
 import kafka : Kafka;
@@ -20,7 +20,7 @@ private enum N = 20;
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, mode; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    foreach (i, mode; e.args.length ? e.args[0].split(",") : e.withThreads("1", "4"))
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * i);

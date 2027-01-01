@@ -2,7 +2,7 @@
 /// not lose it. With no other skin on: it is not theirs to see to it. [MODE,...]
 module checks.kafka_confirmed;
 
-import lib, kafka;
+import lib, kafka, raw, threads;
 import raw : spread;
 
 private enum N = 300;
@@ -12,7 +12,7 @@ private enum PARTS = 4;
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, mode; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    foreach (i, mode; e.args.length ? e.args[0].split(",") : e.withThreads("1", "4"))
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * i), p = cast(ushort)(port + 10);

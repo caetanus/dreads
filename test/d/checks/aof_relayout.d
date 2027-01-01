@@ -5,7 +5,7 @@
 /// is started with another count; the whole keyspace is the same, also after one more restart.
 module checks.aof_relayout;
 
-import lib, state;
+import lib, state, threads;
 
 private string[] mode(string m) { return [m[0] == 't' ? "--threads" : "--shards", m[1 .. $]]; }
 
@@ -77,7 +77,7 @@ private string[string] state_(Client c, bool search)
 
 private string pair(Env e, string from, string to, Report rep)
 {
-    immutable search = from[0] == 's' && to[0] == 's'; // (no Search with --threads)
+    enum search = true;
     auto s = new Server(e.bin, e.dir ~ "/relayout", e.port, ["--appendonly", "yes"] ~ mode(from));
     scope (exit) s.stop();
     gone(e.port);
@@ -106,7 +106,7 @@ private string pair(Env e, string from, string to, Report rep)
 int run(Env e)
 {
     bool ok = true;
-    foreach (p; (e.args.length ? e.args[0] : "s1-s4,s4-s1,s4-s8,s8-s3,s1-s1").split(","))
+    foreach (p; (e.args.length ? e.args[0] : "s1-s4,s4-s1,s4-s8,s8-s3,s1-s1" ~ (e.bin.hasThreads ? ",t4-t2,t4-s4,s4-t4,s1-t2,t2-s1" : "")).split(","))
     {
         auto rep = new Report;
         auto x = p.split("-");

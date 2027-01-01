@@ -23,6 +23,8 @@ import emplace.hashmap : HashMap;
 
 version (KeyWatch)
     import dreads.notify : keyTouched;
+version (PartWatch)
+    import dreads.partwatch : partTouched;
 import dreads.alloc : KeyspaceAllocator;
 import dreads.lazyfree : BatchSink, LazyFree;
 import emplace.vector : Vector;
@@ -869,6 +871,8 @@ public struct Keyspace
     /// much more: one in ten of those with a deadline was past it.
     bool sweepExpired(MonoTime until, size_t most) @nogc nothrow @trusted
     {
+        version (PartWatch)
+            partTouched(&this, null);
         enum STEP = 256; // slots between two looks at the clock
 
         if (timed == 0 || gImportMode)
@@ -1128,6 +1132,8 @@ public struct Keyspace
     {
         version (KeyWatch)
             keyTouched(k, false);
+        version (PartWatch)
+            partTouched(&this, k);
         auto o = d.get(k);
         if (o is null)
             return null;
@@ -1272,6 +1278,8 @@ public struct Keyspace
     {
         version (KeyWatch)
             keyTouched(k, true);
+        version (PartWatch)
+            partTouched(&this, k);
         if (d.set(k, RObj.empty(t)))
             dbAdd(k);
         return d.get(k);
@@ -1282,6 +1290,8 @@ public struct Keyspace
     {
         version (KeyWatch)
             keyTouched(k, true);
+        version (PartWatch)
+            partTouched(&this, k);
         leaves(k);
         if (v.type == ObjType.hash && v.hash.hasFieldTTL)
         {
@@ -1297,6 +1307,8 @@ public struct Keyspace
     {
         version (KeyWatch)
             keyTouched(k, true);
+        version (PartWatch)
+            partTouched(&this, k);
         auto o = RObj.ofStr(v);
         if (lruClock == 0) // (LFU: how often the key is used is not of the value)
             if (auto old = d.get(k))
@@ -1320,6 +1332,8 @@ public struct Keyspace
     {
         version (KeyWatch)
             keyTouched(k, true);
+        version (PartWatch)
+            partTouched(&this, k);
         import core.lifetime : moveEmplace;
 
         bool existed;
@@ -1366,6 +1380,8 @@ public struct Keyspace
     {
         version (KeyWatch)
             keyTouched(k, true);
+        version (PartWatch)
+            partTouched(&this, k);
         if (d.set(k, RObj.ofInt(v)))
             dbAdd(k);
     }
@@ -1374,6 +1390,8 @@ public struct Keyspace
     {
         version (KeyWatch)
             keyTouched(k, true);
+        version (PartWatch)
+            partTouched(&this, k);
         // an already-expired key must read as missing, not as deleted-now
         auto o = lookup(k);
         if (o is null)
@@ -1392,6 +1410,8 @@ public struct Keyspace
     {
         version (KeyWatch)
             keyTouched(k, true);
+        version (PartWatch)
+            partTouched(&this, k);
         auto o = lookup(k);
         if (o is null)
             return false;
@@ -1476,6 +1496,8 @@ public struct Keyspace
 
     int opApply(scope int delegate(const(char)[] key, ref RObj val) @nogc nothrow dg) @nogc nothrow
     {
+        version (PartWatch)
+            partTouched(&this, null);
         return d.opApply(dg);
     }
 }

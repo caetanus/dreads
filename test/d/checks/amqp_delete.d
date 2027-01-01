@@ -4,6 +4,7 @@
 module checks.amqp_delete;
 
 import lib, amqp;
+import raw : spread;
 
 private void check(ushort port, Report rep)
 {
@@ -121,7 +122,7 @@ int run(Env e)
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * i), at = cast(ushort)(port + 10);
-        auto s = new Server(e.bin, format("%s/amqp_delete%s", e.dir, shards), port, "--shards", shards, "--amqp-port", at.to!string);
+        auto s = new Server(e.bin, format("%s/amqp_delete%s", e.dir, shards), port, spread(shards) ~ ["--amqp-port", at.to!string]);
         scope (exit) s.stop();
         s.start(true).up;
         try

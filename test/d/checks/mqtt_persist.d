@@ -7,7 +7,7 @@
 /// a client that returns through another shard keeps its session after its old connection ended.
 module checks.mqtt_persist;
 
-import lib, mqtt;
+import lib, mqtt, raw, threads;
 import std.typecons : Tuple, tuple;
 
 private enum KEEP = 1000; // seconds
@@ -156,7 +156,7 @@ private void check(ushort p, ref Made m, Report rep, string when)
 
 private void alone(Env e, string shards, ushort port, Report rep)
 {
-    auto s = new Server(e.bin, format("%s/mqttd%s", e.dir, shards), port, "--appendonly", "yes", "--shards", shards, "--mqtt-port", (port + 10).to!string);
+    auto s = new Server(e.bin, format("%s/mqttd%s", e.dir, shards), port, shards.spread ~ ["--appendonly", "yes", "--mqtt-port", (port + 10).to!string]);
     scope (exit) s.stop();
     s.start(true).up;
     immutable p = cast(ushort)(port + 10);
@@ -184,7 +184,7 @@ private void alone(Env e, string shards, ushort port, Report rep)
 /// Killed at once: the session that was acknowledged is there, with its subscriptions; one that was ended is not.
 private void atOnce(Env e, string shards, ushort port, Report rep)
 {
-    auto s = new Server(e.bin, format("%s/mqttk%s", e.dir, shards), port, "--appendonly", "yes", "--shards", shards, "--mqtt-port", (port + 10).to!string);
+    auto s = new Server(e.bin, format("%s/mqttk%s", e.dir, shards), port, shards.spread ~ ["--appendonly", "yes", "--mqtt-port", (port + 10).to!string]);
     scope (exit) s.stop();
     s.start(true).up;
     immutable p = cast(ushort)(port + 10);
@@ -233,7 +233,7 @@ private void raft(Env e, string shards, ushort port, Report rep)
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, mode; e.args.length ? e.args[0].split(",") : ["1", "4", "raft1", "raft4", "1now", "4now"])
+    foreach (i, mode; e.args.length ? e.args[0].split(",") : ["1", "4", "raft1", "raft4", "1now", "4now"] ~ (e.bin.hasThreads ? ["T4", "raftT4", "T4now"] : null))
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * i);
@@ -242,7 +242,7 @@ int run(Env e)
             if (mode.startsWith("raft"))
                 raft(e, mode[4 .. $], port, rep);
             else if (mode.endsWith("now"))
-                atOnce(e, mode[0 .. 1], port, rep);
+                atOnce(e, mode[0 .. $ - 3], port, rep);
             else
                 alone(e, mode, port, rep);
         }

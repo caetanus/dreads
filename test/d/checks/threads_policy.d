@@ -6,6 +6,7 @@
 module checks.threads_policy;
 
 import lib, raw : eachMode;
+import std.path : buildPath;
 
 private final class Policy
 {
@@ -253,7 +254,7 @@ private final class Policy
         a("FLUSHALL");
         foreach (i; 0 .. 100)
             a("SET", format("i%d", i), i);
-        auto info = a("INFO").s.splitter("\r\n").array;
+        auto info = a("INFO", "all").s.splitter("\r\n").array;
         auto db = info.filter!(l => l.startsWith("db0")).array;
         if (db.length != 1 || !db[0].canFind("keys=100,"))
             rep.fail(format("INFO, the keys: %s", db));
@@ -270,8 +271,8 @@ private final class Policy
         while (cur != "0");
         rep.want("SCAN", seen.length, 100);
         rep.want("KEYS", a("KEYS", "*").a.length, 100);
-        rep.want("EVAL is refused", a("EVAL", "return 1", 0).s.canFind("not supported"), true);
-        rep.want("FT is refused", a("FT.SEARCH", "i", "x").s.canFind("not supported"), true);
+        rep.want("EVAL", a("EVAL", "return 1", 0).num, 1);
+        rep.want("appendonly", a("CONFIG", "GET", "appendonly").a[1].s, "no");
         ck("a mixed transaction", a.atomic(q("SET", "x1", 1), q("MGET", "x1", "i5"), q("BLPOP", "nil", 0)), "[OK, [1, 5], nil]");
         a("SET", "e", 1, "PX", 60);
         if (!eventually(() => a("GET", "e").nil, 1.seconds))
@@ -286,6 +287,7 @@ private void one(Env e, string threads, ushort port, Report rep)
     scope (exit) s.stop();
     s.start(true).up;
     auto p = new Policy(port, rep);
+    rep.want("the option", p.a("CONFIG", "GET", "threads").toString, format("[threads, %s]", threads));
     static foreach (part; ["severalKeys", "blocking", "workers", "pubsub", "watch", "whole", "everything"])
         try
             mixin("p." ~ part ~ ";");
@@ -293,4 +295,21 @@ private void one(Env e, string threads, ushort port, Report rep)
             rep.fail(part ~ ": " ~ x.msg);
 }
 
-int run(Env e) { return eachMode(e, ["4"], 1, &one); }
+/// With what it cannot do it does not start, and says what that is.
+private bool noStart(Env e)
+{
+    import std.file : readText;
+
+    auto rep = new Report;
+    immutable port = cast(ushort)(e.port + 9);
+    foreach (opts; [["--shards", "2"]])
+    {
+        auto s = new Server(e.bin, e.dir.buildPath("no-start"), port, ["--threads", "4"] ~ opts).start(true);
+        scope (exit) s.stop;
+        rep.want(opts[0] ~ ": it ends", s.ends(3.seconds), true);
+        rep.want(opts[0] ~ ": and says why", s.dir.buildPath("log").readText.canFind("threads > 1 does not work with"), true);
+    }
+    return rep.end("what cannot be with threads") != 0;
+}
+
+int run(Env e) { return eachMode(e, ["4"], 1, &one) | noStart(e); }

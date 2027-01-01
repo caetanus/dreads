@@ -5,6 +5,7 @@
 module checks.amqp_stop;
 
 import lib, amqp;
+import raw : spread;
 
 private enum N = 400;
 
@@ -44,7 +45,7 @@ private bool one(Env e, string sh, ushort port)
     auto rep = new Report;
     double took = 0;
     immutable p = cast(ushort)(port + 10);
-    auto s = new Server(e.bin, format("%s/astd-%d", e.dir, port), port, "--shards", sh, "--appendonly", "yes", "--amqp-port", p.to!string);
+    auto s = new Server(e.bin, format("%s/astd-%d", e.dir, port), port, spread(sh) ~ ["--appendonly", "yes", "--amqp-port", p.to!string]);
     scope (exit) s.stop();
     try
     {

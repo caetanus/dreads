@@ -228,6 +228,24 @@ private __gshared ConnAllocatorT[MAX_SHARDS] gConnAllocs;
 /// its shard id when it starts, so all its allocations route to its own slot.
 public uint gAllocShard = 0;
 
+/// EXPERIMENT (threads policy, `threads N`): N threads serve ONE keyspace under
+/// a lock instead of one keyspace per shard thread. The DATA plane then has a
+/// single owner-less allocator (slot 0, touched only with the keyspace lock
+/// held), while each thread keeps its own connection-plane slot.
+public __gshared bool gThreadsPolicy = false;
+/// The DATA allocator slot (TLS). The same as gAllocShard except under the
+/// threads policy, where it follows the partition whose lock this thread holds.
+public uint gDataSlot = 0;
+
+/// Point both planes at shard `s` (every mode but the threads policy).
+public void setAllocShard(uint s) @nogc nothrow @safe
+{
+    gAllocShard = s;
+    gDataSlot = s;
+}
+/// Threads policy: how many threads share the partitions (set once at boot).
+public __gshared uint gPolicyThreads = 1;
+
 /// Dedicated allocator slot for the raft worker thread. It runs OFF every shard
 /// thread but allocates ConnAllocator buffers (log entries, transport, commit
 /// payloads); left on slot 0 it would race the main thread's (shard 0) freelist
@@ -239,6 +257,9 @@ public enum uint RAFT_ALLOC_SLOT = MAX_SHARDS - 1;
 /// EVERY thread that touches a ByteBuffer or a Dict needs a slot of its own.
 public enum uint LUA_ALLOC_SLOT = MAX_SHARDS - 2;
 public enum uint DASH_ALLOC_SLOT = MAX_SHARDS - 3; /// ditto
+/// Threads policy: the AOF's staging buffers, which any thread may grow (under
+/// a lock, see Aof.room). Partitions never get this far.
+public enum uint AOF_ALLOC_SLOT = MAX_SHARDS - 4;
 public enum uint MAX_DATA_SHARDS = MAX_SHARDS - 3; /// slots left for shards
 
 // Built with `version=GcWatch` (for tests only) a thread collects all the time, and memory of
@@ -270,7 +291,7 @@ version (GcWatch)
         import core.time : msecs;
 
         auto t = new Thread({
-            gAllocShard = MAX_SHARDS - 4; // (what it frees wrongly is nobody's from then on)
+            setAllocShard(MAX_SHARDS - 5); // (what it frees wrongly is nobody's from then on)
             for (;;)
             {
                 Thread.sleep(20.msecs);
@@ -287,10 +308,10 @@ struct KeyspaceAllocator
 {
     static @property ref DataAllocator instance() @nogc nothrow @trusted
     {
-        assert(gAllocShard < MAX_SHARDS); // (set to a shard's number, or to one of the slots above, only)
+        assert(gDataSlot < MAX_SHARDS); // (a shard's or a partition's number, or one of the slots above, only)
         version (GcWatch)
             notByTheCollector();
-        return gDataAllocs.ptr[gAllocShard];
+        return gDataAllocs.ptr[gDataSlot];
     }
 }
 
@@ -312,6 +333,15 @@ struct ConnAllocator
 /// aggregation across shards is a follow-up (peripheral path).
 ulong keyspaceBytesUsed() @nogc nothrow @trusted
 {
+    if (gThreadsPolicy)
+    {
+        // the partitions this thread reports on (p mod threads); the counters
+        // are read without their locks: a statistic, not a decision
+        ulong sum = 0;
+        for (size_t p = gAllocShard; p < gDataAllocs.length; p += gPolicyThreads)
+            sum += gDataAllocs[p].bytesUsed;
+        return sum;
+    }
     return cast(ulong) gDataAllocs[gAllocShard].bytesUsed;
 }
 

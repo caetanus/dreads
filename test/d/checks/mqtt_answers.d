@@ -3,7 +3,7 @@
 /// ids given by the server, and a QoS 2 message refused. [SHARDS,...], or =PORT to ask any server.
 module checks.mqtt_answers;
 
-import lib;
+import lib, raw, threads;
 import eventcore.driver : IOMode;
 import vibe.core.net : connectTCP, TCPConnection, WaitForDataStatus;
 
@@ -249,11 +249,11 @@ int run(Env e)
         return rep.end(e.args[0]);
     }
     bool ok = true;
-    foreach (i, shards; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    foreach (i, shards; e.args.length ? e.args[0].split(",") : e.withThreads("1", "4"))
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * i), at = cast(ushort)(port + 10);
-        auto s = new Server(e.bin, format("%s/mqtt_answers%s", e.dir, shards), port, "--shards", shards, "--mqtt-port", at.to!string, "--appendonly", "yes");
+        auto s = new Server(e.bin, format("%s/mqtt_answers%s", e.dir, shards), port, shards.spread ~ ["--mqtt-port", at.to!string, "--appendonly", "yes"]);
         scope (exit) s.stop();
         s.start(true).up;
         try

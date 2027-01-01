@@ -306,10 +306,10 @@ long[string] cpu(int pid)
     return r;
 }
 
-/// "4" = --shards 4, "t4" = --threads 4.
+/// "4" = --shards 4, "t4" or "T4" = --threads 4.
 string[] spread(string mode)
 {
-    return mode.startsWith("t") ? ["--threads", mode[1 .. $]] : ["--shards", mode];
+    return mode.startsWith("t") || mode.startsWith("T") ? ["--threads", mode[1 .. $]] : ["--shards", mode];
 }
 
 /// Run `one` for each of the modes in the first argument (or `usual`), one after the other, on

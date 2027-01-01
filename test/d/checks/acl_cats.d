@@ -210,7 +210,7 @@ int run(Env e)
                 w("MULTI");
                 r.want(when ~ ", in MULTI: " ~ l, w(l.split(" ")).toString.startsWith("-NOPERM"), true);
                 w("DISCARD");
-                if (mode != "T4" && !l.startsWith("ACL")) // (no scripts there; ACL is for none)
+                if (!l.startsWith("ACL")) // (ACL is for none)
                     r.want(when ~ ", from a script: " ~ l, w("EVAL", format("return redis.pcall(%(%s,%))", l.split(" ")), 0).err, true);
             }
             foreach (l; YES)

@@ -3,6 +3,7 @@
 /// consumers that go at once are not counted for ever. [SHARDS,...], or =PORT to print what a server says.
 module checks.amqp10_answers;
 
+import raw : spread;
 import lib, amqp;
 import core.time : MonoTime;
 import eventcore.driver : IOMode;
@@ -345,7 +346,7 @@ int run(Env e)
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * i), at = cast(ushort)(port + 10);
-        auto s = new Server(e.bin, format("%s/amqp10_answers%s", e.dir, shards), port, "--shards", shards, "--amqp-port", at.to!string, "--appendonly", "yes");
+        auto s = new Server(e.bin, format("%s/amqp10_answers%s", e.dir, shards), port, spread(shards) ~ ["--amqp-port", at.to!string, "--appendonly", "yes"]);
         scope (exit) s.stop();
         s.start(true).up;
         try

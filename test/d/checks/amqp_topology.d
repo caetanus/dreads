@@ -7,6 +7,7 @@
 module checks.amqp_topology;
 
 import lib, amqp;
+import raw : spread;
 import std.file : dirEntries, SpanMode;
 
 private enum DB = 5;
@@ -158,7 +159,7 @@ private string[] options() { return ["--appendonly", "yes", "--test-skins-in-rea
 private void alone(Env e, string shards, ushort port, Report rep)
 {
     immutable p = cast(ushort)(port + 10);
-    auto s = new Server(e.bin, format("%s/topo%s", e.dir, shards), port, options ~ ["--shards", shards, "--amqp-port", p.to!string]);
+    auto s = new Server(e.bin, format("%s/topo%s", e.dir, shards), port, options ~ spread(shards) ~ ["--amqp-port", p.to!string]);
     scope (exit) s.stop();
     s.start(true).up;
     auto keep = make(p, rep);

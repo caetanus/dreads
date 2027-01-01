@@ -5,6 +5,7 @@
 /// then every node must have what the model has.
 module checks.raft_pipeline;
 
+import threads : hasThreads;
 import lib;
 import std.random : Random, uniform, uniform01;
 
@@ -183,7 +184,7 @@ private bool one(Env e, string sh, ushort port)
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"] ~ (e.bin.hasThreads ? ["T4"] : null))
         ok &= one(e, s, cast(ushort)(e.port + 10 * i));
     return !ok;
 }

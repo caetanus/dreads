@@ -42,8 +42,6 @@ private void check(Report rep, string mode, ushort port)
         if (r[1] != "QUEUED" || r[2].a.length != 1 || !r[2].a[0].err)
             rep.fail(format("%s in MULTI: %s", e, r));
         kept(e ~ " in MULTI");
-        if (mode == "T4") // (no scripts there)
-            continue;
         if (!c("EVAL", format("return redis.call(%-('%s'%|,%))", a), 0).err)
             rep.fail(e ~ " in a script: accepted");
         kept(e ~ " in a script");

@@ -5,6 +5,7 @@
 /// another takes over, takes writes, and all end up the same. No write answered with OK is lost.
 module checks.raft_slowdisk;
 
+import threads : hasThreads;
 import lib;
 import std.file : exists, mkdirRecurse, remove, write;
 import std.path : buildPath;
@@ -151,7 +152,7 @@ int run(Env e)
     if (cc.status)
         throw new Exception("the stuck fdatasync does not compile: " ~ cc.output);
     bool ok = true;
-    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"] ~ (e.bin.hasThreads ? ["T4"] : null))
         ok &= one(e, s, cast(ushort)(e.port + 10 * i), so);
     return !ok;
 }

@@ -6,6 +6,7 @@
 /// of the vote stops the node: it may not vote twice.
 module checks.raft_election;
 
+import threads : hasThreads;
 import lib;
 import std.file : exists, getSize, mkdirRecurse, read, remove, rmdirRecurse, write;
 import std.path : buildPath;
@@ -106,7 +107,7 @@ int run(Env e)
     // side by side: nearly all of it is waiting for the slow disk
     int bad;
     void delegate()[] jobs;
-    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1", "4"] ~ (e.bin.hasThreads ? ["T4"] : null))
         (string s, ushort port) { jobs ~= { bad += !one(e, s, port, so); }; }(s, cast(ushort)(e.port + 10 * i));
     together(new Report, jobs);
     return bad;

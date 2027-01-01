@@ -2,6 +2,7 @@
 /// codes, texts, and what is closed (see data/amqp_answers.txt). [SHARDS,...], or =PORT to ask any server.
 module checks.amqp_answers;
 
+import raw : spread;
 import lib;
 import eventcore.driver : IOMode;
 import std.conv : parse;
@@ -248,7 +249,7 @@ int run(Env e)
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * i), at = cast(ushort)(port + 10);
-        auto s = new Server(e.bin, format("%s/amqp_answers%s", e.dir, shards), port, "--shards", shards, "--amqp-port", at.to!string);
+        auto s = new Server(e.bin, format("%s/amqp_answers%s", e.dir, shards), port, spread(shards) ~ ["--amqp-port", at.to!string]);
         scope (exit) s.stop();
         s.start(true).up;
         try

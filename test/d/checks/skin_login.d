@@ -144,14 +144,13 @@ int run(Env e)
         one.args = [mode];
         bad |= each(one, "skin-login", PLAIN, (Report rep, string mode, ushort port, Server srv) {
         auto c = new Client(port);
-        immutable others = mode[0] != 'T'; // (AMQP is all there is with threads)
         void all(string when, string u, string p, string who)
         {
             string got;
-            foreach (s; others ? SKINS : SKINS[0 .. 2])
+            foreach (s; SKINS)
                 if (enters(s, port, u, p))
                     got ~= s ~ " ";
-            rep.want(format("%s, as %s/%s", when, u, p), got.strip, others ? who : who.split(" ").filter!(s => s.startsWith("amqp")).join(" "));
+            rep.want(format("%s, as %s/%s", when, u, p), got.strip, who);
         }
 
         enum EVERY = "amqp amqp1 mqtt kafka sqs manage", LOGIN = EVERY;
@@ -190,7 +189,6 @@ int run(Env e)
         string url(string n) { return format(`{"QueueUrl":"http://x/0/%s"}`, n); }
 
         enum DENIED = "403 AccessDeniedException", BAD = "403 InvalidSignatureException";
-        if (others)
         {
             foreach (x; [["boss", "CreateQueue", `{"QueueName":"other"}`, "200"], ["bob", "CreateQueue", `{"QueueName":"mine1"}`, "200"],
                     ["bob", "CreateQueue", `{"QueueName":"other2"}`, DENIED], ["bob", "GetQueueUrl", `{"QueueName":"other"}`, DENIED],
@@ -244,8 +242,8 @@ int run(Env e)
         c("ACL", "SETUSER", "default", "off");
         all("default is off", "", "", "");
         all("default is off", "guest", "guest", "");
-    }, ["--appendonly", "yes", "--appendfsync", "always", "--amqp-port", at(1)] ~ (mode[0] == 'T' ? []
-        : ["--mqtt-port", at(3), "--kafka-port", at(4), "--sqs-port", at(5), "--management-port", at(6)])) != 0;
+    }, ["--appendonly", "yes", "--appendfsync", "always", "--amqp-port", at(1), "--mqtt-port", at(3),
+        "--kafka-port", at(4), "--sqs-port", at(5), "--management-port", at(6)]) != 0;
     }
     return bad;
 }

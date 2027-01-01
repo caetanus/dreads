@@ -5,7 +5,7 @@
 /// is in it, or in the log behind it, once.
 module checks.while_script;
 
-import lib, state;
+import lib, state, threads;
 import std.file : exists, timeLastModified;
 import std.path : buildPath;
 
@@ -29,7 +29,7 @@ private Task script(ushort port, string[] keys, string call, Report rep)
 
 private void answered(Env e, ushort port, string shards, Report rep)
 {
-    auto s = new Server(e.bin, format("%s/wscript-%s", e.dir, shards), port, "--shards", shards, "--appendonly", "yes");
+    auto s = new Server(e.bin, format("%s/wscript-%s", e.dir, shards), port, shards.options ~ ["--appendonly", "yes"]);
     scope (exit) s.stop();
     s.start(true).up;
     auto keys = iota(8).map!key.array;
@@ -129,7 +129,7 @@ private void snapshot(Env e, ushort port, Report rep)
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, name; e.args.length ? e.args[0].split(",") : ["1", "4", "raft"])
+    foreach (i, name; e.args.length ? e.args[0].split(",") : e.withThreads("1", "4") ~ "raft")
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 10 * i);

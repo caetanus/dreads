@@ -5,6 +5,7 @@
 /// with noeviction writes are refused with OOM, DEL still works and makes room.
 module checks.raft_maxmemory;
 
+import threads : hasThreads;
 import lib;
 import std.range : chunks;
 
@@ -122,7 +123,7 @@ private bool one(Env e, string what, ushort port)
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1:allkeys-lru", "4:allkeys-lru", "1:noeviction", "4:noeviction"])
+    foreach (i, s; e.args.length ? e.args[0].split(",") : ["1:allkeys-lru", "4:allkeys-lru", "1:noeviction", "4:noeviction"] ~ (e.bin.hasThreads ? ["T4:allkeys-lru", "T4:noeviction"] : null))
         ok &= one(e, s, cast(ushort)(e.port + 10 * i));
     return !ok;
 }

@@ -40,7 +40,7 @@ private string[] on(const string[] cmd, string k) { return cmd.map!(x => x == "K
 private void check(Report rep, string mode, ushort port, Server)
 {
     auto a = new Client(port);
-    auto ways = WAYS.filter!(w => mode != "T4" || w.name != "script").array; // (threads: no scripts there)
+    auto ways = WAYS;
     long blocked()
     {
         auto s = a("INFO", "clients").s.find("blocked_clients:");
@@ -139,11 +139,6 @@ private void elsewhere(Report rep, string mode, ushort port)
     ways["COPY"] = [push, q("COPY", "l", "l", "DB", 1), q("DEL", "l")];
     if (mode.endsWith("1")) // (with shards it is refused)
         ways["SWAPDB"] = [push, q("SWAPDB", 0, 1)];
-    if (mode == "T4") // (no scripts there)
-    {
-        ways.remove("MOVE in a script");
-        ways.remove("a script that selects");
-    }
     foreach (name, cmds; ways)
     {
         b.post(q("BLPOP", "l", 0));

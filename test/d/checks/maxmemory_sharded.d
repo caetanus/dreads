@@ -60,6 +60,7 @@ private void one(Env e, string mode, ushort port, Report rep)
         refused = b + BATCH - accepted.length;
         top = max(top, info(c, "used_memory"));
     }
+    c("DBSIZE"); // (with --threads any command that looks at all the keys may make room first)
     immutable evicted = info(c, "evicted_keys"), size = c("DBSIZE").num;
     immutable told = format("%d refused, %d evicted, %d accepted, %d left", refused, evicted, accepted.length, size);
     note(format("%s: %d MB at most, %s", mode, top >> 20, told));

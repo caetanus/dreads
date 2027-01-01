@@ -7,6 +7,7 @@
 module dreads.amqpdry;
 
 import core.time : Duration, msecs;
+import dreads.alloc : gAllocShard, gThreadsPolicy, MAX_SHARDS;
 import dreads.obj : gDbs, Keyspace, ObjType;
 import dreads.shard : myKeyspace, sharded, shardEnqueue, ShardMsg, shardOfSlot, shardTryEnqueue, shardWake, tShard;
 import vibe.core.sync : createManualEvent, LocalManualEvent;
@@ -15,8 +16,43 @@ private enum TICK = 100.msecs;
 private enum MAX_KEYS = 4096; // of queues nobody waits for any more; then they are thrown out
 
 // the owner's side
-private ulong[string] tWant; // queue key -> shards to tell
-private int tDry; // how many of them have any
+private struct Wants
+{
+    ulong[string] want; // queue key -> shards (or threads) to tell
+    int dry; // how many of them have any
+}
+
+private Wants tOwn;
+private int tDry; // all that RESP's own commands look at: tOwn.dry, or see dryInParts
+/// With the threads policy the owner is a partition: this is read and written under its lock
+/// (tShard names it), by whichever thread is there. Consumers are of threads.
+private __gshared Wants[MAX_SHARDS] gOwn;
+/// (set then) Runs `fn` in the key's partition; tells thread `dst`, or answers that its lane is full.
+public __gshared void function(scope const(char)[] key, scope void delegate() nothrow fn) nothrow gDryAsk;
+public __gshared bool function(uint dst, scope const(char)[] key, ulong meta) nothrow gDryTell; /// ditto
+
+/// Threads policy, with an AMQP port: this thread's writes look at what their partition has.
+void dryInParts() @nogc nothrow { tDry = 1; }
+
+private void count(int d) nothrow
+{
+    own().dry += d;
+    if (!gThreadsPolicy)
+        tDry += d;
+}
+
+pragma(inline, true)
+private ref Wants own() @nogc nothrow @trusted
+{
+    return gThreadsPolicy ? gOwn[tShard] : tOwn;
+}
+
+// This shard or thread (which in a partition tShard does not name).
+pragma(inline, true)
+private uint me() @nogc nothrow @trusted
+{
+    return gThreadsPolicy ? gAllocShard : tShard;
+}
 
 // the consumers' side
 private Dry[][string] tHere; // queue key -> this shard's consumers
@@ -114,6 +150,8 @@ private void ask(string key, uint db, bool more) nothrow
         tAsked[key] = true;
     catch (Exception)
         return;
+    if (gThreadsPolicy)
+        return gDryAsk(key, () nothrow { want(key, me, db, more); });
     immutable owner = sharded() ? cast(uint) shardOfSlot(keyToSlot(key)) : tShard;
     if (owner == tShard)
         return want(key, tShard, db, more);
@@ -137,18 +175,19 @@ private void want(scope const(char)[] key, uint shard, uint db, bool more) nothr
     }
     try
     {
-        auto p = cast(string) key in tWant;
+        auto w = &own();
+        auto p = cast(string) key in w.want;
         if (p is null)
         {
-            if (tWant.length >= MAX_KEYS + tDry)
-                foreach (k; tWant.keys)
-                    if (tWant[k] == 0)
-                        tWant.remove(k);
-            tWant[key.idup] = 0;
-            p = cast(string) key in tWant;
+            if (w.want.length >= MAX_KEYS + w.dry)
+                foreach (k; w.want.keys)
+                    if (w.want[k] == 0)
+                        w.want.remove(k);
+            w.want[key.idup] = 0;
+            p = cast(string) key in w.want;
         }
         if (*p == 0)
-            tDry++;
+            count(1);
         *p |= 1UL << shard;
     }
     catch (Exception)
@@ -170,7 +209,9 @@ private void grew(scope const(char)[] key) nothrow @trusted
 {
     import core.bitop : bsf;
 
-    auto p = cast(string) key in tWant;
+    if (own().dry == 0)
+        return;
+    auto p = cast(string) key in own().want;
     if (p is null || *p == 0)
         return;
     ulong left;
@@ -182,17 +223,19 @@ private void grew(scope const(char)[] key) nothrow @trusted
     }
     *p = left;
     if (left == 0)
-        tDry--;
+        count(-1);
 }
 
 // (owner) False: its lane is full.
 private bool tell(scope const(char)[] key, uint shard) nothrow
 {
-    if (shard == tShard)
+    if (shard == me)
     {
         cameIn(key);
         return true;
     }
+    if (gThreadsPolicy)
+        return gDryTell(shard, key, TOLD);
     if (!shardTryEnqueue(shard, cast(const(ubyte)[]) key, null, tShard | TOLD, ShardMsg.amqpDry))
         return false;
     shardWake(shard);

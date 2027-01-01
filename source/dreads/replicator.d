@@ -1022,11 +1022,9 @@ final class Replicator
         settled(slot);
         if (slot.clientPend !is null) // the one who waits is on another shard
         {
-            import dreads.shard : shardEnqueue, shardWake, ShardMsg;
+            import dreads.shard : shardReply;
 
-            immutable to = slot.reqShard;
-            shardEnqueue(to, cast(const(ubyte)[]) LOST_LEAD, slot.clientPend, 0, ShardMsg.reply);
-            shardWake(to);
+            shardReply(slot.reqShard, cast(const(ubyte)[]) LOST_LEAD, slot.clientPend);
             releaseSlot(slot);
             return;
         }
@@ -1184,7 +1182,7 @@ final class Replicator
     {
         import core.stdc.stdlib : free;
         import dreads.commands : dispatch;
-        import dreads.shard : shardEnqueue, shardWake, ShardMsg;
+        import dreads.shard : shardReply;
 
         Arena arena;
         ByteBuffer reply;
@@ -1203,9 +1201,7 @@ final class Replicator
                 continue;
             if (w.slot.clientPend !is null)
             {
-                immutable to = w.slot.reqShard;
-                shardEnqueue(to, reply.data, w.slot.clientPend, 0, ShardMsg.reply);
-                shardWake(to);
+                shardReply(w.slot.reqShard, reply.data, w.slot.clientPend);
                 releaseSlot(w.slot);
                 continue;
             }
@@ -1346,9 +1342,9 @@ final class Replicator
         // worker allocates ConnAllocator buffers off every shard thread, and slot
         // 0 (the main thread / shard 0) has no lock — sharing it corrupts the
         // freelist under commit load. shardInit keeps this slot clear of shards.
-        import dreads.alloc : gAllocShard, RAFT_ALLOC_SLOT;
+        import dreads.alloc : gAllocShard, setAllocShard, RAFT_ALLOC_SLOT;
 
-        gAllocShard = RAFT_ALLOC_SLOT;
+        setAllocShard(RAFT_ALLOC_SLOT);
         try
         {
             auto w = new RaftWorker(gReplicator);

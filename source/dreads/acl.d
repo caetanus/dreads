@@ -1666,7 +1666,7 @@ const(char)[] commandRouteKeyIx(int i, scope const(char)[] lname,
 // CTFE: can command `i` touch MORE THAN ONE key? (variadic spec, step>1, a
 // second key-position spec, or a numkeys spec). Single-key commands — the common
 // fast path — skip the cross-slot check entirely.
-private immutable bool[gCmdCats.length] gCmdMultiKey = buildMultiKey();
+package immutable bool[gCmdCats.length] gCmdMultiKey = buildMultiKey();
 
 private bool[gCmdCats.length] buildMultiKey()
 {
@@ -2857,6 +2857,22 @@ import dreads.dict : Dict;
 // result to the others (aclInstall in server.d): all of them go through the same
 // states, and a user has the same id everywhere.
 private Dict!(AclUser*) gUsers;
+
+// Under the threads policy a Dict grows in the allocator of the partition being
+// executed on. This one belongs to the thread: a slot past the partitions'.
+private void onOwnSlot(scope void delegate() @nogc nothrow dg) @nogc nothrow @trusted
+{
+    import dreads.alloc : gAllocShard, gDataSlot;
+    import dreads.config : gConfig;
+
+    if (gConfig.threads <= 1)
+        return dg();
+    immutable was = gDataSlot;
+    gDataSlot = 64 + gAllocShard;
+    dg();
+    gDataSlot = was;
+}
+
 private bool gAclInited;
 private ulong gUserSeq; // monotonic user-id source (0 = "no user")
 
@@ -2918,7 +2934,7 @@ void aclInit() @trusted
     def.root.setCmdBase(true); // rule text: "+@all" (matches the full bitset)
     def.root.allKeys = true;
     def.root.allChannels = true;
-    gUsers.set("default", def);
+    onOwnSlot(() { gUsers.set("default", def); });
 }
 
 /// The user by name, or null.
@@ -2943,7 +2959,7 @@ AclUser* aclGetOrCreate(scope const(char)[] name, ulong id = 0) @trusted nothrow
     if (auto u = aclUser(name))
         return u;
     auto u = aclNewUser(name, id);
-    gUsers.set(name, u);
+    onOwnSlot(() { gUsers.set(name, u); });
     return u;
 }
 
@@ -2956,7 +2972,7 @@ bool aclDelUser(scope const(char)[] name) @trusted nothrow
     if (pp is null)
         return false;
     auto u = *pp;
-    gUsers.remove(name);
+    onOwnSlot(() { gUsers.remove(name); });
     // Connections (of any protocol) still point to it. It stays, without a single
     // permission; what it held is freed.
     aclResetUser(u);

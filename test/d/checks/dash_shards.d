@@ -143,8 +143,7 @@ private void check(Report rep, ushort port, string mode, Server srv)
     rep.want("BLPOP of nothing", panel(port, "BLPOP", "nothing", 0), "*-1|");
     rep.want("LLEN", panel(port, "LLEN", "l3"), ":40|");
     rep.want("TYPE", panel(port, "TYPE", "l3"), "+list|");
-    rep.want("EVAL", panel(port, "EVAL", "return redis.call('GET',KEYS[1])", 1, "k7"),
-            mode == "T4" ? "-ERR this command is not supported with threads > 1|" : "$1|7|");
+    rep.want("EVAL", panel(port, "EVAL", "return redis.call('GET',KEYS[1])", 1, "k7"), "$1|7|");
     rep.want("PUBSUB", panel(port, "PUBSUB", "NUMSUB", "c"), "*2|$1|c|:1|");
     // the tap, with nobody subscribed
     sub.close();

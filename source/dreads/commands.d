@@ -175,10 +175,10 @@ private immutable ubyte[gCmdCats.length] gNothing = () {
     return t;
 }();
 
-/// True while a script is running. Script effects replicate by replay, so
+/// True while this thread runs a command of a script. Script effects replicate by replay, so
 /// commands whose output order is only incidentally stable (SORT BY nosort
 /// on a set) must pick the deterministic path when they see this.
-public __gshared bool gInScript;
+public bool gInScript;
 
 // Redis Functions live in dreads.scripting (the Lua engine), which imports
 // this module — dispatch reaches them through hooks scripting installs at
@@ -3448,17 +3448,22 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             // each shard renders its own INFO; the router merges the sections).
             import dreads.shard : sharded, gShardKs, tShard;
 
-            auto dbSlice = sharded()
-                ? gShardKs[tShard * NUM_DBS .. (tShard + 1) * NUM_DBS] : gDbs[];
-            bool ksIsGlobal = false;
-            foreach (i, ref db; dbSlice)
+            if (gInfoKeyspaceHook !is null)
+                gInfoKeyspaceHook(ib); // threads policy: this thread reports several partitions
+            else
             {
-                if (&db is &ks)
-                    ksIsGlobal = true;
-                dbLine(ib, b, i, db);
+                auto dbSlice = sharded()
+                    ? gShardKs[tShard * NUM_DBS .. (tShard + 1) * NUM_DBS] : gDbs[];
+                bool ksIsGlobal = false;
+                foreach (i, ref db; dbSlice)
+                {
+                    if (&db is &ks)
+                        ksIsGlobal = true;
+                    dbLine(ib, b, i, db);
+                }
+                if (!ksIsGlobal) // standalone keyspace (unit tests): report as db0
+                    dbLine(ib, b, 0, ks);
             }
-            if (!ksIsGlobal) // standalone keyspace (unit tests): report as db0
-                dbLine(ib, b, 0, ks);
             onlyWanted(ib, 0, args.length, (size_t i) => args[i].str);
             repVerbatim(o, "txt", cast(const(char)[]) ib.data); // RESP3 verbatim, RESP2 bulk
             break;
@@ -8678,3 +8683,7 @@ unittest // globMatch corners
     assert(globMatchFull("[\\]]", "]") && globMatchFull("a\\", "a\\"));
     assert(globMatchFull("*[0-9]", "key7") && !globMatchFull("*[0-9]", "keyx"));
 }
+
+/// Threads policy: renders INFO's keyspace lines for the partitions the calling
+/// thread reports on (null in every other mode).
+package __gshared void function(ref ByteBuffer) @nogc nothrow gInfoKeyspaceHook;

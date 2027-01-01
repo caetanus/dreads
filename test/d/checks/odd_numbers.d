@@ -13,7 +13,7 @@ int run(Env e)
         foreach (l; ANSWERS.splitter('\n'))
         {
             n++;
-            if (mode == "T4" && l.startsWith("EVAL") || mode != "1" && (l.startsWith("LMPOP N") || l.startsWith("ZMPOP N"))) // (keys of other shards)
+            if (mode != "1" && (l.startsWith("LMPOP N") || l.startsWith("ZMPOP N"))) // (keys of other shards)
                 continue;
             foreach (s; SETUP)
                 c(s.split(" "));

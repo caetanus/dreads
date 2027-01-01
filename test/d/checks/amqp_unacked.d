@@ -8,6 +8,7 @@
 module checks.amqp_unacked;
 
 import lib, amqp, amqp10;
+import raw : spread;
 
 private enum N = 300;
 private enum WINDOW = 90;
@@ -187,7 +188,7 @@ private void alone(Env e, string mode, ushort port, Report rep)
 {
     immutable p = cast(ushort)(port + 10);
     immutable off = mode == "off";
-    auto s = new Server(e.bin, format("%s/unack-%s", e.dir, mode), port, ["--shards", mode == "4" ? "4" : "1", "--appendonly", "yes",
+    auto s = new Server(e.bin, format("%s/unack-%s", e.dir, mode), port, spread(off ? "1" : mode) ~ ["--appendonly", "yes",
             "--amqp-port", p.to!string] ~ serverOptions(off ? "no" : "yes"));
     scope (exit) s.stop();
     s.start(true).up;
@@ -393,9 +394,9 @@ private void raft(Env e, string shards, ushort port, Report rep)
 
 int run(Env e)
 {
-    enum modes = ["1", "4", "off", "raft1", "raft4"];
+    enum modes = ["1", "4", "off", "raft1", "raft4", "t4", "raftT4"], usual = modes[0 .. $ - 2];
     bool ok = true;
-    foreach (mode; e.args.length ? e.args[0].split(",") : modes)
+    foreach (mode; e.args.length ? e.args[0].split(",") : usual)
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * modes.countUntil(mode));

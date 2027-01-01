@@ -146,6 +146,9 @@ A message may overtake the reply that carried the old value. So a connection in 
 of a chunk gets it behind the replies of that chunk: it never keeps a value it was already
 told to drop.
 
+With `--threads` no thread owns a key: each keeps what its own connections read, and a
+change goes to every thread that has some that track, once the partition is let go.
+
 Known differences: a `FLUSHALL` may be told once per shard; a transaction over several
 shards is told once per shard and command; after `XREADGROUP`, or a write that did
 nothing (`SETNX` on an existing key), a client may be told although nothing it read

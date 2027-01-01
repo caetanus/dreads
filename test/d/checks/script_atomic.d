@@ -7,7 +7,7 @@
 /// that only computes holds nobody; the same amid transactions, blocked clients and CLIENT PAUSE.
 module checks.script_atomic;
 
-import lib, state;
+import lib, state, threads;
 
 /// Reads every key before and after ARGV[1] more calls; 1: something changed.
 private enum SAME = `local a={} for i,k in ipairs(KEYS) do a[i]=redis.call('GET',k) end
@@ -140,10 +140,11 @@ private void fairness(Env e, ushort port, Report rep)
         rep.fail(format("behind a queue of scripts a SET waits %.2f s, three times (the disk %.2f s)", worst, disk));
 }
 
-private void standalone(Env e, string name, int shards, ushort port, Report rep)
+private void standalone(Env e, string name, ushort port, Report rep)
 {
-    auto s = new Server(e.bin, format("%s/atomic-%s", e.dir, name), port, "--shards", shards.to!string, "--appendonly", "yes");
-    if (name == "onecpu1")
+    immutable mode = name.endsWith("T4") ? "T4" : name[$ - 1 .. $], shards = mode[$ - 1 .. $].to!int;
+    auto s = new Server(e.bin, format("%s/atomic-%s", e.dir, name), port, mode.options ~ ["--appendonly", "yes"]);
+    if (name.startsWith("onecpu"))
         s.under = ["taskset", "-c", "0"];
     scope (exit) s.stop();
     s.start(true).up;
@@ -267,7 +268,7 @@ private void raft(Env e, string shards, ushort port, Report rep)
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, name; e.args.length ? e.args[0].split(",") : ["alone1", "alone3", "alone4", "onecpu1", "raft1", "raft4"])
+    foreach (i, name; e.args.length ? e.args[0].split(",") : ["alone1", "alone3", "alone4", "onecpu1", "raft1", "raft4"] ~ (e.bin.hasThreads ? ["aloneT4", "onecpuT4", "raftT4"] : null))
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 5 * i), t = clock;
@@ -276,7 +277,7 @@ int run(Env e)
             if (name.startsWith("raft"))
                 raft(e, name[4 .. $], port, rep);
             else
-                standalone(e, name, name[$ - 1 .. $].to!int, port, rep);
+                standalone(e, name, port, rep);
         }
         catch (Exception x)
             rep.fail(x.msg);

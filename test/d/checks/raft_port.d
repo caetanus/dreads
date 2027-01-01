@@ -5,7 +5,9 @@
 /// An entry stays in the log and goes to every node: one that ends a server ends it at each start.
 module checks.raft_port;
 
+import threads : hasThreads;
 import lib, wire;
+import raw : spread;
 import std.file : readText;
 import std.path : buildPath;
 
@@ -60,12 +62,12 @@ private immutable string[] NO_COMMANDS = ["*1\r\n:1\r\n", "*2\r\n:99\r\n$1\r\na\
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, shards; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    foreach (i, shards; e.args.length ? e.args[0].split(",") : ["1", "4"] ~ (e.bin.hasThreads ? ["T4"] : null))
         foreach (j, secret; [false, true])
         {
             immutable port = cast(ushort)(e.port + 2 * i + j), at = cast(ushort)(port + 100);
             auto r = new Report;
-            auto srv = new Server(e.bin, e.dir.buildPath(format("raft_port-%s-%s", shards, secret)), port, ["--shards", shards, "--raft-node-id", "1", "--raft-port", at.to!string,
+            auto srv = new Server(e.bin, e.dir.buildPath(format("raft_port-%s-%s", shards, secret)), port, spread(shards) ~ ["--raft-node-id", "1", "--raft-port", at.to!string,
                     "--raft-peers", format("2@127.0.0.1:%d,3@127.0.0.1:%d", port + 110, port + 120)] ~ (secret ? ["--raft-secret", "known to three"] : null));
             scope (exit)
                 srv.stop();

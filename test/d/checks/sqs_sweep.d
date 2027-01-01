@@ -2,7 +2,7 @@
 /// and not before, also after a kill -9; and while nothing is due it costs nothing. [MODE,...]
 module checks.sqs_sweep;
 
-import lib;
+import lib, raw, threads;
 import checks.sqs_conformance : Sqs;
 import raw : spread;
 import std.file : readText;
@@ -110,7 +110,7 @@ private void check(Server s, ushort p, Report rep)
 int run(Env e)
 {
     bool ok = true;
-    foreach (i, mode; e.args.length ? e.args[0].split(",") : ["1", "4"])
+    foreach (i, mode; e.args.length ? e.args[0].split(",") : e.withThreads("1", "4"))
     {
         auto rep = new Report;
         immutable port = cast(ushort)(e.port + 20 * i), p = cast(ushort)(port + 10);

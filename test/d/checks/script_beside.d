@@ -3,7 +3,7 @@
 /// Scripts are loaded and forgotten while values of the same sizes are written and read back.
 module checks.script_beside;
 
-import lib, raw, state;
+import lib, raw, state, threads;
 import std.path : buildPath;
 
 private void one(Env e, string mode, ushort port, Report rep)
@@ -57,4 +57,4 @@ private void one(Env e, string mode, ushort port, Report rep)
     rep.want("the server is up", new Client(port)("PING").toString.canFind("PONG"), true);
 }
 
-int run(Env e) { return eachMode(e, ["1", "4"], 1, &one); }
+int run(Env e) { return eachMode(e, e.withThreads("1", "4"), 1, &one); }
