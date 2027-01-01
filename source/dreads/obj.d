@@ -225,7 +225,7 @@ public alias ExpireReapHook = bool function(scope const(char)[] key, ubyte db) @
 public __gshared ExpireReapHook gExpireReapHook;
 
 /// Fields of the hash `key` have run out at `now` and are about to go: the server puts it in the log.
-public __gshared void function(scope const(char)[] key, ref SmallHash h, ulong now) @nogc nothrow gFieldsGoHook;
+public __gshared bool function(scope const(char)[] key, ref SmallHash h, ulong now, ubyte db) @nogc nothrow gFieldsGoHook;
 
 /// Set by the replicator around apply of a committed entry. When true, a lazy
 /// expiry is happening during DETERMINISTIC re-execution (the injected clock is
@@ -1093,6 +1093,11 @@ public struct Keyspace
                         if (gTrackInvalidateHook !is null)
                             gTrackInvalidateHook(ent.key); // the key changed: WATCH, client-side caches
                     }
+                    if (n == 0 && o.hash.anyDue(now)) // hidden: the log takes them out
+                    {
+                        armSubExpire(ent.key, ObjType.hash, o.hash.nextSeenDue);
+                        break;
+                    }
                     if (o.hash.length == 0)
                     {
                         disarmExpire(ent.key, o.expireAtMs);
@@ -1119,12 +1124,20 @@ public struct Keyspace
         return reaped;
     }
 
-    private static size_t fieldsGo(scope const(char)[] key, ref SmallHash h, ulong now) @nogc nothrow
+    /// Takes out the fields that have run out, and says how many. In a raft group it is for the log to say that
+    /// they go: a read before that only hides them (see SmallHash.hide), and what it hid is 0 here.
+    private size_t fieldsGo(scope const(char)[] key, ref SmallHash h, ulong now) @nogc nothrow
     {
         if (!h.anyDue(now))
+        {
+            h.show(); // (an entry of the log has its own clock, maybe one before that of the last read)
             return 0;
-        if (gFieldsGoHook !is null)
-            gFieldsGoHook(key, h, now);
+        }
+        if (gFieldsGoHook !is null && !gFieldsGoHook(key, h, now, cast(ubyte) db))
+        {
+            h.hide(now);
+            return 0;
+        }
         return h.reapExpired(now);
     }
 
@@ -1205,8 +1218,8 @@ public struct Keyspace
         }
         // Lazy field expiry: reap any expired hash fields before the key is used
         // (the per-field analog of the key-level check above). The absolute field
-        // deadlines are replicated via HPEXPIREAT, so every node of a raft group reaps off
-        // its own copy; without raft the log is told, by an HDEL.
+        // deadlines are replicated via HPEXPIREAT; in a raft group the fields go with an entry
+        // of the log, and are hidden before; without raft the log is told, by an HDEL.
         if (o.type == ObjType.hash && o.hash.hasFieldTTL && !gImportMode && !tLogTellsFields)
         {
             immutable reaped = fieldsGo(k, o.hash, detNow());
@@ -1225,6 +1238,8 @@ public struct Keyspace
                     return null;
                 }
             }
+            else if (o.hash.length == 0)
+                return null; // (all hidden)
         }
         if (touch)
         {

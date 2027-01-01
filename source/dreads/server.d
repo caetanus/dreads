@@ -18633,13 +18633,17 @@ private void configInfo(const(RVal)[] pats, ref ByteBuffer o) nothrow
 
 import dreads.mem : usedMemory; // jemalloc accounting (shared with INFO)
 
-/// Of the hash `key` some fields are about to go because their time is up: without raft that is for the log to say.
-private void fieldsGo(scope const(char)[] key, ref SmallHash h, ulong now) @nogc nothrow
+/// Of the hash `key` some fields have run out: may they go now? Without raft yes, and the log is told. With it
+/// as a key does (expireReap): when the log says so. (A node that took them out when it read them lost what an
+/// entry it had yet to hear of had renewed, and was no longer like the others.)
+private bool fieldsGo(scope const(char)[] key, ref SmallHash h, ulong now, ubyte db) @nogc nothrow
 {
     import dreads.obj : tLogLoads;
 
-    if (gReplicator !is null || tLogLoads || !myAof().enabled)
-        return;
+    if (gReplicator !is null)
+        return expireReap(key, db);
+    if (tLogLoads || !myAof().enabled)
+        return true;
     static ByteBuffer del, names; // TLS
     del.clear();
     names.clear();
@@ -18650,6 +18654,7 @@ private void fieldsGo(scope const(char)[] key, ref SmallHash h, ulong now) @nogc
     repBulk(del, key);
     del.append(names.data);
     myAof().append(del.data);
+    return true;
 }
 
 /// A log has been read and is open again: what has run out meanwhile goes, and the log is told.

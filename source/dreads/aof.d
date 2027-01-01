@@ -816,6 +816,8 @@ public void dumpKey(ref ByteBuffer buf, scope const(char)[] key, RObj* obj, bool
     import dreads.stream : StreamID;
 
     enum CHUNK = 128;
+    if (!valueOnly && obj.type == ObjType.hash)
+        obj.hash.show(); // (a snapshot has what the log has still to take out)
         final switch (obj.type)
         {
         case ObjType.str:

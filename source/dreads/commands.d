@@ -38,6 +38,19 @@ import dreads.rdb : commandsToRdb, rdbToCommands, appendFooter, verifyFooter;
 /// thread, and the test runner gets one buffer per thread.
 public ByteBuffer propagationOverride;
 
+/// HINCRBY and HINCRBYFLOAT leave a field its deadline: the log has it after the command that is in
+/// propagationOverride.
+private void fieldTimeToLog(scope const(char)[] key, scope const(char)[] field, ulong at) @nogc nothrow
+{
+    repArrayHeader(propagationOverride, 6);
+    repBulk(propagationOverride, "HPEXPIREAT");
+    repBulk(propagationOverride, key);
+    repBulkNum(propagationOverride, at);
+    repBulk(propagationOverride, "FIELDS");
+    repBulk(propagationOverride, "1");
+    repBulk(propagationOverride, field);
+}
+
 /// Set by a write command that turned out to be a NO-OP (changed nothing) so the
 /// executor skips the dirty bump, the WATCH/blocked-client wake, and AOF logging —
 /// a no-op SETBIT/BITFIELD SET must not increment `rdb_changes_since_last_save`
@@ -2512,9 +2525,33 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 repError(o, "ERR increment or decrement would overflow");
                 break;
             }
-            obj.hash.set(args[1].str, StrVal.ofInt(nv));
+            if (f is null)
+                obj.hash.set(args[1].str, StrVal.ofInt(nv));
+            else // where it is, and it keeps its deadline
+            {
+                f.free();
+                *f = StrVal.ofInt(nv);
+            }
             notifyKeyspaceEvent(NClass.hash, "hincrby", args[0].str);
             repInt(o, nv);
+            if (f !is null && obj.hash.hasFieldTTL)
+            {
+                // (a log that has no deadline after it is from a version that took it away: so it is read)
+                immutable at = obj.hash.getFieldTTL(args[1].str);
+                if (at == 0)
+                    break;
+                if (tLogLoads)
+                {
+                    obj.hash.clearFieldTTL(args[1].str);
+                    break;
+                }
+                propagationOverride.clear();
+                repArrayHeader(propagationOverride, 4);
+                repBulk(propagationOverride, "HINCRBY");
+                foreach (ref x; args)
+                    repBulk(propagationOverride, x.str);
+                fieldTimeToLog(args[0].str, args[1].str, at);
+            }
             break;
         }
 
@@ -4993,6 +5030,7 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             auto res = fmtReal(b, nv);
             if (obj is null)
                 obj = ks.getOrCreate(args[0].str, ObjType.hash, wrong);
+            immutable at = obj.hash.getFieldTTL(args[1].str);
             obj.hash.set(args[1].str, StrVal.of(res));
             notifyKeyspaceEvent(NClass.hash, "hincrbyfloat", args[0].str);
             repBulk(o, res);
@@ -5003,6 +5041,11 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             repBulk(propagationOverride, args[0].str);
             repBulk(propagationOverride, args[1].str);
             repBulk(propagationOverride, res);
+            if (at != 0)
+            {
+                obj.hash.setFieldTTL(args[1].str, at);
+                fieldTimeToLog(args[0].str, args[1].str, at);
+            }
             break;
         }
 

@@ -74,12 +74,60 @@ struct SmallHash
     {
         FieldTTLMap m;
         ulong minDeadline;
+        // What hide() left: fields that are here for the log of a raft group and for nobody else.
+        ulong hiddenTo; // those with a deadline up to this one (0: none is hidden)
+        ulong nextDue; // the first deadline after it (0: there is none)
+        size_t hidden; // how many they are
+    }
+
+    private inout(TTLSide)* side() inout @nogc nothrow @trusted
+    {
+        return cast(inout(TTLSide)*) fieldTTL;
+    }
+
+    private bool isHidden(scope const(char)[] field) const @nogc nothrow @trusted
+    {
+        if (side.hiddenTo == 0)
+            return false;
+        immutable at = getFieldTTL(field);
+        return at != 0 && at <= side.hiddenTo;
+    }
+
+    /// In a raft group a field whose time is up goes when the log says so, at the same point of it on every
+    /// node. Until then it is not seen by any of what reads here (`length`, `get`, `slotLive`, `scan`, foreach).
+    void hide(ulong nowMs) @nogc nothrow @trusted
+    {
+        auto t = side;
+        if (t.hiddenTo != 0 && t.hiddenTo <= nowMs && (t.nextDue == 0 || t.nextDue > nowMs))
+            return; // no other has run out since
+        t.hiddenTo = nowMs;
+        t.nextDue = t.hidden = 0;
+        fieldTTL.opApply((const(char)[], ref ulong at) @nogc nothrow {
+            if (at <= nowMs)
+                t.hidden++;
+            else if (t.nextDue == 0 || at < t.nextDue)
+                t.nextDue = at;
+            return 0;
+        });
+    }
+
+    /// All there is is seen again.
+    void show() @nogc nothrow @trusted
+    {
+        if (fieldTTL !is null)
+            side.hiddenTo = side.hidden = side.nextDue = 0;
+    }
+
+    /// The first deadline of those that are seen, after hide() (0: none has one).
+    ulong nextSeenDue() const @nogc nothrow @trusted
+    {
+        return fieldTTL is null ? 0 : side.nextDue;
     }
 
     private ref ulong minDeadline() @nogc nothrow @trusted
     {
         assert(fieldTTL !is null);
-        return (cast(TTLSide*) fieldTTL).minDeadline;
+        return side.minDeadline;
     }
 
     private inout(Rec)* recs() inout @nogc nothrow @trusted
@@ -112,11 +160,14 @@ struct SmallHash
 
     @property size_t length() const @nogc nothrow
     {
-        return big ? large.length : count;
+        immutable n = big ? large.length : count;
+        return fieldTTL is null ? n : n - side.hidden;
     }
 
     inout(StrVal)* get(scope const(char)[] k) inout @nogc nothrow @trusted
     {
+        if (fieldTTL !is null && isHidden(k))
+            return null;
         if (big)
             return large.get(k);
         foreach (i; 0 .. count)
@@ -144,7 +195,7 @@ struct SmallHash
 
     bool slotLive(size_t i) const @nogc nothrow
     {
-        return big ? large.slotLive(i) : i < count;
+        return (big ? large.slotLive(i) : i < count) && (fieldTTL is null || !isHidden(keyAt(i)));
     }
 
     const(char)[] keyAt(size_t i) const @nogc nothrow
@@ -161,6 +212,15 @@ struct SmallHash
     /// it is over). A small one is gone through at once: its slots move when a member goes.
     ulong scan(ulong cursor, scope void delegate(size_t slot) @nogc nothrow visit) const @nogc nothrow
     {
+        if (fieldTTL !is null && side.hiddenTo != 0)
+        {
+            scope seen = (size_t i) @nogc nothrow { if (slotLive(i)) visit(i); };
+            if (big)
+                return large.scan(cursor, seen);
+            foreach (i; 0 .. count)
+                seen(i);
+            return 0;
+        }
         if (big)
             return large.scan(cursor, visit);
         foreach (i; 0 .. count)
@@ -177,7 +237,10 @@ struct SmallHash
         // HSET-family write drops any TTL the field had (Valkey: entryUpdate with
         // EXPIRY_NONE). No-op for a new field or a hash with no field TTLs.
         if (fieldTTL !is null)
+        {
+            show();
             fieldTTL.remove(k);
+        }
         if (big)
             return large.set(k, v);
         import dreads.config : gConfig;
@@ -224,6 +287,7 @@ struct SmallHash
         // `k` before the field lookup below (a UAF the composed allocator turns
         // into a missed removal; malloc merely left the freed bytes readable).
         bool found;
+        show();
         if (big)
             found = large.remove(k);
         else
@@ -276,6 +340,7 @@ struct SmallHash
             assert(fieldTTL !is null, "out of memory");
         }
         fieldTTL.set(field, at); // Dict owns a stable copy of the field name
+        show();
         if (minDeadline == 0 || at < minDeadline)
             minDeadline = at; // keep the fast-path bound exact on set
     }
@@ -297,6 +362,7 @@ struct SmallHash
     {
         if (fieldTTL is null)
             return false;
+        show();
         return fieldTTL.remove(field);
     }
 
@@ -338,6 +404,7 @@ struct SmallHash
     {
         if (fieldTTL is null || fieldTTL.length == 0 || minDeadline > nowMs)
             return 0; // O(1) fast path: nothing can be due yet
+        show();
         // Collect the due field names first (slices into the side-map's own stable
         // key memory), then mutate — never delete while iterating the Dict.
         Vector!(const(char)[]) due;
@@ -356,6 +423,14 @@ struct SmallHash
 
     int opApply(scope int delegate(const(char)[] key, ref StrVal val) @nogc nothrow dg) @nogc nothrow
     {
+        if (fieldTTL !is null && side.hiddenTo != 0)
+        {
+            foreach (i; 0 .. capacity)
+                if (slotLive(i))
+                    if (auto r = dg(keyAt(i), *valAt(i)))
+                        return r;
+            return 0;
+        }
         if (big)
             return large.opApply(dg);
         foreach (i; 0 .. count)
@@ -375,11 +450,13 @@ struct SmallHash
             foreach (i; 0 .. large.capacity)
                 if (large.slotLive(i))
                     c.set(large.keyAt(i), large.valAt(i).dup());
-            return c;
         }
-        foreach (i; 0 .. count)
-            c.append(fieldAt(i), recs[i].v.dup());
-        c.wide = wide;
+        else
+        {
+            foreach (i; 0 .. count)
+                c.append(fieldAt(i), recs[i].v.dup());
+            c.wide = wide;
+        }
         // clone the field-TTL side-map (keyed by name, independent of tier)
         if (fieldTTL !is null)
             (cast(FieldTTLMap*) fieldTTL).opApply((const(char)[] f, ref ulong at) @nogc nothrow {
@@ -398,6 +475,7 @@ struct SmallHash
                 recs[i].v.free();
         if (fieldTTL !is null)
         {
+            show();
             fieldTTL.clear(); // drop every field TTL; keep the map alloc for reuse
             minDeadline = 0;
         }
@@ -515,3 +593,60 @@ static assert(SmallHash.sizeof == 48);
     assert(h.length == 1);
 }
 
+@("smallhash.hidden_fields")
+unittest // what is hidden is for no reader, and is all there once shown; both tiers
+{
+    foreach (n; [6, 300])
+    {
+        char[8] kb = void;
+        const(char)[] key(int i)
+        {
+            import core.stdc.stdio : snprintf;
+
+            return kb[0 .. snprintf(kb.ptr, kb.length, "f%d", i)];
+        }
+
+        SmallHash h;
+        scope (exit)
+            h.free();
+        foreach (i; 0 .. n)
+            h.set(key(i), StrVal.of("v"));
+        foreach (i; 0 .. 4)
+            h.setFieldTTL(key(i), 100 + i);
+
+        void sees(size_t gone)
+        {
+            size_t a, b, c;
+            foreach (i; 0 .. n)
+                a += h.get(key(i)) !is null;
+            foreach (i; 0 .. h.capacity)
+                b += h.slotLive(i);
+            foreach (k, ref v; h)
+                c++;
+            size_t d;
+            ulong at;
+            do
+                at = h.scan(at, (size_t i) @nogc nothrow { d++; });
+            while (at);
+            assert(h.length == n - gone && a == h.length && b == a && c == a && d == a);
+        }
+
+        sees(0);
+        h.hide(101);
+        sees(2);
+        assert(h.nextSeenDue == 102);
+        h.hide(101);
+        sees(2);
+        h.hide(103);
+        sees(4);
+        assert(h.nextSeenDue == 0);
+        h.show();
+        sees(0);
+        h.hide(103);
+        auto c = h.dup();
+        assert(c.length == n && c.getFieldTTL("f0") == 100 && c.getFieldTTL("f3") == 103);
+        c.free();
+        assert(h.reapExpired(100) == 1);
+        sees(1);
+    }
+}
