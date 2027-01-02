@@ -24,6 +24,13 @@ struct Producer
     int epoch = -1;
 }
 
+/// What who joins a group is told.
+struct Joined
+{
+    long error, generation, members;
+    string leader, member;
+}
+
 /// A signed number of variable length.
 private string var(long n)
 {
@@ -88,6 +95,8 @@ final class Kafka
     private TCPConnection sock;
     private Duration timeout;
     private int last;
+
+    long stamp = 1_700_000_000_000; /// the time of what is written
 
     this(ushort port, Duration timeout = 4.seconds)
     {
@@ -167,7 +176,7 @@ final class Kafka
             recs ~= var(x.length) ~ x;
         }
         immutable none = be(ulong.max, 8);
-        immutable time = be(1_700_000_000_000, 8);
+        immutable time = be(stamp, 8);
         immutable who = as.pid < 0 ? none ~ none[0 .. 2] ~ none[0 .. 4] : be(as.pid, 8) ~ be(as.epoch, 2) ~ be(seq, 4);
         immutable part = be(as.id.length ? 16 : 0, 2) ~ be(values.length - 1, 4) ~ time ~ time ~ who ~ be(values.length, 4) ~ recs;
         immutable batch = be(0, 8) ~ be(part.length + 9, 4) ~ none[0 .. 4] ~ "\2" ~ be(crc32c(part), 4) ~ part;
@@ -224,6 +233,91 @@ final class Kafka
         r.text();
         r.num(4);
         r.num(4);
+        return r.num(2);
+    }
+
+    /// The first message of this time or later (-1: none; -3 as time: the latest of all), and its own time.
+    long atTime(string topic, int partition, long time, out long when)
+    {
+        auto r = ask(2, 1, be(uint.max, 4) ~ be(1, 4) ~ str(topic) ~ be(1, 4) ~ be(partition, 4) ~ be(time, 8));
+        r.num(4);
+        r.text();
+        r.num(4);
+        r.num(4);
+        immutable e = r.num(2);
+        enforce(e == 0, format("ListOffsets: error %d", e));
+        when = r.num(8);
+        return r.num(8);
+    }
+
+    /// Set one configuration of a topic (IncrementalAlterConfigs). The error.
+    long configure(string topic, string key, string value)
+    {
+        auto r = ask(44, 0, be(1, 4) ~ "\2" ~ str(topic) ~ be(1, 4) ~ str(key) ~ "\0" ~ str(value) ~ "\0");
+        r.num(4);
+        r.num(4);
+        return r.num(2);
+    }
+
+    /// One configuration of a topic, as the server tells it.
+    string configuration(string topic, string key)
+    {
+        auto r = ask(32, 1, be(1, 4) ~ "\2" ~ str(topic) ~ be(1, 4) ~ str(key) ~ "\0");
+        r.num(4);
+        r.num(4);
+        immutable e = r.num(2);
+        enforce(e == 0, format("DescribeConfigs: error %d", e));
+        r.text();
+        r.num(1);
+        r.text();
+        enforce(r.num(4) == 1, "DescribeConfigs: not one");
+        r.text();
+        return r.text();
+    }
+
+    /// Join a group (version 5). `protocol` with `meta`; `instance`: of a static member.
+    Joined join(string group, string member, string instance, string protocol, string meta, string type = "consumer")
+    {
+        auto r = ask(11, 5, str(group) ~ be(6000, 4) ~ be(60_000, 4) ~ str(member) ~ (instance.length ? str(instance) : be(ushort.max, 2)) ~ str(type)
+                ~ be(1, 4) ~ str(protocol) ~ be(meta.length, 4) ~ meta);
+        r.num(4);
+        Joined j;
+        j.error = r.num(2);
+        j.generation = r.num(4);
+        r.text();
+        j.leader = r.text();
+        j.member = r.text();
+        j.members = r.num(4);
+        return j;
+    }
+
+    /// The leader gives `mine` to itself (""): only asks. What this member has to do.
+    string share(string group, Joined j, string instance, string mine, out long error)
+    {
+        auto r = ask(14, 3, str(group) ~ be(j.generation, 4) ~ str(j.member) ~ (instance.length ? str(instance) : be(ushort.max, 2))
+                ~ (mine.length ? be(1, 4) ~ str(j.member) ~ be(mine.length, 4) ~ mine : be(0, 4)));
+        r.num(4);
+        error = r.num(2);
+        return r.take(cast(size_t) max(0, r.num(4)));
+    }
+
+    long heartbeat(string group, Joined j, string instance = "")
+    {
+        auto r = ask(12, 3, str(group) ~ be(j.generation, 4) ~ str(j.member) ~ (instance.length ? str(instance) : be(ushort.max, 2)));
+        r.num(4);
+        return r.num(2);
+    }
+
+    /// The error of the member.
+    long leave(string group, string member, string instance = "")
+    {
+        auto r = ask(13, 3, str(group) ~ be(1, 4) ~ str(member) ~ (instance.length ? str(instance) : be(ushort.max, 2)));
+        r.num(4);
+        if (immutable e = r.num(2))
+            return e;
+        r.num(4);
+        r.text();
+        r.text();
         return r.num(2);
     }
 
@@ -324,10 +418,10 @@ final class Kafka
     }
 
     /// What there is from an offset on (some of it).
-    Batch fetch(string topic, int partition, long from)
+    Batch fetch(string topic, int partition, long from, int most = 4 << 20)
     {
         auto r = ask(1, 4, be(uint.max, 4) ~ be(100, 4) ~ be(1, 4) ~ be(50 << 20, 4) ~ "\0" ~ be(1, 4) ~ str(topic) ~ be(1, 4) ~ be(partition, 4) ~ be(from, 8)
-                ~ be(4 << 20, 4));
+                ~ be(most, 4));
         r.num(4);
         r.num(4);
         r.text();

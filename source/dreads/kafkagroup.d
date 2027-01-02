@@ -26,6 +26,7 @@ import dreads.mem : ByteBuffer;
 import core.atomic : atomicOp;
 import dreads.kafkatxn : txnApply, txnSweep;
 
+public enum short KG_FENCED_INSTANCE = 82;
 public enum short KG_NONE = 0;
 public enum short KG_ILLEGAL_GENERATION = 22;
 public enum short KG_INCONSISTENT_PROTOCOL = 23;
@@ -47,6 +48,8 @@ public enum ubyte KGOP_DROP = 8; // DeleteGroups: drop an EMPTY group's state
 public enum ubyte KGOP_SUBSCRIBED = 9; // OffsetDelete: is any member subscribed?
 // Transaction-coordinator ops (KAFKA-TXN-PLAN.md T2) — same transport, the
 // "group" field carries the transactional.id, state in a separate TLS AA.
+public enum ubyte KGOP_READ = 12; // (the key is a partition's) messages: dreads.kafka.readApply
+public enum ubyte KGOP_TIMES = 11; // (the key is a partition's) a message by its time: dreads.kafka.timesApply
 public enum ubyte KGOP_TXN = 10; // a transactional id: dreads.kafkatxn
 
 private enum ubyte ST_EMPTY = 0, ST_PREPARING = 1, ST_COMPLETING = 2, ST_STABLE = 3;
@@ -135,6 +138,12 @@ package struct KgRd
             return 0;
         }
         return p[i++];
+    }
+
+    long i64() nothrow @nogc
+    {
+        immutable ulong h = cast(uint) i32();
+        return cast(long)(h << 32 | cast(uint) i32());
     }
 
     int i32() nothrow @nogc
@@ -327,16 +336,18 @@ private immutable(ubyte)[] memberMeta(const KgMember* m, scope const(char)[] pro
 /// Emit the join-ok payload for `mid`:
 /// [i16 0][str mid][i32 gen][u8 isLeader][str proto][str protoType][str leader]
 /// [i32 nmembers]{[str mid][u8 giiNull][str gii][bytes32 meta]}* (leader only)
-private void emitJoinOk(KgGroup* g, scope const(char)[] mid, ref ByteBuffer o) nothrow
+private void emitJoinOk(KgGroup* g, scope const(char)[] mid, ref ByteBuffer o, string leader = null) nothrow
 {
-    immutable isLeader = mid == g.leader;
+    if (leader is null)
+        leader = g.leader;
+    immutable isLeader = mid == leader;
     wI16(o, KG_NONE);
     wStr16(o, mid); // the id this member ended up with (assigned/reclaimed)
     wI32(o, g.generation);
     wU8(o, isLeader ? 1 : 0);
     wStr16(o, g.protoName);
     wStr16(o, g.protoType);
-    wStr16(o, g.leader);
+    wStr16(o, leader);
     if (!isLeader)
     {
         wI32(o, 0);
@@ -353,7 +364,70 @@ private void emitJoinOk(KgGroup* g, scope const(char)[] mid, ref ByteBuffer o) n
     }
 }
 
-private shared int gKgMemberCtr; // broker-assigned member-id counter
+/// An id for a member, never given before: one from before a restart, or from another raft leader, is not taken for it.
+private string newMemberId(scope const(char)[] clientId) nothrow
+{
+    import std.conv : text;
+    import std.format : format;
+
+    try
+        return text(clientId.length > 128 ? clientId[0 .. 128] : clientId, '-', format("%016x%016x", newProducerId(), newProducerId()));
+    catch (Exception)
+        return null;
+}
+
+/// The member with this group.instance.id; null: none.
+private string instanceIn(KgGroup* g, scope const(char)[] gii) nothrow
+{
+    foreach (id; g.order)
+        if (auto m = id in g.members)
+            if (m.gii == gii)
+                return id;
+    return null;
+}
+
+/// Who asks: is it one of the group, and (static ones) still the one with that group.instance.id?
+private short whoIs(KgGroup* g, scope const(char)[] mid, scope const(char)[] gii, out KgMember* m) nothrow
+{
+    if (g is null)
+        return KG_UNKNOWN_MEMBER;
+    if (gii.length)
+    {
+        auto id = instanceIn(g, gii);
+        if (id is null)
+            return KG_UNKNOWN_MEMBER;
+        if (id != mid)
+            return KG_FENCED_INSTANCE;
+    }
+    m = mid in g.members;
+    return m is null ? KG_UNKNOWN_MEMBER : KG_NONE;
+}
+
+/// May one with these protocols be in the group with the others?
+private bool fits(KgGroup* g, scope const(char)[] mid, scope const(char)[] ptype, const(string)[] names) nothrow
+{
+    import std.algorithm.searching : canFind;
+
+    bool[] good = new bool[names.length];
+    good[] = true;
+    foreach (id; g.order)
+    {
+        auto m = id in g.members;
+        if (m is null || id == mid)
+            continue;
+        if (m.protoType != ptype)
+            return false;
+        bool any;
+        foreach (k, n; names)
+        {
+            good[k] = good[k] && m.protoNames.canFind(n);
+            any |= good[k];
+        }
+        if (!any)
+            return false;
+    }
+    return true;
+}
 
 /// Execute ONE group op atomically on the owner shard. `req` is the op
 /// payload (pend already stripped); the reply layout is op-specific and
@@ -404,7 +478,23 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
                     pmetas ~= cast(immutable(ubyte)[]) pm.idup;
                 }
             }
-            if (!r.ok || pnames.length == 0)
+            if (!r.ok || pnames.length == 0 || ptype.length == 0)
+            {
+                wI16(o, KG_INCONSISTENT_PROTOCOL);
+                return;
+            }
+            // (a member of before a restart comes with an id that nobody knows: it is told so, and joins anew)
+            string was = g is null || !gii.length ? null : instanceIn(g, gii);
+            if (mid.length)
+            {
+                immutable e = was !is null && was != mid ? KG_FENCED_INSTANCE : g is null || (mid in g.members) is null ? KG_UNKNOWN_MEMBER : KG_NONE;
+                if (e)
+                {
+                    wI16(o, e);
+                    return;
+                }
+            }
+            if (g !is null && !fits(g, was !is null ? was : mid, ptype, pnames))
             {
                 wI16(o, KG_INCONSISTENT_PROTOCOL);
                 return;
@@ -419,59 +509,51 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
                 g = new KgGroup;
                 tGroups[groupName.idup] = g;
             }
-            // static membership: a known group.instance.id reclaims its id
-            string useMid = null;
-            if (!giiNull && gii.length)
-                foreach (id; g.order)
-                    if (auto m = id in g.members)
-                        if (m.gii == gii)
-                        {
-                            useMid = id;
-                            break;
-                        }
-            if (useMid is null && mid.length)
-                useMid = mid.idup;
-            if (useMid is null)
+            string useMid = mid.length ? mid.idup : newMemberId(clientId);
+            if (!mid.length && was !is null)
             {
-                // broker-assigned id
-                import core.atomic : atomicOp;
-                import core.stdc.stdio : snprintf;
-
-                char[64] buf = void;
-                immutable n = atomicOp!"+="(gKgMemberCtr, 1);
-                immutable k = snprintf(buf.ptr, buf.length, "dreads-%d-%d", n,
-                        cast(int)(now & 0xFFFF));
-                useMid = buf[0 .. (k > 0 ? k : 0)].idup;
-                if (v4plus)
+                // static membership: the same instance, started again. Whoever had its id before is out (82); what it was
+                // given is its own again, and nobody has to rebalance if it asks for the same.
+                auto m = *(was in g.members);
+                immutable same = g.state == ST_STABLE && m.protoNames == pnames && m.protoMetas == pmetas;
+                g.members.remove(was);
+                g.members[useMid] = m;
+                foreach (ref id; g.order)
+                    if (id == was)
+                        id = useMid;
+                immutable led = g.leader == was;
+                if (led)
+                    g.leader = useMid;
+                if (same)
                 {
-                    // KIP-394 dance: register as a known-but-not-joined member
-                    // (the barrier waits for its immediate re-join), answer 79.
-                    if (g.members.length < KG_MAX_MEMBERS)
-                    {
-                        KgMember nm;
-                        nm.gii = giiNull ? "" : gii.idup;
-                        nm.clientId = clientId.idup;
-                        nm.protoType = ptype.idup;
-                        nm.protoNames = pnames;
-                        nm.protoMetas = pmetas;
-                        nm.sessMs = sessMs > 0 ? (sessMs > KG_MAX_SESSION_MS ? KG_MAX_SESSION_MS : sessMs) : 45_000;
-                        nm.rebMs = rebMs > 0 ? rebMs : 60_000;
-                        nm.lastMs = now;
-                        g.members[useMid] = nm;
-                        g.order ~= useMid;
-                        debug (kgroup)
-                        {
-                            import core.stdc.stdio : fprintf, stderr;
-                            fprintf(stderr, "KG JOIN-79 %.*s member %.*s n=%d\n",
-                                    cast(int) groupName.length, groupName.ptr,
-                                    cast(int) useMid.length, useMid.ptr,
-                                    cast(int) g.members.length);
-                        }
-                    }
-                    wI16(o, KG_MEMBER_ID_REQUIRED);
-                    wStr16(o, useMid);
+                    auto n = useMid in g.members;
+                    n.clientId = clientId.idup;
+                    n.lastMs = now;
+                    // (to itself it is no leader: it would share out anew)
+                    emitJoinOk(g, useMid, o, led ? was : g.leader);
                     return;
                 }
+            }
+            else if (!mid.length && v4plus && !gii.length)
+            {
+                // KIP-394 dance: register as a known-but-not-joined member
+                // (the barrier waits for its immediate re-join), answer 79.
+                if (g.members.length < KG_MAX_MEMBERS)
+                {
+                    KgMember nm;
+                    nm.clientId = clientId.idup;
+                    nm.protoType = ptype.idup;
+                    nm.protoNames = pnames;
+                    nm.protoMetas = pmetas;
+                    nm.sessMs = sessMs > 0 ? (sessMs > KG_MAX_SESSION_MS ? KG_MAX_SESSION_MS : sessMs) : 45_000;
+                    nm.rebMs = rebMs > 0 ? rebMs : 60_000;
+                    nm.lastMs = now;
+                    g.members[useMid] = nm;
+                    g.order ~= useMid;
+                }
+                wI16(o, KG_MEMBER_ID_REQUIRED);
+                wStr16(o, useMid);
+                return;
             }
             auto mp = useMid in g.members;
             if (mp is null)
@@ -585,22 +667,25 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
         {
             auto mid = r.str16();
             immutable gen = r.i32();
+            auto gii = r.str16();
+            auto ptype = r.str16();
+            auto pname = r.str16();
             immutable nass = r.i32();
-            if (g is null)
+            KgMember* mp;
+            if (immutable e = whoIs(g, mid, gii, mp))
             {
-                wI16(o, KG_UNKNOWN_MEMBER);
-                return;
-            }
-            auto mp = mid in g.members;
-            if (mp is null)
-            {
-                wI16(o, KG_UNKNOWN_MEMBER);
+                wI16(o, e);
                 return;
             }
             mp.lastMs = now;
             if (gen != g.generation)
             {
                 wI16(o, KG_ILLEGAL_GENERATION);
+                return;
+            }
+            if ((ptype.length && ptype != g.protoType) || (pname.length && pname != g.protoName))
+            {
+                wI16(o, KG_INCONSISTENT_PROTOCOL);
                 return;
             }
             if (g.state == ST_PREPARING)
@@ -646,15 +731,11 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
         {
             auto mid = r.str16();
             immutable gen = r.i32();
-            if (g is null || g.state == ST_EMPTY)
+            auto gii = r.str16();
+            KgMember* mp;
+            if (immutable e = whoIs(g !is null && g.state == ST_EMPTY ? null : g, mid, gii, mp))
             {
-                wI16(o, KG_UNKNOWN_MEMBER);
-                return;
-            }
-            auto mp = mid in g.members;
-            if (mp is null)
-            {
-                wI16(o, KG_UNKNOWN_MEMBER);
+                wI16(o, e);
                 return;
             }
             mp.lastMs = now;
@@ -682,9 +763,13 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
             {
                 if (!r.ok)
                     break;
-                auto mid = r.str16();
-                short perr = KG_UNKNOWN_MEMBER;
-                if (g !is null && (mid in g.members) !is null)
+                const(char)[] mid = r.str16();
+                auto gii = r.str16();
+                if (g !is null && gii.length && !mid.length) // (an administrator names the instance alone)
+                    mid = instanceIn(g, gii);
+                KgMember* mp;
+                short perr = whoIs(g, mid, gii, mp);
+                if (!perr)
                 {
                     debug (kgroup)
                     {
@@ -710,7 +795,7 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
                 if (g.order.length == 0)
                     g.state = ST_EMPTY;
                 else
-                    enterPreparing(g, now); // survivors must re-join
+                    fewer(g, now);
             }
             return;
         }
@@ -820,20 +905,40 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
         txnApply(groupName, r, o);
         return;
 
+    case KGOP_READ:
+        {
+            import dreads.kafka : readApply;
+
+            immutable from = r.i64();
+            immutable most = r.i32();
+            readApply(groupName, from, most, r.i32(), o);
+            return;
+        }
+
+    case KGOP_TIMES:
+        {
+            import dreads.kafka : timesApply;
+
+            immutable from = r.i64();
+            timesApply(groupName, from, r.i64(), o);
+            return;
+        }
+
     case KGOP_COMMIT_CHECK:
         {
             auto mid = r.str16();
             immutable gen = r.i32();
+            auto gii = r.str16();
             if (g is null || g.state == ST_EMPTY)
             {
                 // no live group: simple consumers commit freely (legacy path)
                 wI16(o, KG_NONE);
                 return;
             }
-            auto mp = mid in g.members;
-            if (mp is null)
+            KgMember* mp;
+            if (immutable e = whoIs(g, mid, gii, mp))
             {
-                wI16(o, KG_UNKNOWN_MEMBER);
+                wI16(o, e);
                 return;
             }
             mp.lastMs = now;
@@ -884,8 +989,19 @@ private void evictStale(KgGroup* g, long now) nothrow
     g.order = keep;
     if (g.order.length == 0)
         g.state = ST_EMPTY;
-    else if (g.state == ST_STABLE || g.state == ST_COMPLETING)
-        enterPreparing(g, now); // survivors re-join next heartbeat
+    else
+        fewer(g, now);
+}
+
+/// Somebody went, others stay: they join anew; and when all of them did already, they need not wait any longer.
+private void fewer(KgGroup* g, long now) nothrow
+{
+    if (g.state != ST_PREPARING)
+        return enterPreparing(g, now);
+    foreach (ref m; g.members)
+        if (!m.joinedRound)
+            return;
+    cast(void) closeBarrier(g);
 }
 
 /// Per-shard maintenance (piggybacks the 50ms tick): close overdue barriers,

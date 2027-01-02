@@ -2438,7 +2438,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     if (gConfig.kafkaPort != 0)
     {
         import dreads.kafka : serveKafkaClient, gKafkaExec, gKafkaPort, gKafkaTlsPort, gKafkaRequireSasl, gKafkaSuperUsers,
-            gKafkaFetchRaw, gKafkaLenRaw;
+            gKafkaFetchRaw, gKafkaHold, gKafkaLenRaw;
 
         gKafkaExec = (scope const(char)[][] args, ref ByteBuffer reply) nothrow {
             amqpDataExec(args, reply, cast(int) gConfig.kafkaDb); // generic exec, Kafka's db
@@ -2452,6 +2452,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             };
         }
         gKafkaFetchRaw = &kafkaFetchDirect;
+        gKafkaHold = &kafkaHold;
         gKafkaLenRaw = &kafkaLenDirect;
         gKafkaPort = gConfig.kafkaPort;
         gKafkaTlsPort = gConfig.kafkaTlsPort;
@@ -6660,10 +6661,11 @@ private int kafkaFetchDirect(scope const(char)[] key, long from, int maxN,
     immutable owner = sharded() ? cast(uint) shardOfSlot(keyToSlot(key)) : tShard;
     if (owner != tShard && !gThreadsPolicy)
         return -1; // not the owner: caller takes the data-plane hop
-    if (gThreadsPolicy) // (every partition is here)
+    immutable take = gThreadsPolicy && !tKafkaHeld; // (every partition is here)
+    if (take)
         partBegin(owner);
     scope (exit)
-        if (gThreadsPolicy)
+        if (take)
             partEnd(owner);
     bool wrong;
     auto ks = sharded() ? myKeyspace2(gConfig.kafkaDb) : &gDbs[gConfig.kafkaDb];
@@ -6699,6 +6701,29 @@ private int kafkaFetchDirect(scope const(char)[] key, long from, int maxN,
     if (cnt)
         place(kh, h.idx) = h;
     return cnt;
+}
+
+private bool tKafkaHeld; // kafkaHold has the partition
+
+private bool kafkaHold(scope const(char)[] key, scope void delegate() nothrow fn) nothrow @trusted
+{
+    import dreads.shard : tShard, shardOfSlot;
+    import dreads.slots : keyToSlot;
+
+    immutable owner = sharded() ? cast(uint) shardOfSlot(keyToSlot(key)) : tShard;
+    if (!gThreadsPolicy)
+    {
+        if (owner != tShard)
+            return false;
+        fn();
+        return true;
+    }
+    partBegin(owner);
+    tKafkaHeld = true;
+    fn();
+    tKafkaHeld = false;
+    partEnd(owner);
+    return true;
 }
 
 private long kafkaLenDirect(scope const(char)[] key) nothrow @trusted
