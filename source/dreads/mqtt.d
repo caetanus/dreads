@@ -5643,6 +5643,11 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
             }
             if (sessPresent && c.sessionExpiry != 0)
                 mqttSessionHold(c);
+            if (c.taken) // (its client came once more while we waited, and that one has the session: no answer, and it ends)
+            {
+                c.willTopic = null;
+                return false;
+            }
             c.offline = false;
             if (sessPresent)
                 mqttRedeliver(c);

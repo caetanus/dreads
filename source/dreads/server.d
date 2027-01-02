@@ -19,7 +19,7 @@ import core.stdc.stdio : printf;
 import core.time : seconds, msecs;
 
 import vibe.core.core : runEventLoop, runTask, setTimer, yield;
-import dreads.listen : listenTCP, tryListenTCP;
+import dreads.listen : listenTCP, listenTogether, readyToListen, tryListenTCP;
 import vibe.core.net : TCPConnection, connectTCP, TCPListenOptions;
 import vibe.core.stream : IOMode;
 import vibe.core.sync : LocalManualEvent, ManualEvent, TaskMutex, createManualEvent, createSharedManualEvent;
@@ -2317,6 +2317,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     else
         enum listenOpts = TCPListenOptions.reuseAddress | TCPListenOptions.reusePort;
     setRunId();
+    listenTogether(sharded() ? servingThreads() : 1);
     if (port != 0) // (0 = no TCP, as in Redis)
     {
         listenTCP(port, delegate(TCPConnection conn) @trusted nothrow { serveClient(conn); }, listenOpts);
@@ -11250,6 +11251,7 @@ private void shardThreadEntry(uint sid, ushort port) nothrow
     });
     version (Posix) if (gUnixAdopt.length > tShard)
         runTask(() nothrow { unixAdoptLoop(); }); // unix-socket fds dealt to this shard
+    readyToListen();
 }
 
 // --- EXPERIMENT: the THREADS policy (see Config.threads) ---------------------
@@ -13225,6 +13227,7 @@ private void policyThreadEntry(uint i, ushort port) nothrow
     catch (Exception)
     {
     }
+    readyToListen();
 }
 
 private void startPolicyThreads(ushort port) nothrow

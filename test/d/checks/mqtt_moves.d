@@ -1,6 +1,7 @@
 /// A persistent session whose client leaves and is back at once, through any shard, while others
 /// publish to it without a pause, or who is back before its last return was answered: no QoS 1 or 2
-/// message is lost, and none comes twice but marked as a repetition.
+/// message is lost, and none comes twice but marked as a repetition. Nor is a connection told that it is
+/// the client's and then left without a word, because another came before the answer (up to v0.13.16; "+hasty").
 /// ARGS: how many returns (100), the modes, and how many ms each connection stays
 /// (one goes at once, the next after 40).
 module checks.mqtt_moves;
@@ -16,7 +17,7 @@ private enum PUBLISHERS = 3;
 int run(Env e)
 {
     bool ok = true;
-    foreach (mode; e.args.length > 1 ? e.args[1].split(",") : e.withThreads("4"))
+    foreach (mode; e.args.length > 1 ? e.args[1].split(",") : e.withThreads("4", "4+hasty"))
         ok &= one(e, mode, e.args.length ? e.args[0].to!int : 100, e.args.length > 2 ? e.args[2].to!int : -1) == 0;
     return !ok;
 }
@@ -24,9 +25,9 @@ int run(Env e)
 private int one(Env e, string mode, int returns, int stay)
 {
     auto rep = new Report;
-    immutable port = cast(ushort)(e.port + 10);
-    auto s = new Server(e.bin, e.dir ~ "/mqtt_moves" ~ mode, e.port, mode.replace("+keep", "").spread ~ ["--mqtt-port", port.to!string]
-            ~ (mode.endsWith("+keep") ? ["--appendonly", "yes", "--mqtt-durable-queue", "yes"] : []));
+    immutable port = cast(ushort)(e.port + 10), hasty = mode.canFind("+hasty");
+    auto s = new Server(e.bin, e.dir ~ "/mqtt_moves" ~ mode, e.port, mode.replace("+keep", "").replace("+hasty", "").spread ~ ["--mqtt-port", port.to!string]
+            ~ (mode.canFind("+keep") ? ["--appendonly", "yes", "--mqtt-durable-queue", "yes"] : []));
     scope (exit) s.stop();
     s.start(true).up;
 
@@ -70,7 +71,7 @@ private int one(Env e, string mode, int returns, int stay)
         ends ~= got.length;
         // ...and sometimes it loses patience with the answer, and comes once more: with the session still on its way
         TCPConnection[] left;
-        foreach (_; 0 .. i % 5 == 2 ? 1 + i % 3 : 0)
+        foreach (_; 0 .. i % 5 == 2 || hasty ? 1 + i % 3 : 0)
         {
             left ~= Mqtt.hasty(port, "roams", how);
             if (i % 2)

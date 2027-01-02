@@ -456,8 +456,9 @@ for only at the boundaries where another service or shard is involved.
   `InstallSnapshot` compaction, all verified on a live cluster.
   `--raft-node-id 1 --raft-port 7001 --raft-peers "2@host2:7001,3@host3:7001" --raft-secret …` on each node;
   without `--raft-secret` whoever reaches that port can write (see [ACCESS.md](ACCESS.md)).
-  Nodes may have different numbers of shards, but not one with 1 beside others with more: alone it takes
-  commands with keys of any slot (`RENAME`, `SINTERSTORE`...), which the others cannot follow.
+  Nodes may have different numbers of shards, and a node may start again with another number. One with a single
+  shard takes commands with keys of any slot (`RENAME`, `SINTERSTORE`...), which those with more follow but do not
+  take themselves: in a group with both, what a client may send depends on who leads.
 
 **Clients that know the shards.** With `--shard-port-base PORT`, shard *i* also listens on `PORT + i`, and a
 client that asks (`DREADS SHARDS`) learns where each one is and saves the hop. [clients/](clients) has such

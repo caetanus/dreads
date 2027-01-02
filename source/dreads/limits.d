@@ -61,6 +61,17 @@ ulong filesFor(ulong clients) @trusted nothrow @nogc
             if (setrlimit(RLIMIT_NOFILE, &more) == 0)
                 r = more;
         }
+        // The table of open files grows by doubling, and with threads the system keeps whoever makes it grow waiting
+        // for some 10 ms: the one that begins to listen, or the client that is accepted. So it has its size at once.
+        {
+            import core.sys.posix.fcntl : F_DUPFD, fcntl;
+            import core.sys.posix.unistd : close;
+
+            immutable last = (r.rlim_cur < want ? r.rlim_cur : want) - 1;
+            immutable fd = fcntl(2, F_DUPFD, cast(int)(last < 65_535 ? last : 65_535));
+            if (fd >= 0)
+                close(fd);
+        }
         if (r.rlim_cur >= want)
             return clients;
         return r.rlim_cur > OURS + 32 ? r.rlim_cur - OURS : 32;
