@@ -4600,9 +4600,11 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
                 break;
             }
             {
+                import dreads.obj : gApplying, tLogLoads;
                 import dreads.shard : sharded;
 
-                if (sharded()) // swaps two gDbs entries — meaningless & unsafe in cluster mode
+                // (one in the log is of a server with one shard: each shard swaps its own, see raftFansOut)
+                if (sharded() && !gApplying && !tLogLoads)
                 {
                     repError(o, "ERR SWAPDB is not allowed in cluster mode");
                     break;
@@ -4626,13 +4628,16 @@ public bool dispatchIn(const ref RVal cmd, ref Keyspace ks, ref ByteBuffer o, re
             }
             if (a != b)
             {
+                import dreads.shard : sharded, siblingDb;
                 import std.algorithm.mutation : swap;
 
-                swap(gDbs[cast(size_t) a], gDbs[cast(size_t) b]);
+                auto x = sharded() ? siblingDb(cast(uint) a) : &gDbs[cast(size_t) a];
+                auto y = sharded() ? siblingDb(cast(uint) b) : &gDbs[cast(size_t) b];
+                swap(*x, *y);
                 // The swap moves CONTENTS between slots; each slot keeps its own
                 // identity (so a cached dbp and its .db stay consistent).
-                gDbs[cast(size_t) a].db = cast(int) a;
-                gDbs[cast(size_t) b].db = cast(int) b;
+                x.db = cast(int) a;
+                y.db = cast(int) b;
             }
             repSimple(o, "OK");
             break;

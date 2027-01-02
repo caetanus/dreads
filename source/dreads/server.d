@@ -63,7 +63,8 @@ import dreads.alloc : ConnAllocator, gThreadsPolicy;
 import emplace.vector : Vector;
 import emplace.smartptr : Shared, Weak;
 import dreads.info : Role;
-import dreads.notify : flushPendingNotify, gNotifyFlags, gNotifyGate, gNotifyDb, NClass, notifyKeyspaceEvent, tEvicting;
+import dreads.notify : flushPendingNotify, gNotifyFlags, gNotifyGate, gNotifyDb, indexAgain, NClass, notifyKeyspaceEvent,
+    quietly, tEvicting;
 import dreads.stream : nowMs;
 import dreads.smallhash : SmallHash;
 import dreads.obj : Keyspace, gDbs, NUM_DBS, RESP_DBS,
@@ -5535,21 +5536,32 @@ private void shardDrainLoop() nothrow
         else if (cast(ShardMsg) kind == ShardMsg.snapDump)
         {
             // dump THIS shard's partition, hand it back by pointer (see shard.d)
-            import core.stdc.stdlib : malloc;
-            import core.stdc.string : memcpy;
             import dreads.aof : dumpKeyspaces;
 
             ByteBuffer d;
             dumpKeyspaces(d, mySlice());
-            ubyte* mem = null;
-            if (d.data.length)
-            {
-                mem = cast(ubyte*) malloc(d.data.length);
-                if (mem !is null)
-                    memcpy(mem, d.data.ptr, d.data.length);
-            }
-            ulong[2] r = [cast(ulong) cast(size_t) mem, mem is null ? 0 : d.data.length];
+            auto r = asBlock(d.data);
             answer(meta, tag, (cast(ubyte*) r.ptr)[0 .. 16]);
+        }
+        else if (cast(ShardMsg) kind == ShardMsg.raftKeys)
+        {
+            import core.stdc.stdlib : free;
+
+            if (p.length && p[0] == 0)
+            {
+                ByteBuffer d;
+                keysPack(p[1 .. $], d);
+                auto r = asBlock(d.data);
+                answer(meta, tag, (cast(ubyte*) r.ptr)[0 .. 16]);
+            }
+            else if (p.length == 17)
+            {
+                ulong[2] r = void;
+                (cast(ubyte*) r.ptr)[0 .. 16] = p[1 .. 17];
+                auto mem = cast(ubyte*) cast(size_t) r[0];
+                keysBack(mem[0 .. cast(size_t) r[1]]);
+                free(mem);
+            }
         }
         else if (cast(ShardMsg) kind == ShardMsg.snapLoad)
         {
@@ -7447,7 +7459,7 @@ private bool raftFansOut(int opcode) @nogc nothrow pure @safe
 {
     import dreads.aclcat : cmdIx;
 
-    return opcode == cmdIx!"flushall" || opcode == cmdIx!"flushdb"
+    return opcode == cmdIx!"flushall" || opcode == cmdIx!"flushdb" || opcode == cmdIx!"swapdb"
         || opcode == cmdIx!"ft.create" || opcode == cmdIx!"ft.dropindex" || opcode == cmdIx!"ft.alter"
         || opcode == cmdIx!"ft.aliasadd" || opcode == cmdIx!"ft.aliasupdate" || opcode == cmdIx!"ft.aliasdel"
         || opcode == cmdIx!"ft.dictadd" || opcode == cmdIx!"ft.dictdel" || opcode == cmdIx!"ft.synupdate"
@@ -7571,6 +7583,238 @@ private bool unitSelects(const ref RVal cmd, ref uint db) nothrow
         return false;
     db = cast(uint) n;
     return true;
+}
+
+// A command of the log whose keys are of several shards here. A leader with shards refuses it, but the log may
+// be that of a node with one (a group that is given more shards, one node after the other or all at once). Its
+// keys come to one shard, as they would be written to a file, it runs there, and they go back as they are then.
+// (SORT's BY and GET patterns name keys that nobody knows before: those are looked for where it runs.)
+
+/// `f` for each key of `cmd`, a command or a transaction, and its database.
+private void keysWhere(const ref RVal cmd, uint db, scope void delegate(uint, scope const(char)[]) nothrow @nogc f) nothrow
+{
+    import dreads.aclcat : cmdIx;
+    import dreads.cmdinfo : eachKey;
+    import dreads.commands : eqICKeyword;
+
+    void one(const ref RVal q) nothrow
+    {
+        immutable op = opcodeOf(q);
+        if (op >= 0)
+            eachKey(gCmdCats[op].name, q.arr, (scope const(char)[] key, bool r, bool w) { f(db, key); });
+        if (op == cmdIx!"copy") // to another database
+        {
+            long n;
+            foreach (i; 3 .. q.arr.length)
+                if (i + 1 < q.arr.length && eqICKeyword(q.arr[i].str, "DB") && parseLong(q.arr[i + 1].str, n)
+                        && n >= 0 && n < NUM_DBS)
+                    f(cast(uint) n, q.arr[2].str);
+        }
+    }
+
+    if (!isRaftUnit(cmd))
+        return one(cmd);
+    Arena a;
+    foreach (ref x; cmd.arr[2 .. $])
+    {
+        RVal q;
+        size_t pos = 0;
+        if (parseCommand(cast(const(ubyte)[]) x.str, pos, a, q) == ParseStatus.ok && !unitSelects(q, db))
+            one(q);
+    }
+}
+
+private bool unitHasAcross(const ref RVal unit) nothrow
+{
+    Arena a;
+    foreach (ref x; unit.arr[2 .. $])
+    {
+        RVal q;
+        size_t pos = 0;
+        if (parseCommand(cast(const(ubyte)[]) x.str, pos, a, q) != ParseStatus.ok)
+            continue;
+        immutable op = opcodeOf(q);
+        if (op >= 0 && shardOwnerOf(q, op, gCmdCats[op].name) == SHARD_CROSSSLOT)
+            return true;
+    }
+    return false;
+}
+
+/// [u32 database][u32 length][key]
+private void keyRecord(ref ByteBuffer b, uint db, scope const(char)[] key) nothrow @nogc @trusted
+{
+    uint[2] h = [db, cast(uint) key.length];
+    b.append((cast(const(ubyte)*) h.ptr)[0 .. 8]);
+    b.append(key);
+}
+
+private void eachRecord(scope const(ubyte)[] keys, scope void delegate(uint, scope const(char)[]) nothrow f) nothrow @trusted
+{
+    while (keys.length >= 8)
+    {
+        uint[2] h = void;
+        (cast(ubyte*) h.ptr)[0 .. 8] = keys[0 .. 8];
+        f(h[0], cast(const(char)[]) keys[8 .. 8 + h[1]]);
+        keys = keys[8 + h[1] .. $];
+    }
+}
+
+/// What these keys are on this shard: [u32 length][the keys][commands that make them so], added to `o`.
+private void keysPack(scope const(ubyte)[] keys, ref ByteBuffer o) nothrow @trusted
+{
+    import dreads.aof : dumpKey;
+
+    immutable uint n = cast(uint) keys.length;
+    ByteBuffer cmds;
+    eachRecord(keys, (uint db, scope const(char)[] key) {
+        char[4] d = void;
+        repArrayHeader(cmds, 2);
+        repBulk(cmds, "SELECT");
+        d[0] = cast(char)('0' + db / 10);
+        d[1] = cast(char)('0' + db % 10);
+        repBulk(cmds, db < 10 ? d[1 .. 2] : d[0 .. 2]);
+        repArrayHeader(cmds, 2); // (first: a key may be named twice)
+        repBulk(cmds, "DEL");
+        repBulk(cmds, key);
+        // (whether its time is up is for the log to say, not for the clock)
+        if (auto obj = myDbSlice()[db].d.get(key))
+            dumpKey(cmds, key, obj, false);
+    });
+    immutable ulong m = cmds.length;
+    o.append((cast(const(ubyte)*)&n)[0 .. 4]);
+    o.append((cast(const(ubyte)*)&m)[0 .. 8]);
+    o.append(keys);
+    o.append(cmds.data);
+}
+
+/// `packs` of keysPack, here. `f` for each key after.
+private void keysUnpack(scope const(ubyte)[] packs, scope void delegate(uint, scope const(char)[]) nothrow f) nothrow @trusted
+{
+    while (packs.length >= 12)
+    {
+        uint n = void;
+        ulong m = void;
+        (cast(ubyte*)&n)[0 .. 4] = packs[0 .. 4];
+        (cast(ubyte*)&m)[0 .. 8] = packs[4 .. 12];
+        auto keys = packs[12 .. 12 + n], cmds = packs[12 + n .. 12 + n + cast(size_t) m];
+        quietly(() { cast(void) applyHere(cmds); });
+        eachRecord(keys, f);
+        packs = packs[12 + n + cast(size_t) m .. $];
+    }
+}
+
+/// The keys of other shards, for the command that runs here.
+private void keysHere(scope const(ubyte)[] packs) nothrow
+{
+    keysUnpack(packs, (uint db, scope const(char)[] key) {});
+}
+
+/// ...and they are gone again.
+private void keysDrop(scope const(ubyte)[] keys) nothrow
+{
+    import dreads.aof : LogLoad;
+    import dreads.obj : gApplying;
+
+    auto loads = LogLoad(true);
+    immutable was = gApplying;
+    gApplying = true;
+    quietly(() { eachRecord(keys, (uint db, scope const(char)[] key) { cast(void) myDbSlice()[db].del(key); }); });
+    gApplying = was;
+    eachRecord(keys, (uint db, scope const(char)[] key) { indexAgain(cast(int) db, key); });
+}
+
+/// This shard's own keys as the command left them.
+private void keysBack(scope const(ubyte)[] packs) nothrow
+{
+    keysUnpack(packs, (uint db, scope const(char)[] key) { noteWriteKey(key); indexAgain(cast(int) db, key); });
+    wakeKeyActivity();
+    signalAllDbs();
+    if (gNotifyGate)
+        flushPendingNotify();
+    flushTracking(0);
+}
+
+/// `d` in a block of its own, that another thread frees: [address][length].
+private ulong[2] asBlock(scope const(ubyte)[] d) nothrow @trusted @nogc
+{
+    import core.stdc.stdlib : malloc;
+    import core.stdc.string : memcpy;
+
+    auto mem = d.length ? cast(ubyte*) malloc(d.length) : null;
+    if (mem !is null)
+        memcpy(mem, d.ptr, d.length);
+    return [cast(ulong) cast(size_t) mem, mem is null ? 0 : d.length];
+}
+
+/// (main thread, applying) The log stands still meanwhile: no shard gets a later entry before its keys are back.
+private int raftApplyTogether(const ref RVal cmd, ushort db, ulong clock, uint reqShard, void* clientPend,
+        ref ByteBuffer reply, ref Arena arena) nothrow @trusted
+{
+    import core.stdc.stdlib : free;
+    import dreads.shard : acquireShardPending, releaseShardPending, shardEnqueue, shardOfKey, ShardPending, shardReply,
+        shardWake, tShard;
+
+    immutable proto = gRespProto, writer = gApplyWriter;
+    ByteBuffer[64] keys; // [u8 0][records] for each shard
+    keysWhere(cmd, db, (uint d, scope const(char)[] key) {
+        immutable s = shardOfKey(key);
+        if (s == tShard)
+            return;
+        if (keys[s].empty)
+            keys[s].appendByte(0);
+        keyRecord(keys[s], d, key);
+    });
+    ShardPending*[64] pend;
+    foreach (uint s, ref k; keys)
+        if (k.length)
+        {
+            pend[s] = acquireShardPending();
+            shardEnqueue(s, k.data, cast(void*) pend[s], tShard, ShardMsg.raftKeys);
+            shardWake(s);
+        }
+    foreach (p; pend)
+        if (p !is null)
+            awaitShardPending(p);
+    while (tHoldApply) // a script began to read here
+        scriptHoldWait();
+    foreach (p; pend)
+        if (p !is null)
+        {
+            ulong[2] r = void;
+            (cast(ubyte*) r.ptr)[0 .. 16] = p.data[0 .. 16];
+            releaseShardPending(p);
+            auto mem = cast(ubyte*) cast(size_t) r[0];
+            keysHere(mem[0 .. cast(size_t) r[1]]);
+            free(mem);
+        }
+    reply.clear();
+    gRespProto = proto;
+    gApplyWriter = writer;
+    raftDispatch(cmd, db, reply, arena, clock);
+    foreach (uint s, ref k; keys)
+        if (k.length)
+        {
+            ByteBuffer o;
+            keysPack(k.data[1 .. $], o);
+            keysDrop(k.data[1 .. $]);
+            immutable r = asBlock(o.data);
+            o.clear();
+            o.appendByte(1);
+            o.append((cast(const(ubyte)*) r.ptr)[0 .. 16]);
+            k.clear(); // (its turn is over: what follows may wait)
+            k.append(o.data);
+        }
+    if (gNotifyGate)
+        flushPendingNotify();
+    foreach (uint s, ref k; keys)
+        if (k.length)
+        {
+            shardEnqueue(s, k.data, null, tShard, ShardMsg.raftKeys);
+            shardWake(s);
+        }
+    if (clientPend !is null)
+        shardReply(reqShard, reply.data, clientPend);
+    return 1;
 }
 
 /// (main thread, applying) Pass a transaction on to the shards of its keys.
@@ -8223,8 +8467,10 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
     ByteBuffer apart;
     if (rslot == ROUTE_CROSSSLOT && clientPend is null && unitByKeys(cmd, apart))
         return raftShardedApply(apart.data, db, clock, reqShard, null, reply);
-    // keyless or crossslot → apply on shard 0 (this thread) directly
-    int owner = (rslot < 0 || rslot == ROUTE_CROSSSLOT)
+    if (rslot == ROUTE_CROSSSLOT)
+        return raftApplyTogether(cmd, db, clock, reqShard, clientPend, reply, aarena);
+    // keyless → apply on shard 0 (this thread) directly
+    int owner = rslot < 0
         ? cast(int) tShard : cast(int) shardOfSlot(cast(ushort) rslot);
     if (isRaftUnit(cmd) && cmd.arr.length > 2)
     {
@@ -8233,6 +8479,8 @@ private int raftShardedApply(scope const(ubyte)[] raw, ushort db, ulong clock,
         {
             if (clientPend is null && unitByKeys(cmd, apart))
                 return raftShardedApply(apart.data, db, clock, reqShard, null, reply);
+            if (unitHasAcross(cmd))
+                return raftApplyTogether(cmd, db, clock, reqShard, clientPend, reply, aarena);
             raftApplyParts(cmd, db, clock, reqShard, clientPend, proto);
             return 1;
         }
@@ -8353,8 +8601,8 @@ private int partsOf(const ref RVal cmd, int op, ref ulong mask) nothrow
     else if (owner == SHARD_CROSSSLOT)
     {
         immutable step = keyStep(op);
-        if (step == 0)
-            mask |= 1UL << shardOfKey(cmd.arr[1].str); // (as on one keyspace it cannot run: see runInParts)
+        if (step == 0) // (see runTogether)
+            keysWhere(cmd, 0, (uint db, scope const(char)[] key) { mask |= 1UL << shardOfKey(key); });
         else
             for (size_t i = 1; i < cmd.arr.length; i += step)
                 mask |= 1UL << shardOfKey(cmd.arr[i].str);
@@ -8385,8 +8633,47 @@ private void runInParts(const ref RVal cmd, int op, uint db, uint p, ref ByteBuf
 
     immutable owner = op < 0 ? -1 : shardOwnerOf(cmd, op, gCmdCats[op].name);
     immutable step = owner == SHARD_CROSSSLOT ? keyStep(op) : 0;
+    if (step == 0 && owner == SHARD_CROSSSLOT)
+    {
+        ByteBuffer[] keys; // by partition
+        uint at = T_PARTS;
+        try
+            keys = new ByteBuffer[T_PARTS];
+        catch (Exception)
+            assert(false, "out of memory");
+        keysWhere(cmd, db, (uint d, scope const(char)[] key) {
+            immutable w = shardOfKey(key);
+            keyRecord(keys[w], d, key);
+            at = w < at ? w : at;
+        });
+        ByteBuffer all;
+        foreach (uint w; at + 1 .. T_PARTS)
+            if (keys[w].length)
+            {
+                partBegin(w);
+                keysPack(keys[w].data, all);
+                partEnd(w);
+            }
+        partBegin(at);
+        keysHere(all.data);
+        partEnd(at);
+        one(cmd, at);
+        foreach (uint w; at + 1 .. T_PARTS)
+            if (keys[w].length)
+            {
+                all.clear();
+                partBegin(at);
+                keysPack(keys[w].data, all);
+                keysDrop(keys[w].data);
+                partEnd(at);
+                partBegin(w);
+                keysBack(all.data);
+                partEnd(w);
+            }
+        return;
+    }
     if (step == 0)
-        return one(cmd, owner >= 0 ? cast(uint) owner : owner == SHARD_CROSSSLOT ? shardOfKey(cmd.arr[1].str) : p);
+        return one(cmd, owner >= 0 ? cast(uint) owner : p);
     if ((cmd.arr.length - 1) % step != 0)
         return one(cmd, shardOfKey(cmd.arr[1].str)); // (its error)
     import dreads.aclcat : cmdIx;
@@ -8734,9 +9021,10 @@ private size_t applyHere(scope const(ubyte)[] data) nothrow
     ByteBuffer sink;
     size_t pos = 0, db = 0, refused = 0;
     auto loads = LogLoad(true);
+    immutable was = gApplying;
     gApplying = true;
     scope (exit)
-        gApplying = false;
+        gApplying = was;
     while (pos < data.length)
     {
         RVal cmd;
@@ -13032,6 +13320,7 @@ private bool deferForScript(scope ref const(ubyte)[] p, void* tag, ulong meta, S
             return false;
         break;
     case ShardMsg.raftApply:
+    case ShardMsg.raftKeys:
     case ShardMsg.snapLoad:
     case ShardMsg.snapDump: // of everything up to its place in the log
         if (!tHoldApply && !tApplyBacklog)

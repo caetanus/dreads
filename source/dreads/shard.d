@@ -384,6 +384,12 @@ public enum ShardMsg : uint
     /// AMQP: a consumer here found that shard's queue empty, and the answer once
     /// something is in it (see dreads.amqpdry).
     amqpDry = 26,
+
+    /// Keys of this shard go to shard 0, where a command of the raft log runs that has
+    /// keys of several (see raftApplyTogether), and come back: [u8 0][keys], answered
+    /// like snapDump; or [u8 1][u64 malloc'd ptr][u64 len], the keys and what they are
+    /// now. FIFO among the raftApply of the same lane.
+    raftKeys = 27,
 }
 
 // A reply slot owned by the REQUESTER thread. Passed by pointer to the owner (which

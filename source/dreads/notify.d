@@ -107,6 +107,21 @@ private void appU32(ref ByteBuffer b, uint v) @nogc nothrow
     b.appendByte(cast(char)((v >> 24) & 0xFF));
 }
 
+/// Run `f` with no event told to anybody.
+void quietly(scope void delegate() nothrow f) nothrow
+{
+    immutable n = pending.length;
+    f();
+    pending.truncate(n);
+}
+
+/// The indexes are to read `key` again.
+void indexAgain(int db, scope const(char)[] key) nothrow @nogc
+{
+    if (gFtActive)
+        notifyFtKey(db, 0, key);
+}
+
 // Queue one (chanA ~ chanB, msg) pair.
 private void queuePair(scope const(char)[] chanA, scope const(char)[] chanB,
         scope const(char)[] msg) @nogc nothrow
