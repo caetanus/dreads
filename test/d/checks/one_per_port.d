@@ -59,7 +59,7 @@ private void taken(Env e, Report rep)
             if (opts[0] == "--shard-port-base" && shards == "1")
                 continue; // (not used)
             immutable what = format("%s taken, %s shards", opts[0], shards);
-            auto s = new Server(e.bin, e.dir.buildPath("taken"), cast(ushort)(port + 1), opts ~ ["--shards", shards]).start(true);
+            auto s = new Server(e.bin, e.dir.buildPath("taken"), cast(ushort)(port - 1), opts ~ ["--shards", shards]).start(true);
             scope (exit) s.stop;
             rep.want(what ~ ": it ends", s.ends(3.seconds), true);
             immutable log = s.dir.buildPath("log").readText;
