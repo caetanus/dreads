@@ -206,10 +206,20 @@ private void putI16(ref ByteBuffer o, short v) @nogc nothrow
 
 private void putI32(ref ByteBuffer o, int v) @nogc nothrow
 {
-    o.appendByte(cast(char)(cast(uint) v >> 24));
-    o.appendByte(cast(char)(cast(uint) v >> 16));
-    o.appendByte(cast(char)(cast(uint) v >> 8));
-    o.appendByte(cast(char)(v & 0xFF));
+    putWord(o, cast(uint) v);
+}
+
+/// One number, the high byte first, in one store.
+pragma(inline, true)
+private void putWord(W)(ref ByteBuffer o, W v) @nogc nothrow @trusted
+{
+    import core.bitop : bswap;
+
+    auto room = o.freeSpace(W.sizeof);
+    if (room.length < W.sizeof)
+        return; // (no memory: told by tByteBufferOom)
+    *cast(W*) room.ptr = bswap(v);
+    o.grow(W.sizeof);
 }
 
 // Overwrite a previously-reserved i32 count field in place (big-endian). Used to
@@ -230,8 +240,7 @@ private void patchI32(ref ByteBuffer o, size_t off, int v) @nogc nothrow
 
 private void putI64(ref ByteBuffer o, long v) @nogc nothrow
 {
-    putI32(o, cast(int)(v >> 32));
-    putI32(o, cast(int)(v & 0xFFFF_FFFF));
+    putWord(o, cast(ulong) v);
 }
 
 private void putStr(ref ByteBuffer o, scope const(char)[] s) @nogc nothrow
@@ -6387,6 +6396,17 @@ private void readRecords(scope const(char)[] key, long at, long from, int most, 
     size_t n;
     if (!gKafkaHold(key, () nothrow {
             size_t bytes;
+            if (!batches) // (one by one: written out as they are met)
+            {
+                n = gKafkaFetchRaw(key, from, most, (scope const(ubyte)[] blob) @nogc nothrow {
+                    if (bytes && bytes + blob.length > budget)
+                        return 1;
+                    emitV1Record(o, at++, blob);
+                    bytes += blob.length;
+                    return 0;
+                });
+                return;
+            }
             cast(void) gKafkaFetchRaw(key, from, most, (scope const(ubyte)[] blob) @nogc nothrow {
                 if (n && bytes + blob.length > budget)
                     return 1;
@@ -7418,9 +7438,6 @@ private long computeLso(scope const(char)[] topic, int part, long hw) nothrow @t
 private void encodeV2BatchFromInternal(ref ByteBuffer o, long baseOffset,
         scope const(ubyte)[][] blobs) @nogc nothrow
 {
-    static ByteBuffer bodyB; // TLS: attributes..end (the CRC-covered region)
-    static ByteBuffer rbuf; // TLS: one record body
-    bodyB.clear();
     long firstTs = 0, maxTs = 0;
     bool haveTs = false;
     foreach (bl; blobs)
@@ -7457,51 +7474,66 @@ private void encodeV2BatchFromInternal(ref ByteBuffer o, long baseOffset,
             btxn = r0.txn;
         }
     }
-    putI16(bodyB, btxn ? 0x0010 : 0); // attributes (isTransactional)
-    putI32(bodyB, count > 0 ? count - 1 : 0); // lastOffsetDelta
-    putI64(bodyB, firstTs);
-    putI64(bodyB, maxTs);
-    putI64(bodyB, bpid); // producerId
-    putI16(bodyB, bpid >= 0 ? 0 : -1); // producerEpoch
-    putI32(bodyB, -1); // baseSequence
-    putI32(bodyB, count); // record count
+    immutable start = o.length;
+    putI64(o, baseOffset);
+    putI32(o, 0); // batchLength, and the checksum below: when all is there
+    putI32(o, -1); // partitionLeaderEpoch
+    o.appendByte(2); // magic = 2
+    putI32(o, 0);
+    immutable from = o.length;
+    putI16(o, btxn ? 0x0010 : 0); // attributes (isTransactional)
+    putI32(o, count > 0 ? count - 1 : 0); // lastOffsetDelta
+    putI64(o, firstTs);
+    putI64(o, maxTs);
+    putI64(o, bpid); // producerId
+    putI16(o, bpid >= 0 ? 0 : -1); // producerEpoch
+    putI32(o, -1); // baseSequence
+    putI32(o, count); // record count
     foreach (idx, bl; blobs)
     {
         auto rr = parseStoredRec(bl);
-        rbuf.clear();
-        rbuf.appendByte(0); // record attributes
-        putVarlong(rbuf, rr.ok ? rr.ts - firstTs : 0);
-        putVarlong(rbuf, cast(long) idx); // offsetDelta
-        if (!rr.ok || rr.keyNull)
-            putVarlong(rbuf, -1);
+        immutable time = rr.ok ? rr.ts - firstTs : 0;
+        immutable key = rr.ok && !rr.keyNull, val = rr.ok && !rr.valNull;
+        immutable heads = rr.ok && rr.hdrSection.length;
+        putVarlong(o, 1 + zigLength(time) + zigLength(idx) + zigLength(key ? rr.key.length : -1) + (key ? rr.key.length : 0)
+                + zigLength(val ? rr.val.length : -1) + (val ? rr.val.length : 0) + (heads ? rr.hdrSection.length : 1));
+        o.appendByte(0); // record attributes
+        putVarlong(o, time);
+        putVarlong(o, cast(long) idx); // offsetDelta
+        putVarlong(o, key ? cast(long) rr.key.length : -1);
+        if (key)
+            o.append(rr.key);
+        putVarlong(o, val ? cast(long) rr.val.length : -1);
+        if (val)
+            o.append(rr.val);
+        if (heads)
+            o.append(rr.hdrSection);
         else
-        {
-            putVarlong(rbuf, cast(long) rr.key.length);
-            rbuf.append(rr.key);
-        }
-        if (!rr.ok || rr.valNull)
-            putVarlong(rbuf, -1);
-        else
-        {
-            putVarlong(rbuf, cast(long) rr.val.length);
-            rbuf.append(rr.val);
-        }
-        if (rr.ok && rr.hdrSection.length)
-            rbuf.append(rr.hdrSection);
-        else
-            putVarlong(rbuf, 0); // zero headers
-        putVarlong(bodyB, cast(long) rbuf.length);
-        bodyB.append(rbuf.data);
+            putVarlong(o, 0); // zero headers
     }
-    immutable uint crc = crc32c(cast(const(ubyte)[]) bodyB.data);
-    putI64(o, baseOffset);
-    immutable size_t blenOff = o.length;
-    putI32(o, 0); // batchLength placeholder
-    putI32(o, -1); // partitionLeaderEpoch
-    o.appendByte(2); // magic = 2
-    putI32(o, cast(int) crc);
-    o.append(bodyB.data);
-    patchI32(o, blenOff, cast(int)(4 + 1 + 4 + bodyB.length));
+    if (tByteBufferOom)
+        return;
+    patchI32(o, start + 8, cast(int)(o.length - start - 12));
+    patchI32(o, from - 4, cast(int) crc32c(cast(const(ubyte)[]) o.data[from .. $]));
+}
+
+/// How many bytes putVarlong writes for it.
+private size_t zigLength(long v) @nogc nothrow pure @safe
+{
+    import core.bitop : bsr;
+
+    immutable z = (cast(ulong) v << 1) ^ cast(ulong)(v >> 63);
+    return bsr(z | 1) / 7 + 1;
+}
+
+unittest
+{
+    foreach (v; [0L, -1, 63, 64, -64, -65, 8191, 8192, long.max, long.min, 1L << 41])
+    {
+        ByteBuffer b;
+        putVarlong(b, v);
+        assert(b.length == zigLength(v));
+    }
 }
 
 /// Emit one record as a v1 MessageSet entry `[offset i64][size i32][message]`
