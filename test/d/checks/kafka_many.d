@@ -54,7 +54,7 @@ private void check(Report rep, ushort port, ushort kport)
         r.i32;
         rep.want("alter, answers", r.i32, N);
     }
-    rep.want("settings altered", sum("kafka.tcfg.%s", "HLEN"), 3 * N);
+    rep.want("settings altered", sum("kafka.tcfg.%s", "HLEN"), 2 * N); // (AlterConfigs is all there is then: the first one went)
     {
         auto r = k.call(32, 0, arr(names.map!(t => be(TOPIC, 1) ~ str(t) ~ be(-1, 4)).array));
         r.i32;

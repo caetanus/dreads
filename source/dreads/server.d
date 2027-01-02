@@ -6129,6 +6129,49 @@ private struct SkinConn
 private SkinConn[] tSkinConns; // (raft) this thread's connections of the other protocols
 private ulong tSkinConnSeq;
 
+private shared ulong gLedInFull; // the term in which that was so
+
+/// A node leads from its election on, and may still have to apply what the last leader confirmed, or what it had itself
+/// before a stop: until then nobody reads here (a partition with an older end, or beginning, was told). False: it does not
+/// lead any more.
+private bool leadsInFull() nothrow @trusted
+{
+    import dreads.shard : gShardCount, shardOfSlot;
+    import dreads.slots : keyToSlot;
+    import std.conv : to;
+
+    immutable term = gReplicator.currentTerm;
+    if (atomicLoad(gLedInFull) == term)
+        return true;
+    try
+    {
+        // (whatever is applied in a shard before its mark was in the log before it)
+        ulong told;
+        immutable all = sharded() && !gThreadsPolicy ? gShardCount : 1;
+        for (int i, n; n < all; i++)
+        {
+            immutable key = i.to!string;
+            immutable at = all == 1 ? 0 : cast(uint) shardOfSlot(keyToSlot(key));
+            if (told >> at & 1)
+                continue;
+            told |= 1UL << at;
+            n++;
+            ByteBuffer mark;
+            repArrayHeader(mark, 5);
+            foreach (w; ["dreads.amqpdone", key, "{" ~ key ~ "}", "0", "0"])
+                repBulk(mark, w);
+            skinStage(mark.data, gConfig.amqpDb);
+        }
+        skinFlush();
+    }
+    catch (Exception)
+        return false;
+    if (!gReplicator.isLeader || gReplicator.currentTerm != term)
+        return false;
+    atomicStore(gLedInFull, term);
+    return true;
+}
+
 /// Every connection of another protocol runs in here.
 private void skinServe(TCPConnection conn, scope void delegate() nothrow serve, bool kafka = false) nothrow @trusted
 {
@@ -6143,6 +6186,11 @@ private void skinServe(TCPConnection conn, scope void delegate() nothrow serve, 
     if (!gReplicator.isLeader)
     {
         conn.close(); // clients try the next node of their list
+        return;
+    }
+    if (!leadsInFull())
+    {
+        conn.close();
         return;
     }
     if (kafka)

@@ -38,10 +38,10 @@ private void one(Env e, Report rep, string mode, ushort port, bool active)
         foreach (k; ["h", "n", "p", "gone"])
             all ~= ["HPEXPIRE", format("%s%d", k, i), "1000", "FIELDS", "1", "f"];
     }
-    immutable begin = clock;
     foreach (a; c.many(all))
         if (a.err)
             return rep.fail(a.toString);
+    immutable set = clock; // (the last of them has its deadline a second from here at most)
     sleep(300.msecs);
     foreach (i, n; r.nodes)
         if (i != lead)
@@ -59,7 +59,7 @@ private void one(Env e, Report rep, string mode, ushort port, bool active)
     auto w = put.map!(_ => new Client(r.nodes[lead].port, 20.seconds)).array;
     foreach (i, p; put)
         w[i].post(p);
-    sleep(1100.msecs - msecs(cast(long)((clock - begin) * 1000)));
+    sleep(1100.msecs - msecs(cast(long)((clock - set) * 1000)));
     auto seen = new Client(r.nodes[lead].port, 20.seconds).many(get);
     foreach (i, n; r.nodes)
         if (i != lead)

@@ -164,6 +164,37 @@ private void one(Env e, string mode, ushort port, Report rep)
                 }
         }
     }
+    if (mode.startsWith("raft"))
+    {
+        // much to apply after a stop: who asks the first moment the node leads is told what there is, not what was applied so far
+        {
+            auto db = new Client(port, 20.seconds);
+            foreach (_; 0 .. 20)
+                foreach (x; db.many(iota(5000).map!(i => ["SET", format("k%d", i), "v"]).array))
+                    if (x.err)
+                        return rep.fail(x.toString);
+        }
+        auto k = new Kafka(kport, 5.seconds);
+        k.produce("c", 1, [next[1].to!string]);
+        immutable was = [k.offset("c", 1, -2), k.offset("c", 1, -1)];
+        k.close;
+        s.stop(SIGKILL);
+        s.start(false);
+        long[] now;
+        foreach (i; 0 .. 10_000)
+        {
+            try
+            {
+                auto x = new Kafka(kport, 5.seconds);
+                scope (exit) x.close;
+                now = [x.offset("c", 1, -2), x.offset("c", 1, -1)];
+                break;
+            }
+            catch (Exception)
+                sleep(1.msecs);
+        }
+        rep.want("where it begins and ends, asked at once after a stop", now, was);
+    }
     auto c = new Kafka(kport, 5.seconds);
     scope (exit) c.close;
     rep.want(format("messages were thrown away (%d times) and read (%d)", cuts, reads), cuts > 100 && reads > 1000, true);
