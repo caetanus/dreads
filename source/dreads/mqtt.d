@@ -40,7 +40,7 @@ import core.atomic : atomicLoad, atomicStore, atomicOp, cas, MemoryOrder;
 
 import core.time : Duration, msecs, seconds, MonoTime, dur;
 
-import vibe.core.core : runTask, Task;
+import vibe.core.core : runTask, sleep, Task;
 import vibe.core.net : TCPConnection;
 import vibe.core.sync : LocalManualEvent, TaskMutex, createManualEvent;
 
@@ -115,6 +115,25 @@ private void parkedPoolPut(MqttConn c) nothrow @trusted
     }
 }
 
+/// `c` takes over from `old`, of the same thread. False: one on another shard is at it already.
+private bool parkedPoolTake(MqttConn old, MqttConn c) nothrow @trusted
+{
+    parkedLock();
+    scope (exit)
+        parkedUnlock();
+    try
+    {
+        if (auto p = c.clientId in gParkedPool)
+            if (*p !is old)
+                return false;
+        gParkedPool[c.clientId] = c;
+    }
+    catch (Exception)
+    {
+    }
+    return true;
+}
+
 /// Remove a parked session from the cross-shard pool — but only if this exact conn
 /// is still the registered one (a newer session for the same id may have replaced
 /// it). Called when the parked session ends or is resumed.
@@ -138,42 +157,48 @@ private void parkedPoolDel(MqttConn c) nothrow @trusted
 public __gshared void delegate(scope const(char)[] clientId, ulong gen) nothrow gMqttConnBcast;
 /// Ask shard `dstShard` to FREEZE the parked session for `clientId` (cross-shard
 /// reconnect handshake). Installed by server.d as a ShardMsg.mqttResume enqueue;
-/// null when unsharded. See mqttResumeSignal (the receiving side).
-public __gshared void delegate(uint dstShard, scope const(char)[] clientId) nothrow gMqttResume;
+/// null when unsharded. See mqttResumeSignal (the receiving side). `gen`: that connection's.
+public __gshared void delegate(uint dstShard, scope const(char)[] clientId, ulong gen) nothrow gMqttResume;
 
 /// Owner-shard side of the cross-shard reconnect handshake: the drain calls this
 /// when a ShardMsg.mqttResume arrives. If we hold the parked session for this id,
 /// flag it to freeze and wake its parked fiber (same thread => LocalManualEvent
 /// works). The fiber then sets `redirect`+`frozen` so the reconnecting shard can
 /// adopt the now-stable state.
-public void mqttResumeSignal(scope const(char)[] clientId, int to) nothrow @trusted
+public void mqttResumeSignal(scope const(char)[] clientId, int to, ulong gen) nothrow @trusted
 {
     try
-        if (auto pc = clientId in gLocalClients)
+    {
+        // (any other than the one that was asked for is newer: who asks sees that one end, and looks again)
+        if (auto p = clientId in tMoving) // it waits for the session itself, and hands it on once it has it
+            if ((*p).connGen == gen)
+                return freezeFor(*p, to);
+        if (auto p = clientId in gLocalClients)
+            if ((*p).connGen == gen)
+                freezeFor(*p, to);
+    }
+    catch (Exception)
+    {
+    }
+}
+
+private void freezeFor(MqttConn s, int to) nothrow @trusted
+{
+    s.freezeReq = true;
+    s.movedTo = to;
+    if (!s.parkedNow) // still connected: it parks as if the client had gone, and freezes
+    {
+        if (s.protoVer == 5 && !s.offline && s.wlock.tryLock()) // (as in takeoverLocal)
         {
-            auto s = *pc;
-            if (s !is null)
-            {
-                s.freezeReq = true;
-                s.movedTo = to;
-                if (!s.offline) // still connected: it parks as if the client had gone, and freezes
-                {
-                    if (s.protoVer == 5 && s.wlock.tryLock()) // (as in takeoverLocal)
-                    {
-                        s.wlock.unlock();
-                        ByteBuffer b;
-                        mqttServerDisconnect(b, 0x8E); // Session taken over
-                        sendTo(s, b.data);
-                    }
-                    closeTcp(s);
-                }
-                try
-                    s.reconnectEvt.emit();
-                catch (Exception)
-                {
-                }
-            }
+            s.wlock.unlock();
+            ByteBuffer b;
+            mqttServerDisconnect(b, 0x8E); // Session taken over
+            sendTo(s, b.data);
         }
+        closeTcp(s);
+    }
+    try
+        s.reconnectEvt.emit();
     catch (Exception)
     {
     }
@@ -249,10 +274,14 @@ public final class MqttConn
     // the atomic hot-path flag (a delivery to a redirect conn is re-published so
     // it reaches the session's new shard, instead of piling in a dead obox).
     uint shardId; // the shard that owns this conn (set at accept)
+    shared uint wanted; // 1 + the shard that asks for it: before its word gets here
     bool freezeReq; // owner-shard fiber: a cross-shard reconnect asked us to freeze
     shared bool frozen; // set by the owner once frozen — the reconnecting shard waits on it
     shared Adopt adopt; // see there: whether that shard reads it still
     shared bool redirect; // this parked conn is now a short-lived redirect
+    shared bool letGo; // a redirect: it is over, and sends nothing on any more
+    bool parkedNow; // its fiber waits in mqttParkOrEnd
+    ulong[] adoptedAt; // a redirect: `Moving.at` of who has it now
     ubyte apart; // hot-path flag: 1 = a redirect, 2 = `moving` counts
     int movedTo = -1; // a redirect: to that shard
     ulong[] had; // a redirect: tLastPub when it let go
@@ -928,12 +957,29 @@ private final class Moving
     }
 
     bool here;
-    MonoTime until;
+    MonoTime until; // it is looked at again then
+    bool last; // ...and that is the end of it
+    MqttConn from; // the redirect
     ulong[] had; // it has all from each shard up to this one: the other shard says so
     ulong[] at; // the last that had got to this shard when it came
     bool[ulong][2] seen; // what it has had since, by the message's id: of now, and of a while ago
     MonoTime turned; // when `seen` was
     Early[] early;
+}
+
+/// What was on its way to a session that has come to this shard may still get here, or come twice.
+private bool stillMoving(MqttConn c) nothrow
+{
+    return c.apart == 2 && !(c.moving.last && MonoTime.currTime > c.moving.until);
+}
+
+/// All that had got to the other shard by `upTo` has got to this one.
+private bool caughtUp(scope const(ulong)[] upTo) nothrow @nogc
+{
+    foreach (i, x; upTo)
+        if (tLastPub[i] < x)
+            return false;
+    return true;
 }
 
 /// Up to where a session that leaves this shard has all from each shard. What got here before it did
@@ -943,7 +989,7 @@ private ulong[] movedHad(MqttConn c) nothrow
     try
     {
         auto r = tLastPub[0 .. serving].dup;
-        if (c.apart == 2 && MonoTime.currTime <= c.moving.until)
+        if (stillMoving(c))
             foreach (i, ref x; r)
                 if (i >= c.moving.had.length || c.moving.at[i] > c.moving.had[i])
                     x = i < c.moving.had.length ? c.moving.had[i] : 0;
@@ -1925,6 +1971,12 @@ private void takeoverLocal(scope const(char)[] clientId, ulong gen,
 {
     try
     {
+        if (auto p = clientId in tMoving) // it has not got its session yet, and does not get one
+            if ((*p).connGen < gen)
+            {
+                (*p).taken = true;
+                closeTcp(*p);
+            }
         if (auto pc = clientId in gLocalClients)
         {
             auto victim = *pc;
@@ -2237,7 +2289,10 @@ pragma(inline, false) private void sendOn(scope const(char)[] topic, scope const
     auto on = tOn;
     tOn = null;
     foreach (ref x; on)
-        gMqttFanout(topic, payload, retain, seq, pubQos, props, x.who, HOPS_MOVED, x.to);
+        if (x.to == tShard)
+            mqttDeliverLocal(topic, payload, retain, seq, pubQos, null, props, x.who, HOPS_MOVED);
+        else
+            gMqttFanout(topic, payload, retain, seq, pubQos, props, x.who, HOPS_MOVED, x.to);
 }
 
 /// `s` moves between shards (see Moving). True: this message is not for it here, or it has had it.
@@ -2262,10 +2317,18 @@ pragma(inline, false) private bool apartTakes(MqttConn s, ref Match m, ulong seq
     }
     if (MonoTime.currTime > s.moving.until)
     {
-        s.apart = 0;
-        s.moving = null;
+        if (!s.moving.last) // (either of the two threads may have been slow)
+        {
+            s.moving.last = atomicLoad!(MemoryOrder.acq)(s.moving.from.letGo) && caughtUp(s.moving.had);
+            s.moving.until = MonoTime.currTime + dur!"msecs"(1500);
+        }
+        else
+        {
+            s.apart = 0;
+            s.moving = null;
+        }
     }
-    else if (counts)
+    if (s.apart != 0 && counts)
         try
         {
             immutable from = cast(size_t)(seq >> 52) - 1; // (a retained message's is from no shard)
@@ -2312,7 +2375,7 @@ public void mqttDeliverLocal(scope const(char)[] topic, scope const(char)[] payl
     }
     else
     {
-        if (immutable from = seq >> 52)
+        if (immutable from = hops ? 0 : seq >> 52) // (what was handed over comes by another lane, late)
             tLastPub[from - 1] = seq;
         trieMatch(gTrieRoot, topic, 0);
         if (picks.length && picksGone(picks, topic, payload, retain, seq, pubQos, props, hops))
@@ -3065,7 +3128,7 @@ private ushort nextDeliveryPid(MqttConn c) @trusted nothrow
 /// tracked in flight exactly like an immediate QoS1/2 delivery.
 private void mqttReleaseHeld(MqttConn s) nothrow @trusted
 {
-    if (s.heldQ.length == 0 || s.offline)
+    if (s.heldQ.length == 0 || s.offline || s.apart == 1) // (1: they are another connection's now, this very array)
         return;
     immutable v5 = s.protoVer == 5;
     immutable size_t win = s.sendMax < MQTT_QOS1_WINDOW ? s.sendMax : MQTT_QOS1_WINDOW;
@@ -3905,6 +3968,7 @@ private bool mqttMigrateParked(MqttConn parked, MqttConn newc) nothrow @trusted
     // Its subscriptions are there until its fiber has ended it: what still gets to it is not its own.
     parked.apart = 1;
     parked.movedTo = -1;
+    parked.freezeReq = false; // (who asked sees it end, and looks for it with us)
     if (!parked.offline)
         return true; // (takeoverLocal closes it next)
     parked.willTopic = null;
@@ -3917,43 +3981,26 @@ private bool mqttMigrateParked(MqttConn parked, MqttConn newc) nothrow @trusted
     return true;
 }
 
-/// CROSS-shard reconnect: the parked session lives on ANOTHER shard. Claim it from
-/// the shared pool, ask its owner to FREEZE it (ShardMsg.mqttResume), wait for the
-/// freeze (bounded), then adopt its now-stable state. The owner's freeze fiber
-/// ends `parked` itself after its redirect window, so we never write to it. Falls
-/// back to a fresh session (returns false) if there is no cross-shard path or the
-/// owner does not freeze in time.
 private enum Adopt : ubyte
 {
     none, // nobody has come yet for the frozen session
     reading, // the other shard is at it: it must stay
     done,
-    over // nobody came in time: nobody may any more
+    over // it has ended, and nobody may any more
 }
 
+/// CROSS-shard reconnect: the session lives on ANOTHER shard (parked, or still connected). Take its
+/// place in the shared pool, ask its owner to FREEZE it (ShardMsg.mqttResume), wait for that, then
+/// adopt its now-stable state. The owner's fiber ends `parked` itself once nothing can get to it that
+/// we have not had, so we never write to it. There is no time limit on either side: a thread may be
+/// slow, and a session that is given up is lost. False: nobody has it (any more).
 private bool mqttResumeXShard(MqttConn newc) nothrow @trusted
 {
     import vibe.core.core : sleep;
 
     if (gMqttResume is null || newc.clientId.length == 0)
         return false;
-    // claim the parked session from the cross-shard pool (spinlock — yield-free)
-    MqttConn parked;
-    parkedLock();
-    try
-        if (auto pc = newc.clientId in gParkedPool)
-        {
-            parked = *pc;
-            gParkedPool.remove(newc.clientId);
-        }
-    catch (Exception)
-    {
-    }
-    parkedUnlock();
-    if (parked is null || parked.shardId == tShard)
-        return false; // nothing parked cross-shard for this id
-    // ask the owner shard to freeze it, then wait (bounded) for the frozen flag
-    // (what gets there after that is sent on to us, and may be here before we have the session)
+    // (what gets to the other shard from now on is sent on to us, and may be here before the session is)
     try
     {
         newc.moving = new Moving;
@@ -3976,26 +4023,45 @@ private bool mqttResumeXShard(MqttConn newc) nothrow @trusted
 
     scope (exit)
         settled();
-    gMqttResume(parked.shardId, newc.clientId);
-    bool ok = false;
-    immutable deadline = MonoTime.currTime + dur!"seconds"(5); // (without it the session is lost)
-    while (MonoTime.currTime < deadline)
+    MqttConn parked;
+    for (;;)
     {
-        if (atomicLoad!(MemoryOrder.acq)(parked.frozen))
-        {
-            ok = true;
-            break;
-        }
+        parked = null;
+        parkedLock();
         try
-            sleep(2.msecs); // yield-loop: the owner freezes within a drain tick
+        {
+            if (auto pc = newc.clientId in gParkedPool)
+                parked = *pc;
+            // who comes after us finds us there, and waits for us as we do for this one
+            if (parked !is null && parked.connGen < newc.connGen)
+                gParkedPool[newc.clientId] = newc;
+        }
         catch (Exception)
         {
         }
+        parkedUnlock();
+        if (parked is null || parked is newc)
+            return false;
+        if (parked.connGen > newc.connGen)
+        {
+            newc.taken = true; // its client has come back once more, and that one has the session
+            return false;
+        }
+        atomicStore!(MemoryOrder.rel)(parked.wanted, 1 + tShard);
+        if (parked.shardId == tShard)
+            freezeFor(parked, tShard);
+        else
+            gMqttResume(parked.shardId, newc.clientId, parked.connGen);
+        while (!atomicLoad!(MemoryOrder.acq)(parked.frozen)
+                && atomicLoad!(MemoryOrder.acq)(parked.adopt) == Adopt.none)
+            try
+                sleep(2.msecs);
+            catch (Exception)
+                return false;
+        if (cas(&parked.adopt, Adopt.none, Adopt.reading))
+            break;
+        // it had ended, or another one has it: that one may be in the pool now
     }
-    if (!ok)
-        return false; // owner didn't freeze in time -> start a fresh session
-    if (!cas(&parked.adopt, Adopt.none, Adopt.reading))
-        return false; // we were too slow, and it is gone
     mqttAdoptState(parked, newc); // parked is frozen (redirect: it sends on) -> safe to read
     auto mv = newc.moving;
     mv.here = true;
@@ -4010,14 +4076,16 @@ private bool mqttResumeXShard(MqttConn newc) nothrow @trusted
     {
         mv.seen = was.seen;
         mv.turned = was.turned;
-        if (MonoTime.currTime - was.turned > dur!"msecs"(1500))
+        if (MonoTime.currTime - was.turned > dur!"seconds"(5))
         {
             mv.seen[1] = mv.seen[0];
             mv.seen[0] = null;
             mv.turned = MonoTime.currTime;
         }
     }
-    atomicStore!(MemoryOrder.rel)(parked.adopt, Adopt.done); // (nothing of it is read from here on)
+    mv.from = parked;
+    parked.adoptedAt = mv.at;
+    atomicStore!(MemoryOrder.rel)(parked.adopt, Adopt.done); // (only `letGo` is read from here on)
     mv.until = MonoTime.currTime + dur!"msecs"(1500);
     newc.apart = 2;
     foreach (ref e; mv.early)
@@ -4070,6 +4138,7 @@ private bool mqttParkOrEnd(MqttConn c, bool cleanDisc) nothrow @trusted
         return false; // real teardown (fires the will there if one is set)
 
     closeTcp(c); // release the dead/disconnected fd; the SESSION lives on in us
+    c.parkedNow = true;
     c.offline = true;
     // What had not left was for that connection (with its aliases): QoS 1 and 2 are in
     // `flights` and go again, QoS 0 is lost with it.
@@ -4128,44 +4197,34 @@ private bool mqttParkOrEnd(MqttConn c, bool cleanDisc) nothrow @trusted
                 }
                 c.willTopic = null; // session lives on the new shard: our will must NOT fire
                 c.had = movedHad(c);
-                if (c.apart != 2 || MonoTime.currTime > c.moving.until)
+                auto before = stillMoving(c) ? c.moving.from : null;
+                if (before is null)
                     c.moving = null;
                 c.apart = 1;
                 atomicStore!(MemoryOrder.rel)(c.redirect, true);
                 atomicStore!(MemoryOrder.rel)(c.frozen, true);
                 parkedPoolDel(c); // claimed by the reconnecting shard; leave the pool
-                // hold as a redirect for a bounded window (covers the reconnecting
-                // shard's adopt + routing convergence), then end (teardown drops our
-                // subs). ~1s time-to-die, per the design.
-                immutable rdl = MonoTime.currTime + dur!"msecs"(1000);
+                // A redirect for a second at least, and until: the other shard has it; all it had had
+                // by then has got here too (the rest gets to it by its own lane); and the one this
+                // session came from, which may still send on to us, has gone.
+                immutable least = MonoTime.currTime + dur!"msecs"(1000);
+                MonoTime gone = before is null ? MonoTime.zero : MonoTime.max; // when that one had
                 for (;;)
                 {
-                    immutable left = rdl - MonoTime.currTime;
-                    if (left <= Duration.zero)
+                    immutable t3 = MonoTime.currTime;
+                    if (gone == MonoTime.max && atomicLoad!(MemoryOrder.acq)(before.letGo))
+                        gone = t3 + dur!"msecs"(300);
+                    if (t3 >= least && atomicLoad!(MemoryOrder.acq)(c.adopt) == Adopt.done
+                            && (t3 >= gone && caughtUp(c.adoptedAt) || t3 > least + dur!"seconds"(60)))
                         break;
-                    immutable e2 = () @trusted {
-                        try
-                            return c.reconnectEvt.emitCount;
-                        catch (Exception)
-                            return 0;
-                    }();
-                    cast(void) () @trusted {
-                        try
-                            return c.reconnectEvt.waitUninterruptible(left, e2);
-                        catch (Exception)
-                            return e2;
-                    }();
-                    if (MonoTime.currTime >= rdl)
-                        break;
+                    try
+                        sleep(t3 < least ? least - t3 : dur!"msecs"(5));
+                    catch (Exception)
+                    {
+                    }
                 }
-                if (!cas(&c.adopt, Adopt.none, Adopt.over))
-                    while (atomicLoad!(MemoryOrder.acq)(c.adopt) != Adopt.done) // (its thread may have been stopped a while)
-                        cast(void) () @trusted {
-                            try
-                                return c.reconnectEvt.waitUninterruptible(dur!"msecs"(1), c.reconnectEvt.emitCount);
-                            catch (Exception)
-                                return 0;
-                        }();
+                atomicStore!(MemoryOrder.rel)(c.letGo, true);
+                c.moving = null; // (or each would keep the one before it)
                 c.sessionExpiry = 0; // teardown discards the record
                 return false;
             }
@@ -4202,6 +4261,7 @@ public void mqttReapOfflineConns() nothrow @trusted
 private void mqttTeardown(MqttConn c, Task writer) nothrow
 {
     immutable wasConnected = c.connected;
+    cast(void) cas(&c.adopt, Adopt.none, Adopt.over); // who waits for it may stop
     if (c.connected)
     {
         import core.atomic : atomicOp;
@@ -5519,7 +5579,10 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                     catch (Exception)
                     {
                     }
-                    if (parked !is null && !c.cleanStart && parked.sessionExpiry != 0)
+                    if (parked !is null && !c.cleanStart && parked.sessionExpiry != 0
+                            && !parkedPoolTake(parked, c))
+                        resumedOffline = mqttResumeXShard(c); // (from who got in between, or that one from us)
+                    else if (parked !is null && !c.cleanStart && parked.sessionExpiry != 0)
                         // (one that is still connected too: a client that lost its network
                         // is back before its old connection is known to be dead)
                         resumedOffline = mqttMigrateParked(parked, c);
@@ -5533,12 +5596,16 @@ private bool handlePacket(MqttConn c, ubyte h, scope const(ubyte)[] p,
                     }
                     else if (parked is null && !c.cleanStart)
                         resumedOffline = mqttResumeXShard(c); // cross-shard resume
+                    if (c.taken)
+                        return false; // (a newer one came meanwhile)
                     takeoverLocal(c.clientId, g);
                     try
                         gLocalClients[c.clientId] = c;
                     catch (Exception)
                     {
                     }
+                    if (immutable w = atomicLoad!(MemoryOrder.acq)(c.wanted)) // (the word may have come before it was here)
+                        freezeFor(c, w - 1);
                     if (c.sessionExpiry != 0)
                         parkedPoolPut(c); // where the session is, for whoever comes through another shard
                     if (gMqttConnBcast !is null)

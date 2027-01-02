@@ -119,7 +119,8 @@ final class Mqtt
     private How how;
     private ubyte[] buf;
     private LocalManualEvent evt;
-    private bool up, ended, pong;
+    bool ended; /// the server closed it
+    private bool up, pong;
     private int refused;
     private bool[ushort] done, received;
     private bool[ushort] half; // QoS 2 messages that came, until their PUBREL
@@ -140,7 +141,7 @@ final class Mqtt
             refused = 0;
             reader = runTask(&read);
             scope (failure) cut(); // (or its fiber would read from the next one)
-            send(0x10, hello(id));
+            send(0x10, hello(how, id));
             enforce(waitFor(() => up || ended, 12.seconds) && up && !refused, "refused");
             return true;
         }, limit, 20.msecs);
@@ -151,7 +152,16 @@ final class Mqtt
         }
     }
 
-    private string hello(string id)
+    /// One that says who it is and does not wait for the answer.
+    static TCPConnection hasty(ushort port, string id, How how)
+    {
+        auto t = connectTCP("127.0.0.1", port);
+        immutable b = hello(how, id);
+        t.write("\x10" ~ len(b.length) ~ b);
+        return t;
+    }
+
+    private static string hello(How how, string id)
     {
         immutable flags = (how.keep ? 0 : 2) | (how.willTopic.length ? 0x2C : 0) | (how.user.length ? 0xC0 : 0);
         string b = str("MQTT") ~ cast(char)(how.v5 ? 5 : 4) ~ cast(char) flags ~ be(60, 2);

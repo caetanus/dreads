@@ -2393,8 +2393,8 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         gMqttConnBcast = (scope const(char)[] clientId, ulong gen) nothrow {
             shardMqttConnBcast(clientId, gen);
         };
-        gMqttResume = (uint dstShard, scope const(char)[] clientId) nothrow {
-            shardMqttResume(dstShard, clientId);
+        gMqttResume = (uint dstShard, scope const(char)[] clientId, ulong gen) nothrow {
+            shardMqttResume(dstShard, clientId, gen);
         };
         printf("dreads MQTT skin on port %u\n", cast(uint) gConfig.mqttPort);
     }
@@ -7026,8 +7026,12 @@ private void skinMsg(ShardMsg kind, scope const(ubyte)[] p, ulong meta) nothrow 
             // cross-shard reconnect handshake: freeze our parked session for this id
             import dreads.mqtt : mqttResumeSignal;
 
-            if (p.length)
-                mqttResumeSignal(cast(const(char)[]) p[1 .. $], p[0]);
+            if (p.length > 9)
+            {
+                ulong gen = void;
+                (cast(ubyte*)&gen)[0 .. 8] = p[1 .. 9];
+                mqttResumeSignal(cast(const(char)[]) p[9 .. $], p[0], gen);
+            }
             return;
         }
     case ShardMsg.mqttPub:
@@ -7133,7 +7137,7 @@ private void shardMqttConnBcast(scope const(char)[] clientId, ulong gen) nothrow
 /// parked session for `clientId`. Payload is just the client id; the receiving
 /// drain calls mqttResumeSignal. Fire-and-forget (the reconnecting shard then
 /// waits on the session's `frozen` flag).
-private void shardMqttResume(uint dstShard, scope const(char)[] clientId) nothrow
+private void shardMqttResume(uint dstShard, scope const(char)[] clientId, ulong gen) nothrow
 {
     import dreads.shard : sharded, tShard;
 
@@ -7141,6 +7145,7 @@ private void shardMqttResume(uint dstShard, scope const(char)[] clientId) nothro
         return;
     ByteBuffer mb;
     mb.appendByte(cast(char) tShard); // where it goes
+    mb.append((cast(const(ubyte)*)&gen)[0 .. gen.sizeof]);
     mb.append(clientId);
     skinSend(dstShard, mb.data, tShard, ShardMsg.mqttResume);
 }
@@ -12063,7 +12068,7 @@ private void threadPubFanout(scope const(char)[] chan, scope const(char)[] msg) 
 private void threadMsgLoop() nothrow
 {
     import dreads.det : refreshWall;
-    import dreads.shard : gHalt, stopHere;
+    import dreads.shard : gHalt, LANE_TURN, stopHere;
 
     tDrainer = Task.getThis();
     for (;;)
@@ -12079,7 +12084,7 @@ private void threadMsgLoop() nothrow
             void* tag;
             ulong meta;
             uint kind;
-            while (lane.front(p, tag, meta, kind))
+            for (uint k; k < LANE_TURN && lane.front(p, tag, meta, kind); k++)
             {
                 tInDrain = true;
                 threadMsg(p, tag, meta, cast(TMsg) kind);

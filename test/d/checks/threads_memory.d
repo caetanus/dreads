@@ -83,7 +83,13 @@ private void work(ushort port, Report rep, bool aof)
                 x("CONFIG", "SET", "maxmemory", "12mb");
             else if (i % 20 == 0)
                 x("CONFIG", "SET", "maxmemory", "16mb");
-            top = max(top, used(x));
+            // (INFO adds the partitions up one by one: what goes from one and comes to another meanwhile may
+            // count twice. What is really too much is there at the next look too.)
+            auto now = used(x);
+            foreach (_; 0 .. 5)
+                if (now > 17 * MB)
+                    now = min(now, used(x));
+            top = max(top, now);
             sleep(20.msecs);
         }
     };

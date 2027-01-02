@@ -164,6 +164,8 @@ final class ShardInbound
             assert(false, "shard inbound event alloc failed");
     }
 
+    private ulong turnAt; // consumer: the wall clock when it last came back from waitData
+
     /// Any lane non-empty?
     bool anyReady() nothrow
     {
@@ -176,12 +178,27 @@ final class ShardInbound
     /// Consumer: block until a lane has data, or the server ends. Parks on the shard's single event only
     /// when genuinely idle. `waitUninterruptible` is called on `this.hasData` (a class
     /// method, like CrossQueue) — the shape DMD's dip1000 scope inference accepts.
+    /// The others are never without data for long when they are busy: then it is this thread's own
+    /// clients and timers that get a turn here, once a millisecond.
     void waitData() nothrow
     {
         import core.atomic : atomicStore, atomicFence;
+        import core.builtins : expect;
+        import dreads.det : gWallCache;
+        import vibe.core.core : yield;
 
+        scope (exit)
+            turnAt = gWallCache;
         if (anyReady())
+        {
+            if (expect(gWallCache != turnAt, false))
+                try
+                    yield();
+                catch (Exception)
+                {
+                }
             return;
+        }
         for (;;)
         {
             const ec = hasData.emitCount;
@@ -217,6 +234,10 @@ final class ShardInbound
             hasData.emit();
     }
 }
+
+/// So many messages of one lane in a pass: who sends without a pause is not the only one to be served.
+/// (Shorter turns cost: 512 or 2048 took some 10% of what 40 MQTT subscribers get.)
+public enum uint LANE_TURN = 8192;
 
 public __gshared ShardInbound[] gInbound; // gInbound[dst] — inbound bundle for a shard
 
@@ -724,7 +745,7 @@ public size_t shardDrainOnce(alias fn)() nothrow
         void* tag;
         ulong meta;
         uint kind;
-        while (lane.front(p, tag, meta, kind))
+        for (uint k; k < LANE_TURN && lane.front(p, tag, meta, kind); k++)
         {
             n++;
             fn(p, tag, meta, kind); // p is a live slice into the slot; valid until pop
