@@ -581,17 +581,28 @@ private bool topicHas(scope const(char)[] topic, int part) nothrow @trusted
     return part < n;
 }
 
+/// <family><topic>.<p>
+private void partitionKey(string family, scope const(char)[] topic, int part, ref ByteBuffer o) @nogc nothrow
+{
+    o.clear();
+    o.append(family);
+    o.append(topic);
+    char[12] nb = void;
+    size_t i = nb.length;
+    uint n = part < 0 ? -part : part;
+    do
+        nb[--i] = cast(char)('0' + n % 10);
+    while ((n /= 10) != 0);
+    if (part < 0)
+        nb[--i] = '-';
+    nb[--i] = '.';
+    o.append(nb[i .. $]);
+}
+
 // partition key: kafka.t.<topic>.<p>
 private void partKey(scope const(char)[] topic, int part, ref ByteBuffer o) @nogc nothrow
 {
-    import core.stdc.stdio : snprintf;
-
-    o.clear();
-    o.append("kafka.t.");
-    o.append(topic);
-    char[16] nb = void;
-    immutable n = snprintf(nb.ptr, nb.length, ".%d", part);
-    o.append(nb[0 .. n]);
+    partitionKey("kafka.t.", topic, part, o);
 }
 
 // data-plane wrappers -------------------------------------------------------
@@ -673,14 +684,7 @@ private ulong[string] tBaseEpoch; // TLS: epoch the cached value was read at
 
 private void baseKey(scope const(char)[] topic, int part, ref ByteBuffer o) @nogc nothrow
 {
-    import core.stdc.stdio : snprintf;
-
-    o.clear();
-    o.append("kafka.tb.");
-    o.append(topic);
-    char[16] nb = void;
-    immutable n = snprintf(nb.ptr, nb.length, ".%d", part);
-    o.append(nb[0 .. n]);
+    partitionKey("kafka.tb.", topic, part, o);
 }
 
 /// The partition's log start offset. Zero-cost while nothing was ever
@@ -2906,13 +2910,7 @@ public bool completePartition(scope const(char)[] topic, int part, long pid, sho
 
 private void abortedKey(scope const(char)[] topic, int part, ref ByteBuffer o) @nogc nothrow
 {
-    import core.stdc.stdio : snprintf;
-
-    o.clear();
-    o.append("kafka.txa.");
-    o.append(topic);
-    char[16] nb = void;
-    o.append(nb[0 .. snprintf(nb.ptr, nb.length, ".%d", part)]);
+    partitionKey("kafka.txa.", topic, part, o);
 }
 
 private long plainNumber(scope const(char)[] s) nothrow @nogc pure @safe
@@ -4223,19 +4221,20 @@ private void handleFindCoordinator(ref Rd r, short ver, ref ByteBuffer o) nothro
 // partition count. Auto-create is OFF: clients CreateTopics before producing.
 private enum string KAFKA_TOPIC_REGISTRY = "kafka.topics";
 
-/// `only`: if there is none.
-private void registerTopic(scope const(char)[] topic, int nparts, bool only = false) nothrow @trusted
+/// `only`: if there is none. True: there was none.
+private bool registerTopic(scope const(char)[] topic, int nparts, bool only = false) nothrow @trusted
 {
     import core.stdc.stdio : snprintf;
 
     if (gKafkaExec is null)
-        return;
+        return false;
     static ByteBuffer rb;
     char[16] nb = void;
     immutable k = snprintf(nb.ptr, nb.length, "%d", nparts);
     const(char)[][4] a = [only ? "hsetnx" : "hset", KAFKA_TOPIC_REGISTRY, topic,
         cast(const(char)[]) nb[0 .. (k > 0 ? k : 0)]];
     gKafkaExec(a[], rb);
+    return rb.length > 1 && rb.data[0] == ':' && rb.data[1] == '1';
 }
 
 /// Registered partition count for a topic, or -1 if not in the registry.
@@ -4318,6 +4317,7 @@ private void handleCreateTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     const(char)[][] cfgNames, cfgVals;
     size_t ncfgAll;
     size_t nt;
+    size_t[const(char)[]] nth;
     foreach (_; 0 .. ntopics)
     {
         if (!r.ok)
@@ -4361,6 +4361,12 @@ private void handleCreateTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
             names[nt] = name;
             errs[nt] = !authorizeTopic(ctx, name, KOP_CREATE) ? E_CLUSTER_AUTH_FAILED
                 : (validTopic(name) ? terr : E_INVALID_TOPIC);
+            if (!errs[nt] && nassign == 0 && (np == 0 || np < -1))
+                errs[nt] = E_INVALID_PARTITIONS;
+            if (auto k = name in nth) // (neither of them is made)
+                errs[*k] = errs[nt] = E_INVALID_REQUEST;
+            else
+                nth[name] = nt;
             immutable c = effNp > 0 ? effNp : cast(int) KAFKA_PARTITIONS;
             nparts[nt] = c > KAFKA_MAX_PARTITIONS ? KAFKA_MAX_PARTITIONS : c; // cap
             cfgFrom[nt] = cfrom;
@@ -4370,11 +4376,13 @@ private void handleCreateTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     }
     cast(void) r.i32(); // timeout_ms
     immutable validateOnly = ver >= 1 && r.ok && r.i8() != 0;
-    if (!validateOnly) // (one that is denied has its error)
-        foreach (i; 0 .. nt)
-            if (errs[i] == E_NONE)
+    foreach (i; 0 .. nt) // (one that is denied has its error)
+        if (errs[i] == E_NONE)
+        {
+            if (topicHas(names[i], 0) || (!validateOnly && !registerTopic(names[i], nparts[i], true)))
+                errs[i] = E_TOPIC_EXISTS;
+            else if (!validateOnly)
             {
-                registerTopic(names[i], nparts[i]);
                 // persist the topic's declared configs (kafka.tcfg.<topic>)
                 foreach (k; cfgFrom[i] .. cfgFrom[i] + cfgCount[i])
                 {
@@ -4387,6 +4395,7 @@ private void handleCreateTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
                     gKafkaExec(a[], crb);
                 }
             }
+        }
     if (ver >= 2)
         putI32(o, 0); // throttle_time_ms
     putI32(o, cast(int) nt); // topics count
@@ -4395,7 +4404,23 @@ private void handleCreateTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
         putStr(o, names[i]);
         putI16(o, errs[i]); // error_code
         if (ver >= 1)
-            putI16(o, -1); // error_message = null
+        {
+            ByteBuffer m;
+            if (errs[i] == E_TOPIC_EXISTS)
+            {
+                m.append("Topic '");
+                m.append(names[i]);
+                m.append("' already exists.");
+            }
+            else if (errs[i] == E_INVALID_PARTITIONS)
+                m.append("Number of partitions was set to an invalid non-positive value.");
+            else if (errs[i] == E_INVALID_REQUEST)
+                m.append("Duplicate topic name.");
+            if (m.length)
+                putStr(o, cast(const(char)[]) m.data);
+            else
+                putI16(o, -1); // error_message = null
+        }
     }
 }
 
@@ -5872,14 +5897,7 @@ private void handleMetadata(ref Rd r, short ver, ref ByteBuffer o) nothrow @trus
 // without a producer id (pid -1 in the v2 batch header) never touch it.
 private void pidKey(scope const(char)[] topic, int part, ref ByteBuffer o) @nogc nothrow
 {
-    import core.stdc.stdio : snprintf;
-
-    o.clear();
-    o.append("kafka.pid.");
-    o.append(topic);
-    char[16] nb = void;
-    immutable n = snprintf(nb.ptr, nb.length, ".%d", part);
-    o.append(nb[0 .. n]);
+    partitionKey("kafka.pid.", topic, part, o);
 }
 
 /// What a partition knows of a producer: its last batches, newest first. Field `pid` of the hash `kafka.pid.<topic>.<p>`:
@@ -6061,29 +6079,23 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
                 break; // truncated mid-partition: don't emit/store a phantom entry
             long baseOffset = -1;
             short err = E_NONE;
-            if (!validTopic(topic))
-                err = E_INVALID_TOPIC; // illegal NAME is 17, not unknown-topic
-            else if (part < 0)
-                err = E_UNKNOWN_TOPIC;
-            else if (!authorize(ctx, KRES_TOPIC, topic, KOP_WRITE))
+            if (!authorize(ctx, KRES_TOPIC, topic, KOP_WRITE))
                 err = E_TOPIC_AUTH_FAILED; // ACL: no WRITE on this topic
             else if (acks < -1 || acks > 1)
                 err = E_INVALID_REQUIRED_ACKS;
             else if (!mayTxn)
                 err = E_TXN_ID_AUTH_FAILED;
             else if (!topicHas(topic, part))
-                err = E_UNKNOWN_TOPIC; // (stored, nobody would ever find it)
+                err = validTopic(topic) ? E_UNKNOWN_TOPIC : E_INVALID_TOPIC; // (stored, nobody would ever find it)
             // Compaction gate (KIP-purgatory parity): a compacted topic
             // rejects keyless records with INVALID_RECORD + record_errors.
             // The config HGET hops cross-shard, so it runs HERE — before any
             // of the TLS statics below are staged (topic/records slice the
             // stable request buffer).
-            immutable compacted = err == E_NONE && validTopic(topic) && part >= 0
-                && topicCompacted(topic);
+            immutable compacted = err == E_NONE && topicCompacted(topic);
             // log start offset for the reply's baseOffset (epoch-gated: free
             // until a DeleteRecords ever ran) — hops BEFORE the TLS staging
-            immutable pbase = err == E_NONE && validTopic(topic) && part >= 0
-                ? partBase(topic, part) : 0;
+            immutable pbase = err == E_NONE ? partBase(topic, part) : 0;
             // Idempotent producer (KIP-98): the fixed v2 header carries
             // attributes@21, producerId@43, producerEpoch@51, baseSequence@53,
             // recordCount@57. pid -1 (the default) skips ALL of this — and
@@ -6108,7 +6120,7 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
             PidState pst = void;
             pst.known = false;
             bool skipStore = false;
-            if (err == E_NONE && bPid >= 0 && validTopic(topic) && part >= 0)
+            if (err == E_NONE && bPid >= 0)
             {
                 immutable ie = pidCheck(topic, part, bPid, bEpoch, bSeq, bCount, dupBase, pst);
                 if (ie != E_NONE)
@@ -6240,7 +6252,7 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
             }
             if (skipStore)
                 nrec = 0; // duplicate: nothing stored, offset answered below
-            if (err == E_NONE && nrec > 0 && validTopic(topic) && part >= 0)
+            if (err == E_NONE && nrec > 0)
             {
                 if (slices.length < nrec)
                     slices.length = nrec;

@@ -139,6 +139,15 @@ final class Kafka
         return r.num(4);
     }
 
+    /// Make a topic. The error.
+    long create(string topic, int partitions)
+    {
+        auto r = ask(19, 1, be(1, 4) ~ str(topic) ~ be(partitions, 4) ~ be(1, 2) ~ be(0, 4) ~ be(0, 4) ~ be(4000, 4) ~ "\0");
+        r.num(4);
+        r.text();
+        return r.num(2);
+    }
+
     /// Write these, acknowledged by all. The offset of the first.
     long produce(string topic, int partition, string[] values)
     {

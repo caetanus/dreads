@@ -142,6 +142,12 @@ private void one(Env e, bool raft, string mode, ushort port, Report rep)
     rep.want("another: where", at, 6);
     rep.want("stored once", k.committed("plain", 0), iota(6).map!(i => format("once%d", i)).array ~ "another");
 
+    immutable had = k.partitions("t");
+    rep.want("a topic that is there is not made again", k.create("t", cast(int) had + 3), 36);
+    rep.want("and has as many partitions as before", k.partitions("t"), had);
+    rep.want("another is made", k.create("another", 7), 0);
+    rep.want("with its partitions", k.partitions("another"), 7);
+
     Producer next;
     rep.want("open: still not seen", k.committed("t", 0).canFind("open"), false);
     rep.want("open: it comes back", again(() => k.init("open", next)), 0);
