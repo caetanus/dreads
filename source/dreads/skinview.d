@@ -601,7 +601,7 @@ private void tellKafka(ref ByteBuffer o)
             foreach (p; 0 .. count)
             {
                 reads.ask("QSTATS", joined(k, "kafka.t.", t, ".", digits(no, p)));
-                reads.ask("GET", joined(k, "kafka.tb.", t, ".", digits(no, p)));
+                reads.ask("GET", joined(k, "kafka.tb.{kafka.t.", t, ".", digits(no, p), "}"));
             }
             foreach (p; 0 .. count)
             {
@@ -662,7 +662,7 @@ private void peekKafka(scope const(char)[] topic, scope const(char)[] part, ref 
     ByteBuffer k;
     Answer a;
     char[20] no = void;
-    a.of(gConfig.kafkaDb, "GET", joined(k, "kafka.tb.", topic, ".", part));
+    a.of(gConfig.kafkaDb, "GET", joined(k, "kafka.tb.{kafka.t.", topic, ".", part, "}"));
     immutable start = a.number;
     a.of(gConfig.kafkaDb, "LLEN", joined(k, "kafka.t.", topic, ".", part));
     immutable len = a.number;

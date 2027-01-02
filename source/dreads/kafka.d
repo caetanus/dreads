@@ -684,81 +684,96 @@ private long partLen(scope const(char)[] key) nothrow
     return v;
 }
 
-// --- log start offset (DeleteRecords truncation, KIP-107) -----------------
-// A partition's base offset lives in the keyspace string `kafka.tb.<t>.<p>`
-// (a NEW key family — the list layout is untouched). The HOT PATHS pay ZERO
-// for it until the first truncation anywhere: gKafkaTruncEpoch stays 0 and
-// partBase() answers 0 with one relaxed atomic load. After a truncation the
-// epoch bumps and lookups go through a per-shard TLS cache keyed by epoch.
+// --- where a partition begins: how many messages were thrown away ----------
+// The string `kafka.tb.{<the partition's key>}`: it is where the partition is, and is changed together with it, in one step. While
+// nothing was ever thrown away (gKafkaTruncEpoch is 0) nobody looks for it.
 public shared ulong gKafkaTruncEpoch;
 
-private long[string] tBaseVal; // TLS cache: partition key -> base
-private ulong[string] tBaseEpoch; // TLS: epoch the cached value was read at
+/// (at the partition's home) The number of its first message.
+public __gshared long function(scope const(char)[] baseKey) nothrow gKafkaNumberRaw;
+/// Throws away the first `drop` messages of `key`, and its first one is the number `base` then; in one step, for the log too.
+public __gshared bool function(scope const(char)[] key, scope const(char)[] baseKey, long drop, long base) nothrow gKafkaCut;
+
+private void baseKeyOf(scope const(char)[] partition, ref ByteBuffer o) @nogc nothrow
+{
+    o.clear();
+    o.append("kafka.tb.{");
+    o.append(partition);
+    o.append("}");
+}
 
 private void baseKey(scope const(char)[] topic, int part, ref ByteBuffer o) @nogc nothrow
 {
-    partitionKey("kafka.tb.", topic, part, o);
+    partitionKey("kafka.tb.{kafka.t.", topic, part, o);
+    o.append("}");
 }
 
-/// The partition's log start offset. Zero-cost while nothing was ever
-/// truncated; cached per shard afterwards (invalidated by epoch bumps).
-private long partBase(scope const(char)[] topic, int part) nothrow @trusted
+/// (at home, and with it held) Its first message is the number `base` still.
+private bool beginsAt(scope const(char)[] key, long base) nothrow
 {
-    import core.atomic : atomicLoad;
-
-    immutable ep = atomicLoad(gKafkaTruncEpoch);
-    if (ep == 0)
-        return 0;
-    static ByteBuffer kb4; // TLS: consumed before the hop below
-    partKey(topic, part, kb4);
-    auto pk = cast(const(char)[]) kb4.data;
-    if (auto pe = pk in tBaseEpoch)
-        if (*pe == ep)
-            if (auto pv = pk in tBaseVal)
-                return *pv;
-    // miss/stale: GET the base (routed hop), then cache under this epoch
-    long v = 0;
-    if (gKafkaExec !is null)
-    {
-        static ByteBuffer bkb, rb;
-        baseKey(topic, part, bkb);
-        char[10 + KAFKA_MAX_TOPIC + 16] bst = void;
-        immutable bl = bkb.length <= bst.length ? bkb.length : bst.length;
-        bst[0 .. bl] = cast(const(char)[]) bkb.data[0 .. bl];
-        char[8 + KAFKA_MAX_TOPIC + 16] pst = void;
-        immutable pl = pk.length <= pst.length ? pk.length : pst.length;
-        pst[0 .. pl] = pk[0 .. pl];
-        const(char)[][2] a = ["get", cast(const(char)[]) bst[0 .. bl]];
-        gKafkaExec(a[], rb);
-        auto d = rb.data;
-        if (d.length >= 4 && d[0] == '$' && d[1] != '-')
-        {
-            size_t i2 = 1;
-            long blen = 0;
-            while (i2 < d.length && d[i2] >= '0' && d[i2] <= '9')
-                blen = blen * 10 + (d[i2++] - '0');
-            i2 += 2;
-            long got = 0;
-            while (i2 < d.length && d[i2] >= '0' && d[i2] <= '9' && got < blen)
-            {
-                v = v * 10 + (d[i2++] - '0');
-                got++;
-            }
-        }
-        if (tBaseVal.length > 4096)
-        {
-            tBaseVal = null; // bounded cache: reset on overflow
-            tBaseEpoch = null;
-        }
-        auto pkStr = (cast(const(char)[]) pst[0 .. pl]).idup;
-        tBaseVal[pkStr] = v;
-        tBaseEpoch[pkStr] = ep;
-    }
-    return v;
+    if (atomicLoad(gKafkaTruncEpoch) == 0)
+        return true; // (who throws something away says so first)
+    return baseHere(key) == base;
 }
 
-/// The messages of a partition wherever it is, from the index `from` on: `most` and `budget` bytes at most, and always one. How many.
-private int copiedRecords(scope const(char)[] key, long from, int most, size_t budget, ref ByteBuffer rep,
+private long baseHere(scope const(char)[] key) nothrow
+{
+    ByteBuffer b;
+    baseKeyOf(key, b);
+    return gKafkaNumberRaw(cast(const(char)[]) b.data);
+}
+
+/// Where a partition begins, and, the same moment, how many messages it has. `hops`: one more each time another shard was asked.
+private long extent(scope const(char)[] key, out long length, ref size_t hops) nothrow
+{
+    import dreads.kafkagroup : KGOP_EXTENT;
+
+    if (atomicLoad(gKafkaTruncEpoch) == 0)
+    {
+        length = gKafkaLenRaw(key);
+        if (length < 0)
+        {
+            hops++;
+            length = partLen(key);
+        }
+        if (atomicLoad(gKafkaTruncEpoch) == 0)
+            return 0;
+    }
+    long base;
+    if (gKafkaHold(key, () nothrow { base = baseHere(key); length = gKafkaLenRaw(key); }))
+        return base;
+    hops++;
+    ByteBuffer req, rep;
+    req.appendByte(cast(char) KGOP_EXTENT);
+    putStr(req, key);
+    gKafkaGroupHop(key, cast(const(ubyte)[]) req.data, rep);
+    Rd r = Rd(cast(const(ubyte)[]) rep.data);
+    base = r.i64();
+    length = r.i64();
+    return base;
+}
+
+package void extentApply(scope const(char)[] key, ref ByteBuffer o) nothrow
+{
+    putI64(o, baseHere(key));
+    putI64(o, gKafkaLenRaw(key));
+}
+
+/// The number of a partition's first message.
+private long partBase(scope const(char)[] topic, int part) nothrow
+{
+    if (atomicLoad(gKafkaTruncEpoch) == 0)
+        return 0;
+    ByteBuffer k;
+    partKey(topic, part, k);
+    long n;
+    size_t hops;
+    return extent(cast(const(char)[]) k.data, n, hops);
+}
+
+/// The messages of a partition wherever it is, from the index `from` on: `most` and `budget` bytes at most, and, if `one`, always
+/// that. How many. None if its first is not the number `base` any more (-1: that does not matter).
+private int copiedRecords(scope const(char)[] key, long from, int most, size_t budget, bool one, long base, ref ByteBuffer rep,
         scope void delegate(return scope const(ubyte)[]) nothrow sink) nothrow @trusted
 {
     import dreads.kafkagroup : KGOP_READ;
@@ -769,6 +784,8 @@ private int copiedRecords(scope const(char)[] key, long from, int most, size_t b
     putI64(req, from);
     putI32(req, most);
     putI32(req, cast(int) budget);
+    req.appendByte(one);
+    putI64(req, base);
     gKafkaGroupHop(key, cast(const(ubyte)[]) req.data, rep);
     auto d = cast(const(ubyte)[]) rep.data;
     size_t i = 2;
@@ -2047,8 +2064,41 @@ private void handleOffsetDelete(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     patchI32(o, tOff, et);
 }
 
+/// Who waits for the others of its group: told by the group's home when there is something for it.
+private struct Turn
+{
+    import dreads.amqpdry : Dry;
+
+    private Dry dry;
+
+    /// Until then, and 50 ms at most. At once the first time: what is told is told from here on.
+    void wait(scope const(char)[] group) nothrow
+    {
+        import core.time : msecs;
+        import dreads.config : gConfig;
+
+        if (dry !is null)
+            dry.sleep(50.msecs);
+        else
+        {
+            ByteBuffer k;
+            groupOffKey(group, k);
+            dry = new Dry([(cast(const(char)[]) k.data).idup]);
+        }
+        dry.ask(gConfig.kafkaDb);
+    }
+
+    @disable this(this);
+
+    ~this() nothrow
+    {
+        if (dry !is null)
+            dry.end();
+    }
+}
+
 /// Drive the join barrier for a parsed JoinGroup request: send KGOP_JOIN once,
-/// then poll KGOP_JOIN_POLL every 15ms until the coordinator closes the
+/// then KGOP_JOIN_POLL each time it is told (see Turn) until the coordinator closes the
 /// barrier (or the cap passes), then emit the wire response. Holding the
 /// connection is spec-faithful: brokers process per-connection in order and a
 /// JoinGroup can legitimately take up to the rebalance timeout.
@@ -2056,6 +2106,7 @@ private void joinLoop(ref ByteBuffer o, short ver, bool flex,
         scope const(char)[] group, ref ByteBuffer req, scope const(char)[] asked) nothrow @trusted
 {
     static ByteBuffer rep; // TLS: parsed synchronously after each hop
+    Turn turn;
     char[256] midBuf = void;
     size_t midLen = asked.length < midBuf.length ? asked.length : midBuf.length;
     midBuf[0 .. midLen] = asked[0 .. midLen];
@@ -2081,7 +2132,7 @@ private void joinLoop(ref ByteBuffer o, short ver, bool flex,
                         cast(const(char)[]) midBuf[0 .. midLen]);
                 return;
             }
-            kSleepMs(15);
+            turn.wait(group);
             req.clear(); // TLS req may have been reused during the sleep: rebuild
             req.appendByte(cast(char) KGOP_JOIN_POLL);
             putStr(req, group);
@@ -2562,11 +2613,9 @@ private void handleOffsetCommit(ref Rd r, short ver, ref ByteBuffer o) nothrow @
     auto gii = ver >= 7 ? r.str() : null; // group_instance_id (nullable)
     if (ver >= 2 && ver <= 4)
         cast(void) r.i64(); // retention_time_ms (v2-v4 only)
-    // Generation fencing (real consumer groups): ONLY when the commit names a
-    // generation (>= 0). Simple/assign() consumers commit with generation -1
-    // and keep the historic unfenced path untouched.
+    // (who is no member, generation -1, may if the group has none)
     short fenceErr = denied ? E_GROUP_AUTH_FAILED : E_NONE;
-    if (!denied && ver >= 1 && genId >= 0 && r.ok && group.length)
+    if (!denied && r.ok && group.length)
     {
         static ByteBuffer fq, fr; // TLS: consumed synchronously per hop
         fq.clear();
@@ -2922,7 +2971,6 @@ public bool completePartition(scope const(char)[] topic, int part, long pid, sho
 
     if (!topicHas(topic, part)) // (deleted in between)
         return true;
-    immutable base = partBase(topic, part);
     ByteBuffer kb, pb, rb;
     partKey(topic, part, kb);
     pidKey(topic, part, pb);
@@ -2949,6 +2997,7 @@ public bool completePartition(scope const(char)[] topic, int part, long pid, sho
     immutable n = pushRecords(cast(const(char)[]) kb.data, one[]);
     if (n < 0)
         return false;
+    immutable base = partBase(topic, part); // (if messages were thrown away since, a little more than it is: no harm)
     char[96] vb = void;
     if (fenced)
     {
@@ -3110,6 +3159,7 @@ public void kafkaReady() nothrow @trusted
 private void fromOlder() nothrow @trusted
 {
     import vibe.core.core : runTask;
+    import dreads.amqp : settled;
 
     ByteBuffer rb;
     const(char)[][2] a = ["hgetall", KAFKA_TOPIC_REGISTRY];
@@ -3125,6 +3175,27 @@ private void fromOlder() nothrow @trusted
         gKafkaExec(s[], rb);
         return;
     }
+    // where a partition begins was in a key that could be in another shard: now before anybody asks
+    ByteBuffer was, is_;
+    foreach (ref x; topics)
+        foreach (p; 0 .. x.part)
+        {
+            partitionKey("kafka.tb.", x.topic, p, was);
+            const(char)[][2] g = ["get", cast(const(char)[]) was.data];
+            gKafkaExec(g[], rb);
+            auto one = Bulks(cast(const(ubyte)[]) rb.data);
+            const(char)[] v;
+            if (!one.next(v) || !v.length)
+                continue;
+            baseKey(x.topic, p, is_);
+            ByteBuffer num;
+            num.append(v);
+            const(char)[][4] c = ["set", cast(const(char)[]) is_.data, cast(const(char)[]) num.data, "nx"];
+            gKafkaExec(c[], rb);
+            settled();
+            g[0] = "del";
+            gKafkaExec(g[], rb);
+        }
     atomicOp!"+="(gKafkaTruncEpoch, 1);
     atomicStore(gKafkaTxnSeen, cast(ubyte) 1);
     try
@@ -3175,7 +3246,7 @@ private void lookThrough(TxnPart[] topics) nothrow @trusted
             ByteBuffer rep;
             for (long at;;)
             {
-                immutable got = copiedRecords(key, at, 4096, 4 << 20, rep, (return scope const(ubyte)[] b) nothrow {
+                immutable got = copiedRecords(key, at, 4096, 4 << 20, true, -1, rep, (return scope const(ubyte)[] b) nothrow {
                     if (b.length == 11 && b[0] == 0xFE)
                     {
                         marks = true;
@@ -3623,6 +3694,7 @@ private void syncLoop(ref ByteBuffer o, short ver, bool flex, scope const(char)[
         bool pnameNull) nothrow @trusted
 {
     static ByteBuffer rep; // TLS: parsed synchronously after each hop
+    Turn turn;
     immutable deadline = kMonoMs() + 70_000;
     for (;;)
     {
@@ -3640,7 +3712,7 @@ private void syncLoop(ref ByteBuffer o, short ver, bool flex, scope const(char)[
                 emitSyncErr(o, ver, flex, KG_REBALANCE_IN_PROGRESS);
                 return;
             }
-            kSleepMs(15);
+            turn.wait(group);
             req.clear(); // TLS req may have been reused during the sleep: rebuild
             req.appendByte(cast(char) KGOP_SYNC);
             putStr(req, group);
@@ -4643,6 +4715,52 @@ private void keepConfs(scope const(char)[] topic, string[string] had, string[str
 /// DeleteRecords (v0-v1, KIP-107): advance a partition's log start offset,
 /// dropping the truncated head records. offset -1 = truncate to the high
 /// watermark; past-the-end/negative = OFFSET_OUT_OF_RANGE(1).
+/// The messages of a partition before the number `upTo` go (-1: all there are). The number of its first one then; -1: there is no
+/// such number, -2: it could not be done.
+private long throwAway(scope const(char)[] topic, int part, long upTo) nothrow @trusted
+{
+    import dreads.amqp : Names, settled;
+
+    ByteBuffer kb, bb, rb;
+    partKey(topic, part, kb);
+    baseKey(topic, part, bb);
+    auto key = cast(const(char)[]) kb.data;
+    auto alone = Names(true, key, null); // (two at a time would both count from where it began before)
+    if (atomicLoad(gKafkaTruncEpoch) == 0)
+    {
+        const(char)[][3] a = ["set", "kafka.cut", "1"]; // (known at the next start)
+        gKafkaExec(a[], rb);
+        if (!rb.length || rb.data[0] == '-')
+            return -2;
+        settled(); // (it is in the log before what it tells of)
+        atomicOp!"+="(gKafkaTruncEpoch, 1);
+    }
+    long len;
+    size_t hops;
+    immutable base = extent(key, len, hops);
+    immutable want = upTo == -1 ? base + len : upTo;
+    if (want < 0 || want > base + len)
+        return -1;
+    if (want <= base)
+        return base;
+    return gKafkaCut(key, cast(const(char)[]) bb.data, want - base, want) ? want : -2;
+}
+
+/// (at the partition's home, and with it held) See gKafkaCut. To `o`: done?
+package void cutApply(scope const(char)[] key, long drop, long base, ref ByteBuffer o) nothrow
+{
+    import core.stdc.stdio : snprintf;
+
+    ByteBuffer bb, rb;
+    baseKeyOf(key, bb);
+    char[24] a = void, b = void;
+    const(char)[][4] t = ["ltrim", key, cast(const(char)[]) a[0 .. snprintf(a.ptr, a.length, "%lld", drop)], "-1"];
+    const(char)[][3] n = ["set", cast(const(char)[]) bb.data, cast(const(char)[]) b[0 .. snprintf(b.ptr, b.length, "%lld", base)]];
+    gKafkaExec(t[], rb);
+    gKafkaExec(n[], rb);
+    putI16(o, rb.length && rb.data[0] == '+' ? 0 : 1);
+}
+
 private void handleDeleteRecords(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
 {
     auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
@@ -4685,85 +4803,11 @@ private void handleDeleteRecords(ref Rd r, short ver, ref ByteBuffer o) nothrow 
                 err = E_UNKNOWN_TOPIC;
             else
             {
-                static ByteBuffer kb5; // TLS: consumed before the hops below
-                partKey(topic, part, kb5);
-                char[8 + KAFKA_MAX_TOPIC + 16] kst = void;
-                immutable kl = kb5.length <= kst.length ? kb5.length : kst.length;
-                kst[0 .. kl] = cast(const(char)[]) kb5.data[0 .. kl];
-                auto key = cast(const(char)[]) kst[0 .. kl];
-                immutable base = partBase(topic, part);
-                immutable llen = partLen(key);
-                immutable hw = base + llen;
-                immutable want = target == -1 ? hw : target;
-                if (want < base || want > hw)
-                {
-                    err = E_OFFSET_OUT_OF_RANGE;
+                low = throwAway(topic, part, target);
+                if (low < 0)
+                    err = low == -1 ? E_OFFSET_OUT_OF_RANGE : TX_LOAD_FAILED;
+                if (err)
                     low = -1;
-                }
-                else
-                {
-                    if (want > base && gKafkaExec !is null)
-                    {
-                        // LTRIM(drop N) + SET(base) are two separate ops, NOT
-                        // atomic: a concurrent DeleteRecords with a stale base
-                        // could over-trim and move the base BACKWARDS. Re-read
-                        // the base at the owner right before mutating and (a)
-                        // trim only the delta from the CURRENT base and (b)
-                        // reject a backwards move (log start offsets are
-                        // monotone). This is the backwards-move guard — it does
-                        // not fully close the GET..SET window (a true fix needs
-                        // an owner-side CAS/atomic op), but eliminates the
-                        // stale-read corruption and any base regression outside
-                        // that narrow window.
-                        static ByteBuffer bkb, rbg, rb, rb2;
-                        baseKey(topic, part, bkb);
-                        char[10 + KAFKA_MAX_TOPIC + 16] bst = void;
-                        immutable bl = bkb.length <= bst.length ? bkb.length : bst.length;
-                        bst[0 .. bl] = cast(const(char)[]) bkb.data[0 .. bl];
-                        auto bkey = cast(const(char)[]) bst[0 .. bl];
-                        const(char)[][2] ag = ["get", bkey];
-                        gKafkaExec(ag[], rbg);
-                        long curBase = 0;
-                        {
-                            auto d = rbg.data;
-                            if (d.length >= 4 && d[0] == '$' && d[1] != '-')
-                            {
-                                size_t i2 = 1;
-                                long blen = 0;
-                                while (i2 < d.length && d[i2] >= '0' && d[i2] <= '9')
-                                    blen = blen * 10 + (d[i2++] - '0');
-                                i2 += 2;
-                                long got = 0;
-                                while (i2 < d.length && d[i2] >= '0' && d[i2] <= '9'
-                                        && got < blen)
-                                {
-                                    curBase = curBase * 10 + (d[i2++] - '0');
-                                    got++;
-                                }
-                            }
-                        }
-                        // reject the backwards move: only trim when `want`
-                        // strictly advances the CURRENT persisted base.
-                        if (want > curBase)
-                        {
-                            immutable drop = want - curBase;
-                            char[24] b1 = void;
-                            immutable n1 = snprintf(b1.ptr, b1.length, "%lld", drop);
-                            const(char)[][4] a = ["ltrim", key,
-                                cast(const(char)[]) b1[0 .. n1], "-1"];
-                            gKafkaExec(a[], rb);
-                            char[24] b2 = void;
-                            immutable n2 = snprintf(b2.ptr, b2.length, "%lld", want);
-                            const(char)[][3] a2 = ["set", bkey,
-                                cast(const(char)[]) b2[0 .. n2]];
-                            gKafkaExec(a2[], rb2);
-                            const(char)[][3] a3 = ["set", "kafka.cut", "1"]; // (known at the next start)
-                            gKafkaExec(a3[], rb2);
-                            atomicOp!"+="(gKafkaTruncEpoch, 1);
-                        }
-                    }
-                    low = want;
-                }
             }
             putI32(o, part);
             putI64(o, low); // low_watermark
@@ -6049,6 +6093,7 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
             immutable compacted = err == E_NONE && topicCompacted(topic);
             // log start offset for the reply's baseOffset (epoch-gated: free
             // until a DeleteRecords ever ran) — hops BEFORE the TLS staging
+            bool uncertain;
             immutable pbase = err == E_NONE ? partBase(topic, part) : 0;
             // Idempotent producer (KIP-98): the fixed v2 header carries
             // attributes@21, producerId@43, producerEpoch@51, baseSequence@53,
@@ -6246,7 +6291,9 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
                     err = E_CORRUPT;
                 else
                 {
-                    baseOffset = pbase + newLen - cast(long) nrec;
+                    immutable begins = partBase(topic, part);
+                    baseOffset = begins + newLen - cast(long) nrec;
+                    uncertain = begins != pbase; // (messages were thrown away meanwhile, before this or after it?)
                     import core.atomic : atomicOp;
                     atomicOp!"+="(gKafkaProduced, nrec);
                     // idempotence bookkeeping (post-push: blobArena consumed)
@@ -6262,7 +6309,7 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
                 continue; // response ceiling: skip this entry (count is backpatched)
             putI32(o, part);
             putI16(o, err);
-            putI64(o, baseOffset);
+            putI64(o, uncertain ? -1 : baseOffset);
             if (ver >= 2)
                 putI64(o, -1); // log_append_time (CreateTime in use)
             if (ver >= 5)
@@ -6365,24 +6412,16 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
             // survives the yield with zero per-partition heap alloc (the
             // stack-local ByteBuffer that first fixed this churned the
             // allocator on the fetch hot path).
-            // base BEFORE staging kbBuild: partBase may hop (only after a
-            // truncation ever happened — zero-cost epoch gate otherwise)
             immutable there = topicHas(topic, part);
-            immutable base = there ? partBase(topic, part) : 0;
             static ByteBuffer kbBuild; // TLS scratch (only used pre-yield)
             partKey(topic, part, kbBuild);
             char[8 + KAFKA_MAX_TOPIC + 16] keyStore = void;
             immutable klen = kbBuild.length <= keyStore.length ? kbBuild.length : keyStore.length;
             keyStore[0 .. klen] = cast(const(char)[]) kbBuild.data[0 .. klen];
             auto key = cast(const(char)[]) keyStore[0 .. klen];
-            long llen = there ? gKafkaLenRaw(key) : 0;
-            if (llen < 0)
-            {
-                hopProbes++; // count the cross-shard hop against the budget
-                llen = partLen(key);
-            }
+            long llen;
+            immutable base = there ? extent(key, llen, hopProbes) : 0;
             immutable hw = base + llen; // absolute high watermark
-            immutable fetchIdx = fetchOff - base; // list index of the offset
             immutable overCap = o.length > KAFKA_MAX_RESP; // response ceiling
             immutable noRead = !authorize(ctx, KRES_TOPIC, topic, KOP_READ);
             immutable bad = !there || fetchOff < base || fetchOff > hw || noRead;
@@ -6445,9 +6484,8 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
                     budget = KAFKA_MAX_RESP;
                 if (budget > room)
                     budget = cast(size_t) room;
-                readRecords(key, fetchOff, fetchIdx, maxN, budget, ver >= 4 ? 2 : ver >= 2 ? 1 : 0, txnActive, o);
-                if (partBase(topic, part) != base) // (messages were thrown away meanwhile: those would have other numbers)
-                    o.truncate(recAt + 4);
+                // (of an answer with a limit only the first messages may be more than it)
+                readRecords(key, fetchOff, base, maxN, budget, ver < 3 || total == 0, ver >= 4 ? 2 : ver >= 2 ? 1 : 0, txnActive, o);
             }
             // patch records size — bounds-checked via patchI32. If the reserving
             // putI32(o,0) above no-oped under OOM (tByteBufferOom: appendByte
@@ -6497,19 +6535,22 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
 
 /// A fetch of one partition: the messages from `at` on (the index `from` of its list), `most` and `budget` bytes at most, and always
 /// one. They are read and written out with the partition held, or come in a copy from the shard that has them.
-private void readRecords(scope const(char)[] key, long at, long from, int most, size_t budget, int form, bool marks,
+private void readRecords(scope const(char)[] key, long at, long base, int most, size_t budget, bool one, int form, bool marks,
         ref ByteBuffer o) nothrow @trusted
 {
+    immutable from = at - base;
     static const(ubyte)[][] found; // (this thread's: nothing waits while it is in use)
     if (found.length < most)
         found.length = most;
     size_t n;
     if (!gKafkaHold(key, () nothrow {
             size_t bytes;
+            if (!beginsAt(key, base))
+                return;
             if (form < 2) // (one by one: written out as they are met)
             {
                 n = gKafkaFetchRaw(key, from, most, (scope const(ubyte)[] blob) @nogc nothrow {
-                    if (bytes && bytes + blob.length > budget)
+                    if ((bytes || !one) && bytes + blob.length > budget)
                         return 1;
                     emitV1Record(o, at++, blob, form);
                     bytes += blob.length;
@@ -6518,7 +6559,7 @@ private void readRecords(scope const(char)[] key, long at, long from, int most, 
                 return;
             }
             cast(void) gKafkaFetchRaw(key, from, most, (scope const(ubyte)[] blob) @nogc nothrow {
-                if (n && bytes + blob.length > budget)
+                if ((n || !one) && bytes + blob.length > budget)
                     return 1;
                 found[n++] = blob;
                 bytes += blob.length;
@@ -6528,7 +6569,7 @@ private void readRecords(scope const(char)[] key, long at, long from, int most, 
         }))
     {
         ByteBuffer rep;
-        cast(void) copiedRecords(key, from, most, budget, rep, (return scope const(ubyte)[] blob) nothrow @trusted {
+        cast(void) copiedRecords(key, from, most, budget, one, base, rep, (return scope const(ubyte)[] blob) nothrow @trusted {
             if (found.length < most) // (another one was here while this one waited)
                 found.length = most;
             found[n++] = blob;
@@ -6540,12 +6581,14 @@ private void readRecords(scope const(char)[] key, long at, long from, int most, 
 }
 
 /// readRecords at the partition's home.
-package void readApply(scope const(char)[] key, long from, int most, int budget, ref ByteBuffer o) nothrow @trusted
+package void readApply(scope const(char)[] key, long from, int most, int budget, bool one, long base, ref ByteBuffer o) nothrow @trusted
 {
     putI16(o, 0);
+    if (base >= 0 && !beginsAt(key, base))
+        return;
     size_t bytes;
     cast(void) gKafkaFetchRaw(key, from, most, (scope const(ubyte)[] blob) @nogc nothrow {
-        if (bytes && bytes + blob.length > budget)
+        if ((bytes || !one) && bytes + blob.length > budget)
             return 1;
         putI32(o, cast(int) blob.length);
         o.append(cast(const(char)[]) blob);
@@ -6653,8 +6696,10 @@ private void handleListOffsets(ref Rd r, short ver, ref ByteBuffer o) nothrow
                     start = partBase(topic, part);
                     if (ts == END || (ver == 0 && ts != START))
                     {
-                        long len = gKafkaLenRaw(k);
-                        off = start + (len < 0 ? partLen(k) : len);
+                        long len;
+                        size_t hops;
+                        start = extent(k, len, hops);
+                        off = start + len;
                         if (committed && atomicLoad(gKafkaTxnSeen) != 0) // (the last STABLE one)
                             off = computeLso(topic, part, off);
                         break;
@@ -7465,8 +7510,10 @@ private short txnBegins(scope const(char)[] tid, scope const(char)[] topic, int 
     char[24] vb = void;
     auto pkey = cast(const(char)[]) pb.data;
     auto field = cast(const(char)[]) fb[0 .. snprintf(fb.ptr, fb.length, "txn:%lld", pid)];
-    immutable base = partBase(topic, part);
-    immutable end = base + partLen(cast(const(char)[]) kb.data);
+    long len;
+    size_t hops;
+    immutable base = extent(cast(const(char)[]) kb.data, len, hops);
+    immutable end = base + len;
     const(char)[][4] a = ["hsetnx", pkey, field, cast(const(char)[]) vb[0 .. snprintf(vb.ptr, vb.length, "%lld", end)]];
     gKafkaExec(a[], rb);
     if (rb.length < 2 || rb.data[0] != ':')

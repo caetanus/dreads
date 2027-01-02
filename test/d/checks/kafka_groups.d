@@ -80,6 +80,84 @@ private void one(Env e, string mode, ushort port, Report rep)
         rep.want(how ~ ": in time", took < (how == "dies" ? 6500 : 1000).msecs, true);
     }
 
+    // what cooperative consumers do: one comes in; the first gives something up and joins again before the other one was told
+    // of the round that its coming began. It has its answer all the same, and then comes again. (It waited until its limit,
+    // and with it the whole group.)
+    foreach (round; 0 .. 5)
+    {
+        immutable g = format("coop%d", round);
+        auto first = k.join(g, "", "", "range", "owns 2");
+        first = k.join(g, first.member, "", "range", "owns 2");
+        k.share(g, first, "", "both", error);
+        auto other = new Kafka(cast(ushort)(port + 10), 3.seconds);
+        scope (exit) other.close;
+        auto second = other.join(g, "", "", "range", "owns 0");
+        long[] told;
+        bool over;
+        runTask(() nothrow {
+            try
+            {
+                foreach (_; 0 .. 2)
+                {
+                    second = other.join(g, second.member, "", "range", "owns 0");
+                    told ~= [second.error, second.generation];
+                }
+            }
+            catch (Exception)
+                told ~= -2;
+            over = true;
+        });
+        sleep(50.msecs);
+        first = k.join(g, first.member, "", "range", "owns 2");
+        rep.want("the other one is in", first.members, 2);
+        k.share(g, first, "", "one of them", error);
+        immutable began = MonoTime.currTime;
+        try
+            first = k.join(g, first.member, "", "range", "owns 1");
+        catch (Exception x)
+            rep.fail("who gave something up joins again: " ~ x.msg);
+        while (!over)
+            sleep(1.msecs);
+        rep.want("the other one is told of both rounds", told, [0L, 2, 0, 3]);
+        rep.want("the first one of the second", first.generation, 3);
+        rep.want("at once", MonoTime.currTime - began < 1.seconds, true);
+    }
+
+    // how far who was in came, while another one comes in
+    {
+        k.create("places", 1);
+        auto first = k.join("pl", "", "", "range", "m");
+        first = k.join("pl", first.member, "", "range", "m");
+        k.share("pl", first, "", "work", error);
+        rep.want("who is in may commit", k.commitAs("pl", first, "places", 0, 5), 0);
+        Joined nobody;
+        nobody.generation = -1;
+        rep.want("who is not may not", k.commitAs("pl", nobody, "places", 0, 6), 25);
+        auto other = new Kafka(cast(ushort)(port + 10), 9.seconds);
+        scope (exit) other.close;
+        auto second = other.join("pl", "", "", "range", "m");
+        bool over;
+        runTask(() nothrow {
+            try
+                second = other.join("pl", second.member, "", "range", "m");
+            catch (Exception)
+            {
+            }
+            over = true;
+        });
+        sleep(50.msecs);
+        rep.want("another comes: it is told", k.heartbeat("pl", first), 27);
+        rep.want("and may still commit", k.commitAs("pl", first, "places", 0, 7), 0);
+        first = k.join("pl", first.member, "", "range", "m");
+        while (!over)
+            sleep(1.msecs);
+        rep.want("until the work is shared out: not", k.commitAs("pl", first, "places", 0, 8), 27);
+        rep.want("but nobody has to come again", k.heartbeat("pl", first), 0);
+        k.share("pl", first, "", "work", error);
+        rep.want("then it may", k.commitAs("pl", first, "places", 0, 9), 0);
+        rep.want("it is where the last one said", k.committed("pl", "places", 0), 9);
+    }
+
     // a static member, started again
     auto b = k.join("st", "", "one", "range", "m");
     rep.want("static: in at once", b.error, 0);

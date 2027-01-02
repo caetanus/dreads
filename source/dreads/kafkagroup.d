@@ -48,6 +48,8 @@ public enum ubyte KGOP_DROP = 8; // DeleteGroups: drop an EMPTY group's state
 public enum ubyte KGOP_SUBSCRIBED = 9; // OffsetDelete: is any member subscribed?
 // Transaction-coordinator ops (KAFKA-TXN-PLAN.md T2) — same transport, the
 // "group" field carries the transactional.id, state in a separate TLS AA.
+public enum ubyte KGOP_EXTENT = 13; // (the key is a partition's) where it begins, how many there are: dreads.kafka.extentApply
+public enum ubyte KGOP_CUT = 14; // (the key is a partition's) messages go: dreads.kafka.cutApply
 public enum ubyte KGOP_READ = 12; // (the key is a partition's) messages: dreads.kafka.readApply
 public enum ubyte KGOP_TIMES = 11; // (the key is a partition's) a message by its time: dreads.kafka.timesApply
 public enum ubyte KGOP_TXN = 10; // a transactional id: dreads.kafkatxn
@@ -69,6 +71,12 @@ private struct KgMember
     int rebMs = 60_000;
     long lastMs; // MonoTime ms of the member's last op (heartbeat surrogate)
     bool joinedRound; // re-joined during the current rebalance round
+    bool waits; // its JoinGroup was not answered yet
+    immutable(ubyte)[] told; // the answer to it: what there was when the round ended (it looks a little later, and the next may have begun)
+    bool waitsWork; // the same for its SyncGroup
+    bool hasWork;
+    int workOf; // (the generation)
+    immutable(ubyte)[] work;
     immutable(ubyte)[] assignment;
     bool hasAssignment;
 }
@@ -321,6 +329,16 @@ private bool closeBarrier(KgGroup* g) nothrow
         m.hasAssignment = false;
         m.assignment = null;
     }
+    foreach (id; g.order)
+        if (auto m = id in g.members)
+            if (m.waits)
+            {
+                ByteBuffer b;
+                emitJoinOk(g, id, b);
+                m.told = (cast(const(ubyte)[]) b.data).idup;
+                tNews = true;
+                m.waits = false;
+            }
     return true;
 }
 
@@ -433,6 +451,30 @@ private bool fits(KgGroup* g, scope const(char)[] mid, scope const(char)[] ptype
 /// payload (pend already stripped); the reply layout is op-specific and
 /// always starts with [i16 err] (KG_WAIT = poll again).
 public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @trusted
+{
+    apply(req, o);
+    if (tNews)
+    {
+        tNews = false;
+        KgRd r = KgRd(req);
+        r.u8();
+        tellAll(r.str16());
+    }
+}
+
+private bool tNews; // somebody who waits has an answer
+
+private void tellAll(scope const(char)[] group) nothrow
+{
+    import dreads.amqpdry : nudge;
+
+    ByteBuffer k;
+    k.append("kafka.cg.");
+    k.append(group);
+    nudge(cast(const(char)[]) k.data);
+}
+
+private void apply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @trusted
 {
     o.clear();
     KgRd r = KgRd(req);
@@ -583,6 +625,8 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
             mp.sessMs = sessMs > 0 ? (sessMs > KG_MAX_SESSION_MS ? KG_MAX_SESSION_MS : sessMs) : 45_000;
             mp.rebMs = rebMs > 0 ? rebMs : 60_000;
             mp.lastMs = now;
+            mp.waits = mp.waitsWork = mp.hasWork = false;
+            mp.told = null;
             // a fresh join re-opens the barrier unless one is already open
             if (g.state != ST_PREPARING)
                 enterPreparing(g, now);
@@ -612,6 +656,7 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
                 emitJoinOk(g, useMid, o);
                 return;
             }
+            mp.waits = true;
             wI16(o, KG_WAIT);
             wStr16(o, useMid); // caller polls with the (possibly assigned) id
             return;
@@ -632,6 +677,12 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
                 return;
             }
             mp.lastMs = now;
+            if (mp.told.length)
+            {
+                o.append(cast(const(char)[]) mp.told);
+                mp.told = null;
+                return;
+            }
             if (g.state == ST_PREPARING)
             {
                 if (now >= g.deadlineMs)
@@ -647,6 +698,7 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
                         return;
                     }
                     emitJoinOk(g, mid, o);
+                    (mid in g.members).told = null;
                     return;
                 }
                 wI16(o, KG_WAIT);
@@ -678,6 +730,14 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
                 return;
             }
             mp.lastMs = now;
+            if (mp.hasWork && mp.workOf == gen)
+            {
+                wI16(o, KG_NONE);
+                wBytes32(o, mp.work);
+                mp.hasWork = false;
+                mp.work = null;
+                return;
+            }
             if (gen != g.generation)
             {
                 wI16(o, KG_ILLEGAL_GENERATION);
@@ -716,6 +776,14 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
                         m.hasAssignment = true; // empty assignment
                     }
                 g.state = ST_STABLE;
+                foreach (ref m; g.members)
+                    if (m.waitsWork)
+                    {
+                        m.waitsWork = false;
+                        tNews = m.hasWork = true;
+                        m.workOf = gen;
+                        m.work = m.assignment;
+                    }
             }
             if (g.state == ST_STABLE && mp.hasAssignment)
             {
@@ -723,6 +791,7 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
                 wBytes32(o, mp.assignment);
                 return;
             }
+            mp.waitsWork = true;
             wI16(o, KG_WAIT); // follower waiting for the leader's sync
             return;
         }
@@ -744,7 +813,7 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
                 wI16(o, KG_ILLEGAL_GENERATION);
                 return;
             }
-            if (g.state == ST_PREPARING || g.state == ST_COMPLETING)
+            if (g.state == ST_PREPARING) // (not while the work is shared out: it is in already, and would come again for nothing)
             {
                 wI16(o, KG_REBALANCE_IN_PROGRESS);
                 return;
@@ -911,7 +980,26 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
 
             immutable from = r.i64();
             immutable most = r.i32();
-            readApply(groupName, from, most, r.i32(), o);
+            immutable budget = r.i32();
+            immutable one = r.u8() != 0;
+            readApply(groupName, from, most, budget, one, r.i64(), o);
+            return;
+        }
+
+    case KGOP_EXTENT:
+        {
+            import dreads.kafka : extentApply;
+
+            extentApply(groupName, o);
+            return;
+        }
+
+    case KGOP_CUT:
+        {
+            import dreads.kafka : cutApply;
+
+            immutable drop = r.i64();
+            cutApply(groupName, drop, r.i64(), o);
             return;
         }
 
@@ -935,6 +1023,11 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
                 wI16(o, KG_NONE);
                 return;
             }
+            if (gen < 0) // (somebody from outside: the group's places are its members' now)
+            {
+                wI16(o, KG_UNKNOWN_MEMBER);
+                return;
+            }
             KgMember* mp;
             if (immutable e = whoIs(g, mid, gii, mp))
             {
@@ -947,12 +1040,8 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
                 wI16(o, KG_ILLEGAL_GENERATION);
                 return;
             }
-            if (g.state == ST_PREPARING)
-            {
-                wI16(o, KG_REBALANCE_IN_PROGRESS);
-                return;
-            }
-            wI16(o, KG_NONE);
+            // (while the others are waited for, who was in may still say how far it came: else what it did is done again)
+            wI16(o, g.state == ST_COMPLETING ? KG_REBALANCE_IN_PROGRESS : KG_NONE);
             return;
         }
     }
@@ -1012,15 +1101,22 @@ public void kgroupSweep() nothrow @trusted
     if (tGroups.length == 0)
         return;
     immutable now = kgNowMs();
-    string[] drop;
+    string[] drop, told;
     foreach (name, g; tGroups)
     {
         if (g.state == ST_PREPARING && now >= g.deadlineMs)
             cast(void) closeBarrier(g);
         evictStale(g, now);
+        if (tNews)
+        {
+            tNews = false;
+            told ~= name;
+        }
         if (g.state == ST_EMPTY && g.members.length == 0)
             drop ~= name;
     }
     foreach (name; drop)
         tGroups.remove(name);
+    foreach (name; told)
+        tellAll(name);
 }

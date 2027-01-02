@@ -227,6 +227,15 @@ void listGrew(scope const(char)[] key) @nogc nothrow @trusted
         (cast(void function(scope const(char)[]) @nogc nothrow)&grew)(key);
 }
 
+/// (at the key's home) The same for what is not a list: whoever asked to be told of `key` is.
+void nudge(scope const(char)[] key) nothrow
+{
+    if (gThreadsPolicy)
+        gDryAsk(key, () nothrow { grew(key); });
+    else
+        grew(key);
+}
+
 pragma(inline, false)
 private void grew(scope const(char)[] key) nothrow @trusted
 {

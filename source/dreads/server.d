@@ -2438,7 +2438,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     if (gConfig.kafkaPort != 0)
     {
         import dreads.kafka : serveKafkaClient, gKafkaExec, gKafkaPort, gKafkaTlsPort, gKafkaRequireSasl, gKafkaSuperUsers,
-            gKafkaFetchRaw, gKafkaHold, gKafkaLenRaw;
+            gKafkaCut, gKafkaFetchRaw, gKafkaHold, gKafkaLenRaw, gKafkaNumberRaw;
 
         gKafkaExec = (scope const(char)[][] args, ref ByteBuffer reply) nothrow {
             amqpDataExec(args, reply, cast(int) gConfig.kafkaDb); // generic exec, Kafka's db
@@ -2456,6 +2456,13 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         gKafkaFetchRaw = &kafkaFetchDirect;
         gKafkaHold = &kafkaHold;
         gKafkaLenRaw = &kafkaLenDirect;
+        gKafkaNumberRaw = &kafkaNumberDirect;
+        gKafkaCut = &kafkaCut;
+        {
+            import dreads.amqp : gAmqpMayWait;
+
+            gAmqpMayWait = () nothrow => Task.getThis() != tDrainer; // (see Names; AMQP may be off)
+        }
         gKafkaPort = gConfig.kafkaPort;
         gKafkaTlsPort = gConfig.kafkaTlsPort;
         gKafkaRequireSasl = gConfig.kafkaRequireSasl;
@@ -6728,6 +6735,78 @@ private bool kafkaHold(scope const(char)[] key, scope void delegate() nothrow fn
     return true;
 }
 
+/// The number in the string `key`, of which this thread has the partition, or 0.
+private long kafkaNumberDirect(scope const(char)[] key) nothrow @trusted
+{
+    import dreads.obj : ObjType;
+
+    bool wrong;
+    auto ks = sharded() ? myKeyspace2(gConfig.kafkaDb) : &gDbs[gConfig.kafkaDb];
+    auto o = ks.lookupTyped(key, ObjType.str, wrong);
+    if (wrong || o is null)
+        return 0;
+    char[24] room = void;
+    long n;
+    foreach (c; o.str.bytes(room))
+        if (c >= '0' && c <= '9')
+            n = n * 10 + (c - '0');
+    return n;
+}
+
+/// See gKafkaCut.
+private bool kafkaCut(scope const(char)[] key, scope const(char)[] baseKey, long drop, long base) nothrow @trusted
+{
+    import core.stdc.stdio : snprintf;
+    import dreads.kafka : cutApply;
+    import dreads.kafkagroup : KGOP_CUT;
+    import dreads.shard : shardOfSlot;
+    import dreads.slots : keyToSlot;
+
+    ByteBuffer o;
+    if (gReplicator !is null)
+    {
+        // one entry of the log
+        ByteBuffer unit, one;
+        char[24] n = void;
+        repArrayHeader(unit, 4);
+        repBulk(unit, "MULTI");
+        repBulk(unit, "");
+        repArrayHeader(one, 4);
+        repBulk(one, "ltrim");
+        repBulk(one, key);
+        repBulk(one, cast(const(char)[]) n[0 .. snprintf(n.ptr, n.length, "%lld", drop)]);
+        repBulk(one, "-1");
+        repBulk(unit, cast(const(char)[]) one.data);
+        one.clear();
+        repArrayHeader(one, 3);
+        repBulk(one, "set");
+        repBulk(one, baseKey);
+        repBulk(one, cast(const(char)[]) n[0 .. snprintf(n.ptr, n.length, "%lld", base)]);
+        repBulk(unit, cast(const(char)[]) one.data);
+        return skinWrite(unit.data, gConfig.kafkaDb, o) && o.length && o.data[0] == '*';
+    }
+    if (gThreadsPolicy)
+    {
+        immutable all = 1UL << cast(uint) shardOfSlot(keyToSlot(key));
+        partOuterLock(all);
+        cutApply(key, drop, base, o);
+        partOuterUnlock();
+    }
+    else
+    {
+        ByteBuffer req;
+        req.appendByte(cast(char) KGOP_CUT);
+        immutable char[2] len = [cast(char)(key.length >> 8), cast(char) key.length];
+        req.append(len[]);
+        req.append(key);
+        foreach (v; [drop, base])
+            foreach_reverse (b; 0 .. 8)
+                req.appendByte(cast(char)(v >> b * 8));
+        kafkaGroupHopImpl(key, req.data, o);
+    }
+    return o.length >= 2 && o.data[0] == 0 && o.data[1] == 0;
+}
+
 private long kafkaLenDirect(scope const(char)[] key) nothrow @trusted
 {
     import dreads.shard : tShard, shardOfSlot;
@@ -6737,10 +6816,11 @@ private long kafkaLenDirect(scope const(char)[] key) nothrow @trusted
     immutable owner = sharded() ? cast(uint) shardOfSlot(keyToSlot(key)) : tShard;
     if (owner != tShard && !gThreadsPolicy)
         return -1;
-    if (gThreadsPolicy)
+    immutable take = gThreadsPolicy && !tKafkaHeld;
+    if (take)
         partBegin(owner);
     scope (exit)
-        if (gThreadsPolicy)
+        if (take)
             partEnd(owner);
     bool wrong;
     auto ks = sharded() ? myKeyspace2(gConfig.kafkaDb) : &gDbs[gConfig.kafkaDb];

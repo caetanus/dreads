@@ -250,6 +250,26 @@ final class Kafka
         return r.num(8);
     }
 
+    /// Where a partition begins (-2) or ends (-1).
+    long offset(string topic, int partition, long which)
+    {
+        long when;
+        return atTime(topic, partition, which, when);
+    }
+
+    /// What is before an offset goes (-1: all). Where it begins then; -error.
+    long throwAway(string topic, int partition, long before)
+    {
+        auto r = ask(21, 0, be(1, 4) ~ str(topic) ~ be(1, 4) ~ be(partition, 4) ~ be(before, 8) ~ be(4000, 4));
+        r.num(4);
+        r.num(4);
+        r.text();
+        r.num(4);
+        r.num(4);
+        immutable low = r.num(8), e = r.num(2);
+        return e ? -e : low;
+    }
+
     /// Set one configuration of a topic (IncrementalAlterConfigs). The error.
     long configure(string topic, string key, string value)
     {
@@ -393,13 +413,21 @@ final class Kafka
     /// A group's place in a partition is this from now on.
     void commit(string group, string topic, int partition, long offset)
     {
-        auto r = ask(8, 2, str(group) ~ be(uint.max, 4) ~ str("") ~ be(ulong.max, 8) ~ be(1, 4) ~ str(topic) ~ be(1, 4) ~ be(partition, 4) ~ be(offset, 8) ~ str(""));
+        Joined nobody;
+        nobody.generation = -1;
+        immutable e = commitAs(group, nobody, topic, partition, offset);
+        enforce(e == 0, format("OffsetCommit: error %d", e));
+    }
+
+    /// As a member. The error.
+    long commitAs(string group, Joined who, string topic, int partition, long offset)
+    {
+        auto r = ask(8, 2, str(group) ~ be(who.generation, 4) ~ str(who.member) ~ be(ulong.max, 8) ~ be(1, 4) ~ str(topic) ~ be(1, 4) ~ be(partition, 4) ~ be(offset, 8) ~ str(""));
         r.num(4);
         r.text();
         r.num(4);
         r.num(4);
-        immutable e = r.num(2);
-        enforce(e == 0, format("OffsetCommit: error %d", e));
+        return r.num(2);
     }
 
     /// -1: it has none.
