@@ -677,6 +677,71 @@ private long partLen(scope const(char)[] key) nothrow
 // nothing was ever thrown away (gKafkaTruncEpoch is 0) nobody looks for it.
 public shared ulong gKafkaTruncEpoch;
 
+// Who stores while it is 0 takes it that the partition begins at 0 until that is done: the first time that something is to go
+// waits for these. Each thread counts its own, in a cache line of its own.
+private struct Storing
+{
+    align(64) shared int n;
+}
+
+private __gshared Storing[64] gStoring;
+private shared bool gNoneBegan0; /// there are none any more, and there will be none
+
+private struct FromZero
+{
+    private Storing* mine;
+
+    @disable this(this);
+
+    /// Is it so? (Until this goes.)
+    bool begin() nothrow @nogc @trusted
+    {
+        static ubyte slot; // TLS
+        static shared uint threads;
+        if (atomicLoad(gKafkaTruncEpoch))
+            return false;
+        if (slot == 0)
+            slot = cast(ubyte)(1 + (atomicOp!"+="(threads, 1) - 1) % gStoring.length);
+        mine = &gStoring[slot - 1];
+        atomicOp!"+="(mine.n, 1);
+        if (atomicLoad(gKafkaTruncEpoch) == 0) // (again: now who throws away waits for this one, or is seen here)
+            return true;
+        end();
+        return false;
+    }
+
+    private void end() nothrow @nogc @trusted
+    {
+        if (mine !is null)
+            atomicOp!"-="(mine.n, 1);
+        mine = null;
+    }
+
+    ~this() nothrow @nogc { end(); }
+}
+
+/// (the epoch is not 0 any more) False: they take too long.
+private bool noneFromZero() nothrow @trusted
+{
+    import vibe.core.core : sleep;
+    import core.time : msecs;
+
+    if (atomicLoad(gNoneBegan0))
+        return true;
+    foreach (ref x; gStoring)
+        for (int turns; atomicLoad(x.n) != 0; turns++)
+        {
+            if (turns == 10_000)
+                return false;
+            try
+                sleep(1.msecs);
+            catch (Exception)
+                return false;
+        }
+    atomicStore(gNoneBegan0, true);
+    return true;
+}
+
 /// (at the partition's home) The number of its first message.
 public __gshared long function(scope const(char)[] baseKey) nothrow gKafkaNumberRaw;
 /// Throws away the first `drop` messages of `key`, and its first one is the number `base` then; in one step, for the log too.
@@ -701,12 +766,12 @@ private void baseKey(scope const(char)[] topic, int part, ref ByteBuffer o) @nog
     o.append("}");
 }
 
-/// (at home, and with it held) Its first message is the number `base` still.
-private bool beginsAt(scope const(char)[] key, long base) nothrow
+/// (at home, and with it held) How many of its messages were thrown away since it began at the number `base`.
+private long goneSince(scope const(char)[] key, long base) nothrow
 {
     if (atomicLoad(gKafkaTruncEpoch) == 0)
-        return true; // (who throws something away says so first)
-    return baseHere(key) == base;
+        return 0; // (who throws something away says so first)
+    return baseHere(key) - base;
 }
 
 private long baseHere(scope const(char)[] key) nothrow
@@ -765,7 +830,7 @@ private long partBase(scope const(char)[] topic, int part) nothrow
 }
 
 /// The messages of a partition wherever it is, from the index `from` on: `most` and `budget` bytes at most, and, if `one`, always
-/// that. How many. None if its first is not the number `base` any more (-1: that does not matter).
+/// that. How many. The index is that of when it began at the number `base` (-1: of now); none if what was there is gone.
 private int copiedRecords(scope const(char)[] key, long from, int most, size_t budget, bool one, long base, ref ByteBuffer rep,
         scope void delegate(return scope const(ubyte)[]) nothrow sink) nothrow @trusted
 {
@@ -3021,7 +3086,7 @@ public bool completePartition(scope const(char)[] topic, int part, long pid, sho
     mark[9] = 0;
     mark[10] = commit;
     const(char)[][1] one = [cast(const(char)[]) mark[]];
-    immutable there = storeBatch(cast(const(char)[]) kb.data, -1, 0, 0, 0, one[], true);
+    immutable there = storeBatch(cast(const(char)[]) kb.data, -1, 0, 0, 0, one[]);
     if (there.err)
         return false;
     char[96] vb = void;
@@ -4812,6 +4877,8 @@ private long throwAway(scope const(char)[] topic, int part, long upTo) nothrow @
         settled(); // (it is in the log before what it tells of)
         atomicOp!"+="(gKafkaTruncEpoch, 1);
     }
+    if (!noneFromZero())
+        return -2;
     long len;
     size_t hops;
     immutable base = extent(key, len, hops);
@@ -6298,22 +6365,25 @@ private struct Stored
 }
 
 /// Stores a batch and tells its place. Of a producer with an id (`pid`; -1: none): unless it is there, and its number with it.
-/// All is one step: messages may be thrown away the moment before and the moment after. `sure`: the place of one without an id
-/// may be -1 (not known) if something is thrown away for the first time ever in that moment, and not with this.
-private Stored storeBatch(scope const(char)[] key, long pid, short epoch, int seq, int cnt, scope const(char)[][] blobs, bool sure = false) nothrow @trusted
+/// All is one step: messages may be thrown away the moment before and the moment after.
+private Stored storeBatch(scope const(char)[] key, long pid, short epoch, int seq, int cnt, scope const(char)[][] blobs) nothrow @trusted
 {
     import dreads.kafkagroup : KGOP_STORE;
 
     Stored r;
-    if (pid < 0 && !sure && atomicLoad(gKafkaTruncEpoch) == 0)
+    if (pid < 0)
     {
-        immutable n = pushRecords(key, blobs);
-        if (n >= 0)
-            r = Stored(E_NONE, false, atomicLoad(gKafkaTruncEpoch) ? -1 : n - cast(long) blobs.length);
-        return r;
+        FromZero zero;
+        if (zero.begin())
+        {
+            immutable n = pushRecords(key, blobs);
+            if (n >= 0)
+                r = Stored(E_NONE, false, n - cast(long) blobs.length);
+            return r;
+        }
     }
     if (gKafkaUnit !is null)
-        return storeInLog(key, pid, epoch, seq, cnt, blobs, sure);
+        return storeInLog(key, pid, epoch, seq, cnt, blobs);
     if (gKafkaStep(key, () nothrow { r = storeHere(key, pid, epoch, seq, cnt, blobs); }))
         return r;
     size_t size = key.length + 64;
@@ -6404,7 +6474,7 @@ package void storeApply(scope const(char)[] key, scope const(ubyte)[] rest, ref 
 
 /// (raft) The same as one entry of the log. Where the batch goes is known for sure when it is applied only: what
 /// is written down is the place it has if no others are on their way, and it is there or after it (see placeOf).
-private Stored storeInLog(scope const(char)[] key, long pid, short epoch, int seq, int cnt, scope const(char)[][] blobs, bool sure) nothrow @trusted
+private Stored storeInLog(scope const(char)[] key, long pid, short epoch, int seq, int cnt, scope const(char)[][] blobs) nothrow @trusted
 {
     import dreads.amqp : Names;
 
@@ -6443,15 +6513,14 @@ private Stored storeInLog(scope const(char)[] key, long pid, short epoch, int se
     baseKeyOf(key, bb);
     const(char)[][3] begins = ["incrby", cast(const(char)[]) bb.data, "0"]; // (where it begins at that place of the log)
     r.err = E_CORRUPT;
-    immutable cut = sure || atomicLoad(gKafkaTruncEpoch) != 0; // (else it begins at 0)
-    long guess;
+    FromZero zero;
+    immutable cut = !zero.begin(); // (else it begins at 0)
     if (pid >= 0)
     {
         long len;
         size_t hops;
-        guess = extent(key, len, hops);
-        guess += len;
-        auto note = PidNote(key, pid, epoch, seq, cnt, guess, st);
+        immutable from = extent(key, len, hops);
+        auto note = PidNote(key, pid, epoch, seq, cnt, from + len, st);
         const(char)[][][3] all = [mine, note.command, begins[]];
         if (!gKafkaUnit(all[0 .. cut ? 3 : 2], rep))
             return r;
@@ -6478,8 +6547,6 @@ private Stored storeInLog(scope const(char)[] key, long pid, short epoch, int se
         return r;
     r.err = E_NONE;
     r.at = base + n - cast(long) blobs.length;
-    if (!cut && atomicLoad(gKafkaTruncEpoch)) // (the first time ever, and just now)
-        r.at = pid >= 0 ? placeOf(key, pid, guess) : -1;
     return r;
 }
 
@@ -6488,11 +6555,12 @@ private Stored storeInLog(scope const(char)[] key, long pid, short epoch, int se
 private long placeOf(scope const(char)[] key, long pid, long guess) nothrow @trusted
 {
     ByteBuffer rep;
-    long found = -1, base = gone(key);
+    long found = -1;
+    immutable base = gone(key);
+    if (guess < base)
+        return -1;
     for (long at = guess - base;;)
     {
-        if (at < 0)
-            return -1;
         immutable got = copiedRecords(key, at, 1024, 1 << 20, true, base, rep, (return scope const(ubyte)[] b) nothrow {
             if (found < 0 && b.length > 9 && b[0] == KREC_TAG_PID)
             {
@@ -6504,16 +6572,8 @@ private long placeOf(scope const(char)[] key, long pid, long guess) nothrow @tru
             }
             at++;
         });
-        if (found >= 0)
+        if (found >= 0 || got <= 0)
             return found;
-        if (got <= 0)
-        {
-            immutable now = gone(key);
-            if (now == base)
-                return -1;
-            at += base - now; // (messages were thrown away meanwhile: the same place has another index)
-            base = now;
-        }
     }
 }
 
@@ -7037,19 +7097,19 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
     }
 }
 
-/// A fetch of one partition: the messages from `at` on (the index `from` of its list), `most` and `budget` bytes at most, and always
+/// A fetch of one partition: the messages from `at` on, `most` and `budget` bytes at most, and always
 /// one. They are read and written out with the partition held, or come in a copy from the shard that has them.
 private void readRecords(scope const(char)[] key, long at, long base, int most, size_t budget, bool one, int form, bool marks,
         ref ByteBuffer o) nothrow @trusted
 {
-    immutable from = at - base;
     static const(ubyte)[][] found; // (this thread's: nothing waits while it is in use)
     if (found.length < most)
         found.length = most;
     size_t n;
     if (!gKafkaHold(key, () nothrow {
             size_t bytes;
-            if (!beginsAt(key, base))
+            immutable from = at - base - goneSince(key, base);
+            if (from < 0)
                 return;
             if (form < 2) // (one by one: written out as they are met)
             {
@@ -7073,7 +7133,7 @@ private void readRecords(scope const(char)[] key, long at, long base, int most, 
         }))
     {
         ByteBuffer rep;
-        cast(void) copiedRecords(key, from, most, budget, one, base, rep, (return scope const(ubyte)[] blob) nothrow @trusted {
+        cast(void) copiedRecords(key, at - base, most, budget, one, base, rep, (return scope const(ubyte)[] blob) nothrow @trusted {
             if (found.length < most) // (another one was here while this one waited)
                 found.length = most;
             found[n++] = blob;
@@ -7088,7 +7148,9 @@ private void readRecords(scope const(char)[] key, long at, long base, int most, 
 package void readApply(scope const(char)[] key, long from, int most, int budget, bool one, long base, ref ByteBuffer o) nothrow @trusted
 {
     putI16(o, 0);
-    if (base >= 0 && !beginsAt(key, base))
+    if (base >= 0)
+        from -= goneSince(key, base);
+    if (from < 0)
         return;
     size_t bytes;
     cast(void) gKafkaFetchRaw(key, from, most, (scope const(ubyte)[] blob) @nogc nothrow {

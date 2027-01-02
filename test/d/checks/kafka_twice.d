@@ -227,12 +227,16 @@ private void one(Env e, string mode, ushort port, Report rep)
             long at, at2;
             immutable err = k.produceAs(who[w], "t", p, seq[w], mine, at), err2 = k.produceAs(who[w], "t", p, seq[w], mine, at2);
             seq[w] += EACH;
+            if (at < 0)
+                throw new Exception(format("writer %d, amid cuts: %s is told to be at %d (error %d)", w, mine[0], at, err));
             auto b = k.fetch("t", p, at, 1 << 12);
             if (err || err2 || at2 != at || !b.values.startsWith(mine))
                 throw new Exception(format("writer %d, amid cuts: %s is told to be at %d, again at %d (errors %d %d), and there is %s", w, mine[0], at, at2, err, err2,
                         b.values.length ? b.values[0] : "nothing"));
             // and one of nobody in particular
             immutable at3 = k.produce("t", p, ["z" ~ mine[0]]);
+            if (at3 < 0)
+                throw new Exception(format("writer %d, amid cuts: z%s is told to be at %d", w, mine[0], at3));
             b = k.fetch("t", p, at3, 1 << 12);
             if (!b.values.length || b.values[0] != "z" ~ mine[0])
                 throw new Exception(format("writer %d, amid cuts: z%s is told to be at %d, and there is %s", w, mine[0], at3, b.values.length ? b.values[0] : "nothing"));
