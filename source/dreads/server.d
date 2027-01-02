@@ -2451,6 +2451,8 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
                 kafkaGroupHopImpl(key, req, reply);
             };
         }
+        if (gThreadsPolicy)
+            dryHooks(); // (who waits for messages is told by the partition)
         gKafkaFetchRaw = &kafkaFetchDirect;
         gKafkaHold = &kafkaHold;
         gKafkaLenRaw = &kafkaLenDirect;
@@ -13106,7 +13108,7 @@ private void amqpListenHere(TCPListenOptions sopts) nothrow
 {
     import dreads.amqpdry : dryInParts;
 
-    if (gThreadsPolicy && (gConfig.amqpPort != 0 || gConfig.sqsPort != 0))
+    if (gThreadsPolicy && (gConfig.amqpPort != 0 || gConfig.sqsPort != 0 || gConfig.kafkaPort != 0))
         dryInParts();
     if (gConfig.amqpPort != 0)
     {

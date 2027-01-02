@@ -418,9 +418,9 @@ final class Kafka
     }
 
     /// What there is from an offset on (some of it).
-    Batch fetch(string topic, int partition, long from, int most = 4 << 20)
+    Batch fetch(string topic, int partition, long from, int most = 4 << 20, int patience = 100, int least = 1)
     {
-        auto r = ask(1, 4, be(uint.max, 4) ~ be(100, 4) ~ be(1, 4) ~ be(50 << 20, 4) ~ "\0" ~ be(1, 4) ~ str(topic) ~ be(1, 4) ~ be(partition, 4) ~ be(from, 8)
+        auto r = ask(1, 4, be(uint.max, 4) ~ be(patience, 4) ~ be(least, 4) ~ be(50 << 20, 4) ~ "\0" ~ be(1, 4) ~ str(topic) ~ be(1, 4) ~ be(partition, 4) ~ be(from, 8)
                 ~ be(most, 4));
         r.num(4);
         r.num(4);

@@ -71,7 +71,7 @@ private Case[] cases()
         Case("batch of 2^31-1 bytes, it says", with_((ref b) { b.length = MANY; }), 1), // (that length is not used: the request has its own)
         Case("too short", be(0, 8) ~ be(5, 4) ~ "\0\0\0"),
         Case("magic 99", with_((ref b) { b.magic = 99; })),
-        Case("no records", "", 0),
+        Case("no records", ""), // (87, as Kafka 3.7)
     ];
 }
 

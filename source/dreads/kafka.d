@@ -885,6 +885,32 @@ public void serveKafkaClient(TCPConnection tcp, bool tls = false) nothrow
     catch (Exception)
     {
     }
+    // What was answered so far. False: nobody is there any more.
+    bool flush() nothrow
+    {
+        try
+        {
+            import dreads.amqp : gAmqpAofFlush;
+
+            if (gAmqpAofFlush !is null)
+                gAmqpAofFlush(); // AOF durable before acks=1 reaches the producer
+            wlock.lock();
+            scope (exit)
+                wlock.unlock();
+            if (leg !is null)
+            {
+                if (!legSend(leg, tcp, cast(const(ubyte)[]) outb.data))
+                    return false;
+            }
+            else
+                tcp.write(outb.data);
+        }
+        catch (Exception)
+            return false;
+        outb.trim(KAFKA_BUF_KEEP); // a 64MB fetch/produce spike must not pin
+        return true;
+    }
+
     for (;;)
     {
         if (leg !is null)
@@ -955,39 +981,56 @@ public void serveKafkaClient(TCPConnection tcp, bool tls = false) nothrow
                 pos += 4 + sz;
                 continue;
             }
+            immutable before = outb.length;
             handleRequest(d[pos + 4 .. pos + 4 + sz], outb, &ctx);
+            if (ctx.patience > 0 && !waitingFetch(d[pos + 4 .. pos + 4 + sz], outb, before, ctx, () nothrow => flush()))
+                return;
             if (tByteBufferOom)
                 return; // OOM building this reply: drop THIS client, not the broker
             pos += 4 + sz;
         }
-        if (!outb.empty)
-        {
-            try
-            {
-                import dreads.amqp : gAmqpAofFlush;
-
-                if (gAmqpAofFlush !is null)
-                    gAmqpAofFlush(); // AOF durable before acks=1 reaches the producer
-                wlock.lock();
-                scope (exit)
-                    wlock.unlock();
-                if (leg !is null)
-                {
-                    if (!legSend(leg, tcp, cast(const(ubyte)[]) outb.data))
-                        return;
-                }
-                else
-                    tcp.write(outb.data);
-            }
-            catch (Exception)
-                return;
-            outb.trim(KAFKA_BUF_KEEP); // a 64MB fetch/produce spike must not pin
-        }
+        if (!outb.empty && !flush())
+            return;
         inb.consume(pos);
         if (ctx.closeConn)
             return; // failed/required SASL: reply already flushed above
         if (inb.empty && inb.capacity > KAFKA_BUF_KEEP)
             inb.trim(KAFKA_BUF_KEEP);
+    }
+}
+
+/// The fetch `req` found less than the client wants to be woken for, and it said how long it waits for more. Until there is enough,
+/// or the time is over: its answer is at the end of `o`, from `at` on. False: the connection is gone.
+private bool waitingFetch(scope const(ubyte)[] req, ref ByteBuffer o, size_t at, ref KafkaConnCtx ctx, scope bool delegate() nothrow flush) nothrow
+{
+    import core.time : MonoTime, msecs, seconds;
+    import dreads.amqpdry : Dry;
+    import dreads.config : gConfig;
+
+    enum LONGEST = 60_000;
+    immutable until = MonoTime.currTime + msecs(ctx.patience < LONGEST ? ctx.patience : LONGEST);
+    auto dry = new Dry(ctx.awaited);
+    ctx.waits = true;
+    scope (exit)
+    {
+        ctx.waits = false;
+        ctx.patience = 0;
+        dry.end();
+    }
+    for (;;)
+    {
+        o.truncate(at);
+        if (at && !flush())
+            return false;
+        at = o.length;
+        dry.ask(gConfig.kafkaDb); // (then looked at again: what comes from here on is told)
+        handleRequest(req, o, &ctx);
+        immutable now = MonoTime.currTime;
+        if (ctx.patience <= 0 || now >= until || ctx.closeConn)
+            return true;
+        dry.sleep(until - now < 1.seconds ? until - now : 1.seconds); // (a notice may be lost)
+        if (ctx.some)
+            kSleepMs(1); // (it wants more than one message: not each of them wakes it)
     }
 }
 
@@ -1387,6 +1430,11 @@ public struct KafkaConnCtx
     bool saslRawMode; // handshake v0: the NEXT frame is a bare SASL token
     bool authed;
     bool closeConn; // fatal auth state: serve loop drops the connection
+    // a fetch that found too little: how long it may wait for more (ms), and where (see waitingFetch)
+    int patience;
+    string[] awaited;
+    bool some; // there was something
+    bool waits; // (waitingFetch is at it)
     // SCRAM (RFC 5802) server state — verifier keys COPIED out of the AclUser
     // at client-first (the user could be deleted mid-handshake; no dangling)
     bool mechScram, scram512;
@@ -5988,7 +6036,11 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
             else if (!mayTxn)
                 err = E_TXN_ID_AUTH_FAILED;
             else if (!topicHas(topic, part))
-                err = validTopic(topic) ? E_UNKNOWN_TOPIC : E_INVALID_TOPIC; // (stored, nobody would ever find it)
+                err = E_UNKNOWN_TOPIC; // (stored, nobody would ever find it)
+            else if (records is null)
+                err = -1;
+            else if (ver >= 3 && !records.length)
+                err = E_INVALID_RECORD;
             // Compaction gate (KIP-purgatory parity): a compacted topic
             // rejects keyless records with INVALID_RECORD + record_errors.
             // The config HGET hops cross-shard, so it runs HERE — before any
@@ -6081,6 +6133,28 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
             else
             {
             size_t i = 0;
+            if (records.length > 17 && (records[16] == 0 || (records[17] & 7))) // (of before times were kept, or packed)
+            {
+                i = records.length;
+                if (!oldMessages(records, decompUsed, 0, (long ts, scope const(ubyte)[] k, bool kn, scope const(ubyte)[] v, bool vn) nothrow {
+                        if (compacted && kn && ninv < invIdx.length)
+                            invIdx[ninv++] = cast(int) nrec;
+                        if (nrec >= KAFKA_MAX_RECORDS)
+                        {
+                            err = E_CORRUPT;
+                            return;
+                        }
+                        if (offs.length < (nrec + 1) * 2)
+                            offs.length = (nrec + 1) * 2;
+                        offs[nrec * 2] = blobArena.length;
+                        putInternalRec(blobArena, ts, k, kn, v, vn, null);
+                        offs[nrec * 2 + 1] = blobArena.length - offs[nrec * 2];
+                        nrec++;
+                    }))
+                    err = E_CORRUPT;
+                if (err)
+                    nrec = 0;
+            }
             while (i + 12 <= records.length)
             {
                 if (nrec >= KAFKA_MAX_RECORDS)
@@ -6228,10 +6302,9 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
 {
     auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
     cast(void) r.i32(); // replica_id
-    cast(void) r.i32(); // max_wait
-    cast(void) r.i32(); // min_bytes
-    if (ver >= 3)
-        cast(void) r.i32(); // max_bytes (whole request)
+    immutable patience = r.i32();
+    immutable least = r.i32(); // min_bytes
+    long room = ver >= 3 ? r.i32() : long.max; // max_bytes (of the whole answer)
     byte isolation = 0;
     if (ver >= 4)
         isolation = r.i8(); // isolation_level (1 = read_committed)
@@ -6249,6 +6322,9 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
         putI16(o, E_NONE); // error_code (v7+)
         putI32(o, 0); // session_id (v7+)
     }
+    const asked = r; // (to read again what it waits for)
+    size_t total;
+    bool failed;
     immutable topicsCountOff = o.length; // backpatched to emittedTopics below
     putI32(o, ntopics);
     int emittedTopics = 0;
@@ -6291,14 +6367,15 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
             // allocator on the fetch hot path).
             // base BEFORE staging kbBuild: partBase may hop (only after a
             // truncation ever happened — zero-cost epoch gate otherwise)
-            immutable base = validTopic(topic) && part >= 0 ? partBase(topic, part) : 0;
+            immutable there = topicHas(topic, part);
+            immutable base = there ? partBase(topic, part) : 0;
             static ByteBuffer kbBuild; // TLS scratch (only used pre-yield)
             partKey(topic, part, kbBuild);
             char[8 + KAFKA_MAX_TOPIC + 16] keyStore = void;
             immutable klen = kbBuild.length <= keyStore.length ? kbBuild.length : keyStore.length;
             keyStore[0 .. klen] = cast(const(char)[]) kbBuild.data[0 .. klen];
             auto key = cast(const(char)[]) keyStore[0 .. klen];
-            long llen = gKafkaLenRaw !is null ? gKafkaLenRaw(key) : -1;
+            long llen = there ? gKafkaLenRaw(key) : 0;
             if (llen < 0)
             {
                 hopProbes++; // count the cross-shard hop against the budget
@@ -6308,8 +6385,8 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
             immutable fetchIdx = fetchOff - base; // list index of the offset
             immutable overCap = o.length > KAFKA_MAX_RESP; // response ceiling
             immutable noRead = !authorize(ctx, KRES_TOPIC, topic, KOP_READ);
-            immutable bad = fetchOff < base || fetchOff > hw || !validTopic(topic)
-                || part < 0 || noRead;
+            immutable bad = !there || fetchOff < base || fetchOff > hw || noRead;
+            failed |= bad;
             // transactions: zero-cost while gKafkaTxnSeen is 0 (one atomic
             // load); afterwards LSO + aborted ranges hop BEFORE emission
             long lso = hw;
@@ -6331,13 +6408,13 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
             immutable long servEnd = (isolation == 1 && txnActive && lso < hw) ? lso : hw;
             putI32(o, part);
             putI16(o, noRead ? E_TOPIC_AUTH_FAILED
-                    : (bad ? E_OFFSET_OUT_OF_RANGE : E_NONE));
-            putI64(o, hw); // high watermark
+                    : !there ? E_UNKNOWN_TOPIC : bad ? E_OFFSET_OUT_OF_RANGE : E_NONE);
+            putI64(o, bad ? -1 : hw); // high watermark
             if (ver >= 4)
             {
-                putI64(o, lso); // last_stable_offset
+                putI64(o, bad ? -1 : lso); // last_stable_offset
                 if (ver >= 5)
-                    putI64(o, base); // log_start_offset (v5+)
+                    putI64(o, bad ? -1 : base); // log_start_offset (v5+)
                 putI32(o, isolation == 1 ? cast(int) aborted.length : -1); // aborted_transactions (null: not asked for)
                 foreach (ref x; aborted)
                 {
@@ -6352,7 +6429,7 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
             // v4+ as ONE RecordBatch v2 (carrying headers).
             immutable recAt = o.length;
             putI32(o, 0); // records byte size, patched below
-            if (!bad && !overCap && fetchOff < servEnd)
+            if (!bad && !overCap && room > 0 && fetchOff < servEnd)
             {
                 int maxN = 16384; // deep batches: fewer walks per fetch
                 if (servEnd - fetchOff < maxN)
@@ -6366,7 +6443,9 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
                 size_t budget = partMax > 0 ? cast(size_t) partMax : 65536;
                 if (budget > KAFKA_MAX_RESP)
                     budget = KAFKA_MAX_RESP;
-                readRecords(key, fetchOff, fetchIdx, maxN, budget, ver >= 4, txnActive, o);
+                if (budget > room)
+                    budget = cast(size_t) room;
+                readRecords(key, fetchOff, fetchIdx, maxN, budget, ver >= 4 ? 2 : ver >= 2 ? 1 : 0, txnActive, o);
                 if (partBase(topic, part) != base) // (messages were thrown away meanwhile: those would have other numbers)
                     o.truncate(recAt + 4);
             }
@@ -6378,16 +6457,47 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
             // matching the guarded epilogue size backpatch. The value underflows
             // to a bogus size in that case but is never written (write skipped).
             patchI32(o, recAt, cast(int)(o.length - recAt - 4));
+            total += o.length - recAt - 4;
+            if (ver >= 3)
+                room -= o.length - recAt - 4;
             emittedParts++;
         }
         patchI32(o, partsCountOff, emittedParts); // count == entries actually emitted
     }
     patchI32(o, topicsCountOff, emittedTopics);
+    if (ctx is null)
+        return;
+    ctx.patience = 0;
+    if (patience <= 0 || failed || cast(long) total >= least || emittedTopics == 0)
+        return;
+    ctx.patience = patience;
+    ctx.some = total != 0;
+    if (ctx.awaited.length && ctx.waits) // (the same one again)
+        return;
+    ctx.awaited = null;
+    Rd a = asked;
+    foreach (_; 0 .. ntopics)
+    {
+        auto topic = a.str();
+        foreach (_2; 0 .. safeCount(a.i32()))
+        {
+            immutable part = a.i32();
+            a.i += ver >= 9 ? 4 : 0;
+            a.i += ver >= 5 ? 20 : 12;
+            if (!a.ok || a.i > a.p.length)
+                break;
+            ByteBuffer key;
+            partKey(topic, part, key);
+            ctx.awaited ~= (cast(const(char)[]) key.data).idup;
+        }
+        if (!a.ok || a.i > a.p.length)
+            break;
+    }
 }
 
 /// A fetch of one partition: the messages from `at` on (the index `from` of its list), `most` and `budget` bytes at most, and always
 /// one. They are read and written out with the partition held, or come in a copy from the shard that has them.
-private void readRecords(scope const(char)[] key, long at, long from, int most, size_t budget, bool batches, bool marks,
+private void readRecords(scope const(char)[] key, long at, long from, int most, size_t budget, int form, bool marks,
         ref ByteBuffer o) nothrow @trusted
 {
     static const(ubyte)[][] found; // (this thread's: nothing waits while it is in use)
@@ -6396,12 +6506,12 @@ private void readRecords(scope const(char)[] key, long at, long from, int most, 
     size_t n;
     if (!gKafkaHold(key, () nothrow {
             size_t bytes;
-            if (!batches) // (one by one: written out as they are met)
+            if (form < 2) // (one by one: written out as they are met)
             {
                 n = gKafkaFetchRaw(key, from, most, (scope const(ubyte)[] blob) @nogc nothrow {
                     if (bytes && bytes + blob.length > budget)
                         return 1;
-                    emitV1Record(o, at++, blob);
+                    emitV1Record(o, at++, blob, form);
                     bytes += blob.length;
                     return 0;
                 });
@@ -6414,7 +6524,7 @@ private void readRecords(scope const(char)[] key, long at, long from, int most, 
                 bytes += blob.length;
                 return 0;
             });
-            writeRecords(o, at, found[0 .. n], batches, marks);
+            writeRecords(o, at, found[0 .. n], form, marks);
         }))
     {
         ByteBuffer rep;
@@ -6423,7 +6533,7 @@ private void readRecords(scope const(char)[] key, long at, long from, int most, 
                 found.length = most;
             found[n++] = blob;
         });
-        writeRecords(o, at, found[0 .. n], batches, marks);
+        writeRecords(o, at, found[0 .. n], form, marks);
     }
     if (n)
         atomicOp!"+="(gKafkaFetched, cast(ulong) n);
@@ -6444,7 +6554,7 @@ package void readApply(scope const(char)[] key, long from, int most, int budget,
     });
 }
 
-private void writeRecords(ref ByteBuffer o, long at, scope const(ubyte)[][] blobs, bool batches, bool marks) @nogc nothrow @trusted
+private void writeRecords(ref ByteBuffer o, long at, scope const(ubyte)[][] blobs, int form, bool marks) @nogc nothrow @trusted
 {
     static long number(scope const(ubyte)[] b)
     {
@@ -6454,10 +6564,10 @@ private void writeRecords(ref ByteBuffer o, long at, scope const(ubyte)[][] blob
         return v;
     }
 
-    if (!batches)
+    if (form < 2)
     {
         foreach (i, b; blobs)
-            emitV1Record(o, at + i, b);
+            emitV1Record(o, at + i, b, form);
         return;
     }
     if (!marks)
@@ -7540,29 +7650,68 @@ unittest
 /// — the Fetch v0-v3 path. A legacy v1 blob is copied verbatim (the fast, common
 /// case); an internal v2 blob is down-converted to v1, DROPPING headers (v1 has
 /// no header field — the standard broker down-conversion for old clients).
-private void emitV1Record(ref ByteBuffer o, long offset, scope const(ubyte)[] blob) @nogc nothrow
+private void emitV1Record(ref ByteBuffer o, long offset, scope const(ubyte)[] blob, int form = 1) @nogc nothrow
 {
-    if (blob.length >= 1 && (blob[0] == KREC_TAG || blob[0] == KREC_TAG_PID))
+    if (blob.length == 11 && blob[0] == 0xFE) // (the end of a transaction: there was no such thing)
+        return;
+    immutable stored = blob.length && (blob[0] == KREC_TAG || blob[0] == KREC_TAG_PID);
+    putI64(o, offset);
+    if (!stored && form == 1)
     {
-        auto rr = parseStoredRec(blob);
-        static ByteBuffer m; // TLS: message body magic..value (for CRC)
-        m.clear();
-        m.appendByte(1); // magic = 1
-        m.appendByte(0); // attributes
-        putI64(m, rr.ok ? rr.ts : -1);
-        putBytesI32(m, rr.key, rr.keyNull || !rr.ok);
-        putBytesI32(m, rr.val, rr.valNull || !rr.ok);
-        immutable uint crc = crc32(cast(const(ubyte)[]) m.data);
-        putI64(o, offset);
-        putI32(o, cast(int)(4 + m.length)); // message size = crc(4) + body
-        putI32(o, cast(int) crc); // crc (big-endian on the wire)
-        o.append(m.data);
+        o.append(blob); // `[size i32][v1 message]` verbatim
+        return;
     }
-    else
+    auto rr = parseStoredRec(blob);
+    immutable at = o.length;
+    putI32(o, 0); // size, and the checksum: when it is all there
+    putI32(o, 0);
+    o.appendByte(cast(char) form); // magic
+    o.appendByte(0); // attributes
+    if (form == 1)
+        putI64(o, rr.ok ? rr.ts : -1);
+    putBytesI32(o, rr.key, rr.keyNull || !rr.ok);
+    putBytesI32(o, rr.val, rr.valNull || !rr.ok);
+    if (tByteBufferOom)
+        return;
+    patchI32(o, at, cast(int)(o.length - at - 4));
+    patchI32(o, at + 4, cast(int) crc32(cast(const(ubyte)[]) o.data[at + 8 .. $]));
+}
+
+/// The messages of an older form (0, without a time, or 1) in `p`, packed ones too. False: one of them is not right.
+private bool oldMessages(scope const(ubyte)[] p, ref size_t unpacked, int depth,
+        scope void delegate(long ts, scope const(ubyte)[] key, bool keyNull, scope const(ubyte)[] val, bool valNull) nothrow rec) nothrow
+{
+    Rd r = Rd(p);
+    while (r.i < p.length)
     {
-        putI64(o, offset);
-        o.append(blob); // stored `[size i32][v1 message]` verbatim
+        cast(void) r.i64(); // offset
+        immutable size = r.i32();
+        if (!r.ok || size < 6 || size > p.length - r.i)
+            return false;
+        auto m = p[r.i .. r.i + size];
+        r.i += size;
+        Rd x = Rd(m);
+        immutable crc = cast(uint) x.i32();
+        immutable form = x.i8();
+        immutable codec = cast(ubyte)(x.i8() & 7);
+        if (form < 0 || form > 1 || crc32(m[4 .. $]) != crc)
+            return false;
+        immutable ts = form ? x.i64() : -1;
+        auto key = x.bytesI32();
+        auto val = x.bytesI32();
+        if (!x.ok)
+            return false;
+        if (codec == 0)
+        {
+            rec(ts, key, key is null, val, val is null);
+            continue;
+        }
+        ByteBuffer plain;
+        if (depth || !decompressRecords(codec, val, plain, unpacked)
+                || !oldMessages(cast(const(ubyte)[]) plain.data, unpacked, 1, rec))
+            return false;
     }
+    return true;
 }
 
 unittest // v2 batch codec round-trip: internal blobs -> encode -> decode -> back

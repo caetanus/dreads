@@ -5,7 +5,7 @@ module checks.kafka_reads;
 
 import lib, kafkav2;
 import core.time : MonoTime;
-import vibe.core.core : runTask;
+import vibe.core.core : runTask, sleep;
 
 int run(Env e)
 {
@@ -119,6 +119,40 @@ private void one(Env e, string mode, ushort port, Report rep)
         t.join;
     rep.want("read while it was written: nothing wrong", wrong, "");
     rep.want("read while it was written: all", read, PARTS * ROUNDS * EACH);
+
+    // who finds nothing waits, as long as it said, and no longer than until there is something
+    k.create("quiet", PARTS);
+    foreach (p; 0 .. PARTS)
+    {
+        auto c = new Kafka(kport);
+        scope (exit) c.close;
+        auto began = MonoTime.currTime;
+        rep.want("nothing there", c.fetch("quiet", p, 0, 4 << 20, 300).values.length, 0);
+        auto took = MonoTime.currTime - began;
+        rep.want(format("it waited for it (%s)", took), took >= 300.msecs && took < 600.msecs, true);
+        foreach (least; [1, 300])
+        {
+            MonoTime written;
+            runTask(() nothrow {
+                try
+                    foreach (i; 0 .. least == 1 ? 1 : 10)
+                    {
+                        sleep(50.msecs);
+                        written = MonoTime.currTime; // (it may be read before it is acknowledged)
+                        k.produce("quiet", p, ["a message of about 40 bytes, more or less"]);
+                    }
+                catch (Exception)
+                {
+                }
+            });
+            auto got = c.fetch("quiet", p, least == 1 ? 0 : 1, 4 << 20, 3000, least).values.length;
+            took = MonoTime.currTime - written;
+            rep.want(format("it has it as soon as it is there (%s)", took), took < 40.msecs, true);
+            rep.want(format("as much as it wants: %d", got), least == 1 ? got == 1 : got >= 3 && got < 9, true);
+            if (least > 1)
+                sleep(500.msecs);
+        }
+    }
 
     // by its time
     k.create("times", PARTS);

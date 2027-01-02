@@ -121,6 +121,29 @@ final class Dry
         look = false;
     }
 
+    /// From when this was done on, whatever comes into one of them ends the next `sleep`. (The owners take this and what
+    /// this thread asks of them afterwards in that order.)
+    void ask(uint db) nothrow
+    {
+        told = look = false;
+        seen_ = evt.emitCount;
+        foreach (key; keys)
+            .ask(key, db, true);
+    }
+
+    /// See `ask`; `most`: no longer.
+    void sleep(Duration most) nothrow
+    {
+        try
+            if (!told && !look)
+                cast(void) evt.wait(most, seen_);
+        catch (Exception)
+        {
+        }
+    }
+
+    private int seen_;
+
     /// The queue was empty: until something comes into it, or a TICK. True: it was told.
     /// `more`: there is something, but nothing for us; until more comes (also since the last time).
     bool wait(uint db, bool more = false)
@@ -129,7 +152,7 @@ final class Dry
             told = false;
         auto seen = evt.emitCount;
         foreach (key; keys) // (only of those that told us since)
-            ask(key, db, more);
+            .ask(key, db, more);
         if (!told && !look)
             cast(void) evt.wait(TICK, seen);
         immutable came = told;
