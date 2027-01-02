@@ -16,6 +16,8 @@ int run(Env e)
         r.want("boss", adm("ACL", "SETUSER", "boss", "on", ">b", "~*", "&*", "+@all").toString, "OK");
         immutable until = MonoTime.currTime + 3.seconds;
         size_t[2] scripts;
+        // (and longer where the disk is slow, which each write of raft waits for)
+        bool going() { return MonoTime.currTime < until || (scripts[0] <= 50 || scripts[1] <= 50) && MonoTime.currTime < until + 15.seconds; }
         void client(bool boss, size_t n)
         {
             auto c = new Client(port, 20.seconds);
@@ -23,7 +25,7 @@ int run(Env e)
             auto hi = c("HELLO", three ? 3 : 2, "AUTH", boss ? "boss" : "low", boss ? "b" : "p");
             if (hi.err)
                 return r.fail(format("HELLO: %s", hi));
-            for (size_t i; MonoTime.currTime < until && r.ok; i++)
+            for (size_t i; going && r.ok; i++)
             {
                 string[][] q;
                 foreach (j; 0 .. 5) // reads of other shards' keys, which the script has to wait for
