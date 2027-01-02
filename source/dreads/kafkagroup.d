@@ -24,6 +24,7 @@ import dreads.mem : ByteBuffer;
 
 // Kafka error codes surfaced by the FSM (wire codes, except KG_WAIT).
 import core.atomic : atomicOp;
+import dreads.kafkatxn : txnApply, txnSweep;
 
 public enum short KG_NONE = 0;
 public enum short KG_ILLEGAL_GENERATION = 22;
@@ -46,10 +47,7 @@ public enum ubyte KGOP_DROP = 8; // DeleteGroups: drop an EMPTY group's state
 public enum ubyte KGOP_SUBSCRIBED = 9; // OffsetDelete: is any member subscribed?
 // Transaction-coordinator ops (KAFKA-TXN-PLAN.md T2) — same transport, the
 // "group" field carries the transactional.id, state in a separate TLS AA.
-public enum ubyte KGOP_TXN_INIT = 10; // -> [i16 err][i64 pid][i16 epoch]
-public enum ubyte KGOP_TXN_ADD = 11; // register partitions in the open txn
-public enum ubyte KGOP_TXN_END = 12; // -> the txn's partitions (and clears them)
-public enum ubyte KGOP_TXN_OFFSETS = 13; // buffer TxnOffsetCommit until EndTxn
+public enum ubyte KGOP_TXN = 10; // a transactional id: dreads.kafkatxn
 
 private enum ubyte ST_EMPTY = 0, ST_PREPARING = 1, ST_COMPLETING = 2, ST_STABLE = 3;
 
@@ -86,32 +84,6 @@ private struct KgGroup
 
 private KgGroup*[string] tGroups; // TLS: groups owned by THIS shard
 
-private struct KgTxnOff
-{
-    string topic;
-    int part;
-    long off;
-    bool hasMeta;
-    string meta;
-}
-
-private struct KgTxn
-{
-    long pid;
-    short epoch;
-    string[] tps; // "topic\x1fpartition" touched by the OPEN transaction
-    bool[string] tpsSeen; // O(1) membership for tps dedup (same lifetime as tps)
-    string offGroup; // consumer group of the buffered TxnOffsetCommit
-    KgTxnOff[] offs; // offsets applied on COMMIT, dropped on abort
-    long lastMs; // MonoTime ms of the last txn op — idle eviction in kgroupSweep
-    long metaBytes; // accumulated bytes of buffered offset metadata (OOM budget)
-}
-
-private KgTxn*[string] tTxns; // TLS: transactional ids owned by THIS shard
-private enum int TXN_MAX_TIMEOUT_MS = 900_000; // transaction.max.timeout.ms
-private enum size_t KG_TXN_MAX_TPS = 8192; // partitions buffered in one open txn
-private enum size_t KG_TXN_MAX_OFFS = 16384; // offsets buffered in one open txn
-private enum size_t KG_TXN_META_BUDGET = 8 * 1024 * 1024; // buffered-meta byte cap
 private enum int KG_MAX_SESSION_MS = 1_800_000; // group.max.session.timeout.ms
 
 /// An id for a producer, never given before: what a partition holds of one stays there, over a restart and on the next
@@ -149,7 +121,7 @@ public long kgNowMs() @nogc nothrow @trusted
 
 // --- little wire helpers over the op payloads --------------------------------
 
-private struct KgRd
+package struct KgRd
 {
     const(ubyte)[] p;
     size_t i;
@@ -175,6 +147,18 @@ private struct KgRd
         immutable v = (cast(int) p[i] << 24) | (cast(int) p[i + 1] << 16)
             | (cast(int) p[i + 2] << 8) | p[i + 3];
         i += 4;
+        return v;
+    }
+
+    short i16() nothrow @nogc
+    {
+        if (i + 2 > p.length)
+        {
+            ok = false;
+            return 0;
+        }
+        immutable v = cast(short)(p[i] << 8 | p[i + 1]);
+        i += 2;
         return v;
     }
 
@@ -211,18 +195,18 @@ private struct KgRd
     }
 }
 
-private void wU8(ref ByteBuffer o, ubyte v) nothrow @nogc
+package void wU8(ref ByteBuffer o, ubyte v) nothrow @nogc
 {
     o.appendByte(cast(char) v);
 }
 
-private void wI16(ref ByteBuffer o, short v) nothrow @nogc
+package void wI16(ref ByteBuffer o, short v) nothrow @nogc
 {
     o.appendByte(cast(char)(cast(ushort) v >> 8));
     o.appendByte(cast(char)(v & 0xFF));
 }
 
-private void wI32(ref ByteBuffer o, int v) nothrow @nogc
+package void wI32(ref ByteBuffer o, int v) nothrow @nogc
 {
     o.appendByte(cast(char)(cast(uint) v >> 24));
     o.appendByte(cast(char)(cast(uint) v >> 16));
@@ -230,7 +214,7 @@ private void wI32(ref ByteBuffer o, int v) nothrow @nogc
     o.appendByte(cast(char)(v & 0xFF));
 }
 
-private void wStr16(ref ByteBuffer o, scope const(char)[] s) nothrow
+package void wStr16(ref ByteBuffer o, scope const(char)[] s) nothrow
 {
     immutable n = s.length > 0xFFFF ? 0xFFFF : s.length;
     wI16(o, cast(short) n);
@@ -832,212 +816,9 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
             return;
         }
 
-    case KGOP_TXN_INIT:
-        {
-            immutable txnTimeout = r.i32();
-            if (txnTimeout > TXN_MAX_TIMEOUT_MS)
-            {
-                wI16(o, 50); // INVALID_TRANSACTION_TIMEOUT (0103 misuse)
-                return;
-            }
-            auto tp = groupName in tTxns;
-            KgTxn* t = tp !is null ? *tp : null;
-            if (t is null)
-            {
-                if (tTxns.length >= KG_MAX_GROUPS)
-                {
-                    wI16(o, 50); // INVALID_TRANSACTION_TIMEOUT: coordinator at capacity
-                    return;
-                }
-                t = new KgTxn;
-                t.pid = newProducerId();
-                t.epoch = -1;
-                tTxns[groupName.idup] = t;
-            }
-            t.epoch++; // re-init fences the previous epoch (zombie producer)
-            t.tps = null;
-            t.tpsSeen = null;
-            t.offs = null;
-            t.offGroup = null;
-            t.metaBytes = 0;
-            t.lastMs = now;
-            wI16(o, KG_NONE);
-            immutable long pv = t.pid;
-            foreach_reverse (k; 0 .. 8)
-                o.appendByte(cast(char)((pv >> (k * 8)) & 0xFF));
-            wI16(o, t.epoch);
-            return;
-        }
-
-    case KGOP_TXN_ADD:
-        {
-            long pid = 0;
-            foreach (_; 0 .. 8)
-                pid = (pid << 8) | r.u8();
-            immutable epoch = cast(short) r.i32();
-            immutable n2 = r.i32();
-            auto tp = groupName in tTxns;
-            if (tp is null || (*tp).pid != pid)
-            {
-                wI16(o, 51); // INVALID_PRODUCER_ID_MAPPING
-                return;
-            }
-            auto t = *tp;
-            if (epoch != t.epoch)
-            {
-                wI16(o, 47); // INVALID_PRODUCER_EPOCH: fenced
-                return;
-            }
-            t.lastMs = now;
-            immutable addN = n2 < 0 || n2 > 1024 ? 0 : n2;
-            if (t.tps.length + addN > KG_TXN_MAX_TPS)
-            {
-                wI16(o, 51); // too many partitions accumulated in one open txn
-                return;
-            }
-            foreach (_; 0 .. addN)
-            {
-                if (!r.ok)
-                    break;
-                auto topic = r.str16();
-                immutable part = r.i32();
-                if (!r.ok)
-                    break;
-                if (topic.length > 249)
-                    continue; // Kafka topic max is 249; refuse to truncate+collide
-                if (part < 0 || part > 1_000_000)
-                    continue; // partitions are non-negative and sanely bounded; drop
-                char[300] tb = void;
-                size_t tl = topic.length;
-                tb[0 .. tl] = topic[0 .. tl];
-                tb[tl] = '\x1f';
-                import core.stdc.stdio : snprintf;
-
-                immutable pl = snprintf(tb.ptr + tl + 1, tb.length - tl - 1, "%d", part);
-                auto tps = (cast(const(char)[]) tb[0 .. tl + 1 + pl]).idup;
-                // O(1) dedup via a hash set: the old linear scan was O(N) per
-                // insert -> O(N^2) per request, GBs touched with no yield under
-                // the KG_TXN_MAX_TPS cap -> shard-drain stall.
-                if (tps !in t.tpsSeen)
-                {
-                    t.tpsSeen[tps] = true;
-                    t.tps ~= tps;
-                }
-            }
-            wI16(o, KG_NONE);
-            return;
-        }
-
-    case KGOP_TXN_OFFSETS:
-        {
-            long pid = 0;
-            foreach (_; 0 .. 8)
-                pid = (pid << 8) | r.u8();
-            immutable epoch = cast(short) r.i32();
-            auto grp = r.str16();
-            immutable n2 = r.i32();
-            auto tp = groupName in tTxns;
-            if (tp is null || (*tp).pid != pid)
-            {
-                wI16(o, 51); // INVALID_PRODUCER_ID_MAPPING
-                return;
-            }
-            auto t = *tp;
-            if (epoch != t.epoch)
-            {
-                wI16(o, 47); // fenced
-                return;
-            }
-            t.lastMs = now;
-            t.offGroup = grp.idup;
-            immutable offN = n2 < 0 || n2 > 4096 ? 0 : n2;
-            if (t.offs.length + offN > KG_TXN_MAX_OFFS)
-            {
-                wI16(o, 51); // too many buffered offsets accumulated in one open txn
-                return;
-            }
-            foreach (_; 0 .. offN)
-            {
-                if (!r.ok)
-                    break;
-                KgTxnOff e;
-                e.topic = r.str16().idup;
-                e.part = r.i32();
-                e.off = 0;
-                foreach (_2; 0 .. 8)
-                    e.off = (e.off << 8) | r.u8();
-                e.hasMeta = r.u8() != 0;
-                e.meta = r.str16().idup;
-                if (r.ok)
-                {
-                    if (t.metaBytes + e.meta.length > KG_TXN_META_BUDGET)
-                        break; // meta byte budget exhausted: stop buffering (EndTxn)
-                    t.metaBytes += e.meta.length;
-                    t.offs ~= e;
-                }
-            }
-            wI16(o, KG_NONE);
-            return;
-        }
-
-    case KGOP_TXN_END:
-        {
-            long pid = 0;
-            foreach (_; 0 .. 8)
-                pid = (pid << 8) | r.u8();
-            immutable epoch = cast(short) r.i32();
-            cast(void) r.u8(); // committed flag (markers written by the caller)
-            auto tp = groupName in tTxns;
-            if (tp is null || (*tp).pid != pid)
-            {
-                wI16(o, 51); // INVALID_PRODUCER_ID_MAPPING
-                return;
-            }
-            auto t = *tp;
-            if (epoch != t.epoch)
-            {
-                wI16(o, 47); // fenced
-                return;
-            }
-            t.lastMs = now;
-            wI16(o, KG_NONE);
-            wI32(o, cast(int) t.tps.length);
-            foreach (x; t.tps)
-            {
-                // split "topic\x1fpart"
-                size_t sep = x.length;
-                foreach (k, ch; x)
-                    if (ch == '\x1f')
-                    {
-                        sep = k;
-                        break;
-                    }
-                wStr16(o, x[0 .. sep]);
-                int part = 0;
-                if (sep < x.length)
-                    foreach (c; x[sep + 1 .. $])
-                        if (c >= '0' && c <= '9')
-                            part = part * 10 + (c - '0');
-                wI32(o, part);
-            }
-            wStr16(o, t.offGroup);
-            wI32(o, cast(int) t.offs.length);
-            foreach (e; t.offs)
-            {
-                wStr16(o, e.topic);
-                wI32(o, e.part);
-                foreach_reverse (k; 0 .. 8)
-                    o.appendByte(cast(char)((e.off >> (k * 8)) & 0xFF));
-                wU8(o, e.hasMeta ? 1 : 0);
-                wStr16(o, e.meta);
-            }
-            t.tps = null; // txn closed
-            t.tpsSeen = null;
-            t.offs = null;
-            t.offGroup = null;
-            t.metaBytes = 0;
-            return;
-        }
+    case KGOP_TXN:
+        txnApply(groupName, r, o);
+        return;
 
     case KGOP_COMMIT_CHECK:
         {
@@ -1111,7 +892,8 @@ private void evictStale(KgGroup* g, long now) nothrow
 /// evict members whose session timeout lapsed, drop empty groups.
 public void kgroupSweep() nothrow @trusted
 {
-    if (tGroups.length == 0 && tTxns.length == 0)
+    txnSweep();
+    if (tGroups.length == 0)
         return;
     immutable now = kgNowMs();
     string[] drop;
@@ -1125,12 +907,4 @@ public void kgroupSweep() nothrow @trusted
     }
     foreach (name; drop)
         tGroups.remove(name);
-    // idle transactions: evict txns whose last op is older than the max
-    // transaction timeout (bounds tTxns like KG_MAX_GROUPS bounds tGroups).
-    string[] dropTxn;
-    foreach (name, t; tTxns)
-        if (now - t.lastMs > TXN_MAX_TIMEOUT_MS)
-            dropTxn ~= name;
-    foreach (name; dropTxn)
-        tTxns.remove(name);
 }

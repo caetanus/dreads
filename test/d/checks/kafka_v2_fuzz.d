@@ -84,6 +84,7 @@ private void all(ushort port, Report rep)
         {
             auto k = new Kafka(port);
             scope (exit) k.close();
+            cast(void) k.call(3, 1, be(1, 4) ~ str(topic)); // (asked for, it is made)
             auto r = k.call(PRODUCE, 3, be(-1, 2) ~ be(1, 2) ~ be(1000, 4) ~ be(1, 4) ~ str(topic) ~ be(1, 4) ~ be(0, 4) ~ be(c.set.length, 4) ~ c.set);
             if (r.i32 != 1 || r.text != topic || r.i32 != 1 || r.i32 != 0)
                 throw new Exception("a response to another produce");

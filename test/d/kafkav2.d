@@ -16,6 +16,14 @@ struct Batch
     long end; /// the offset after the last one of the partition
 }
 
+/// Who writes: nobody in particular, an idempotent producer, or (with an `id`) a transactional one.
+struct Producer
+{
+    string id;
+    long pid = -1;
+    int epoch = -1;
+}
+
 /// A signed number of variable length.
 private string var(long n)
 {
@@ -134,6 +142,15 @@ final class Kafka
     /// Write these, acknowledged by all. The offset of the first.
     long produce(string topic, int partition, string[] values)
     {
+        long at;
+        immutable e = produceAs(Producer(), topic, partition, 0, values, at);
+        enforce(e == 0, format("Produce: error %d", e));
+        return at;
+    }
+
+    /// The same as a producer with an id, whose first message has the number `seq`. The error; `at`: the offset.
+    long produceAs(Producer as, string topic, int partition, int seq, string[] values, out long at)
+    {
         string recs;
         foreach (i, v; values)
         {
@@ -142,16 +159,132 @@ final class Kafka
         }
         immutable none = be(ulong.max, 8);
         immutable time = be(1_700_000_000_000, 8);
-        immutable part = be(0, 2) ~ be(values.length - 1, 4) ~ time ~ time ~ none ~ none[0 .. 2] ~ none[0 .. 4] ~ be(values.length, 4) ~ recs;
+        immutable who = as.pid < 0 ? none ~ none[0 .. 2] ~ none[0 .. 4] : be(as.pid, 8) ~ be(as.epoch, 2) ~ be(seq, 4);
+        immutable part = be(as.id.length ? 16 : 0, 2) ~ be(values.length - 1, 4) ~ time ~ time ~ who ~ be(values.length, 4) ~ recs;
         immutable batch = be(0, 8) ~ be(part.length + 9, 4) ~ none[0 .. 4] ~ "\2" ~ be(crc32c(part), 4) ~ part;
-        auto r = ask(0, 3, none[0 .. 2] ~ none[0 .. 2] ~ be(4000, 4) ~ be(1, 4) ~ str(topic) ~ be(1, 4) ~ be(partition, 4) ~ be(batch.length, 4) ~ batch);
+        auto r = ask(0, 3, (as.id.length ? str(as.id) : none[0 .. 2]) ~ none[0 .. 2] ~ be(4000, 4) ~ be(1, 4) ~ str(topic) ~ be(1, 4) ~ be(partition, 4) ~ be(batch.length, 4) ~ batch);
         r.num(4);
         r.text();
         r.num(4);
         r.num(4);
         immutable e = r.num(2);
-        enforce(e == 0, format("Produce: error %d", e));
-        return r.num(8);
+        at = r.num(8);
+        return e;
+    }
+
+    /// An id to write with: of a transactional id, whose transactions end after `timeout` ms, or ("") only so that
+    /// nothing is stored twice.
+    long init(string id, out Producer p, int timeout = 60_000)
+    {
+        auto r = ask(22, 1, (id.length ? str(id) : be(ushort.max, 2)) ~ be(timeout, 4));
+        r.num(4);
+        immutable e = r.num(2);
+        p = Producer(id, r.num(8), cast(int) r.num(2));
+        return e;
+    }
+
+    private static string head(Producer p) { return str(p.id) ~ be(p.pid, 8) ~ be(p.epoch, 2); }
+
+    /// These partitions of `topic` are written to in the transaction.
+    long join(Producer p, string topic, int[] partitions)
+    {
+        auto r = ask(24, 1, head(p) ~ be(1, 4) ~ str(topic) ~ be(partitions.length, 4) ~ partitions.map!(x => be(x, 4)).join);
+        r.num(4);
+        r.num(4);
+        r.text();
+        long e;
+        foreach (_; 0 .. r.num(4))
+        {
+            r.num(4);
+            if (immutable x = r.num(2))
+                e = x;
+        }
+        return e;
+    }
+
+    /// The place of `group` comes with the transaction.
+    long commitWith(Producer p, string group, string topic, int partition, long offset)
+    {
+        auto r = ask(25, 1, head(p) ~ str(group));
+        r.num(4);
+        if (immutable e = r.num(2))
+            return e;
+        r = ask(28, 1, str(p.id) ~ str(group) ~ be(p.pid, 8) ~ be(p.epoch, 2) ~ be(1, 4) ~ str(topic) ~ be(1, 4) ~ be(partition, 4) ~ be(offset, 8) ~ str("meta"));
+        r.num(4);
+        r.num(4);
+        r.text();
+        r.num(4);
+        r.num(4);
+        return r.num(2);
+    }
+
+    long finish(Producer p, bool commit)
+    {
+        auto r = ask(26, 1, head(p) ~ (commit ? "\1" : "\0"));
+        r.num(4);
+        return r.num(2);
+    }
+
+    /// All that a reader of committed messages sees.
+    string[] committed(string topic, int partition)
+    {
+        string[] got;
+        bool[long] gone; // producers whose messages are of an aborted transaction
+        for (long from;;)
+        {
+            auto r = ask(1, 4, be(uint.max, 4) ~ be(0, 4) ~ be(1, 4) ~ be(50 << 20, 4) ~ "\1" ~ be(1, 4) ~ str(topic) ~ be(1, 4) ~ be(partition, 4)
+                    ~ be(from, 8) ~ be(4 << 20, 4));
+            r.num(4);
+            r.num(4);
+            r.text();
+            r.num(4);
+            r.num(4);
+            immutable e = r.num(2);
+            enforce(e == 0, format("Fetch: error %d", e));
+            r.num(8);
+            r.num(8);
+            long[][long] aborted; // producers by first offset
+            foreach (_; 0 .. max(0, r.num(4)))
+            {
+                immutable pid = r.num(8);
+                aborted[r.num(8)] ~= pid;
+            }
+            auto all = In(r.take(cast(size_t) max(0, r.num(4))));
+            if (!all.p.length)
+                return got;
+            while (all.p.length)
+            {
+                immutable base = all.num(8);
+                auto x = In(all.take(cast(size_t) all.num(4)));
+                x.take(4 + 1 + 4);
+                immutable attributes = x.num(2);
+                immutable last = base + x.num(4);
+                x.take(8 + 8);
+                immutable pid = x.num(8);
+                x.take(2 + 4);
+                foreach (first; aborted.keys)
+                    if (first <= last)
+                    {
+                        foreach (a; aborted[first])
+                            gone[a] = true;
+                        aborted.remove(first);
+                    }
+                immutable n = x.num(4);
+                if (attributes & 32)
+                    gone.remove(pid);
+                else if (!(attributes & 16) || pid !in gone)
+                    foreach (_; 0 .. n)
+                    {
+                        auto rec = In(x.take(cast(size_t) x.var()));
+                        rec.num(1);
+                        rec.var();
+                        rec.var();
+                        rec.take(cast(size_t) max(0, rec.var())); // key
+                        got ~= rec.take(cast(size_t) max(0, rec.var()));
+                    }
+                from = last + 1;
+            }
+        }
     }
 
     /// A group's place in a partition is this from now on.

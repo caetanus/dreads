@@ -2458,7 +2458,8 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         gKafkaRequireSasl = gConfig.kafkaRequireSasl;
         gKafkaSuperUsers = gConfig.kafkaSuperUsers;
         {
-            import dreads.kafka : kafkaAclPrime;
+            import dreads.kafka : kafkaReady;
+            import dreads.kafkatxn : gTxnTerm;
 
             // enforcement ON if the replayed store has bindings. DEFER it: priming
             // reads the ACL key through the data plane, which under sharding may
@@ -2467,7 +2468,10 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
             // call here would DEADLOCK the whole boot (every skin, not just Kafka).
             // runTask runs it once the loop starts and startShards has spawned the
             // shards, when the hop can complete.
-            runTask(() nothrow { kafkaAclPrime(); });
+            if (gReplicator !is null)
+                gTxnTerm = () nothrow @trusted => gReplicator.isLeader ? gReplicator.currentTerm : 0;
+            else
+                runTask(() nothrow { kafkaReady(); });
         }
         {
             import core.stdc.stdlib : getenv;
@@ -6118,8 +6122,14 @@ private ulong tSkinConnSeq;
 /// Every connection of another protocol runs in here.
 private void skinServe(TCPConnection conn, scope void delegate() nothrow serve, bool kafka = false) nothrow @trusted
 {
+    import dreads.kafka : kafkaReady;
+
     if (gReplicator is null)
+    {
+        if (kafka)
+            kafkaReady();
         return serve();
+    }
     if (!gReplicator.isLeader)
     {
         conn.close(); // clients try the next node of their list
@@ -6129,6 +6139,7 @@ private void skinServe(TCPConnection conn, scope void delegate() nothrow serve, 
     {
         import dreads.kafka : kafkaAclPrime;
 
+        kafkaReady();
         kafkaAclPrime(); // the bindings may have come through the log
     }
     immutable id = ++tSkinConnSeq;
@@ -6149,15 +6160,12 @@ private void skinServe(TCPConnection conn, scope void delegate() nothrow serve, 
 /// No longer the leader: end them before one confirms what was not written.
 private void skinsDrop() nothrow @trusted
 {
-    import dreads.kafka : kafkaForgetTopics;
-
     foreach (ref k; tSkinConns)
     {
         auto tcp = k.tcp;
         k.tcp = TCPConnection.init;
         tcp.close(); // (shuts the socket down: who serves it reads its end)
     }
-    kafkaForgetTopics();
 }
 
 private bool isLost(scope const(ubyte)[] reply) nothrow @nogc

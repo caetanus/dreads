@@ -34,7 +34,8 @@ import dreads.kafkagroup : KGOP_JOIN, KGOP_JOIN_POLL, KGOP_SYNC, KGOP_HEARTBEAT,
     KGOP_LEAVE, KGOP_DESCRIBE, KGOP_COMMIT_CHECK, KG_NONE, KG_WAIT,
     KG_ILLEGAL_GENERATION, KG_INCONSISTENT_PROTOCOL, KG_UNKNOWN_MEMBER,
     KG_REBALANCE_IN_PROGRESS, KG_MEMBER_ID_REQUIRED, KGOP_DROP, KGOP_SUBSCRIBED,
-    KGOP_TXN_INIT, KGOP_TXN_ADD, KGOP_TXN_END, KGOP_TXN_OFFSETS, newProducerId;
+    newProducerId;
+import dreads.kafkatxn : Bulks, gTxnTerm, txnAdd, txnAddGroup, txnEnd, txnHas, txnInit, txnOffsets, TxnOffset, TxnPart, txnRecover, TX_FENCED, TX_LOAD_FAILED;
 import core.atomic : atomicLoad, atomicOp;
 import dreads.crc : crc32, crc32c;
 
@@ -73,7 +74,10 @@ private enum short E_NONE = 0, E_CORRUPT = 2, E_UNKNOWN_TOPIC = 3,
         E_INVALID_RECORD = 87, E_OUT_OF_ORDER_SEQ = 45, E_INVALID_PRODUCER_EPOCH = 47,
         E_UNSUPPORTED_SASL_MECHANISM = 33, E_ILLEGAL_SASL_STATE = 34,
         E_SASL_AUTH_FAILED = 58, E_TOPIC_AUTH_FAILED = 29,
-        E_GROUP_AUTH_FAILED = 30, E_CLUSTER_AUTH_FAILED = 31;
+        E_GROUP_AUTH_FAILED = 30, E_CLUSTER_AUTH_FAILED = 31,
+        E_META_TOO_LARGE = 12, E_INVALID_REQUIRED_ACKS = 21, E_INVALID_GROUP = 24, E_TOPIC_EXISTS = 36,
+        E_INVALID_PARTITIONS = 37, E_INVALID_REQUEST = 42, E_TXN_ID_AUTH_FAILED = 53;
+private enum size_t KAFKA_MAX_META = 4096; // offset.metadata.max.bytes
 
 /// Hard bound on any wire array count (topics/partitions/records). Kafka
 /// counts are SIGNED i32; a hostile 0x7FFFFFFF made the response-building
@@ -529,32 +533,52 @@ private bool validTopic(scope const(char)[] t) @nogc nothrow pure
 /// kafka-db) written on the FIRST produce per shard (TLS-deduped, so the hot
 /// path pays one AA probe). Keyspace-backed = AOF-persisted + cross-shard via
 /// the data plane, no new broadcast op.
-private bool[string] tTopicsSeen; // TLS dedupe cache
+// --- which topics there are -------------------------------------------------
 
-/// (raft) Another node was the leader meanwhile: it may have deleted some.
-public void kafkaForgetTopics() nothrow
+private shared ulong gTopicChanges;
+
+private void topicsChanged() nothrow { atomicOp!"+="(gTopicChanges, 1); }
+
+/// Another number: what a thread knew of the topics may be wrong.
+private ulong topicsAt() nothrow @trusted
 {
-    tTopicsSeen = null;
+    return atomicLoad(gTopicChanges) + (gTxnTerm is null ? 0 : gTxnTerm() << 40);
 }
-private void registerTopic(scope const(char)[] t) nothrow @trusted
+
+private struct TopicSize
 {
-    try
+    int parts;
+    ulong topics;
+}
+
+private TopicSize[string] tTopicSizes;
+
+/// Is there this partition? (One of a topic that an old client made is known by what it holds.)
+private bool topicHas(scope const(char)[] topic, int part) nothrow @trusted
+{
+    if (part < 0)
+        return false;
+    immutable now = topicsAt();
+    if (auto k = cast(string) topic in tTopicSizes)
+        if (k.topics == now && part < k.parts)
+            return true;
+    if (!validTopic(topic))
+        return false;
+    string t = topic.idup; // (what follows waits)
+    int n = registeredTopicPartitions(t);
+    if (n < 0)
     {
-        if ((cast(string) t in tTopicsSeen) !is null)
-            return;
-        if (gKafkaExec is null)
-            return;
-        static ByteBuffer rreg; // TLS
-        // ONE registry: the same hash CreateTopics writes (topic -> partition
-        // count). HSETNX so an explicit CreateTopics count is never clobbered
-        // by a later auto-create default.
-        const(char)[][4] a = ["hsetnx", KAFKA_TOPIC_REGISTRY, t, "4"];
-        gKafkaExec(a[], rreg);
-        tTopicsSeen[t.idup] = true;
+        size_t probes;
+        n = topicPartitionCount(t, probes);
+        if (n <= 0)
+            return false;
+        registerTopic(t, n > KAFKA_PARTITIONS ? n : KAFKA_PARTITIONS, true);
+        n = n > KAFKA_PARTITIONS ? n : KAFKA_PARTITIONS;
     }
-    catch (Exception)
-    {
-    }
+    if (tTopicSizes.length >= 8192)
+        tTopicSizes = null;
+    tTopicSizes[t] = TopicSize(n, now);
+    return part < n;
 }
 
 // partition key: kafka.t.<topic>.<p>
@@ -2292,12 +2316,12 @@ private long fetchGroupOffset(scope const(char)[] group, scope const(char)[] top
 }
 
 /// HSET the committed offset for one partition.
-private void storeGroupOffset(scope const(char)[] group, scope const(char)[] topic, int part, long off) nothrow @trusted
+private bool storeGroupOffset(scope const(char)[] group, scope const(char)[] topic, int part, long off) nothrow @trusted
 {
     import core.stdc.stdio : snprintf;
 
     if (gKafkaExec is null)
-        return;
+        return false;
     static ByteBuffer keyb, rb;
     groupOffKey(group, keyb);
     char[KAFKA_MAX_TOPIC + 16] fb = void;
@@ -2307,6 +2331,7 @@ private void storeGroupOffset(scope const(char)[] group, scope const(char)[] top
     const(char)[][4] a = ["hset", cast(const(char)[]) keyb.data, field,
         cast(const(char)[]) ob[0 .. (k > 0 ? k : 0)]];
     gKafkaExec(a[], rb);
+    return rb.length && rb.data[0] == ':';
 }
 
 /// Committed-offset METADATA lives beside the offset in the same group hash,
@@ -2557,524 +2582,624 @@ private void handleOffsetCommit(ref Rd r, short ver, ref ByteBuffer o) nothrow @
 /// path at zero extra cost; set on the first transactional produce/EndTxn.
 public shared ubyte gKafkaTxnSeen;
 
-/// Resolve (pid, epoch) for a TRANSACTIONAL id via the coordinator (stable
-/// pid; epoch++ per init = zombie fencing; timeout validated). Returns the
-/// error code.
-private short txnInit(scope const(char)[] tid, int txnTimeoutMs, out long pid,
-        out short epoch) nothrow @trusted
-{
-    pid = -1;
-    epoch = -1;
-    static ByteBuffer req, rep; // TLS: consumed synchronously per hop
-    req.clear();
-    req.appendByte(cast(char) KGOP_TXN_INIT);
-    putStr(req, tid);
-    putI32(req, txnTimeoutMs);
-    if (!kgOp(tid, cast(const(ubyte)[]) req.data, rep))
-        return E_UNSUPPORTED_VERSION; // transport failure: retryable-ish
-    Rd rr = Rd(cast(const(ubyte)[]) rep.data);
-    immutable e = rr.i16();
-    if (e != E_NONE)
-        return e;
-    pid = rr.i64();
-    epoch = rr.i16();
-    return E_NONE;
-}
-
-/// InitProducerID (v0-v3): transactional ids go through the coordinator
-/// (stable pid + fencing epochs + timeout validation); bare idempotent
-/// producers keep the historic fresh-pid counter.
+/// InitProducerId (v0-v3, 2 and later flexible): an id for an idempotent producer, or the next epoch of a transactional one.
 private void handleInitProducerId(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
 {
     auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
-    import core.atomic : atomicOp;
-
-    const(char)[] tid;
-    int txnTimeout;
-    immutable flex = isFlexible(API_INIT_PRODUCER_ID, ver); // v2/v3 flexible
-    if (flex)
+    immutable flex = isFlexible(API_INIT_PRODUCER_ID, ver);
+    auto tid = flex ? r.cstr() : r.str(); // transactional_id (nullable)
+    immutable timeout = r.i32();
+    immutable oldPid = ver >= 3 ? r.i64() : -1; // (who says it goes on)
+    immutable short oldEpoch = ver >= 3 ? r.i16() : -1;
+    short err;
+    long pid = -1;
+    short epoch = -1;
+    if (!r.ok || (tid !is null && !tid.length) || (oldPid < 0) != (oldEpoch < 0))
+        err = E_INVALID_REQUEST;
+    else if (tid is null)
     {
-        tid = r.cstr(); // transactional_id (nullable compact)
-        txnTimeout = r.i32();
-        if (ver >= 3)
-        {
-            cast(void) r.i64(); // producer_id (v3+, for resume/fence)
-            cast(void) r.i16(); // producer_epoch (v3+)
-        }
-    }
-    else
-    {
-        tid = r.str(); // transactional_id (nullable)
-        txnTimeout = r.i32();
-    }
-    if (tid !is null && tid.length
-            && !authorize(ctx, KRES_TXNID, tid, KOP_WRITE))
-    {
-        putI32(o, 0); // throttle_time_ms
-        putI16(o, 53); // TRANSACTIONAL_ID_AUTHORIZATION_FAILED
-        putI64(o, -1); // producer_id
-        putI16(o, -1); // producer_epoch
-        if (flex)
-            putTaggedFields(o);
-        return;
-    }
-    short err = E_NONE;
-    long pid;
-    short epoch = 0;
-    if (tid !is null && tid.length)
-        err = txnInit(tid, txnTimeout, pid, epoch);
-    else
         pid = newProducerId();
-    if (flex)
-    {
-        putI32(o, 0); // throttle_time_ms
-        putI16(o, err);
-        putI64(o, err == E_NONE ? pid : -1);
-        putI16(o, err == E_NONE ? epoch : -1);
-        putTaggedFields(o);
-        return;
+        epoch = 0;
     }
-    putI32(o, 0); // throttle_time_ms (v0+)
+    else if (!authorize(ctx, KRES_TXNID, tid, KOP_WRITE))
+        err = E_TXN_ID_AUTH_FAILED;
+    else
+        err = txnInit(tid, timeout, oldPid, oldEpoch, pid, epoch);
+    putI32(o, 0); // throttle_time_ms
     putI16(o, err);
-    putI64(o, err == E_NONE ? pid : -1);
-    putI16(o, err == E_NONE ? epoch : -1);
+    putI64(o, pid);
+    putI16(o, epoch);
+    if (flex)
+        putTaggedFields(o);
 }
 
-/// AddPartitionsToTxn (v0-v2): register the partitions with the coordinator
-/// (fencing validated); the response echoes one error for all partitions.
+/// How a producer that another one followed is told so: newer versions have a name for it.
+private short fencedAs(short err, short ver) nothrow @nogc pure @safe
+{
+    return err == TX_FENCED && ver >= 2 ? cast(short) 90 /* PRODUCER_FENCED */  : err;
+}
+
+/// AddPartitionsToTxn (v0-v2): what the transaction is going to write to.
 private void handleAddPartitionsToTxn(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
 {
     auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
     auto tid = r.str();
-    // No top-level error field: the error is per-partition, so a denial must
-    // answer every requested partition (an empty array would read as success).
-    immutable denied = !authorize(ctx, KRES_TXNID, tid, KOP_WRITE);
     immutable pid = r.i64();
     immutable epoch = r.i16();
-    immutable ntopics = safeCount(r.i32());
-    // stage the coordinator op while parsing (slices = stable request buffer)
-    static ByteBuffer req, rep; // TLS: consumed synchronously by the hop
-    req.clear();
-    req.appendByte(cast(char) KGOP_TXN_ADD);
-    putStr(req, tid);
-    foreach_reverse (k; 0 .. 8)
-        req.appendByte(cast(char)((pid >> (k * 8)) & 0xFF));
-    putI32(req, epoch);
-    immutable nOff = req.length;
-    putI32(req, 0);
-    int nAll = 0;
-    // remember the topic/partition layout for the response echo
-    auto tnames = roomFor!(const(char)[])(r, ntopics);
-    auto tnparts = new size_t[tnames.length];
-    int[] tparts;
-    size_t nt;
-    foreach (_; 0 .. ntopics)
+    // No top-level error field: the error is per-partition.
+    TxnPart[] parts;
+    size_t[] upTo; // where each topic's end
+    string[] names;
+    foreach (_; 0 .. safeCount(r.i32()))
     {
-        if (!r.ok)
-            break;
-        auto topic = r.str();
-        immutable nparts = safeCount(r.i32());
-        if (!r.ok)
-            break;
-        if (nt < tnames.length)
+        auto topic = r.str().idup;
+        immutable n = safeCount(r.i32());
+        foreach (_2; 0 .. n)
         {
-            tnames[nt] = topic;
-            tnparts[nt] = 0;
-        }
-        foreach (_2; 0 .. nparts)
-        {
+            immutable p = r.i32();
             if (!r.ok)
                 break;
-            immutable part = r.i32();
-            if (!r.ok)
-                break;
-            if (nt < tnames.length)
-            {
-                tparts ~= part;
-                tnparts[nt]++;
-            }
-            putStr(req, topic);
-            putI32(req, part);
-            nAll++;
+            parts ~= TxnPart(topic, p);
         }
-        if (nt < tnames.length)
-            nt++;
+        if (!r.ok)
+            break;
+        names ~= topic;
+        upTo ~= parts.length;
     }
-    patchI32(req, nOff, nAll);
-    // 53 = TRANSACTIONAL_ID_AUTHORIZATION_FAILED, stamped on every partition
-    short err = denied ? cast(short) 53 : E_NONE;
-    if (!denied && tid.length && kgOp(tid, cast(const(ubyte)[]) req.data, rep))
+    short err;
+    auto errs = new short[parts.length];
+    if (!tid.length)
+        err = E_INVALID_REQUEST;
+    else if (!authorize(ctx, KRES_TXNID, tid, KOP_WRITE))
+        err = E_TXN_ID_AUTH_FAILED;
+    else
     {
-        Rd rr = Rd(cast(const(ubyte)[]) rep.data);
-        err = rr.i16();
+        bool bad;
+        foreach (i, ref p; parts)
+        {
+            errs[i] = !authorize(ctx, KRES_TOPIC, p.topic, KOP_WRITE) ? E_TOPIC_AUTH_FAILED : topicHas(p.topic, p.part) ? E_NONE : E_UNKNOWN_TOPIC;
+            bad |= errs[i] != E_NONE;
+        }
+        if (bad) // (all or none)
+            foreach (ref e; errs)
+                e = e ? e : 55; // OPERATION_NOT_ATTEMPTED
+        else
+            err = fencedAs(txnAdd(tid, pid, epoch, parts), ver);
     }
     putI32(o, 0); // throttle_time_ms
-    putI32(o, cast(int) nt);
-    size_t pi;
-    foreach (i; 0 .. nt)
+    putI32(o, cast(int) names.length);
+    size_t k;
+    foreach (i, t; names)
     {
-        putStr(o, tnames[i]);
-        putI32(o, cast(int) tnparts[i]);
-        foreach (_; 0 .. tnparts[i])
+        putStr(o, t);
+        putI32(o, cast(int)(upTo[i] - k));
+        for (; k < upTo[i]; k++)
         {
-            putI32(o, tparts[pi++]);
-            putI16(o, err);
+            putI32(o, parts[k].part);
+            putI16(o, err ? err : errs[k]);
         }
     }
 }
 
-/// AddOffsetsToTxn/// AddOffsetsToTxn (v0-v2): register the consumer group with the txn — ack only
-/// (the offsets themselves arrive via TxnOffsetCommit).
+/// AddOffsetsToTxn (v0-v2): a group whose offsets come with the transaction.
 private void handleAddOffsetsToTxn(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
 {
     auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
-    auto tid = r.str(); // transactional_id
-    cast(void) r.i64(); // producer_id
-    cast(void) r.i16(); // producer_epoch
-    cast(void) r.str(); // group
-    if (!authorize(ctx, KRES_TXNID, tid, KOP_WRITE))
-    {
-        putI32(o, 0); // throttle_time_ms
-        putI16(o, 53); // TRANSACTIONAL_ID_AUTHORIZATION_FAILED
-        return;
-    }
-    putI32(o, 0); // throttle_time_ms
-    putI16(o, E_NONE); // error_code
-}
-
-/// EndTxn (v0-v2): close the transaction at the coordinator, then write a
-/// CONTROL MARKER record into every partition the txn touched (markers occupy
-/// offsets, like the real broker). Aborts also record the aborted range in
-/// `kafka.txa.<t>.<p>` for Fetch's aborted_transactions.
-private void handleEndTxn(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
-{
-    auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
-    import core.atomic : atomicStore;
-    import core.stdc.stdio : snprintf;
-
     auto tid = r.str();
     immutable pid = r.i64();
     immutable epoch = r.i16();
-    immutable committed = r.i8() != 0;
-    if (!authorize(ctx, KRES_TXNID, tid, KOP_WRITE))
-    {
-        putI32(o, 0); // throttle_time_ms
-        putI16(o, 53); // TRANSACTIONAL_ID_AUTHORIZATION_FAILED
-        return;
-    }
-    short err = E_NONE;
-    static ByteBuffer req, rep; // TLS: rep parsed into stack copies below
-    req.clear();
-    req.appendByte(cast(char) KGOP_TXN_END);
-    putStr(req, tid);
-    foreach_reverse (k; 0 .. 8)
-        req.appendByte(cast(char)((pid >> (k * 8)) & 0xFF));
-    putI32(req, epoch);
-    req.appendByte(committed ? 1 : 0);
-    // copied, all of them, before the writes below hop (rep is this thread's)
-    static struct Part
-    {
-        string topic;
-        int part;
-    }
-
-    static struct Offset
-    {
-        Part of;
-        long at;
-        string meta;
-        bool hasMeta;
-    }
-
-    Part[] parts;
-    if (tid.length && kgOp(tid, cast(const(ubyte)[]) req.data, rep))
-    {
-        Rd rr = Rd(cast(const(ubyte)[]) rep.data);
-        err = rr.i16();
-        if (err == E_NONE)
-        {
-            immutable n2 = rr.i32();
-            foreach (_; 0 .. (n2 < 0 ? 0 : n2))
-            {
-                auto topic = rr.str();
-                immutable part = rr.i32();
-                if (!rr.ok)
-                    break;
-                parts ~= Part(topic.idup, part);
-            }
-            // buffered TxnOffsetCommit offsets: applied ONLY on commit.
-            auto ogrp = rr.str().idup;
-            immutable nOffs = rr.i32();
-            Offset[] offs;
-            foreach (_; 0 .. (nOffs < 0 ? 0 : nOffs))
-            {
-                auto t2 = rr.str();
-                immutable p2 = rr.i32();
-                immutable o2 = rr.i64();
-                immutable hasM = rr.i8() != 0;
-                auto m2 = rr.str();
-                if (!rr.ok)
-                    break;
-                if (committed && ogrp.length <= 249)
-                    offs ~= Offset(Part(t2.idup, p2), o2, m2.idup, hasM);
-            }
-            if (offs.length)
-                registerSimpleGroup(ogrp);
-            foreach (ref x; offs)
-            {
-                storeGroupOffset(ogrp, x.of.topic, x.of.part, x.at);
-                if (x.hasMeta)
-                    storeGroupMeta(ogrp, x.of.topic, x.of.part, x.meta);
-            }
-        }
-    }
-    if (err == E_NONE && parts.length)
-    {
-        atomicStore(gKafkaTxnSeen, cast(ubyte) 1);
-        foreach (ref tp; parts)
-        {
-            auto topic = tp.topic;
-            immutable part = tp.part;
-            if (!validTopic(topic) || part < 0)
-                continue;
-            immutable base = partBase(topic, part);
-            // the open txn's first offset (recorded at first transactional
-            // produce); absent = the txn produced nothing here
-            static ByteBuffer pk9, rb9;
-            pidKey(topic, part, pk9);
-            char[12 + KAFKA_MAX_TOPIC + 16] pst = void;
-            immutable pl = pk9.length <= pst.length ? pk9.length : pst.length;
-            pst[0 .. pl] = cast(const(char)[]) pk9.data[0 .. pl];
-            auto pkey = cast(const(char)[]) pst[0 .. pl];
-            char[32] fb = void;
-            immutable fl = snprintf(fb.ptr, fb.length, "txn:%lld", pid);
-            auto tf = cast(const(char)[]) fb[0 .. (fl > 0 ? fl : 0)];
-            long firstOff = -1;
-            {
-                const(char)[][3] a = ["hget", pkey, tf];
-                gKafkaExec(a[], rb9);
-                auto d = rb9.data;
-                if (d.length >= 4 && d[0] == '$' && d[1] != '-')
-                {
-                    size_t i2 = 1;
-                    long blen = 0;
-                    while (i2 < d.length && d[i2] >= '0' && d[i2] <= '9')
-                        blen = blen * 10 + (d[i2++] - '0');
-                    i2 += 2;
-                    long v = 0;
-                    long got = 0;
-                    while (i2 < d.length && d[i2] >= '0' && d[i2] <= '9' && got < blen)
-                    {
-                        v = v * 10 + (d[i2++] - '0');
-                        got++;
-                    }
-                    if (got)
-                        firstOff = v;
-                }
-            }
-            {
-                const(char)[][3] a = ["hdel", pkey, tf];
-                gKafkaExec(a[], rb9);
-            }
-            // control marker record: [0xFE][pid 8B][type i16] (1=commit 0=abort)
-            char[11] ctl = void;
-            ctl[0] = cast(char) 0xFE;
-            foreach (k; 0 .. 8)
-                ctl[1 + k] = cast(char)((pid >> ((7 - k) * 8)) & 0xFF);
-            ctl[9] = 0;
-            ctl[10] = committed ? 1 : 0;
-            static ByteBuffer kb9;
-            partKey(topic, part, kb9);
-            char[8 + KAFKA_MAX_TOPIC + 16] kst = void;
-            immutable kl = kb9.length <= kst.length ? kb9.length : kst.length;
-            kst[0 .. kl] = cast(const(char)[]) kb9.data[0 .. kl];
-            const(char)[][1] one = [cast(const(char)[]) ctl[0 .. 11]];
-            immutable newLen = pushRecords(cast(const(char)[]) kst[0 .. kl], one[]);
-            if (!committed && firstOff >= 0 && newLen >= 0)
-            {
-                // aborted range for Fetch: "pid:firstOffset"
-                char[64] ab = void;
-                immutable al = snprintf(ab.ptr, ab.length, "%lld:%lld", pid, firstOff);
-                char[12 + KAFKA_MAX_TOPIC + 16] xst = void;
-                immutable xn = snprintf(xst.ptr, xst.length, "kafka.txa.%.*s.%d",
-                        cast(int) topic.length, topic.ptr, part);
-                const(char)[][3] a = ["rpush",
-                    cast(const(char)[]) xst[0 .. (xn > 0 ? xn : 0)],
-                    cast(const(char)[]) ab[0 .. (al > 0 ? al : 0)]];
-                gKafkaExec(a[], rb9);
-            }
-            cast(void) base;
-        }
-    }
+    auto group = r.str();
+    immutable short err = !r.ok || !tid.length ? E_INVALID_REQUEST : !authorize(ctx, KRES_TXNID, tid, KOP_WRITE) ? E_TXN_ID_AUTH_FAILED
+        : !authorize(ctx, KRES_GROUP, group, KOP_READ) ? E_GROUP_AUTH_FAILED : fencedAs(txnAddGroup(tid, pid, epoch, group), ver);
     putI32(o, 0); // throttle_time_ms
-    putI16(o, err); // error_code
+    putI16(o, err);
 }
 
-/// TxnOffsetCommit (v0-v2): persist consumer offsets as part of the txn. Same
-/// keyspace as OffsetCommit (kafka.cg.<group>), so OffsetFetch reads them back;
-/// mirrors handleOffsetCommit's interleaved parse+HSET-hop+emit (hop-safe: the
-/// group/topic slices point into the fiber's own request buffer, o is the
-/// per-connection reply buffer, storeGroupOffset's TLS args are consumed before
-/// the park).
-/// TxnOffsetCommit v3+ (flexible): v3 adds generation_id/member_id/
-/// group_instance_id (KIP-447). Persists offsets to kafka.cg.<group> like the
-/// classic path (hop-safe interleave; see handleOffsetCommit).
-private void handleTxnOffsetCommitFlex(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
+/// EndTxn (v0-v2): the partitions get the mark of the end, and the groups their offsets.
+private void handleEndTxn(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
 {
     auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
-    auto tid = r.cstr(); // transactional_id
-    // No top-level error field: the error is per-partition, so a denial must
-    // answer every requested partition (an empty array would read as success).
-    immutable denied = !authorize(ctx, KRES_TXNID, tid, KOP_WRITE);
-    immutable short pErr = denied ? cast(short) 53 : E_NONE; // TXN_ID_AUTH_FAILED
-    auto group = r.cstr();
+    auto tid = r.str();
     immutable pid = r.i64();
     immutable epoch = r.i16();
-    cast(void) r.i32(); // generation_id (v3+)
-    cast(void) r.cstr(); // member_id (v3+)
-    cast(void) r.cstr(); // group_instance_id (nullable, v3+)
-    immutable rawn = r.carrlen();
-    immutable ntopics = rawn < 0 ? 0 : safeCount(rawn);
-    // buffer the offsets at the coordinator: they apply on COMMIT only
-    static ByteBuffer req, rep; // TLS: consumed synchronously by the hop
-    req.clear();
-    req.appendByte(cast(char) KGOP_TXN_OFFSETS);
-    putStr(req, tid);
-    foreach_reverse (k; 0 .. 8)
-        req.appendByte(cast(char)((pid >> (k * 8)) & 0xFF));
-    putI32(req, epoch);
-    putStr(req, group);
-    immutable nOff2 = req.length;
-    putI32(req, 0);
-    int nAll = 0;
-    immutable respStart = o.length;
+    immutable commit = r.i8() != 0;
+    immutable short err = !r.ok || !tid.length ? E_INVALID_REQUEST : !authorize(ctx, KRES_TXNID, tid, KOP_WRITE) ? E_TXN_ID_AUTH_FAILED
+        : fencedAs(txnEnd(tid, pid, epoch, commit), ver);
     putI32(o, 0); // throttle_time_ms
-    immutable tOff = reserveCArrLen(o);
-    int et = 0;
-    foreach (_; 0 .. ntopics)
-    {
-        if (!r.ok || o.length - respStart > KAFKA_MAX_RESP)
-            break;
-        auto topic = r.cstr();
-        immutable rawp = r.carrlen();
-        immutable nparts = rawp < 0 ? 0 : safeCount(rawp);
-        if (!r.ok)
-            break;
-        putCStr(o, topic);
-        immutable pOff = reserveCArrLen(o);
-        int ep = 0;
-        foreach (_2; 0 .. nparts)
-        {
-            if (!r.ok || o.length - respStart > KAFKA_MAX_RESP)
-                break;
-            immutable part = r.i32();
-            immutable off = r.i64();
-            cast(void) r.i32(); // committed_leader_epoch (v2+)
-            auto meta = r.cstr(); // metadata (nullable compact)
-            r.skipTaggedFields(); // partition tagged fields
-            if (!denied && r.ok && validTopic(topic) && part >= 0 && off >= 0)
-            {
-                putStr(req, topic);
-                putI32(req, part);
-                foreach_reverse (k; 0 .. 8)
-                    req.appendByte(cast(char)((off >> (k * 8)) & 0xFF));
-                req.appendByte(meta !is null ? 1 : 0);
-                putStr(req, meta is null ? "" : meta);
-                nAll++;
-            }
-            putI32(o, part);
-            putI16(o, pErr); // error_code (53 when denied)
-            putTaggedFields(o); // partition tagged fields
-            ep++;
-        }
-        r.skipTaggedFields(); // topic tagged fields
-        patchCArrLen(o, pOff, ep);
-        putTaggedFields(o); // topic tagged fields
-        et++;
-    }
-    patchCArrLen(o, tOff, et);
-    putTaggedFields(o); // response tagged fields
-    patchI32(req, nOff2, nAll);
-    if (!denied && tid !is null && tid.length && nAll > 0)
-        cast(void) kgOp(tid, cast(const(ubyte)[]) req.data, rep);
+    putI16(o, err);
 }
 
+/// TxnOffsetCommit (v0-v3, 3 flexible): offsets that the group gets when the transaction is committed.
 private void handleTxnOffsetCommit(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
 {
     auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
-    if (isFlexible(API_TXN_OFFSET_COMMIT, ver)) // v3 flexible
+    immutable flex = isFlexible(API_TXN_OFFSET_COMMIT, ver);
+    const(char)[] text() { return flex ? r.cstr() : r.str(); }
+    int count() { return safeCount(flex ? r.carrlen() : r.i32()); }
+    void tags()
     {
-        handleTxnOffsetCommitFlex(r, ver, o);
-        return;
+        if (flex)
+            r.skipTaggedFields();
     }
-    auto tid = r.str(); // transactional_id
-    // No top-level error field: the error is per-partition, so a denial must
-    // answer every requested partition (an empty array would read as success).
-    immutable denied = !authorize(ctx, KRES_TXNID, tid, KOP_WRITE);
-    immutable short pErr = denied ? cast(short) 53 : E_NONE; // TXN_ID_AUTH_FAILED
-    auto group = r.str();
+
+    auto tid = text();
+    auto group = text();
     immutable pid = r.i64();
     immutable epoch = r.i16();
-    immutable ntopics = safeCount(r.i32());
-    static ByteBuffer req, rep; // TLS: consumed synchronously by the hop
-    req.clear();
-    req.appendByte(cast(char) KGOP_TXN_OFFSETS);
-    putStr(req, tid);
-    foreach_reverse (k; 0 .. 8)
-        req.appendByte(cast(char)((pid >> (k * 8)) & 0xFF));
-    putI32(req, epoch);
-    putStr(req, group);
-    immutable nOff2 = req.length;
-    putI32(req, 0);
-    int nAll = 0;
-    immutable respStart = o.length;
-    putI32(o, 0); // throttle_time_ms
-    immutable tOff = o.length;
-    putI32(o, ntopics);
-    int et = 0;
-    foreach (_; 0 .. ntopics)
+    immutable gen = ver >= 3 ? r.i32() : -1;
+    auto member = ver >= 3 ? text() : null;
+    if (ver >= 3)
+        cast(void) text(); // group_instance_id (nullable)
+    TxnOffset[] offs; // all there are
+    size_t[] upTo;
+    string[] names;
+    foreach (_; 0 .. count())
     {
-        if (!r.ok || o.length - respStart > KAFKA_MAX_RESP)
-            break;
-        auto topic = r.str();
-        immutable nparts = safeCount(r.i32());
+        auto topic = text().idup;
+        foreach (_2; 0 .. count())
+        {
+            TxnOffset x;
+            x.of = TxnPart(topic, r.i32());
+            x.at = r.i64();
+            if (ver >= 2)
+                x.epoch = r.i32(); // committed_leader_epoch
+            x.meta = text().idup;
+            tags();
+            if (!r.ok)
+                break;
+            offs ~= x;
+        }
+        tags();
         if (!r.ok)
             break;
-        putStr(o, topic);
-        immutable pOff = o.length;
-        putI32(o, nparts);
-        et++;
-        int ep = 0;
-        foreach (_2; 0 .. nparts)
-        {
-            if (!r.ok || o.length - respStart > KAFKA_MAX_RESP)
-                break;
-            immutable part = r.i32();
-            immutable off = r.i64();
-            if (ver >= 2)
-                cast(void) r.i32(); // committed_leader_epoch (v2+)
-            auto meta = r.str(); // metadata (nullable)
-            if (!denied && r.ok && validTopic(topic) && part >= 0 && off >= 0)
-            {
-                putStr(req, topic);
-                putI32(req, part);
-                foreach_reverse (k; 0 .. 8)
-                    req.appendByte(cast(char)((off >> (k * 8)) & 0xFF));
-                req.appendByte(meta !is null ? 1 : 0);
-                putStr(req, meta is null ? "" : meta);
-                nAll++;
-            }
-            putI32(o, part);
-            putI16(o, pErr); // error_code (53 when denied)
-            ep++;
-        }
-        patchI32(o, pOff, ep);
+        names ~= topic;
+        upTo ~= offs.length;
     }
-    patchI32(o, tOff, et);
-    patchI32(req, nOff2, nAll);
-    if (!denied && tid !is null && tid.length && nAll > 0)
-        cast(void) kgOp(tid, cast(const(ubyte)[]) req.data, rep);
+    // No top-level error field: the error is per-partition.
+    short err;
+    auto errs = new short[offs.length];
+    if (!tid.length)
+        err = E_INVALID_REQUEST;
+    else if (!authorize(ctx, KRES_TXNID, tid, KOP_WRITE))
+        err = E_TXN_ID_AUTH_FAILED;
+    else if (!authorize(ctx, KRES_GROUP, group, KOP_READ))
+        err = E_GROUP_AUTH_FAILED;
+    else if (!group.length)
+        err = E_INVALID_GROUP;
+    else
+    {
+        TxnOffset[] good;
+        foreach (i, ref x; offs)
+        {
+            errs[i] = !topicHas(x.of.topic, x.of.part) ? E_UNKNOWN_TOPIC : x.meta.length > KAFKA_MAX_META ? E_META_TOO_LARGE : E_NONE;
+            if (!errs[i])
+                good ~= x;
+        }
+        if (gen >= 0 || member.length)
+            err = commitCheck(group, member, gen);
+        if (!err && good.length)
+            err = txnOffsets(tid, pid, epoch, group, good);
+    }
+    void len(int n)
+    {
+        if (flex)
+            putCArrLen(o, n);
+        else
+            putI32(o, n);
+    }
+
+    void end()
+    {
+        if (flex)
+            putTaggedFields(o);
+    }
+
+    putI32(o, 0); // throttle_time_ms
+    len(cast(int) names.length);
+    size_t k;
+    foreach (i, t; names)
+    {
+        if (flex)
+            putCStr(o, t);
+        else
+            putStr(o, t);
+        len(cast(int)(upTo[i] - k));
+        for (; k < upTo[i]; k++)
+        {
+            putI32(o, offs[k].of.part);
+            putI16(o, err ? err : errs[k]);
+            end();
+        }
+        end();
+    }
+    end();
 }
+
+/// May this member of the group commit now?
+private short commitCheck(scope const(char)[] group, scope const(char)[] member, int gen) nothrow @trusted
+{
+    ByteBuffer q, a;
+    q.appendByte(cast(char) KGOP_COMMIT_CHECK);
+    putStr(q, group);
+    putStr(q, member is null ? "" : member);
+    putI32(q, gen);
+    if (!kgOp(group, cast(const(ubyte)[]) q.data, a))
+        return TX_LOAD_FAILED;
+    auto r = Rd(cast(const(ubyte)[]) a.data);
+    immutable e = r.i16();
+    return e == KG_WAIT ? KG_REBALANCE_IN_PROGRESS : e;
+}
+
+/// (for the transactions) The offset of a group that came with one.
+public bool storeTxnOffset(ref const TxnOffset x) nothrow @trusted
+{
+    registerSimpleGroup(x.group);
+    if (!storeGroupOffset(x.group, x.of.topic, x.of.part, x.at))
+        return false;
+    storeGroupMeta(x.group, x.of.topic, x.of.part, x.meta);
+    storeGroupEpoch(x.group, x.of.topic, x.of.part, x.epoch);
+    return true;
+}
+
+/// (for the transactions) The end of one in a partition: the mark, where the aborted messages begin and end, and, if
+/// another producer follows (`fenced`), that this one writes no more. Until the last step readers of committed messages
+/// do not get past its first. Done twice it is right as well.
+public bool completePartition(scope const(char)[] topic, int part, long pid, short epoch, bool commit, bool fenced) nothrow @trusted
+{
+    import core.stdc.stdio : snprintf;
+    import dreads.amqp : settled;
+
+    if (!topicHas(topic, part)) // (deleted in between)
+        return true;
+    immutable base = partBase(topic, part);
+    ByteBuffer kb, pb, rb;
+    partKey(topic, part, kb);
+    pidKey(topic, part, pb);
+    auto pkey = cast(const(char)[]) pb.data;
+    char[32] fb = void;
+    auto open = cast(const(char)[]) fb[0 .. snprintf(fb.ptr, fb.length, "txn:%lld", pid)];
+    const(char)[][3] a = ["hget", pkey, open];
+    gKafkaExec(a[], rb);
+    long first = -1;
+    {
+        auto one = Bulks(cast(const(ubyte)[]) rb.data);
+        const(char)[] s;
+        if (one.next(s))
+            first = plainNumber(s);
+    }
+    // control marker record: [0xFE][pid 8B][type i16] (1=commit 0=abort)
+    char[11] mark = void;
+    mark[0] = cast(char) 0xFE;
+    foreach (k; 0 .. 8)
+        mark[1 + k] = cast(char)(pid >> ((7 - k) * 8) & 0xFF);
+    mark[9] = 0;
+    mark[10] = commit;
+    const(char)[][1] one = [cast(const(char)[]) mark[]];
+    immutable n = pushRecords(cast(const(char)[]) kb.data, one[]);
+    if (n < 0)
+        return false;
+    char[96] vb = void;
+    if (fenced)
+    {
+        char[24] id = void;
+        const(char)[][4] f = ["hset", pkey, cast(const(char)[]) id[0 .. snprintf(id.ptr, id.length, "%lld", pid)],
+            cast(const(char)[]) vb[0 .. snprintf(vb.ptr, vb.length, "%d:0:0:-1", epoch)]];
+        gKafkaExec(f[], rb);
+        if (!rb.length || rb.data[0] == '-')
+            return false;
+    }
+    if (!commit && first >= 0)
+    {
+        ByteBuffer ab;
+        abortedKey(topic, part, ab);
+        const(char)[][3] x = ["rpush", cast(const(char)[]) ab.data,
+            cast(const(char)[]) vb[0 .. snprintf(vb.ptr, vb.length, "%lld:%lld:%lld", pid, first, base + n - 1)]];
+        gKafkaExec(x[], rb);
+        if (!rb.length || rb.data[0] == '-')
+            return false;
+    }
+    settled(); // (the mark before what says that one is missing)
+    const(char)[][3] d = ["hdel", pkey, open];
+    gKafkaExec(d[], rb);
+    return rb.length && rb.data[0] != '-';
+}
+
+private void abortedKey(scope const(char)[] topic, int part, ref ByteBuffer o) @nogc nothrow
+{
+    import core.stdc.stdio : snprintf;
+
+    o.clear();
+    o.append("kafka.txa.");
+    o.append(topic);
+    char[16] nb = void;
+    o.append(nb[0 .. snprintf(nb.ptr, nb.length, ".%d", part)]);
+}
+
+private long plainNumber(scope const(char)[] s) nothrow @nogc pure @safe
+{
+    long x;
+    foreach (c; s)
+        if (c >= '0' && c <= '9')
+            x = x * 10 + (c - '0');
+    return x;
+}
+
+/// An aborted transaction in a partition: the offsets of its first message and of its mark.
+private struct AbortedTxn
+{
+    long pid, first, last;
+}
+
+/// What this thread knows of a partition's: they only get more (until the topic is deleted).
+private struct AbortedOnes
+{
+    AbortedTxn[] all;
+    ulong topics; /// topicsAt() then
+}
+
+private AbortedOnes[string] tAborted;
+
+/// Those that have to do with what is from `from` on. A reader takes all that producer writes from `first` on for
+/// aborted until it meets the mark: one that is over must not be in here.
+private AbortedTxn[] abortedFrom(scope const(char)[] topic, int part, long from) nothrow @trusted
+{
+    import core.stdc.stdio : snprintf;
+
+    ByteBuffer kb, rb;
+    abortedKey(topic, part, kb);
+    auto key = cast(const(char)[]) kb.data;
+    immutable n = partLen(key);
+    if (n == 0)
+        return null;
+    immutable now = topicsAt();
+    auto at = cast(string) key in tAborted;
+    if (at is null || at.topics != now || at.all.length > n)
+    {
+        if (tAborted.length >= 1024)
+            tAborted = null;
+        tAborted[key.idup] = AbortedOnes(null, now);
+        at = cast(string) key in tAborted;
+    }
+    auto all = at.all;
+    if (all.length < n)
+    {
+        char[24] fb = void;
+        const(char)[][4] a = ["lrange", key, cast(const(char)[]) fb[0 .. snprintf(fb.ptr, fb.length, "%zu", all.length)], "-1"];
+        gKafkaExec(a[], rb);
+        auto more = Bulks(cast(const(ubyte)[]) rb.data);
+        const(char)[] s;
+        while (more.next(s))
+        {
+            AbortedTxn x;
+            x.pid = plainNumber(s[0 .. upTo(s, ':')]);
+            s = s[min(s.length, upTo(s, ':') + 1) .. $];
+            x.first = plainNumber(s[0 .. upTo(s, ':')]);
+            s = s[min(s.length, upTo(s, ':') + 1) .. $];
+            x.last = s.length ? plainNumber(s) : long.max; // (of an old version, and not looked through yet)
+            all ~= x;
+        }
+        if (auto again = cast(string) key in tAborted) // (it waited)
+            if (again.topics == now && again.all.length < all.length)
+                again.all = all;
+    }
+    AbortedTxn[] r;
+    foreach (ref x; all)
+        if (x.last >= from)
+            r ~= x;
+    return r;
+}
+
+private size_t min(size_t a, size_t b) nothrow @nogc pure @safe { return a < b ? a : b; }
+
+private size_t upTo(scope const(char)[] s, char c) nothrow @nogc pure @safe
+{
+    foreach (i, x; s)
+        if (x == c)
+            return i;
+    return s.length;
+}
+
+// --- at the start ---------------------------------------------------------
+
+private shared ulong gReadyFor; // the term + 1 for which what follows is done
+
+/// What is known without asking the database every time is asked now: once at the start, or when this node begins to
+/// lead. Whoever comes in between waits.
+public void kafkaReady() nothrow @trusted
+{
+    import core.atomic : cas;
+    import vibe.core.core : sleep;
+    import core.time : msecs;
+
+    enum ulong BUSY = ulong.max;
+    immutable want = (gTxnTerm is null ? 0 : gTxnTerm()) + 1;
+    for (;;)
+    {
+        immutable is_ = atomicLoad(gReadyFor);
+        if (is_ == want)
+            return;
+        if (is_ != BUSY && cas(&gReadyFor, is_, BUSY))
+            break;
+        try
+            sleep(1.msecs);
+        catch (Exception)
+            return;
+    }
+    kafkaAclPrime();
+    ByteBuffer rb;
+    const(char)[][2] a = ["get", "kafka.cut"];
+    gKafkaExec(a[], rb);
+    if (rb.length > 1 && rb.data[0] == '$' && rb.data[1] != '-')
+        atomicOp!"+="(gKafkaTruncEpoch, 1);
+    txnRecover();
+    a = ["get", "kafka.format"];
+    gKafkaExec(a[], rb);
+    if (rb.length > 1 && rb.data[0] == '$' && rb.data[1] == '-')
+        fromOlder();
+    atomicStore(gReadyFor, want);
+}
+
+/// Up to v0.13.17: nobody wrote that there had been transactions, or that messages had been deleted, where the aborted
+/// ones ended, and who was in the middle of one; after a start that was forgotten. Looked up once, in the background;
+/// until then it is as if there were.
+private void fromOlder() nothrow @trusted
+{
+    import vibe.core.core : runTask;
+
+    ByteBuffer rb;
+    const(char)[][2] a = ["hgetall", KAFKA_TOPIC_REGISTRY];
+    gKafkaExec(a[], rb);
+    auto all = Bulks(cast(const(ubyte)[]) rb.data);
+    TxnPart[] topics; // (and how many they have)
+    const(char)[] t, n;
+    while (all.next(t) && all.next(n))
+        topics ~= TxnPart(t.idup, cast(int) plainNumber(n));
+    if (!topics.length)
+    {
+        const(char)[][3] s = ["set", "kafka.format", "2"];
+        gKafkaExec(s[], rb);
+        return;
+    }
+    atomicOp!"+="(gKafkaTruncEpoch, 1);
+    atomicStore(gKafkaTxnSeen, cast(ubyte) 1);
+    try
+        runTask((TxnPart[] x) nothrow { lookThrough(x); }, topics);
+    catch (Exception)
+    {
+    }
+}
+
+private void lookThrough(TxnPart[] topics) nothrow @trusted
+{
+    import vibe.core.core : yield;
+    import core.stdc.stdio : snprintf;
+
+    bool cut, marks;
+    ByteBuffer kb, rb;
+    bool there(scope const(char)[] key)
+    {
+        const(char)[][2] a = ["exists", key];
+        gKafkaExec(a[], rb);
+        return rb.length > 1 && rb.data[0] == ':' && rb.data[1] == '1';
+    }
+
+    foreach (ref t; topics)
+        foreach (p; 0 .. t.part)
+        {
+            baseKey(t.topic, p, kb);
+            cut |= there(cast(const(char)[]) kb.data);
+            pidKey(t.topic, p, kb);
+            if (!there(cast(const(char)[]) kb.data)) // (no producer with an id)
+                continue;
+            // those that nobody is going to end
+            const(char)[][2] h = ["hkeys", cast(const(char)[]) kb.data];
+            gKafkaExec(h[], rb);
+            long[] open;
+            {
+                auto fs = Bulks(cast(const(ubyte)[]) rb.data);
+                const(char)[] f;
+                while (fs.next(f))
+                    if (f.length > 4 && f[0 .. 4] == "txn:")
+                        open ~= plainNumber(f[4 .. $]);
+            }
+            // the marks
+            long[][long] aborts; // by producer
+            partKey(t.topic, p, kb);
+            auto key = (cast(const(char)[]) kb.data).idup;
+            immutable base = partBase(t.topic, p);
+            for (long at;;)
+            {
+                immutable got = rangeRecords(key, at, 4096, (scope const(ubyte)[] b) nothrow{
+                    if (b.length == 11 && b[0] == 0xFE)
+                    {
+                        marks = true;
+                        long pid;
+                        foreach (x; b[1 .. 9])
+                            pid = pid << 8 | x;
+                        if (b[10] == 0)
+                            aborts[pid] ~= base + at;
+                    }
+                    at++;
+                });
+                if (got < 4096)
+                    break;
+                try
+                    yield(); // (long partitions: the others go on)
+                catch (Exception)
+                    return;
+            }
+            foreach (pid; open)
+            {
+                marks = true;
+                cast(void) completePartition(t.topic, p, pid, 0, false, false);
+            }
+            // the list of the aborted ones, each with its end: the last mark of a producer is that of its last one
+            abortedKey(t.topic, p, kb);
+            key = (cast(const(char)[]) kb.data).idup;
+            const(char)[][4] l = ["lrange", key, "0", "-1"];
+            gKafkaExec(l[], rb);
+            AbortedTxn[] old;
+            size_t n;
+            string[] news;
+            {
+                auto fs = Bulks(cast(const(ubyte)[]) rb.data);
+                const(char)[] s;
+                while (fs.next(s))
+                {
+                    n++;
+                    immutable k = upTo(s, ':');
+                    auto rest = s[min(s.length, k + 1) .. $];
+                    if (upTo(rest, ':') < rest.length)
+                        news ~= s.idup;
+                    else
+                        old ~= AbortedTxn(plainNumber(s[0 .. k]), plainNumber(rest));
+                }
+            }
+            if (!old.length)
+                continue;
+            foreach_reverse (ref x; old)
+            {
+                auto m = x.pid in aborts;
+                if (m is null || !m.length || (*m)[$ - 1] < x.first)
+                    continue;
+                char[96] vb = void;
+                news = (cast(const(char)[]) vb[0 .. snprintf(vb.ptr, vb.length, "%lld:%lld:%lld", x.pid, x.first, (*m)[$ - 1])]).idup ~ news;
+                *m = (*m)[0 .. $ - 1];
+            }
+            if (news.length)
+            {
+                const(char)[][] add = ["rpush", key];
+                foreach (s; news)
+                    add ~= s;
+                gKafkaExec(add, rb);
+            }
+            char[24] nb = void;
+            const(char)[][4] trim = ["ltrim", key, cast(const(char)[]) nb[0 .. snprintf(nb.ptr, nb.length, "%zu", n)], "-1"];
+            gKafkaExec(trim[], rb);
+        }
+    topicsChanged(); // (what threads remember of the lists)
+    void note(string key, string what)
+    {
+        const(char)[][3] a = ["set", key, what];
+        gKafkaExec(a[], rb);
+    }
+
+    if (cut)
+        note("kafka.cut", "1");
+    if (marks)
+        note("kafka.txseen", "1");
+    else
+    {
+        const(char)[][2] a = ["get", "kafka.txseen"];
+        atomicStore(gKafkaTxnSeen, cast(ubyte) 0);
+        gKafkaExec(a[], rb); // (somebody may have begun one)
+        if (rb.length > 1 && rb.data[1] != '-')
+            atomicStore(gKafkaTxnSeen, cast(ubyte) 1);
+    }
+    if (rb.length && rb.data[0] != '-')
+        note("kafka.format", "2");
+}
+
 
 /// Read one RESP bulk string `$<len>\r\n<bytes>\r\n` from d at i; advances i.
 /// Returns null on nil (`$-1`) or malformation (and parks i at end).
@@ -4098,7 +4223,8 @@ private void handleFindCoordinator(ref Rd r, short ver, ref ByteBuffer o) nothro
 // partition count. Auto-create is OFF: clients CreateTopics before producing.
 private enum string KAFKA_TOPIC_REGISTRY = "kafka.topics";
 
-private void registerTopic(scope const(char)[] topic, int nparts) nothrow @trusted
+/// `only`: if there is none.
+private void registerTopic(scope const(char)[] topic, int nparts, bool only = false) nothrow @trusted
 {
     import core.stdc.stdio : snprintf;
 
@@ -4107,7 +4233,7 @@ private void registerTopic(scope const(char)[] topic, int nparts) nothrow @trust
     static ByteBuffer rb;
     char[16] nb = void;
     immutable k = snprintf(nb.ptr, nb.length, "%d", nparts);
-    const(char)[][4] a = ["hset", KAFKA_TOPIC_REGISTRY, topic,
+    const(char)[][4] a = [only ? "hsetnx" : "hset", KAFKA_TOPIC_REGISTRY, topic,
         cast(const(char)[]) nb[0 .. (k > 0 ? k : 0)]];
     gKafkaExec(a[], rb);
 }
@@ -4415,7 +4541,7 @@ private void handleDeleteRecords(ref Rd r, short ver, ref ByteBuffer o) nothrow 
             short err = E_NONE;
             if (denied)
                 err = E_CLUSTER_AUTH_FAILED; // answer the error, delete nothing
-            else if (!validTopic(topic) || part < 0)
+            else if (!topicHas(topic, part))
                 err = E_UNKNOWN_TOPIC;
             else
             {
@@ -4491,6 +4617,8 @@ private void handleDeleteRecords(ref Rd r, short ver, ref ByteBuffer o) nothrow 
                             const(char)[][3] a2 = ["set", bkey,
                                 cast(const(char)[]) b2[0 .. n2]];
                             gKafkaExec(a2[], rb2);
+                            const(char)[][3] a3 = ["set", "kafka.cut", "1"]; // (known at the next start)
+                            gKafkaExec(a3[], rb2);
                             atomicOp!"+="(gKafkaTruncEpoch, 1);
                         }
                     }
@@ -5430,25 +5558,27 @@ private void handleDeleteTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
         }
         immutable cnt = np > 0 ? (np > KAFKA_MAX_PARTITIONS ? KAFKA_MAX_PARTITIONS : np)
             : cast(int) KAFKA_PARTITIONS;
-        static ByteBuffer kb2, rb;
-        foreach (p2; 0 .. cnt)
+        ByteBuffer kb, rb;
+        void data()
         {
-            partKey(names[i], p2, kb2);
-            char[8 + KAFKA_MAX_TOPIC + 16] kst = void;
-            immutable kl = kb2.length <= kst.length ? kb2.length : kst.length;
-            kst[0 .. kl] = cast(const(char)[]) kb2.data[0 .. kl];
-            const(char)[][2] a = ["del", cast(const(char)[]) kst[0 .. kl]];
-            gKafkaExec(a[], rb);
+            foreach (p; 0 .. cnt)
+                foreach (key; [&partKey, &pidKey, &abortedKey, &baseKey])
+                {
+                    key(names[i], p, kb);
+                    const(char)[][2] a = ["del", cast(const(char)[]) kb.data];
+                    gKafkaExec(a[], rb);
+                }
         }
-        static ByteBuffer cfgk;
-        topicCfgKey(names[i], cfgk);
-        char[16 + KAFKA_MAX_TOPIC] cst = void;
-        immutable cl = cfgk.length <= cst.length ? cfgk.length : cst.length;
-        cst[0 .. cl] = cast(const(char)[]) cfgk.data[0 .. cl];
-        const(char)[][2] a2 = ["del", cast(const(char)[]) cst[0 .. cl]];
+
+        data();
+        topicCfgKey(names[i], kb);
+        const(char)[][2] a2 = ["del", cast(const(char)[]) kb.data];
         gKafkaExec(a2[], rb);
         const(char)[][3] a3 = ["hdel", KAFKA_TOPIC_REGISTRY, names[i]];
         gKafkaExec(a3[], rb);
+        topicsChanged();
+        data(); // (what came in between: by it the topic would be known again)
+        atomicOp!"+="(gKafkaTruncEpoch, atomicLoad(gKafkaTruncEpoch) ? 1 : 0);
     }
     if (ver >= 1)
         putI32(o, 0); // throttle_time_ms
@@ -5656,8 +5786,8 @@ private void handleMetadata(ref Rd r, short ver, ref ByteBuffer o) nothrow @trus
     // (golib Inspector). Safe to yield here — only fiber-local state (o) is staged.
     if (gKafkaAutoCreate && allowAuto && !all)
         foreach (k, t; topics[0 .. nt])
-            if (tauth[k] && validTopic(t) && mayByRights(ctx, KRES_TOPIC, t, KOP_CREATE))
-                registerTopic(t);
+            if (tauth[k] && validTopic(t) && !topicHas(t, 0) && mayByRights(ctx, KRES_TOPIC, t, KOP_CREATE))
+                registerTopic(t, KAFKA_PARTITIONS, true);
 
     if (ver >= 3)
         putI32(o, 0); // throttle_time_ms
@@ -5752,83 +5882,103 @@ private void pidKey(scope const(char)[] topic, int part, ref ByteBuffer o) @nogc
     o.append(nb[0 .. n]);
 }
 
-/// Sequence/epoch admission for one idempotent batch. NONE = accept;
-/// dupBase >= 0 = exact retry of the last acked batch (ack its offset, store
-/// nothing); 45/47 otherwise.
-private short pidCheck(scope const(char)[] topic, int part, long pid, short epoch,
-        int seq, int cnt, out long dupBase) nothrow @trusted
+/// What a partition knows of a producer: its last batches, newest first. Field `pid` of the hash `kafka.pid.<topic>.<p>`:
+/// "epoch:sequence:count:offset;day;sequence:count:offset;..." (up to v0.13.17: only the first of it).
+private struct PidState
+{
+    static struct Batch
+    {
+        int seq, count;
+        long at;
+    }
+
+    enum KEPT = 5; // as many as a producer sends before it waits for the first answer
+
+    bool known;
+    short epoch;
+    long day; /// since when it is kept: it goes two days after
+    size_t n;
+    Batch[KEPT] batches;
+}
+
+private enum long PID_RENEW_MS = 24 * 3600 * 1000L;
+private enum string PID_KEPT_S = "172800";
+
+private void readPid(scope const(char)[] topic, int part, long pid, out PidState st) nothrow @trusted
 {
     import core.stdc.stdio : snprintf;
 
-    dupBase = -1;
     if (gKafkaExec is null)
-        return E_NONE;
+        return;
     static ByteBuffer kb7, rb;
     pidKey(topic, part, kb7);
     char[24] fb = void;
     immutable fl = snprintf(fb.ptr, fb.length, "%lld", pid);
-    const(char)[][3] a = ["hget", cast(const(char)[]) kb7.data,
-        cast(const(char)[]) fb[0 .. (fl > 0 ? fl : 0)]];
+    const(char)[][3] a = ["hget", cast(const(char)[]) kb7.data, cast(const(char)[]) fb[0 .. fl]];
     gKafkaExec(a[], rb);
-    auto d = rb.data;
-    if (d.length < 4 || d[0] != '$' || d[1] == '-')
+    auto one = Bulks(cast(const(ubyte)[]) rb.data);
+    const(char)[] v;
+    if (!one.next(v))
+        return;
+    size_t i;
+    long number()
+    {
+        bool neg = i < v.length && v[i] == '-';
+        i += neg;
+        long x;
+        for (; i < v.length && v[i] >= '0' && v[i] <= '9'; i++)
+            x = x * 10 + (v[i] - '0');
+        i++; // what is between
+        return neg ? -x : x;
+    }
+
+    st.known = true;
+    st.epoch = cast(short) number();
+    st.batches[0].seq = cast(int) number();
+    st.batches[0].count = cast(int) number();
+    st.batches[0].at = number();
+    st.n = 1;
+    if (i < v.length)
+        st.day = number();
+    for (; i < v.length && st.n < PidState.KEPT; st.n++)
+    {
+        st.batches[st.n].seq = cast(int) number();
+        st.batches[st.n].count = cast(int) number();
+        st.batches[st.n].at = number();
+    }
+}
+
+/// Sequence/epoch admission for one idempotent batch. NONE = accept;
+/// dupBase >= 0 = one of the last batches again (ack its offset, store nothing); 45/47 otherwise.
+private short pidCheck(scope const(char)[] topic, int part, long pid, short epoch,
+        int seq, int cnt, out long dupBase, out PidState st) nothrow @trusted
+{
+    dupBase = -1;
+    readPid(topic, part, pid, st);
+    if (!st.known)
         return E_NONE; // first batch from this pid
-    size_t i2 = 1;
-    long blen = 0;
-    while (i2 < d.length && d[i2] >= '0' && d[i2] <= '9')
-        blen = blen * 10 + (d[i2++] - '0');
-    if (i2 + 2 + blen > d.length)
-        return E_NONE;
-    i2 += 2;
-    auto v = cast(const(char)[]) d[i2 .. i2 + cast(size_t) blen];
-    long[4] parts2;
-    size_t np2, st2;
-    foreach (k, ch; v)
-        if (ch == ':')
-        {
-            if (np2 < 3)
-            {
-                long x = 0;
-                bool neg = st2 < k && v[st2] == '-';
-                foreach (c; v[(neg ? st2 + 1 : st2) .. k])
-                    if (c >= '0' && c <= '9')
-                        x = x * 10 + (c - '0');
-                parts2[np2++] = neg ? -x : x;
-            }
-            st2 = k + 1;
-        }
-    {
-        long x = 0;
-        bool neg = st2 < v.length && v[st2] == '-';
-        foreach (c; v[(neg ? st2 + 1 : st2) .. $])
-            if (c >= '0' && c <= '9')
-                x = x * 10 + (c - '0');
-        parts2[np2++] = neg ? -x : x;
-    }
-    if (np2 != 4)
-        return E_NONE; // malformed state: accept rather than wedge the producer
-    immutable sEpoch = cast(short) parts2[0];
-    immutable lastSeq = cast(int) parts2[1];
-    immutable lastCnt = cast(int) parts2[2];
-    immutable lastBase = parts2[3];
-    if (epoch < sEpoch)
+    if (epoch < st.epoch)
         return E_INVALID_PRODUCER_EPOCH; // fenced zombie
-    if (epoch > sEpoch)
-        return E_NONE; // new epoch resets the sequence
-    immutable int expected = cast(int)(cast(uint) lastSeq + cast(uint) lastCnt);
-    if (seq == expected)
-        return E_NONE;
-    if (seq == lastSeq && cnt == lastCnt)
+    if (epoch > st.epoch)
     {
-        dupBase = lastBase; // exact retry of the last acked batch
-        return E_NONE;
+        st.n = 0;
+        return E_NONE; // new epoch resets the sequence
     }
+    immutable at = st.batches[0].seq + long(st.batches[0].count);
+    if (seq == (at > int.max ? cast(int)(at - int.max - 1) : cast(int) at)) // (after the highest comes 0)
+        return E_NONE;
+    foreach (ref b; st.batches[0 .. st.n])
+        if (seq == b.seq && cnt == b.count && b.count)
+        {
+            dupBase = b.at;
+            return E_NONE;
+        }
     return E_OUT_OF_ORDER_SEQ;
 }
 
 /// Record the last accepted batch for the pid (after a successful append).
 private void pidUpdate(scope const(char)[] topic, int part, long pid, short epoch,
-        int seq, int cnt, long baseOff) nothrow @trusted
+        int seq, int cnt, long baseOff, ref PidState st) nothrow @trusted
 {
     import core.stdc.stdio : snprintf;
 
@@ -5836,15 +5986,34 @@ private void pidUpdate(scope const(char)[] topic, int part, long pid, short epoc
         return;
     static ByteBuffer kb8, rb;
     pidKey(topic, part, kb8);
+    immutable now = unixNow();
+    immutable renew = !st.known || now - st.day >= PID_RENEW_MS || now < st.day;
     char[24] fb = void;
     immutable fl = snprintf(fb.ptr, fb.length, "%lld", pid);
-    char[80] vb = void;
-    immutable vl = snprintf(vb.ptr, vb.length, "%d:%d:%d:%lld", cast(int) epoch,
-            seq, cnt, baseOff);
-    const(char)[][4] a = ["hset", cast(const(char)[]) kb8.data,
-        cast(const(char)[]) fb[0 .. (fl > 0 ? fl : 0)],
-        cast(const(char)[]) vb[0 .. (vl > 0 ? vl : 0)]];
-    gKafkaExec(a[], rb);
+    char[320] vb = void;
+    int vl = snprintf(vb.ptr, vb.length, "%d:%d:%d:%lld;%lld", cast(int) epoch, seq, cnt, baseOff, renew ? now : st.day);
+    foreach (ref b; st.batches[0 .. st.n < PidState.KEPT ? st.n : PidState.KEPT - 1])
+        vl += snprintf(vb.ptr + vl, vb.length - vl, ";%d:%d:%lld", b.seq, b.count, b.at);
+    auto key = cast(const(char)[]) kb8.data;
+    auto field = cast(const(char)[]) fb[0 .. fl];
+    auto value = cast(const(char)[]) vb[0 .. vl];
+    if (renew)
+    {
+        const(char)[][8] a = ["hsetex", key, "EX", PID_KEPT_S, "FIELDS", "1", field, value];
+        gKafkaExec(a[], rb);
+    }
+    else
+    {
+        const(char)[][7] a = ["hsetex", key, "KEEPTTL", "FIELDS", "1", field, value];
+        gKafkaExec(a[], rb);
+    }
+}
+
+private long unixNow() nothrow @trusted
+{
+    import dreads.stream : nowMs;
+
+    return nowMs();
 }
 
 // MessageSet v1 entry on the wire:
@@ -5859,8 +6028,8 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
 {
     auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
     size_t decompUsed = 0; // handler-local per-request decompression budget (was a shared TLS counter)
-    if (ver >= 3)
-        cast(void) r.str(); // transactional_id (nullable) — ignored (no txn support)
+    auto txnId = ver >= 3 ? r.str() : null; // transactional_id (nullable)
+    immutable mayTxn = txnId is null || authorize(ctx, KRES_TXNID, txnId, KOP_WRITE);
     immutable acks = r.i16();
     cast(void) r.i32(); // timeout
     immutable suppress = acks == 0;
@@ -5898,6 +6067,12 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
                 err = E_UNKNOWN_TOPIC;
             else if (!authorize(ctx, KRES_TOPIC, topic, KOP_WRITE))
                 err = E_TOPIC_AUTH_FAILED; // ACL: no WRITE on this topic
+            else if (acks < -1 || acks > 1)
+                err = E_INVALID_REQUIRED_ACKS;
+            else if (!mayTxn)
+                err = E_TXN_ID_AUTH_FAILED;
+            else if (!topicHas(topic, part))
+                err = E_UNKNOWN_TOPIC; // (stored, nobody would ever find it)
             // Compaction gate (KIP-purgatory parity): a compacted topic
             // rejects keyless records with INVALID_RECORD + record_errors.
             // The config HGET hops cross-shard, so it runs HERE — before any
@@ -5930,14 +6105,18 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
                     | (cast(int) records[59] << 8) | records[60];
             }
             long dupBase = -1;
+            PidState pst = void;
+            pst.known = false;
             bool skipStore = false;
             if (err == E_NONE && bPid >= 0 && validTopic(topic) && part >= 0)
             {
-                immutable ie = pidCheck(topic, part, bPid, bEpoch, bSeq, bCount, dupBase);
+                immutable ie = pidCheck(topic, part, bPid, bEpoch, bSeq, bCount, dupBase, pst);
                 if (ie != E_NONE)
                     err = ie;
                 else if (dupBase >= 0)
                     skipStore = true; // exact retry: ack the original offset
+                else if (bAttrs & 0x10)
+                    err = txnId.length ? txnBegins(txnId, topic, part, bPid, bEpoch) : E_INVALID_RECORD;
             }
             int[1024] invIdx = void; // batch indices of keyless records
             size_t ninv = 0;
@@ -6085,14 +6264,7 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
                     // idempotence bookkeeping (post-push: blobArena consumed)
                     if (bPid >= 0)
                     {
-                        pidUpdate(topic, part, bPid, bEpoch, bSeq, bCount, baseOffset);
-                        if ((bAttrs & 0x10) != 0) // transactional batch
-                        {
-                            import core.atomic : atomicStore;
-
-                            atomicStore(gKafkaTxnSeen, cast(ubyte) 1);
-                            txnNoteStart(topic, part, bPid, baseOffset);
-                        }
+                        pidUpdate(topic, part, bPid, bEpoch, bSeq, bCount, baseOffset, pst);
                     }
                 }
             }
@@ -6102,11 +6274,11 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
                 continue; // response ceiling: skip this entry (count is backpatched)
             putI32(o, part);
             putI16(o, err);
-            putI64(o, baseOffset < 0 ? 0 : baseOffset);
+            putI64(o, baseOffset);
             if (ver >= 2)
                 putI64(o, -1); // log_append_time (CreateTime in use)
             if (ver >= 5)
-                putI64(o, 0); // log_start_offset (v5+)
+                putI64(o, err ? -1 : pbase); // log_start_offset (v5+)
             if (ver >= 8)
             {
                 if (err == E_INVALID_RECORD && ninv > 0)
@@ -6227,9 +6399,7 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
             // transactions: zero-cost while gKafkaTxnSeen is 0 (one atomic
             // load); afterwards LSO + aborted ranges hop BEFORE emission
             long lso = hw;
-            long[64] abPids = void;
-            long[64] abOffs = void;
-            size_t nab;
+            AbortedTxn[] aborted;
             bool txnActive;
             {
                 import core.atomic : atomicLoad;
@@ -6239,7 +6409,8 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
             if (txnActive && !bad && ver >= 4)
             {
                 lso = computeLso(topic, part, hw);
-                nab = loadAborted(topic, part, abPids, abOffs);
+                if (isolation == 1)
+                    aborted = abortedFrom(topic, part, fetchOff);
             }
             // read_committed: records are served only BELOW the LSO — data of
             // an OPEN transaction stays invisible until its marker lands
@@ -6253,11 +6424,11 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
                 putI64(o, lso); // last_stable_offset
                 if (ver >= 5)
                     putI64(o, base); // log_start_offset (v5+)
-                putI32(o, cast(int) nab); // aborted_transactions
-                foreach (k2; 0 .. nab)
+                putI32(o, isolation == 1 ? cast(int) aborted.length : -1); // aborted_transactions (null: not asked for)
+                foreach (ref x; aborted)
                 {
-                    putI64(o, abPids[k2]); // producer_id
-                    putI64(o, abOffs[k2]); // first_offset
+                    putI64(o, x.pid); // producer_id
+                    putI64(o, x.first); // first_offset
                 }
                 if (ver >= 11)
                     putI32(o, -1); // preferred_read_replica (v11+): none
@@ -7284,26 +7455,41 @@ private void encodeControlBatch(ref ByteBuffer o, long offset, long pid,
     o.append(cast(const(char)[]) bodyB.data);
 }
 
-/// First transactional produce of a (pid, txn) on a partition records the
-/// txn's first offset (HSETNX: later batches don't move it).
-private void txnNoteStart(scope const(char)[] topic, int part, long pid,
-        long firstOff) nothrow @trusted
+/// Before a batch of a transaction is stored: readers of committed messages do not get past here (or past where its first
+/// one was) until it ends. Written after it, a server that was stopped in between showed the batch as committed.
+private short txnBegins(scope const(char)[] tid, scope const(char)[] topic, int part, long pid, short epoch) nothrow @trusted
 {
     import core.stdc.stdio : snprintf;
+    import dreads.amqp : settled;
 
-    if (gKafkaExec is null)
-        return;
-    static ByteBuffer kb10, rb;
-    pidKey(topic, part, kb10);
+    ByteBuffer pb, kb, rb;
+    pidKey(topic, part, pb);
+    partKey(topic, part, kb);
     char[32] fb = void;
-    immutable fl = snprintf(fb.ptr, fb.length, "txn:%lld", pid);
     char[24] vb = void;
-    immutable vl = snprintf(vb.ptr, vb.length, "%lld", firstOff);
-    const(char)[][4] a = ["hsetnx", cast(const(char)[]) kb10.data,
-        cast(const(char)[]) fb[0 .. (fl > 0 ? fl : 0)],
-        cast(const(char)[]) vb[0 .. (vl > 0 ? vl : 0)]];
+    auto pkey = cast(const(char)[]) pb.data;
+    auto field = cast(const(char)[]) fb[0 .. snprintf(fb.ptr, fb.length, "txn:%lld", pid)];
+    immutable base = partBase(topic, part);
+    immutable end = base + partLen(cast(const(char)[]) kb.data);
+    const(char)[][4] a = ["hsetnx", pkey, field, cast(const(char)[]) vb[0 .. snprintf(vb.ptr, vb.length, "%lld", end)]];
     gKafkaExec(a[], rb);
+    if (rb.length < 2 || rb.data[0] != ':')
+        return TX_LOAD_FAILED;
+    if (rb.data[1] == '0')
+        return E_NONE;
+    // its first one here: is there a transaction at all? (It may have ended while this was on its way; nobody would
+    // ever end another.)
+    immutable err = txnHas(tid, pid, epoch, TxnPart(topic.idup, part));
+    if (err)
+    {
+        const(char)[][3] d = ["hdel", pkey, field];
+        gKafkaExec(d[], rb);
+        return err;
+    }
+    settled();
+    return E_NONE;
 }
+
 
 /// Last stable offset: the smallest first-offset among OPEN transactions on
 /// the partition (fields `txn:<pid>` of the kafka.pid hash), else hw.
@@ -7361,67 +7547,6 @@ private long computeLso(scope const(char)[] topic, int part, long hw) nothrow @t
         }
     }
     return lso;
-}
-
-/// Aborted ranges for the partition into stack arrays; returns the count.
-private size_t loadAborted(scope const(char)[] topic, int part,
-        ref long[64] pids, ref long[64] offs) nothrow @trusted
-{
-    import core.stdc.stdio : snprintf;
-
-    if (gKafkaExec is null)
-        return 0;
-    static ByteBuffer rb;
-    char[12 + KAFKA_MAX_TOPIC + 16] xst = void;
-    immutable xn = snprintf(xst.ptr, xst.length, "kafka.txa.%.*s.%d",
-            cast(int) topic.length, topic.ptr, part);
-    const(char)[][4] a = ["lrange", cast(const(char)[]) xst[0 .. (xn > 0 ? xn : 0)],
-        "0", "-1"];
-    gKafkaExec(a[], rb);
-    auto d = cast(const(char)[]) rb.data;
-    size_t n;
-    if (d.length < 4 || d[0] != '*')
-        return 0;
-    size_t i2 = 1;
-    long cnt = 0;
-    while (i2 < d.length && d[i2] != '\r')
-        cnt = cnt * 10 + (d[i2++] - '0');
-    i2 += 2;
-    foreach (_; 0 .. cnt)
-    {
-        if (n >= pids.length || i2 >= d.length || d[i2] != '$')
-            break;
-        i2++;
-        long bl = 0;
-        while (i2 < d.length && d[i2] != '\r')
-            bl = bl * 10 + (d[i2++] - '0');
-        i2 += 2;
-        if (i2 + bl + 2 > d.length)
-            break;
-        auto v = d[i2 .. i2 + cast(size_t) bl];
-        i2 += cast(size_t) bl + 2;
-        long pv = 0, ov = 0;
-        bool sec = false;
-        foreach (c; v)
-        {
-            if (c == ':')
-            {
-                sec = true;
-                continue;
-            }
-            if (c >= '0' && c <= '9')
-            {
-                if (sec)
-                    ov = ov * 10 + (c - '0');
-                else
-                    pv = pv * 10 + (c - '0');
-            }
-        }
-        pids[n] = pv;
-        offs[n] = ov;
-        n++;
-    }
-    return n;
 }
 
 private void encodeV2BatchFromInternal(ref ByteBuffer o, long baseOffset,

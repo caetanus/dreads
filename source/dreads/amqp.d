@@ -288,7 +288,7 @@ public __gshared bool function() nothrow gManyLogs;
 /// What was put somewhere is in the log before it is taken from where it was, on another shard. (What
 /// another shard has done is in its log when it answers; what this one has, not before its client is
 /// answered.)
-package void settled() @trusted nothrow
+package(dreads) void settled() @trusted nothrow
 {
     if (gManyLogs !is null && gManyLogs() && gAmqpAofFlush !is null)
         gAmqpAofFlush();
