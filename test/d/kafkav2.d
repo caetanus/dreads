@@ -157,6 +157,16 @@ final class Kafka
         return r.num(2);
     }
 
+    /// Delete a topic. The error.
+    long drop(string topic)
+    {
+        auto r = ask(20, 1, be(1, 4) ~ str(topic) ~ be(4000, 4));
+        r.num(4);
+        r.num(4);
+        r.text();
+        return r.num(2);
+    }
+
     /// Write these, acknowledged by all. The offset of the first.
     long produce(string topic, int partition, string[] values)
     {
@@ -199,6 +209,14 @@ final class Kafka
         immutable e = r.num(2);
         p = Producer(id, r.num(8), cast(int) r.num(2));
         return e;
+    }
+
+    /// Who coordinates this group, or this transactional id (FindCoordinator 1). The error.
+    long coordinator(string id, bool transactional)
+    {
+        auto r = ask(10, 1, str(id) ~ (transactional ? "\1" : "\0"));
+        r.num(4);
+        return r.num(2);
     }
 
     private static string head(Producer p) { return str(p.id) ~ be(p.pid, 8) ~ be(p.epoch, 2); }

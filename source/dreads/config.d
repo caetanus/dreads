@@ -65,6 +65,8 @@ public struct Config
     /// route: the broker is not supposed to hide its topology.
     /// Off by default: it changes the topology existing clients see.
     bool kafkaShardPorts = false;
+    /// How often what is older than a topic's retention.ms, or more than its retention.bytes, is looked for.
+    uint kafkaRetentionCheckMs = 10_000;
     /// RESP: shard `s` also listens, alone, on `shardPortBase + s` (0 = off).
     /// The shared `port` keeps spreading connections over every shard for
     /// clients that cannot route; a slot-aware client dials the owner of its
@@ -442,6 +444,12 @@ public bool applyDirective(string name, string value, ref Config cfg) nothrow
         catch (Exception)
             return false;
         return true;
+    case "kafka-retention-check-interval-ms":
+        try
+            cfg.kafkaRetentionCheckMs = value.to!uint;
+        catch (Exception)
+            return false;
+        return cfg.kafkaRetentionCheckMs > 0;
     case "kafka-shard-ports":
         {
             // ASCII fold in place: std.uni.toLower is not nothrow and this

@@ -2485,6 +2485,20 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
                 gTxnTerm = () nothrow @trusted => gReplicator.isLeader ? gReplicator.currentTerm : 0;
             else
                 runTask(() nothrow { kafkaReady(); });
+            runTask(() nothrow {
+                import dreads.kafka : kafkaThrowOld;
+                import vibe.core.core : sleep;
+
+                for (;;)
+                {
+                    try
+                        sleep(gConfig.kafkaRetentionCheckMs.msecs);
+                    catch (Exception)
+                        return;
+                    if (gTxnTerm is null || gTxnTerm() != 0)
+                        kafkaThrowOld();
+                }
+            });
         }
         {
             import core.stdc.stdlib : getenv;
@@ -19061,6 +19075,7 @@ private static immutable CfgMeta[] gCfgMeta = [
     {"kafka-port", "numeric", null, false, 0, 0, ["immutable"]},
     {"kafka-tls-port", "numeric", null, false, 0, 0, ["immutable"]},
     {"kafka-shard-ports", "bool", null, false, 0, 0, ["immutable"]},
+    {"kafka-retention-check-interval-ms", "numeric", null, false, 0, 0, ["immutable"]},
     {"kafka-require-sasl", "bool", null, false, 0, 0, ["immutable"]},
     {"sqs-port", "numeric", null, false, 0, 0, ["immutable"]},
     {"sqs-bind", "string", null, false, 0, 0, ["immutable"]},

@@ -24,6 +24,7 @@ Cluster, and a topic's log survives `kill -9` and replays on boot for free.
 | `kafka-port N` | `--kafka-port=N` | `0` (off) | Kafka listener, e.g. `9092` |
 | `kafka-tls-port N` | `--kafka-tls-port=N` | `0` (off) | Kafka over TLS |
 | `kafka-db N` | `--kafka-db=N` | `20` | its database, out of reach of RESP. Only where an older version was told to use one of 0–15: that number, and the data are taken from there at start |
+| `kafka-retention-check-interval-ms N` | `--kafka-retention-check-interval-ms=N` | `10000` | how often messages past a topic's `retention.ms` or `retention.bytes` are looked for |
 | `kafka-require-sasl yes` | `--kafka-require-sasl=yes` | `no` | every data/admin API needs SASL first |
 | `kafka-super-users ...` | `--kafka-super-users=...` | — | `User:admin,...` — bypass ACL enforcement |
 | `appendonly yes` | `--appendonly=yes` | `no` | persist the log to the AOF |
@@ -105,12 +106,14 @@ golib as the yardsticks. The differences are architectural.
   equivalent here — the committed log is the durability story, and confirm
   durability is everysec (a hard crash forfeits the sub-second AOF tail; a clean
   shutdown loses nothing).
-- **No log compaction, no time/size retention, no truncation.** A partition is an
-  append-only list: earliest offset stays 0 unless you `DeleteRecords`; there is
-  no `cleanup.policy=compact` and no automatic segment aging.
-
-### Not done yet — gaps we will close
-
+- **No log compaction.** `cleanup.policy=compact` is kept and messages without a
+  key are refused, but nothing is compacted.
+- **Retention is message by message, and off unless a topic asks for it.** With
+  `retention.ms` or `retention.bytes` set on a topic whose `cleanup.policy` has
+  `delete` (the default), its oldest messages go; Kafka drops whole segments, so
+  there the last ones stay longer. As in Kafka one that is not old yet keeps those
+  after it, and at least `retention.bytes` stay. Without them a topic keeps all
+  (Kafka: 7 days).
 - **Classic consumer groups only — no KIP-848.** The next-generation
   (broker-side-assignment) consumer group protocol is out of scope; clients use
   the classic client-side-assignment rebalance.

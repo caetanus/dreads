@@ -9,20 +9,8 @@ module dreads.kafka;
 // and the log is durable via the per-shard AOF with zero Kafka-specific
 // persistence code.
 //
-// Protocol strategy: we PIN pre-flexible, pre-RecordBatch API versions —
-// ApiVersions v0, Metadata v1, Produce v2, Fetch v3, ListOffsets v1 — which
-// pairs with the MessageSet v1 record format (magic 1, plain CRC-32): no
-// varints, no CRC32C, no tagged fields. Real clients (kafka-python,
-// librdkafka) negotiate down to these happily; they are the 0.10.x-broker
-// dialect every client still speaks.
-//
-// v1 scope (documented): produce acks 0/1 (treated alike — the write IS
-// applied on the owner before we reply), uncompressed messages only
-// (compressed sets are rejected with CORRUPT_MESSAGE), manual-assignment
-// consumers (no consumer-group APIs yet: FindCoordinator and friends come
-// with v2), no log truncation (earliest offset is always 0), topics
-// auto-exist with KAFKA_PARTITIONS partitions (metadata is STATELESS — no
-// registry, no cross-shard control plane at all).
+// What was thrown away from the front (DeleteRecords, retention.ms, retention.bytes) is counted beside the
+// partition, so every message keeps its number. What is supported, and where it is not as Kafka: KAFKA.md.
 
 import vibe.core.net : TCPConnection;
 import vibe.core.sync : TaskMutex;
@@ -827,6 +815,40 @@ package void timesApply(scope const(char)[] key, long from, long at, ref ByteBuf
     putI64(o, got < PIECE || (found >= 0 && at != long.max) ? -1 : from + PIECE);
     putI64(o, found);
     putI64(o, when);
+}
+
+/// How many messages `oldApply` looks at, and so how many go at once.
+private enum OLD_PIECE = 8192;
+
+/// What may go of a partition, at its home: from the index `from` on, those older than `before` (long.min: that does not matter),
+/// and no more than `spare` bytes of them. To `o`: how many, of how many bytes, and whether there may be more.
+package void oldApply(scope const(char)[] key, long from, long before, long spare, ref ByteBuffer o) nothrow
+{
+    long n, size, good, goodSize;
+    gKafkaFetchRaw(key, from, OLD_PIECE, (scope const(ubyte)[] blob) @nogc nothrow {
+        if (cast(long) blob.length > spare - size)
+            return 1;
+        bool untimed;
+        if (before != long.min && !(blob.length == 11 && blob[0] == 0xFE)) // (the end of a transaction goes with what is before it)
+        {
+            auto rec = parseStoredRec(blob);
+            if (rec.ok && rec.ts >= before)
+                return 1;
+            untimed = !rec.ok || rec.ts < 0; // (and one without a time with what is after it)
+        }
+        n++;
+        size += blob.length;
+        if (!untimed)
+        {
+            good = n;
+            goodSize = size;
+        }
+        return 0;
+    });
+    putI16(o, 0);
+    putI64(o, good);
+    putI64(o, goodSize);
+    o.appendByte(good == OLD_PIECE);
 }
 
 /// The index of the message (-1: none) and its time.
@@ -4816,6 +4838,149 @@ package void cutApply(scope const(char)[] key, long drop, long base, ref ByteBuf
     putI16(o, rb.length && rb.data[0] == '+' ? 0 : 1);
 }
 
+// --- retention.ms and retention.bytes -------------------------------------
+
+/// How many bytes a partition has: what was counted once is not counted again.
+private struct Sized
+{
+    long begin, end, bytes;
+    ulong topics; /// topicsAt() then
+}
+
+/// Every now and then, by one fiber of the whole server (with raft: of who leads): of each topic whose cleanup.policy has
+/// "delete", what is older than retention.ms or more than retention.bytes goes, from the first message on; one that is to stay
+/// keeps those after it. (Kafka does so segment by segment: here each message is one.)
+public void kafkaThrowOld() nothrow @trusted
+{
+    import vibe.core.core : yield;
+
+    static Sized[string] sizes; // (of those with a limit in bytes)
+    static ulong seen;
+    if (gKafkaExec is null || gKafkaCut is null)
+        return;
+    kafkaReady();
+    immutable term = gTxnTerm is null ? 0 : gTxnTerm();
+    ByteBuffer rb;
+    const(char)[][2] a = ["hgetall", KAFKA_TOPIC_REGISTRY];
+    gKafkaExec(a[], rb);
+    TxnPart[] topics; // (and how many they have)
+    {
+        auto all = Bulks(cast(const(ubyte)[]) rb.data);
+        const(char)[] t, n;
+        while (all.next(t) && all.next(n))
+            topics ~= TxnPart(t.idup, cast(int) plainNumber(n));
+    }
+    if (seen != topicsAt())
+    {
+        sizes = null; // (also of those that are no more)
+        seen = topicsAt();
+    }
+    foreach (ref x; topics)
+    {
+        auto conf = topicConfs(x.topic);
+        long of(string name) nothrow
+        {
+            auto v = name in conf;
+            return v is null || !v.length || (*v)[0] == '-' ? -1 : plainNumber(*v);
+        }
+
+        immutable age = of("retention.ms"), keep = of("retention.bytes");
+        if (age < 0 && keep < 0)
+            continue;
+        if (auto policy = "cleanup.policy" in conf)
+        {
+            if (!hasWord(*policy, "delete"))
+                continue;
+        }
+        foreach (p; 0 .. x.part > KAFKA_MAX_PARTITIONS ? KAFKA_MAX_PARTITIONS : x.part)
+        {
+            if (gTxnTerm !is null && gTxnTerm() != term)
+                return; // (another one leads)
+            throwOld(x.topic, p, age, keep, sizes);
+            try
+                yield();
+            catch (Exception)
+                return;
+        }
+    }
+}
+
+private void throwOld(string topic, int part, long age, long keep, ref Sized[string] sizes) nothrow @trusted
+{
+    import dreads.amqp : Names;
+    import dreads.kafkagroup : KGOP_OLD;
+    import vibe.core.core : yield;
+
+    ByteBuffer kb, req, rep;
+    partKey(topic, part, kb);
+    auto key = cast(const(char)[]) kb.data;
+    auto alone = Names(true, key, null); // (what is counted is what goes: the topic is not another one meanwhile)
+    long len, bytes;
+    size_t hops;
+    long base = extent(key, len, hops);
+
+    /// How many may go; false: it is not known.
+    bool look(long from, long before, long spare, out long n, out bool more) nothrow
+    {
+        req.clear();
+        req.appendByte(cast(char) KGOP_OLD);
+        putStr(req, key);
+        putI64(req, from);
+        putI64(req, before);
+        putI64(req, spare);
+        gKafkaGroupHop(key, cast(const(ubyte)[]) req.data, rep);
+        Rd r = Rd(cast(const(ubyte)[]) rep.data);
+        cast(void) r.i16();
+        n = r.i64();
+        bytes = r.i64();
+        more = r.i8() != 0;
+        try
+            yield(); // (each piece is about 1 ms)
+        catch (Exception)
+            return false;
+        return r.ok;
+    }
+
+    long n;
+    bool more = len > 0 && age >= 0;
+    while (more)
+    {
+        if (!look(0, unixNow() - age, long.max, n, more))
+            return;
+        if (n && throwAway(topic, part, base + n) < base + n)
+            return;
+        base += n;
+        len -= n;
+    }
+    if (keep < 0)
+        return;
+    immutable now = topicsAt();
+    Sized s = {base, base, 0, now};
+    if (auto was = topic ~ "/" ~ numText(part) in sizes)
+        if (was.topics == now && was.begin == base && was.end <= base + len)
+            s = *was;
+    do
+    {
+        if (!look(s.end - base, long.min, long.max, n, more))
+            return;
+        s.end += n;
+        s.bytes += bytes;
+    }
+    while (more);
+    more = s.bytes > keep;
+    while (more)
+    {
+        if (!look(0, long.min, s.bytes - keep, n, more))
+            return;
+        if (n && throwAway(topic, part, base + n) < base + n)
+            return;
+        base += n;
+        s.begin = base;
+        s.bytes -= bytes;
+    }
+    sizes[topic ~ "/" ~ numText(part)] = s;
+}
+
 private void handleDeleteRecords(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
 {
     auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
@@ -5038,11 +5203,14 @@ private bool topicCompactedUncached(scope const(char)[] topic) nothrow @trusted
     if (!topicCfgGet(topic, "cleanup.policy", vb))
         return false;
     auto v = cast(const(char)[]) vb.data;
-    // substring scan is enough: "compact" only appears as a policy token
-    if (v.length < 7)
-        return false;
-    foreach (i; 0 .. v.length - 6)
-        if (v[i .. i + 7] == "compact")
+    return hasWord(v, "compact");
+}
+
+/// (of a list whose words were looked at when it was set: none is part of another)
+private bool hasWord(scope const(char)[] list, string word) nothrow @nogc pure @safe
+{
+    for (size_t i; i + word.length <= list.length; i++)
+        if (list[i .. i + word.length] == word)
             return true;
     return false;
 }
@@ -5596,6 +5764,8 @@ private void handleDeleteAcls(ref Rd r, short ver, ref ByteBuffer o) nothrow @tr
 /// Metadata, so "deleted" means "registry + data gone".
 private void handleDeleteTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
 {
+    import dreads.amqp : Names;
+
     auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
     // Denial answers EVERY requested topic (one result per topic is required);
     // an empty array would leave the client with no results to read.
@@ -5636,12 +5806,16 @@ private void handleDeleteTopics(ref Rd r, short ver, ref ByteBuffer o) nothrow @
         void data()
         {
             foreach (p; 0 .. cnt)
+            {
+                partKey(names[i], p, kb);
+                auto alone = Names(true, cast(const(char)[]) kb.data, null); // (see throwOld)
                 foreach (key; [&partKey, &pidKey, &abortedKey, &baseKey])
                 {
                     key(names[i], p, kb);
                     const(char)[][2] a = ["del", cast(const(char)[]) kb.data];
                     gKafkaExec(a[], rb);
                 }
+            }
         }
 
         data();
