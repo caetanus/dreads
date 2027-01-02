@@ -2296,7 +2296,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         import dreads.amqp : gAmqpAofFlush, gManyLogs;
 
         // (raft has one log for all the shards)
-        gManyLogs = () => sharded() && gReplicator is null && myAof().enabled;
+        gManyLogs = () => sharded() && gReplicator is null && aofOn(); // (threads have one log, but what each partition did is written one partition after the other)
         // what a skin confirms is in the log; not only with AMQP on: Kafka and SQS call it too
         gAmqpAofFlush = () nothrow {
             if (gReplicator !is null)

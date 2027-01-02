@@ -200,6 +200,33 @@ private void one(Env e, bool raft, string mode, ushort port, Report rep)
         rep.want(w.id ~ ": the group's place is that of its last committed one", k.committed("g" ~ w.id, "t", 0), highest ? highest : -1);
     }
     rep.want("there were some of both", good > 20 && lost > 5, true);
+    if (mode == "T4" && !raft)
+        inOrder(e.dir ~ format("/ktxn-%d/dreads.aof", port), rep);
+}
+
+/// With threads all is in one file, but what each partition of the keys did goes there one after the other: a stop amid such
+/// a write keeps some of it. So how a transaction ends has to be there before that it has ended in a partition. (Up to
+/// v0.13.17 both went in one write, in any order, and who was stopped amid it showed aborted messages.)
+private void inOrder(string file, Report rep)
+{
+    import std.file : read;
+    import std.regex : matchAll, regex;
+
+    auto log = cast(const(char)[]) (cast(const(ubyte)[]) read(file)).map!(b => cast(char)(b < 128 ? b : 0)).array;
+    string[string] ends; // by producer: how its transaction is to end, as far as the log says
+    size_t seen;
+    foreach (m; log.matchAll(regex(`kafka\.tx\.w\d+\r\n\$1\r\ns\r\n\$\d+\r\n(\d+) \d+ \d+ \d+ (\d) \d|hdel\r\n\$\d+\r\nkafka\.pid\.[^\r]*\r\n\$\d+\r\ntxn:(\d+)`)))
+    {
+        if (m[1].length)
+            ends[m[1].idup] = m[2].idup;
+        else if (auto how = m[3].idup in ends)
+        {
+            seen++;
+            if (*how == "0")
+                return rep.fail(format("in the log the transaction of %s has ended in a partition before it says how it ends", m[3]));
+        }
+    }
+    rep.want(format("ends in the log: %d", seen), seen > 60, true);
 }
 
 /// (a server that just began does not answer at once)
