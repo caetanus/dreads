@@ -2508,7 +2508,8 @@ private void handleOffsetCommit(ref Rd r, short ver, ref ByteBuffer o) nothrow @
         et++;
         // a commit against a topic nobody created/produced answers 3 per
         // partition (0030); the registry is the existence source of truth
-        immutable texists = validTopic(topic) && registeredTopicPartitions(topic) >= 0;
+        size_t probes; // (up to v0.13.17 older clients made topics that are not in it)
+        immutable texists = validTopic(topic) && (registeredTopicPartitions(topic) >= 0 || topicPartitionCount(topic, probes) > 0);
         immutable short topicErr = fenceErr != E_NONE ? fenceErr
             : (texists ? E_NONE : E_UNKNOWN_TOPIC);
         int ep = 0;
@@ -5775,6 +5776,12 @@ private void handleMetadata(ref Rd r, short ver, ref ByteBuffer o) nothrow
         else
             r.ok = true; // tolerate a truncated tail
     }
+    // A topic that is asked for by name begins here, as in the form for newer clients: else it was not there for
+    // those who commit an offset in it, and had as many partitions as had got something so far.
+    if (gKafkaAutoCreate && allowAuto)
+        foreach (t; topics[0 .. nt])
+            if (authorize(ctx, KRES_TOPIC, t, KOP_DESCRIBE) && mayByRights(ctx, KRES_TOPIC, t, KOP_CREATE))
+                registerTopic(t);
 
     // brokers: one per shard when the client routes, else just us
     immutable nbrk = kafkaBrokerCount();

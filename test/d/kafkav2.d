@@ -154,6 +154,33 @@ final class Kafka
         return r.num(8);
     }
 
+    /// A group's place in a partition is this from now on.
+    void commit(string group, string topic, int partition, long offset)
+    {
+        auto r = ask(8, 2, str(group) ~ be(uint.max, 4) ~ str("") ~ be(ulong.max, 8) ~ be(1, 4) ~ str(topic) ~ be(1, 4) ~ be(partition, 4) ~ be(offset, 8) ~ str(""));
+        r.num(4);
+        r.text();
+        r.num(4);
+        r.num(4);
+        immutable e = r.num(2);
+        enforce(e == 0, format("OffsetCommit: error %d", e));
+    }
+
+    /// -1: it has none.
+    long committed(string group, string topic, int partition)
+    {
+        auto r = ask(9, 1, str(group) ~ be(1, 4) ~ str(topic) ~ be(1, 4) ~ be(partition, 4));
+        r.num(4);
+        r.text();
+        r.num(4);
+        r.num(4);
+        immutable at = r.num(8);
+        r.text();
+        immutable e = r.num(2);
+        enforce(e == 0, format("OffsetFetch: error %d", e));
+        return at;
+    }
+
     /// What there is from an offset on (some of it).
     Batch fetch(string topic, int partition, long from)
     {
