@@ -6786,11 +6786,20 @@ private bool kafkaHold(scope const(char)[] key, scope void delegate() nothrow fn
     return true;
 }
 
-/// The number in the string `key`, of which this thread has the partition, or 0.
+/// The number in the string `key`, which is of this thread's shard (threads: of any partition), or 0.
 private long kafkaNumberDirect(scope const(char)[] key) nothrow @trusted
 {
     import dreads.obj : ObjType;
+    import dreads.shard : shardOfSlot;
+    import dreads.slots : keyToSlot;
 
+    immutable take = gThreadsPolicy && !tKafkaHeld; // (also in a kafkaStep: what is looked at is the partition entered, not those held)
+    immutable owner = take ? cast(uint) shardOfSlot(keyToSlot(key)) : 0;
+    if (take)
+        partBegin(owner);
+    scope (exit)
+        if (take)
+            partEnd(owner);
     bool wrong;
     auto ks = sharded() ? myKeyspace2(gConfig.kafkaDb) : &gDbs[gConfig.kafkaDb];
     auto o = ks.lookupTyped(key, ObjType.str, wrong);

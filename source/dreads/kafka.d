@@ -2999,10 +2999,9 @@ public bool completePartition(scope const(char)[] topic, int part, long pid, sho
     mark[9] = 0;
     mark[10] = commit;
     const(char)[][1] one = [cast(const(char)[]) mark[]];
-    immutable n = pushRecords(cast(const(char)[]) kb.data, one[]);
-    if (n < 0)
+    immutable there = storeBatch(cast(const(char)[]) kb.data, -1, 0, 0, 0, one[], true);
+    if (there.err)
         return false;
-    immutable base = partBase(topic, part); // (if messages were thrown away since, a little more than it is: no harm)
     char[96] vb = void;
     if (fenced)
     {
@@ -3018,7 +3017,7 @@ public bool completePartition(scope const(char)[] topic, int part, long pid, sho
         ByteBuffer ab;
         abortedKey(topic, part, ab);
         const(char)[][3] x = ["rpush", cast(const(char)[]) ab.data,
-            cast(const(char)[]) vb[0 .. snprintf(vb.ptr, vb.length, "%lld:%lld:%lld", pid, first, base + n - 1)]];
+            cast(const(char)[]) vb[0 .. snprintf(vb.ptr, vb.length, "%lld:%lld:%lld", pid, first, there.at)]];
         gKafkaExec(x[], rb);
         if (!rb.length || rb.data[0] == '-')
             return false;
@@ -6124,14 +6123,23 @@ private struct Stored
     long at; /// the number of its first message
 }
 
-/// Stores the batch of a producer with an id, unless it is there, and its number with it: one step.
-private Stored storeNumbered(scope const(char)[] key, long pid, short epoch, int seq, int cnt, scope const(char)[][] blobs) nothrow @trusted
+/// Stores a batch and tells its place. Of a producer with an id (`pid`; -1: none): unless it is there, and its number with it.
+/// All is one step: messages may be thrown away the moment before and the moment after. `sure`: the place of one without an id
+/// may be -1 (not known) if something is thrown away for the first time ever in that moment, and not with this.
+private Stored storeBatch(scope const(char)[] key, long pid, short epoch, int seq, int cnt, scope const(char)[][] blobs, bool sure = false) nothrow @trusted
 {
     import dreads.kafkagroup : KGOP_STORE;
 
     Stored r;
+    if (pid < 0 && !sure && atomicLoad(gKafkaTruncEpoch) == 0)
+    {
+        immutable n = pushRecords(key, blobs);
+        if (n >= 0)
+            r = Stored(E_NONE, false, atomicLoad(gKafkaTruncEpoch) ? -1 : n - cast(long) blobs.length);
+        return r;
+    }
     if (gKafkaUnit !is null)
-        return storeInLog(key, pid, epoch, seq, cnt, blobs);
+        return storeInLog(key, pid, epoch, seq, cnt, blobs, sure);
     if (gKafkaStep(key, () nothrow { r = storeHere(key, pid, epoch, seq, cnt, blobs); }))
         return r;
     size_t size = key.length + 64;
@@ -6167,13 +6175,16 @@ private Stored storeHere(scope const(char)[] key, long pid, short epoch, int seq
 {
     Stored r;
     PidState st = void;
-    r.err = pidCheck(key, pid, epoch, seq, cnt, r.at, st);
-    if (r.err)
-        return r;
-    if (r.at >= 0)
+    if (pid >= 0)
     {
-        r.again = true;
-        return r;
+        r.err = pidCheck(key, pid, epoch, seq, cnt, r.at, st);
+        if (r.err)
+            return r;
+        if (r.at >= 0)
+        {
+            r.again = true;
+            return r;
+        }
     }
     immutable n = pushRecords(key, blobs);
     if (n < 0)
@@ -6181,7 +6192,10 @@ private Stored storeHere(scope const(char)[] key, long pid, short epoch, int seq
         r.err = E_CORRUPT;
         return r;
     }
+    r.err = E_NONE;
     r.at = (atomicLoad(gKafkaTruncEpoch) ? baseHere(key) : 0) + n - cast(long) blobs.length;
+    if (pid < 0)
+        return r;
     auto note = PidNote(key, pid, epoch, seq, cnt, r.at, st);
     static ByteBuffer rb; // TLS
     gKafkaExec(note.command, rb);
@@ -6216,7 +6230,7 @@ package void storeApply(scope const(char)[] key, scope const(ubyte)[] rest, ref 
 
 /// (raft) The same as one entry of the log. Where the batch goes is known for sure when it is applied only: what
 /// is written down is the place it has if no others are on their way, and it is there or after it (see placeOf).
-private Stored storeInLog(scope const(char)[] key, long pid, short epoch, int seq, int cnt, scope const(char)[][] blobs) nothrow @trusted
+private Stored storeInLog(scope const(char)[] key, long pid, short epoch, int seq, int cnt, scope const(char)[][] blobs, bool sure) nothrow @trusted
 {
     import dreads.amqp : Names;
 
@@ -6237,36 +6251,61 @@ private Stored storeInLog(scope const(char)[] key, long pid, short epoch, int se
         mine[i + 2] = cast(const(char)[]) own.data[at .. at + b.length];
         at += b.length;
     }
-    auto held = Names(true, cast(const(char)[]) name.data, null); // (the same batch at once on another connection)
+    auto held = Names(pid >= 0, cast(const(char)[]) name.data, null); // (the same batch at once on another connection)
     PidState st = void;
-    r.err = pidCheck(key, pid, epoch, seq, cnt, r.at, st);
-    if (r.err)
-        return r;
-    if (r.at >= 0)
+    if (pid >= 0)
     {
-        r.again = true;
-        r.at = placeOf(key, pid, r.at);
-        return r;
+        r.err = pidCheck(key, pid, epoch, seq, cnt, r.at, st);
+        if (r.err)
+            return r;
+        if (r.at >= 0)
+        {
+            r.again = true;
+            r.at = placeOf(key, pid, r.at);
+            return r;
+        }
     }
-    long len;
-    size_t hops;
-    immutable from = extent(key, len, hops);
-    immutable guess = from + len;
+    ByteBuffer bb;
+    baseKeyOf(key, bb);
+    const(char)[][3] begins = ["incrby", cast(const(char)[]) bb.data, "0"]; // (where it begins at that place of the log)
     r.err = E_CORRUPT;
+    immutable cut = sure || atomicLoad(gKafkaTruncEpoch) != 0; // (else it begins at 0)
+    long guess;
+    if (pid >= 0)
     {
+        long len;
+        size_t hops;
+        guess = extent(key, len, hops);
+        guess += len;
         auto note = PidNote(key, pid, epoch, seq, cnt, guess, st);
-        const(char)[][][2] both = [mine, note.command];
-        if (!gKafkaUnit(both[], rep) || rep.length < 6 || rep.data[0] != '*')
+        const(char)[][][3] all = [mine, note.command, begins[]];
+        if (!gKafkaUnit(all[0 .. cut ? 3 : 2], rep))
+            return r;
+    }
+    else
+    {
+        const(char)[][][2] all = [mine, begins[]];
+        if (!gKafkaUnit(all[0 .. cut ? 2 : 1], rep))
             return r;
     }
     auto d = cast(const(char)[]) rep.data;
-    immutable k = upTo(d, ':');
-    if (k >= d.length || upTo(d, '-') < k) // (the first answer is how many there are now)
+    bool number(out long x) nothrow
+    {
+        immutable k = upTo(d, ':');
+        if (k >= d.length || upTo(d, '-') < k)
+            return false;
+        d = d[k + 1 .. $];
+        x = plainNumber(d[0 .. upTo(d, '\r')]);
+        return true;
+    }
+
+    long n, noted, base; // how many there are now, and where it begins
+    if (!number(n) || (pid >= 0 && !number(noted)) || (cut && !number(base)))
         return r;
-    d = d[k + 1 .. $];
-    immutable n = plainNumber(d[0 .. upTo(d, '\r')]);
-    r.at = (atomicLoad(gKafkaTruncEpoch) ? gone(key) : 0) + n - cast(long) blobs.length;
     r.err = E_NONE;
+    r.at = base + n - cast(long) blobs.length;
+    if (!cut && atomicLoad(gKafkaTruncEpoch)) // (the first time ever, and just now)
+        r.at = pid >= 0 ? placeOf(key, pid, guess) : -1;
     return r;
 }
 
@@ -6274,13 +6313,12 @@ private Stored storeInLog(scope const(char)[] key, long pid, short epoch, int se
 /// producer from there on. -1: nobody knows any more.
 private long placeOf(scope const(char)[] key, long pid, long guess) nothrow @trusted
 {
-    immutable base = gone(key);
-    if (guess < base)
-        return -1;
     ByteBuffer rep;
-    long found = -1;
+    long found = -1, base = gone(key);
     for (long at = guess - base;;)
     {
+        if (at < 0)
+            return -1;
         immutable got = copiedRecords(key, at, 1024, 1 << 20, true, base, rep, (return scope const(ubyte)[] b) nothrow {
             if (found < 0 && b.length > 9 && b[0] == KREC_TAG_PID)
             {
@@ -6292,8 +6330,16 @@ private long placeOf(scope const(char)[] key, long pid, long guess) nothrow @tru
             }
             at++;
         });
-        if (found >= 0 || got <= 0)
+        if (found >= 0)
             return found;
+        if (got <= 0)
+        {
+            immutable now = gone(key);
+            if (now == base)
+                return -1;
+            at += base - now; // (messages were thrown away meanwhile: the same place has another index)
+            base = now;
+        }
     }
 }
 
@@ -6377,7 +6423,6 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
             immutable compacted = err == E_NONE && topicCompacted(topic);
             // log start offset for the reply's baseOffset (epoch-gated: free
             // until a DeleteRecords ever ran) — hops BEFORE the TLS staging
-            bool uncertain;
             immutable pbase = err == E_NONE ? partBase(topic, part) : 0;
             // Idempotent producer (KIP-98): the fixed v2 header carries
             // attributes@21, producerId@43, producerEpoch@51, baseSequence@53,
@@ -6568,39 +6613,22 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
                 auto base = blobArena.data;
                 foreach (k; 0 .. nrec)
                     slices[k] = cast(const(char)[]) base[offs[k * 2] .. offs[k * 2] + offs[k * 2 + 1]];
-                Stored numbered;
-                long newLen;
-                if (bPid >= 0)
-                {
-                    char[8 + KAFKA_MAX_TOPIC + 16] mine = void; // (kb is others' too while this one waits)
-                    immutable kl = kb.length;
-                    mine[0 .. kl] = kb.data.asChars[];
-                    numbered = storeNumbered(mine[0 .. kl], bPid, bEpoch, bSeq, bCount, slices[0 .. nrec]);
-                }
-                else
-                    newLen = pushRecords(kb.data.asChars, slices[0 .. nrec]);
+                char[8 + KAFKA_MAX_TOPIC + 16] mine = void; // (kb is others' too while this one waits)
+                immutable kl = kb.length;
+                mine[0 .. kl] = kb.data.asChars[];
+                immutable stored = storeBatch(mine[0 .. kl], bPid, bEpoch, bSeq, bCount, slices[0 .. nrec]);
                 if (blobArena.capacity > KAFKA_BUF_KEEP)
                     blobArena.trim(KAFKA_BUF_KEEP); // a 64MB set must not pin
                 if (offs.length > 131072)
                     offs = null; // release the scratch after a large set
                 if (slices.length > 65536)
                     slices = null;
-                if (bPid >= 0)
+                err = stored.err;
+                if (err == E_NONE)
                 {
-                    err = numbered.err;
-                    if (err == E_NONE)
-                        baseOffset = numbered.at;
-                    if (err == E_NONE && !numbered.again)
+                    baseOffset = stored.at;
+                    if (!stored.again)
                         atomicOp!"+="(gKafkaProduced, nrec);
-                }
-                else if (newLen < 0)
-                    err = E_CORRUPT;
-                else
-                {
-                    immutable begins = partBase(topic, part);
-                    baseOffset = begins + newLen - cast(long) nrec;
-                    uncertain = begins != pbase; // (messages were thrown away meanwhile, before this or after it?)
-                    atomicOp!"+="(gKafkaProduced, nrec);
                 }
             }
             if (skipStore)
@@ -6609,7 +6637,7 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
                 continue; // response ceiling: skip this entry (count is backpatched)
             putI32(o, part);
             putI16(o, err);
-            putI64(o, uncertain ? -1 : baseOffset);
+            putI64(o, baseOffset);
             if (ver >= 2)
                 putI64(o, -1); // log_append_time (CreateTime in use)
             if (ver >= 5)
@@ -6739,6 +6767,8 @@ private void handleFetch(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
             if (txnActive && !bad && ver >= 4)
             {
                 lso = computeLso(topic, part, hw);
+                if (lso < base) // (the first one of a transaction may be gone)
+                    lso = base;
                 if (isolation == 1)
                     aborted = abortedFrom(topic, part, fetchOff);
             }
@@ -7001,7 +7031,11 @@ private void handleListOffsets(ref Rd r, short ver, ref ByteBuffer o) nothrow
                         start = extent(k, len, hops);
                         off = start + len;
                         if (committed && atomicLoad(gKafkaTxnSeen) != 0) // (the last STABLE one)
+                        {
                             off = computeLso(topic, part, off);
+                            if (off < start)
+                                off = start;
+                        }
                         break;
                     }
                     if (ts == START)

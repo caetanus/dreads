@@ -176,4 +176,78 @@ private void one(Env e, string mode, ushort port, Report rep)
     foreach (k; ks)
         k.close;
     look("at the end");
+
+    // while the first ones are thrown away: each is where it is told to be, also when it is asked for again
+    bool over;
+    int busy;
+    long cuts;
+    void go(void delegate() what)
+    {
+        busy++;
+        runTask((void delegate() w) nothrow {
+            try
+                w();
+            catch (Exception x)
+                try
+                    rep.fail(x.msg);
+                catch (Exception)
+                {
+                }
+            busy--;
+        }, what);
+    }
+
+    void cutter(int p)
+    {
+        auto k = open();
+        scope (exit) k.close;
+        while (!over)
+        {
+            immutable from = k.offset("t", p, -2), to = k.offset("t", p, -1);
+            if (to - from > 200)
+            {
+                immutable low = k.throwAway("t", p, from + 7);
+                if (low != from + 7)
+                    throw new Exception(format("it begins at %d, asked for %d", low, from + 7));
+                cuts++;
+            }
+            else
+                sleep(1.msecs);
+        }
+    }
+
+    void writer(int w)
+    {
+        immutable p = w % PARTS;
+        auto k = open();
+        scope (exit) k.close;
+        foreach (turn; 0 .. 60)
+        {
+            auto mine = values(w, seq[w]);
+            long at, at2;
+            immutable err = k.produceAs(who[w], "t", p, seq[w], mine, at), err2 = k.produceAs(who[w], "t", p, seq[w], mine, at2);
+            seq[w] += EACH;
+            auto b = k.fetch("t", p, at, 1 << 12);
+            if (err || err2 || at2 != at || !b.values.startsWith(mine))
+                throw new Exception(format("writer %d, amid cuts: %s is told to be at %d, again at %d (errors %d %d), and there is %s", w, mine[0], at, at2, err, err2,
+                        b.values.length ? b.values[0] : "nothing"));
+            // and one of nobody in particular
+            immutable at3 = k.produce("t", p, ["z" ~ mine[0]]);
+            b = k.fetch("t", p, at3, 1 << 12);
+            if (!b.values.length || b.values[0] != "z" ~ mine[0])
+                throw new Exception(format("writer %d, amid cuts: z%s is told to be at %d, and there is %s", w, mine[0], at3, b.values.length ? b.values[0] : "nothing"));
+        }
+    }
+
+    foreach (int p; 0 .. PARTS)
+        (int q) { go({ cutter(q); }); }(p);
+    immutable all = busy;
+    foreach (int w; 0 .. WRITERS)
+        (int q) { go({ writer(q); }); }(w);
+    while (busy > all)
+        sleep(1.msecs);
+    over = true;
+    while (busy)
+        sleep(1.msecs);
+    rep.want(format("messages were thrown away (%d times)", cuts), cuts > 100, true);
 }
