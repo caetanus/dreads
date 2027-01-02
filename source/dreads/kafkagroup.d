@@ -23,6 +23,8 @@ import core.time : MonoTime;
 import dreads.mem : ByteBuffer;
 
 // Kafka error codes surfaced by the FSM (wire codes, except KG_WAIT).
+import core.atomic : atomicOp;
+
 public enum short KG_NONE = 0;
 public enum short KG_ILLEGAL_GENERATION = 22;
 public enum short KG_INCONSISTENT_PROTOCOL = 23;
@@ -106,12 +108,37 @@ private struct KgTxn
 }
 
 private KgTxn*[string] tTxns; // TLS: transactional ids owned by THIS shard
-private shared long gKgPidCtr = 5000; // producer-id source for transactional ids
 private enum int TXN_MAX_TIMEOUT_MS = 900_000; // transaction.max.timeout.ms
 private enum size_t KG_TXN_MAX_TPS = 8192; // partitions buffered in one open txn
 private enum size_t KG_TXN_MAX_OFFS = 16384; // offsets buffered in one open txn
 private enum size_t KG_TXN_META_BUDGET = 8 * 1024 * 1024; // buffered-meta byte cap
 private enum int KG_MAX_SESSION_MS = 1_800_000; // group.max.session.timeout.ms
+
+/// An id for a producer, never given before: what a partition holds of one stays there, over a restart and on the next
+/// raft leader, and another that got the same number had its first messages taken for repeated ones: confirmed, and not
+/// stored. Random, and so nobody guesses that of a transaction (only it and the epoch are asked for).
+public long newProducerId() nothrow @trusted
+{
+    import dreads.tls : tlsRandBytes;
+    import std.datetime.systime : Clock;
+
+    union Id
+    {
+        ubyte[8] bytes;
+        long number;
+    }
+
+    Id id;
+    if (!tlsRandBytes(id.bytes[]))
+        try
+            id.number = Clock.currStdTime * 1024 + atomicOp!"+="(gPidsWithoutRandom, 1) % 1024;
+        catch (Exception)
+        {
+        }
+    return id.number & long.max;
+}
+
+private shared uint gPidsWithoutRandom;
 
 /// Monotonic milliseconds (never the per-command frozen wall clock).
 public long kgNowMs() @nogc nothrow @trusted
@@ -823,30 +850,7 @@ public void kgroupApply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @tru
                     return;
                 }
                 t = new KgTxn;
-                // Mint the producer-id from a CSPRNG: a sequential/guessable pid
-                // lets an attacker who knows the transactional.id forge TXN_ADD
-                // (which only checks pid+epoch). pid is opaque to clients and only
-                // compared within one transactional.id, so collisions are benign.
-                long rp;
-                {
-                    import dreads.tls : tlsRandBytes;
-
-                    ubyte[8] pr = void;
-                    if (tlsRandBytes(pr[]))
-                    {
-                        rp = 0;
-                        foreach (bb; pr)
-                            rp = (rp << 8) | bb;
-                        rp &= long.max; // keep it non-negative
-                    }
-                    else
-                    {
-                        import core.atomic : atomicOp;
-
-                        rp = atomicOp!"+="(gKgPidCtr, 1); // fallback: sequential
-                    }
-                }
-                t.pid = rp;
+                t.pid = newProducerId();
                 t.epoch = -1;
                 tTxns[groupName.idup] = t;
             }

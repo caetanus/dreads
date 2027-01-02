@@ -34,7 +34,7 @@ import dreads.kafkagroup : KGOP_JOIN, KGOP_JOIN_POLL, KGOP_SYNC, KGOP_HEARTBEAT,
     KGOP_LEAVE, KGOP_DESCRIBE, KGOP_COMMIT_CHECK, KG_NONE, KG_WAIT,
     KG_ILLEGAL_GENERATION, KG_INCONSISTENT_PROTOCOL, KG_UNKNOWN_MEMBER,
     KG_REBALANCE_IN_PROGRESS, KG_MEMBER_ID_REQUIRED, KGOP_DROP, KGOP_SUBSCRIBED,
-    KGOP_TXN_INIT, KGOP_TXN_ADD, KGOP_TXN_END, KGOP_TXN_OFFSETS;
+    KGOP_TXN_INIT, KGOP_TXN_ADD, KGOP_TXN_END, KGOP_TXN_OFFSETS, newProducerId;
 import core.atomic : atomicLoad, atomicOp;
 import dreads.crc : crc32, crc32c;
 
@@ -2552,7 +2552,6 @@ private void handleOffsetCommit(ref Rd r, short ver, ref ByteBuffer o) nothrow @
 // the two purely by record count). This delivers the exactly-once PRODUCE path
 // the golib Transaction seam exercises; it does NOT implement broker-side
 // producer fencing (the seam's "callback fencing" is enforced client-side).
-private shared long gNextProducerId = 1000; // monotonic id source (atomic)
 
 /// Global "a transaction has ever run" gate: 0 keeps every fetch/produce hot
 /// path at zero extra cost; set on the first transactional produce/EndTxn.
@@ -2625,7 +2624,7 @@ private void handleInitProducerId(ref Rd r, short ver, ref ByteBuffer o) nothrow
     if (tid !is null && tid.length)
         err = txnInit(tid, txnTimeout, pid, epoch);
     else
-        pid = atomicOp!"+="(gNextProducerId, 1);
+        pid = newProducerId();
     if (flex)
     {
         putI32(o, 0); // throttle_time_ms
@@ -5528,28 +5527,50 @@ private void metaTopicParts(scope const(char)[] t, ref int np, ref short terr,
         np = KAFKA_MAX_PARTITIONS;
 }
 
-/// Metadata v9+ (flexible dialect: compact strings/arrays + tagged fields).
-private void handleMetadataFlex(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
+/// Metadata v0-v9, both dialects in one: versions 0 to 8 write lengths of 2 and 4 bytes, 9 compact ones with tagged fields.
+private void handleMetadata(ref Rd r, short ver, ref ByteBuffer o) nothrow @trusted
 {
     auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
     auto advPort = tKafkaAdvPort; // stack-capture: per-request advertised port (read after hops below)
-    // request: topics COMPACT array of { name compact-string, TAGGED_FIELDS };
-    // then allow_auto_topic_creation + include_*_authorized_operations bools.
-    immutable rawn = r.carrlen(); // -1 = null array (all topics)
-    immutable ntopics = rawn < 0 ? 0 : safeCount(rawn);
-    const(char)[][512] topics; // all-topics window: a full-suite run registers hundreds
+    immutable flex = isFlexible(API_METADATA, ver);
+    void count(int n)
+    {
+        if (flex)
+            putCArrLen(o, n);
+        else
+            putI32(o, n);
+    }
+
+    void text(scope const(char)[] s)
+    {
+        if (flex)
+            putCStr(o, s);
+        else
+            putStr(o, s);
+    }
+
+    void tags()
+    {
+        if (flex)
+            putTaggedFields(o);
+    }
+
+    // request: topics array of names; then allow_auto_topic_creation (v4+) + include_*_authorized_operations (v8+) bools.
+    immutable rawn = flex ? r.carrlen() : r.i32();
+    immutable all = rawn < 0 || (ver == 0 && rawn == 0); // (no list; before v1 that was an empty one)
+    immutable ntopics = all ? 0 : safeCount(rawn);
+    const(char)[][] topics;
     size_t nt = 0;
     // FIBER-LOCAL (not static): topics[] slices point INTO this buffer and are
     // read across registerTopic's cross-shard park below. A shared TLS buffer
     // would be clobbered by a sibling all-topics Metadata during that park.
-    ByteBuffer allBuf; // SMEMBERS reply for the all-topics form
-    if (rawn < 0 && gKafkaExec !is null)
+    ByteBuffer allBuf; // HKEYS reply for the all-topics form
+    if (all && gKafkaExec !is null)
     {
         // all-topics request: list the produce-time registry (kafka.topics).
-        allBuf.clear();
         const(char)[][2] aq = ["hkeys", KAFKA_TOPIC_REGISTRY];
         gKafkaExec(aq[], allBuf);
-        // parse *N\r\n($L\r\n<member>\r\n)* into the same topics[] window
+        // parse *N\r\n($L\r\n<member>\r\n)* into topics[]
         auto d = cast(const(char)[]) allBuf.data;
         size_t i = 0;
         if (i < d.length && d[i] == '*')
@@ -5559,6 +5580,7 @@ private void handleMetadataFlex(ref Rd r, short ver, ref ByteBuffer o) nothrow @
             while (i < d.length && d[i] != '\r')
                 n2 = n2 * 10 + (d[i++] - '0');
             i += 2;
+            topics = new const(char)[][cast(size_t) n2];
             foreach (_k; 0 .. n2)
             {
                 if (i >= d.length || d[i] != '$')
@@ -5572,129 +5594,116 @@ private void handleMetadataFlex(ref Rd r, short ver, ref ByteBuffer o) nothrow @
                     break;
                 auto m = d[i .. i + cast(size_t) ln];
                 i += cast(size_t) ln + 2;
-                if (nt < topics.length && validTopic(m) && mayByRights(ctx, KRES_TOPIC, m, KOP_DESCRIBE))
+                if (validTopic(m) && mayByRights(ctx, KRES_TOPIC, m, KOP_DESCRIBE))
                     topics[nt++] = m;
             }
         }
     }
-    foreach (_; 0 .. ntopics)
+    else if (ntopics)
     {
-        if (!r.ok)
-            break;
-        auto t = r.cstr();
-        r.skipTaggedFields(); // per-topic tagged fields
-        if (nt < topics.length && t !is null && t.length)
+        topics = roomFor!(const(char)[])(r, ntopics);
+        bool[const(char)[]] seen; // a repeated name must not multiply the probes
+        foreach (_; 0 .. ntopics)
         {
-            bool dup = false;
-            foreach (k; 0 .. nt)
-                if (topics[k] == t)
-                {
-                    dup = true;
-                    break;
-                }
-            if (!dup)
-                topics[nt++] = t; // invalid names STAY: emitted with error 17
+            if (!r.ok || nt == topics.length)
+                break;
+            auto t = flex ? r.cstr() : r.str();
+            if (flex)
+                r.skipTaggedFields(); // per-topic tagged fields
+            if (!r.ok || !t.length)
+                continue;
+            try
+            {
+                if (ntopics > 1 && t in seen)
+                    continue;
+                if (ntopics > 1)
+                    seen[cast(string) t] = true;
+            }
+            catch (Exception)
+            {
+            }
+            topics[nt++] = t; // invalid names STAY: emitted with error 17
         }
     }
     size_t metaProbes = 0; // handler-local per-request probe budget (was TLS)
     // v4+ request flag: consumers with allow.auto.create.topics=false ask for
     // metadata WITHOUT creating (KIP-361, test 0109). Default true when the
     // read fails (truncated request) — the historic behavior.
-    bool allowAuto = true; // handler-local (was TLS tMetaAllowAuto)
-    bool wantTopicAuthz = false;
-    bool wantClusterAuthz = false;
-    if (r.ok)
+    bool flag(bool otherwise)
     {
-        immutable aat = r.i8();
+        if (!r.ok)
+            return otherwise;
+        immutable b = r.i8();
         if (r.ok)
-            allowAuto = aat != 0;
-        else
-            r.ok = true; // flag absent: tolerate (header-only probes)
+            return b != 0;
+        r.ok = true; // absent: tolerate (header-only probes)
+        return otherwise;
     }
-    if (r.ok && ver <= 10)
-    {
-        if (ver >= 8 && ver <= 10)
-        {
-            immutable ica = r.i8(); // include_cluster_authorized_operations
-            if (r.ok)
-                wantClusterAuthz = ica != 0;
-        }
-        immutable ita = r.i8(); // include_topic_authorized_operations (v8+)
-        if (r.ok)
-            wantTopicAuthz = ita != 0;
-        else
-            r.ok = true;
-    }
-    // Per-topic DESCRIBE authorization for EXPLICIT requests (rawn>=0). The
-    // all-topics enumeration (rawn<0, the bootstrap/discovery path) is left
-    // ungated so that flow is never broken. No-op when gKafkaAclActive==0.
-    bool[512] tauth = true;
-    immutable perTopicAuthz = rawn >= 0;
-    if (perTopicAuthz)
-        foreach (k; 0 .. nt)
-            tauth[k] = authorize(ctx, KRES_TOPIC, topics[k], KOP_DESCRIBE);
+
+    immutable allowAuto = ver < 4 || flag(true);
+    immutable wantClusterAuthz = ver >= 8 && flag(false); // (v8..v10)
+    immutable wantTopicAuthz = ver >= 8 && flag(false);
+    // Per-topic DESCRIBE authorization for EXPLICIT requests; the list of all has only those one may see.
+    // No-op when gKafkaAclActive==0.
+    auto tauth = new bool[nt];
+    foreach (k, t; topics[0 .. nt])
+        tauth[k] = all || authorize(ctx, KRES_TOPIC, t, KOP_DESCRIBE);
     // The explicit-topic Metadata request is Kafka's auto-create moment:
-    // register each VALID requested topic so the all-topics form lists it —
-    // but ONLY when BOTH the broker mode and the request allow it (and the
-    // principal is authorized). Registry mode (DREADS_KAFKA_AUTOCREATE=false)
-    // must keep a merely-queried topic MISSING (golib Inspector).
-    // Safe to yield here — only fiber-local state (o) is staged.
-    if (gKafkaAutoCreate && allowAuto)
+    // register each VALID requested topic so the all-topics form lists it and a
+    // commit of offsets knows it — but ONLY when BOTH the broker mode and the
+    // request allow it (and the principal is authorized). Registry mode
+    // (DREADS_KAFKA_AUTOCREATE=false) must keep a merely-queried topic MISSING
+    // (golib Inspector). Safe to yield here — only fiber-local state (o) is staged.
+    if (gKafkaAutoCreate && allowAuto && !all)
         foreach (k, t; topics[0 .. nt])
             if (tauth[k] && validTopic(t) && mayByRights(ctx, KRES_TOPIC, t, KOP_CREATE))
                 registerTopic(t);
 
-    putI32(o, 0); // throttle_time_ms
+    if (ver >= 3)
+        putI32(o, 0); // throttle_time_ms
     // brokers: one per shard when the client routes, else just us
     immutable nbrk = kafkaBrokerCount();
-    putCArrLen(o, cast(int) nbrk);
+    count(cast(int) nbrk);
     foreach (b; 0 .. nbrk)
     {
         putI32(o, cast(int) b); // node_id == shard id
-        putCStr(o, gKafkaHost);
+        text(gKafkaHost);
         // Single-broker topology keeps the BASE port: the dedicated ports only
         // exist when shard-ports is on, and advertising one that was never
         // bound leaves the client retrying a dead node forever.
         putI32(o, nbrk > 1 ? advPort + 1 + cast(int) b : advPort);
-        putCStrNull(o, null, true); // rack: null
-        putTaggedFields(o); // broker tagged fields
+        if (flex)
+            putCStrNull(o, null, true); // rack: null
+        else if (ver >= 1)
+            putI16(o, -1);
+        tags(); // broker tagged fields
     }
-    putCStrNull(o, "dreads-cluster", false); // cluster_id (0063/0121 read it)
-    putI32(o, 0); // controller_id
+    if (ver >= 2)
+        text("dreads-cluster"); // cluster_id (0063/0121 read it)
+    if (ver >= 1)
+        putI32(o, 0); // controller_id
     // topics
-    putCArrLen(o, cast(int) nt);
+    count(cast(int) nt);
+    // INT32_MIN = "not requested"; else the full topic-op set the
+    // DescribeTopics admin test expects (ALTER, ALTER_CONFIGS, CREATE,
+    // DELETE, DESCRIBE, DESCRIBE_CONFIGS, READ, WRITE)
+    enum int TOPIC_OPS = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6)
+        | (1 << 7) | (1 << 8) | (1 << 10) | (1 << 11);
     foreach (k, t; topics[0 .. nt])
     {
-        if (!tauth[k])
-        {
-            // unauthorized explicit topic: per-topic error 29 (no partitions).
-            putI16(o, E_TOPIC_AUTH_FAILED);
-            putCStr(o, t);
-            o.appendByte(0); // is_internal
-            putCArrLen(o, 0); // no partitions
-            putI32(o, wantTopicAuthz ? 0 : int.min); // authorized_operations
-            putTaggedFields(o);
-            continue;
-        }
-        if (!validTopic(t))
-        {
-            // requested-but-illegal name: report it WITH error 17 — filtering
-            // it out left producers retrying metadata forever (librdkafka 0057).
-            putI16(o, E_INVALID_TOPIC);
-            putCStr(o, t);
-            o.appendByte(0); // is_internal
-            putCArrLen(o, 0); // no partitions
-            putI32(o, -2147483648);
-            putTaggedFields(o);
-            continue;
-        }
         int np;
         short terr;
-        metaTopicParts(t, np, terr, allowAuto, metaProbes);
+        if (!tauth[k])
+            terr = E_TOPIC_AUTH_FAILED;
+        else if (!validTopic(t)) // filtering it out left producers retrying metadata forever (librdkafka 0057)
+            terr = E_INVALID_TOPIC;
+        else
+            metaTopicParts(t, np, terr, allowAuto, metaProbes);
         putI16(o, terr);
-        putCStr(o, t);
-        o.appendByte(0); // is_internal = false
-        putCArrLen(o, np);
+        text(t);
+        if (ver >= 1)
+            o.appendByte(0); // is_internal = false
+        count(np);
         foreach (int p2; 0 .. np)
         {
             // The partition's leader is the shard that OWNS its log, so a
@@ -5704,157 +5713,27 @@ private void handleMetadataFlex(ref Rd r, short ver, ref ByteBuffer o) nothrow @
             putI16(o, E_NONE);
             putI32(o, p2); // partition_index
             putI32(o, lead); // leader_id
-            putI32(o, 0); // leader_epoch (v7+)
-            putCArrLen(o, 1); // replica_nodes
+            if (ver >= 7)
+                putI32(o, 0); // leader_epoch
+            count(1); // replica_nodes
             putI32(o, lead);
-            putCArrLen(o, 1); // isr_nodes
+            count(1); // isr_nodes
             putI32(o, lead);
-            putCArrLen(o, 0); // offline_replicas (v5+): none
-            putTaggedFields(o); // partition tagged fields
+            if (ver >= 5)
+                count(0); // offline_replicas: none
+            tags(); // partition tagged fields
         }
-        // INT32_MIN = "not requested"; else the full topic-op set the
-        // DescribeTopics admin test expects (ALTER, ALTER_CONFIGS, CREATE,
-        // DELETE, DESCRIBE, DESCRIBE_CONFIGS, READ, WRITE)
-        enum int TOPIC_OPS = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6)
-            | (1 << 7) | (1 << 8) | (1 << 10) | (1 << 11);
-        putI32(o, wantTopicAuthz ? TOPIC_OPS : int.min); // (v8+)
-        putTaggedFields(o); // topic tagged fields
+        if (ver >= 8)
+            putI32(o, !wantTopicAuthz ? int.min : tauth[k] ? (terr == E_NONE ? TOPIC_OPS : int.min) : 0);
+        tags(); // topic tagged fields
     }
     // cluster ops when requested: ALTER, ALTER_CONFIGS, CLUSTER_ACTION,
     // CREATE, DESCRIBE, DESCRIBE_CONFIGS, IDEMPOTENT_WRITE (0081)
     enum int CLUSTER_OPS = (1 << 5) | (1 << 7) | (1 << 8) | (1 << 9)
         | (1 << 10) | (1 << 11) | (1 << 12);
-    putI32(o, wantClusterAuthz ? CLUSTER_OPS : int.min); // (v8..v10)
-    putTaggedFields(o); // response-level tagged fields
-}
-
-private void handleMetadata(ref Rd r, short ver, ref ByteBuffer o) nothrow
-{
-    auto ctx = tKafkaCtx; // stack-capture: authz principal, immune to sibling clobber across hops
-    auto advPort = tKafkaAdvPort; // captured at top for symmetry with the flex path. The classic
-    // broker block below is emitted BEFORE any parking hop, so this is defensive (future-proofs
-    // against a hop being inserted ahead of the broker array), not a fix for a live clobber.
-    if (isFlexible(API_METADATA, ver))
-    {
-        handleMetadataFlex(r, ver, o);
-        return;
-    }
-    // request: [topics: array of string] (null/empty = all — we answer only
-    // named topics; a fresh producer always names what it wants)
-    immutable ntopics = safeCount(r.i32());
-    // STACK-local (not TLS static): topicPartitionCount below hops cross-shard
-    // and YIELDS, and a shared static would be clobbered by another connection's
-    // handleMetadata during the park (its topic slices would replace ours). The
-    // slices point into the request buffer, which this fiber owns across the yield.
-    const(char)[][512] topics; // all-topics window: a full-suite run registers hundreds
-    size_t nt = 0;
-    foreach (_; 0 .. ntopics)
-    {
-        if (!r.ok)
-            break;
-        auto t = r.str();
-        if (nt < topics.length && t !is null && validTopic(t))
-        {
-            bool dup = false;
-            foreach (k; 0 .. nt)
-                if (topics[k] == t)
-                {
-                    dup = true; // dedup: a repeated name must not multiply the probes
-                    break;
-                }
-            if (!dup)
-                topics[nt++] = t;
-        }
-    }
-    size_t metaProbes = 0; // handler-local per-request probe budget (was TLS)
-    bool allowAuto = true; // handler-local (was TLS tMetaAllowAuto)
-    if (ver >= 4 && r.ok)
-    {
-        immutable aat = r.i8(); // allow_auto_topic_creation (v4+)
-        if (r.ok)
-            allowAuto = aat != 0;
-        else
-            r.ok = true; // tolerate a truncated tail
-    }
-    // A topic that is asked for by name begins here, as in the form for newer clients: else it was not there for
-    // those who commit an offset in it, and had as many partitions as had got something so far.
-    if (gKafkaAutoCreate && allowAuto)
-        foreach (t; topics[0 .. nt])
-            if (authorize(ctx, KRES_TOPIC, t, KOP_DESCRIBE) && mayByRights(ctx, KRES_TOPIC, t, KOP_CREATE))
-                registerTopic(t);
-
-    // brokers: one per shard when the client routes, else just us
-    immutable nbrk = kafkaBrokerCount();
-    putI32(o, cast(int) nbrk);
-    foreach (b; 0 .. nbrk)
-    {
-        putI32(o, cast(int) b); // node_id == shard id
-        putStr(o, gKafkaHost);
-        putI32(o, nbrk > 1 ? advPort + 1 + cast(int) b : advPort); // base when unsharded
-        if (ver >= 1)
-            putI16(o, -1); // rack: null
-    }
-    if (ver >= 2)
-    {
-        // cluster_id (nullable string): a real id — clusterid tests read it
-        enum cid = "dreads-cluster";
-        putI16(o, cast(short) cid.length);
-        o.append(cid);
-    }
-    if (ver >= 1)
-        putI32(o, 0); // controller_id
-    // topics — STATELESS: every named topic exists with KAFKA_PARTITIONS
-    putI32(o, cast(int) nt);
-    foreach (t; topics[0 .. nt])
-    {
-        // Per-topic DESCRIBE authorization: Kafka surfaces topic authz as a
-        // per-topic error INSIDE the array (never a blanket denial). Classic
-        // Metadata answers only explicitly-named topics, so an unauthorized
-        // name is reported with error 29. No-op when gKafkaAclActive==0.
-        if (!authorize(ctx, KRES_TOPIC, t, KOP_DESCRIBE))
-        {
-            putI16(o, E_TOPIC_AUTH_FAILED); // 29
-            putStr(o, t);
-            if (ver >= 1)
-                o.appendByte(0); // is_internal
-            putI32(o, 0); // no partitions
-            continue;
-        }
-        immutable reg = registeredTopicPartitions(t); // -1 if not created
-        int np;
-        short terr = E_NONE;
-        if (reg >= 0)
-            np = reg; // created topic: exact registered partition count
-        else
-        {
-            np = topicPartitionCount(t, metaProbes); // glob: 0 if empty
-            if (np == 0)
-            {
-                if (gKafkaAutoCreate && allowAuto)
-                    np = cast(int) KAFKA_PARTITIONS; // auto-exist (compat default)
-                else
-                    terr = E_UNKNOWN_TOPIC; // registry mode / request said no
-            }
-        }
-        if (np > KAFKA_MAX_PARTITIONS)
-            np = KAFKA_MAX_PARTITIONS; // defense-in-depth vs a huge registered count
-        putI16(o, terr);
-        putStr(o, t);
-        if (ver >= 1)
-            o.appendByte(0); // is_internal = false
-        putI32(o, np);
-        foreach (int p2; 0 .. np)
-        {
-            immutable lead = nbrk > 1 ? cast(int) kafkaPartOwner(t, p2) : 0;
-            putI16(o, E_NONE);
-            putI32(o, p2);
-            putI32(o, lead); // leader: the shard that owns this partition's log
-            putI32(o, 1); // replicas
-            putI32(o, lead);
-            putI32(o, 1); // isr
-            putI32(o, lead);
-        }
-    }
+    if (ver >= 8)
+        putI32(o, wantClusterAuthz ? CLUSTER_OPS : int.min); // (v8..v10)
+    tags(); // response-level tagged fields
 }
 
 // --- idempotent-producer state (KIP-98 T1; see KAFKA-TXN-PLAN.md) ----------
