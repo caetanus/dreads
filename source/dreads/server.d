@@ -2438,7 +2438,7 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
     if (gConfig.kafkaPort != 0)
     {
         import dreads.kafka : serveKafkaClient, gKafkaExec, gKafkaPort, gKafkaTlsPort, gKafkaRequireSasl, gKafkaSuperUsers,
-            gKafkaCut, gKafkaFetchRaw, gKafkaHold, gKafkaLenRaw, gKafkaNumberRaw;
+            gKafkaCut, gKafkaFetchRaw, gKafkaStep, gKafkaUnit, gKafkaHold, gKafkaLenRaw, gKafkaNumberRaw;
 
         gKafkaExec = (scope const(char)[][] args, ref ByteBuffer reply) nothrow {
             amqpDataExec(args, reply, cast(int) gConfig.kafkaDb); // generic exec, Kafka's db
@@ -2458,6 +2458,9 @@ public int runServer(ushort port, const(char)[] aofPath = null, const(char)[] lo
         gKafkaLenRaw = &kafkaLenDirect;
         gKafkaNumberRaw = &kafkaNumberDirect;
         gKafkaCut = &kafkaCut;
+        gKafkaStep = &kafkaStep;
+        if (gReplicator !is null)
+            gKafkaUnit = &kafkaUnit;
         {
             import dreads.amqp : gAmqpMayWait;
 
@@ -6801,6 +6804,49 @@ private long kafkaNumberDirect(scope const(char)[] key) nothrow @trusted
     return n;
 }
 
+/// See gKafkaUnit.
+private bool kafkaUnit(scope const(char)[][][] commands, ref ByteBuffer o) nothrow @trusted
+{
+    ByteBuffer unit, one;
+    size_t size = 64;
+    foreach (c; commands)
+        foreach (x; c)
+            size += x.length + 16;
+    cast(void) unit.freeSpace(size);
+    repArrayHeader(unit, 2 + commands.length);
+    repBulk(unit, "MULTI");
+    repBulk(unit, "");
+    foreach (c; commands)
+    {
+        one.clear();
+        repArrayHeader(one, c.length);
+        foreach (x; c)
+            repBulk(one, x);
+        repBulk(unit, cast(const(char)[]) one.data);
+    }
+    return skinWrite(unit.data, gConfig.kafkaDb, o) && o.length && o.data[0] == '*';
+}
+
+/// See gKafkaStep.
+private bool kafkaStep(scope const(char)[] key, scope void delegate() nothrow fn) nothrow @trusted
+{
+    import dreads.shard : tShard, shardOfSlot;
+    import dreads.slots : keyToSlot;
+
+    if (gThreadsPolicy)
+    {
+        immutable all = 1UL << cast(uint) shardOfSlot(keyToSlot(key));
+        partOuterLock(all);
+        fn();
+        partOuterUnlock();
+        return true;
+    }
+    if (sharded() && cast(uint) shardOfSlot(keyToSlot(key)) != tShard)
+        return false;
+    fn();
+    return true;
+}
+
 /// See gKafkaCut.
 private bool kafkaCut(scope const(char)[] key, scope const(char)[] baseKey, long drop, long base) nothrow @trusted
 {
@@ -6813,25 +6859,11 @@ private bool kafkaCut(scope const(char)[] key, scope const(char)[] baseKey, long
     ByteBuffer o;
     if (gReplicator !is null)
     {
-        // one entry of the log
-        ByteBuffer unit, one;
-        char[24] n = void;
-        repArrayHeader(unit, 4);
-        repBulk(unit, "MULTI");
-        repBulk(unit, "");
-        repArrayHeader(one, 4);
-        repBulk(one, "ltrim");
-        repBulk(one, key);
-        repBulk(one, cast(const(char)[]) n[0 .. snprintf(n.ptr, n.length, "%lld", drop)]);
-        repBulk(one, "-1");
-        repBulk(unit, cast(const(char)[]) one.data);
-        one.clear();
-        repArrayHeader(one, 3);
-        repBulk(one, "set");
-        repBulk(one, baseKey);
-        repBulk(one, cast(const(char)[]) n[0 .. snprintf(n.ptr, n.length, "%lld", base)]);
-        repBulk(unit, cast(const(char)[]) one.data);
-        return skinWrite(unit.data, gConfig.kafkaDb, o) && o.length && o.data[0] == '*';
+        char[24] a = void, b = void;
+        const(char)[][4] trim = ["ltrim", key, cast(const(char)[]) a[0 .. snprintf(a.ptr, a.length, "%lld", drop)], "-1"];
+        const(char)[][3] set = ["set", baseKey, cast(const(char)[]) b[0 .. snprintf(b.ptr, b.length, "%lld", base)]];
+        const(char)[][][2] both = [trim[], set[]];
+        return kafkaUnit(both[], o);
     }
     if (gThreadsPolicy)
     {

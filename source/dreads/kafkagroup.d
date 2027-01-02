@@ -50,6 +50,7 @@ public enum ubyte KGOP_SUBSCRIBED = 9; // OffsetDelete: is any member subscribed
 // "group" field carries the transactional.id, state in a separate TLS AA.
 public enum ubyte KGOP_EXTENT = 13; // (the key is a partition's) where it begins, how many there are: dreads.kafka.extentApply
 public enum ubyte KGOP_CUT = 14; // (the key is a partition's) messages go: dreads.kafka.cutApply
+public enum ubyte KGOP_STORE = 15; // (the key is a partition's) a batch with its number: dreads.kafka.storeApply
 public enum ubyte KGOP_READ = 12; // (the key is a partition's) messages: dreads.kafka.readApply
 public enum ubyte KGOP_TIMES = 11; // (the key is a partition's) a message by its time: dreads.kafka.timesApply
 public enum ubyte KGOP_TXN = 10; // a transactional id: dreads.kafkatxn
@@ -991,6 +992,14 @@ private void apply(scope const(ubyte)[] req, ref ByteBuffer o) nothrow @trusted
             import dreads.kafka : extentApply;
 
             extentApply(groupName, o);
+            return;
+        }
+
+    case KGOP_STORE:
+        {
+            import dreads.kafka : storeApply;
+
+            storeApply(groupName, r.p[r.i .. $], o);
             return;
         }
 

@@ -694,6 +694,11 @@ public __gshared long function(scope const(char)[] baseKey) nothrow gKafkaNumber
 /// Throws away the first `drop` messages of `key`, and its first one is the number `base` then; in one step, for the log too.
 public __gshared bool function(scope const(char)[] key, scope const(char)[] baseKey, long drop, long base) nothrow gKafkaCut;
 
+/// Runs `fn`, which writes, as one step at the home of the partition `key`, if that is here; false if it is not.
+public __gshared bool function(scope const(char)[] key, scope void delegate() nothrow fn) nothrow gKafkaStep;
+/// (raft) These commands as one entry of the log; `reply`: an array of their answers. Null without raft.
+public __gshared bool function(scope const(char)[][][] commands, ref ByteBuffer reply) nothrow gKafkaUnit;
+
 private void baseKeyOf(scope const(char)[] partition, ref ByteBuffer o) @nogc nothrow
 {
     o.clear();
@@ -3145,18 +3150,69 @@ public void kafkaReady() nothrow @trusted
     gKafkaExec(a[], rb);
     if (rb.length > 1 && rb.data[0] == '$' && rb.data[1] != '-')
         atomicOp!"+="(gKafkaTruncEpoch, 1);
-    txnRecover();
     a = ["get", "kafka.format"];
     gKafkaExec(a[], rb);
-    if (rb.length > 1 && rb.data[0] == '$' && rb.data[1] == '-')
+    immutable older = rb.length > 1 && rb.data[0] == '$' && rb.data[1] == '-';
+    if (older)
+        numbersHome();
+    txnRecover();
+    if (older)
         fromOlder();
     atomicStore(gReadyFor, want);
+}
+
+/// Up to v0.13.17 what a partition knows of its producers could be in another shard: to where the partition is.
+private void numbersHome() nothrow @trusted
+{
+    import dreads.amqp : settled;
+
+    ByteBuffer rb, was, is_, out_;
+    const(char)[][2] a = ["hgetall", KAFKA_TOPIC_REGISTRY];
+    gKafkaExec(a[], rb);
+    auto all = Bulks(cast(const(ubyte)[]) rb.data);
+    TxnPart[] topics; // (and how many they have)
+    const(char)[] t, n;
+    while (all.next(t) && all.next(n))
+        topics ~= TxnPart(t.idup, cast(int) plainNumber(n));
+    foreach (ref x; topics)
+        foreach (p; 0 .. x.part)
+        {
+            partitionKey("kafka.pid.", x.topic, p, was);
+            const(char)[][2] g = ["hgetall", cast(const(char)[]) was.data];
+            gKafkaExec(g[], rb);
+            ByteBuffer there;
+            there.append(rb.data);
+            auto one = Bulks(cast(const(ubyte)[]) there.data);
+            const(char)[] f, v;
+            bool some;
+            pidKey(x.topic, p, is_);
+            auto to = cast(const(char)[]) is_.data;
+            while (one.next(f) && one.next(v))
+            {
+                some = true;
+                if (f.length > 4 && f[0 .. 4] == "txn:") // (an open transaction: until it ends)
+                {
+                    const(char)[][4] h = ["hset", to, f, v];
+                    gKafkaExec(h[], out_);
+                }
+                else
+                {
+                    const(char)[][8] h = ["hsetex", to, "EX", PID_KEPT_S, "FIELDS", "1", f, v];
+                    gKafkaExec(h[], out_);
+                }
+            }
+            if (!some)
+                continue;
+            settled();
+            g[0] = "del";
+            gKafkaExec(g[], out_);
+        }
 }
 
 /// Up to v0.13.17: nobody wrote that there had been transactions, or that messages had been deleted, where the aborted
 /// ones ended, and who was in the middle of one; after a start that was forgotten. Looked up once, in the background;
 /// until then it is as if there were.
-private void fromOlder() nothrow @trusted
+private void fromOlder() nothrow @trusted // (see numbersHome too)
 {
     import vibe.core.core : runTask;
     import dreads.amqp : settled;
@@ -5885,16 +5941,24 @@ private void handleMetadata(ref Rd r, short ver, ref ByteBuffer o) nothrow @trus
     tags(); // response-level tagged fields
 }
 
-// --- idempotent-producer state (KIP-98 T1; see KAFKA-TXN-PLAN.md) ----------
-// Per-partition producer state: hash `kafka.pid.<topic>.<p>`, field = pid,
-// value = "<epoch>:<lastBaseSeq>:<lastCount>:<lastBaseOffset>". Producers
-// without a producer id (pid -1 in the v2 batch header) never touch it.
+// --- the numbers of the producers that have an id --------------------------
+/// What a partition knows of them, by their id: a hash at the partition's own home, so that a batch and its number are
+/// written in one step. Producers without an id never touch it.
 private void pidKey(scope const(char)[] topic, int part, ref ByteBuffer o) @nogc nothrow
 {
-    partitionKey("kafka.pid.", topic, part, o);
+    partitionKey("kafka.pid.{kafka.t.", topic, part, o);
+    o.append("}");
 }
 
-/// What a partition knows of a producer: its last batches, newest first. Field `pid` of the hash `kafka.pid.<topic>.<p>`:
+private void pidKeyOf(scope const(char)[] partition, ref ByteBuffer o) @nogc nothrow
+{
+    o.clear();
+    o.append("kafka.pid.{");
+    o.append(partition);
+    o.append("}");
+}
+
+/// What a partition knows of a producer: its last batches, newest first. Field `pid` of the hash (see pidKey):
 /// "epoch:sequence:count:offset;day;sequence:count:offset;..." (up to v0.13.17: only the first of it).
 private struct PidState
 {
@@ -5916,16 +5980,14 @@ private struct PidState
 private enum long PID_RENEW_MS = 24 * 3600 * 1000L;
 private enum string PID_KEPT_S = "172800";
 
-private void readPid(scope const(char)[] topic, int part, long pid, out PidState st) nothrow @trusted
+private void readPid(scope const(char)[] key, long pid, out PidState st) nothrow @trusted
 {
-    import core.stdc.stdio : snprintf;
-
     if (gKafkaExec is null)
         return;
     static ByteBuffer kb7, rb;
-    pidKey(topic, part, kb7);
+    pidKeyOf(key, kb7);
     char[24] fb = void;
-    immutable fl = snprintf(fb.ptr, fb.length, "%lld", pid);
+    immutable fl = digits(fb[], 0, pid);
     const(char)[][3] a = ["hget", cast(const(char)[]) kb7.data, cast(const(char)[]) fb[0 .. fl]];
     gKafkaExec(a[], rb);
     auto one = Bulks(cast(const(ubyte)[]) rb.data);
@@ -5962,11 +6024,11 @@ private void readPid(scope const(char)[] topic, int part, long pid, out PidState
 
 /// Sequence/epoch admission for one idempotent batch. NONE = accept;
 /// dupBase >= 0 = one of the last batches again (ack its offset, store nothing); 45/47 otherwise.
-private short pidCheck(scope const(char)[] topic, int part, long pid, short epoch,
+private short pidCheck(scope const(char)[] key, long pid, short epoch,
         int seq, int cnt, out long dupBase, out PidState st) nothrow @trusted
 {
     dupBase = -1;
-    readPid(topic, part, pid, st);
+    readPid(key, pid, st);
     if (!st.known)
         return E_NONE; // first batch from this pid
     if (epoch < st.epoch)
@@ -5988,37 +6050,259 @@ private short pidCheck(scope const(char)[] topic, int part, long pid, short epoc
     return E_OUT_OF_ORDER_SEQ;
 }
 
-/// Record the last accepted batch for the pid (after a successful append).
-private void pidUpdate(scope const(char)[] topic, int part, long pid, short epoch,
-        int seq, int cnt, long baseOff, ref PidState st) nothrow @trusted
+/// Writes `v` at `at`; where it ends.
+private size_t digits(scope char[] to, size_t at, long v) nothrow @nogc
 {
-    import core.stdc.stdio : snprintf;
+    import dreads.resp : formatLong;
 
-    if (gKafkaExec is null)
-        return;
-    static ByteBuffer kb8, rb;
-    pidKey(topic, part, kb8);
-    immutable now = unixNow();
-    immutable renew = !st.known || now - st.day >= PID_RENEW_MS || now < st.day;
-    char[24] fb = void;
-    immutable fl = snprintf(fb.ptr, fb.length, "%lld", pid);
-    char[320] vb = void;
-    int vl = snprintf(vb.ptr, vb.length, "%d:%d:%d:%lld;%lld", cast(int) epoch, seq, cnt, baseOff, renew ? now : st.day);
-    foreach (ref b; st.batches[0 .. st.n < PidState.KEPT ? st.n : PidState.KEPT - 1])
-        vl += snprintf(vb.ptr + vl, vb.length - vl, ";%d:%d:%lld", b.seq, b.count, b.at);
-    auto key = cast(const(char)[]) kb8.data;
-    auto field = cast(const(char)[]) fb[0 .. fl];
-    auto value = cast(const(char)[]) vb[0 .. vl];
-    if (renew)
+    char[20] b = void;
+    immutable from = formatLong(b, v);
+    to[at .. at + 20 - from] = b[from .. 20];
+    return at + 20 - from;
+}
+
+/// The command that writes down the last batch of a producer.
+private struct PidNote
+{
+    private ByteBuffer key;
+    private char[24] id = void;
+    private char[320] what = void;
+    private const(char)[][8] all;
+    private size_t n;
+
+    @disable this(this);
+
+    this(scope const(char)[] partition, long pid, short epoch, int seq, int cnt, long at, ref PidState st) nothrow @trusted
     {
-        const(char)[][8] a = ["hsetex", key, "EX", PID_KEPT_S, "FIELDS", "1", field, value];
-        gKafkaExec(a[], rb);
+        pidKeyOf(partition, key);
+        immutable now = unixNow();
+        immutable renew = !st.known || now - st.day >= PID_RENEW_MS || now < st.day;
+        immutable fl = digits(id[], 0, pid);
+        size_t vl;
+        void num(long n, char after)
+        {
+            vl = digits(what[], vl, n);
+            what[vl++] = after;
+        }
+
+        num(epoch, ':');
+        num(seq, ':');
+        num(cnt, ':');
+        num(at, ';');
+        num(renew ? now : st.day, ';');
+        foreach (ref b; st.batches[0 .. st.n < PidState.KEPT ? st.n : PidState.KEPT - 1])
+        {
+            num(b.seq, ':');
+            num(b.count, ':');
+            num(b.at, ';');
+        }
+        vl--; // (the last one's)
+        void add(const(char)[] s) { all[n++] = s; }
+        add("hsetex");
+        add(cast(const(char)[]) key.data);
+        if (renew)
+        {
+            add("EX");
+            add(PID_KEPT_S);
+        }
+        else
+            add("KEEPTTL");
+        add("FIELDS");
+        add("1");
+        add(id[0 .. fl]);
+        add(what[0 .. vl]);
     }
-    else
+
+    const(char)[][] command() return nothrow @nogc { return all[0 .. n]; }
+}
+
+/// What became of a batch.
+private struct Stored
+{
+    short err = E_CORRUPT;
+    bool again; /// it was there
+    long at; /// the number of its first message
+}
+
+/// Stores the batch of a producer with an id, unless it is there, and its number with it: one step.
+private Stored storeNumbered(scope const(char)[] key, long pid, short epoch, int seq, int cnt, scope const(char)[][] blobs) nothrow @trusted
+{
+    import dreads.kafkagroup : KGOP_STORE;
+
+    Stored r;
+    if (gKafkaUnit !is null)
+        return storeInLog(key, pid, epoch, seq, cnt, blobs);
+    if (gKafkaStep(key, () nothrow { r = storeHere(key, pid, epoch, seq, cnt, blobs); }))
+        return r;
+    size_t size = key.length + 64;
+    foreach (b; blobs)
+        size += b.length + 4;
+    ByteBuffer req, rep;
+    if (req.freeSpace(size).length < size)
+        return r;
+    req.appendByte(cast(char) KGOP_STORE);
+    putStr(req, key);
+    putI64(req, pid);
+    putI16(req, epoch);
+    putI32(req, seq);
+    putI32(req, cnt);
+    putI32(req, cast(int) blobs.length);
+    foreach (b; blobs)
     {
-        const(char)[][7] a = ["hsetex", key, "KEEPTTL", "FIELDS", "1", field, value];
-        gKafkaExec(a[], rb);
+        putI32(req, cast(int) b.length);
+        req.append(b);
     }
+    gKafkaGroupHop(key, cast(const(ubyte)[]) req.data, rep);
+    Rd a = Rd(cast(const(ubyte)[]) rep.data);
+    immutable err = a.i16();
+    immutable again = a.i8() != 0;
+    immutable at = a.i64();
+    if (a.ok) // (else it did not get there)
+        r = Stored(err, again, at);
+    return r;
+}
+
+/// (at the partition's home, and with it held)
+private Stored storeHere(scope const(char)[] key, long pid, short epoch, int seq, int cnt, scope const(char)[][] blobs) nothrow @trusted
+{
+    Stored r;
+    PidState st = void;
+    r.err = pidCheck(key, pid, epoch, seq, cnt, r.at, st);
+    if (r.err)
+        return r;
+    if (r.at >= 0)
+    {
+        r.again = true;
+        return r;
+    }
+    immutable n = pushRecords(key, blobs);
+    if (n < 0)
+    {
+        r.err = E_CORRUPT;
+        return r;
+    }
+    r.at = (atomicLoad(gKafkaTruncEpoch) ? baseHere(key) : 0) + n - cast(long) blobs.length;
+    auto note = PidNote(key, pid, epoch, seq, cnt, r.at, st);
+    static ByteBuffer rb; // TLS
+    gKafkaExec(note.command, rb);
+    return r;
+}
+
+package void storeApply(scope const(char)[] key, scope const(ubyte)[] rest, ref ByteBuffer o) nothrow @trusted
+{
+    static const(char)[][] blobs; // TLS
+    Rd r = Rd(rest);
+    immutable pid = r.i64();
+    immutable epoch = r.i16();
+    immutable seq = r.i32();
+    immutable cnt = r.i32();
+    immutable n = r.i32();
+    Stored s;
+    if (r.ok && n > 0 && n <= rest.length / 4)
+    {
+        if (blobs.length < n)
+            blobs.length = n;
+        foreach (ref b; blobs[0 .. n])
+            b = cast(const(char)[]) r.bytesI32();
+        if (r.ok)
+            s = storeHere(key, pid, epoch, seq, cnt, blobs[0 .. n]);
+        if (blobs.length > 65536)
+            blobs = null;
+    }
+    putI16(o, s.err);
+    o.appendByte(cast(char) s.again);
+    putI64(o, s.at);
+}
+
+/// (raft) The same as one entry of the log. Where the batch goes is known for sure when it is applied only: what
+/// is written down is the place it has if no others are on their way, and it is there or after it (see placeOf).
+private Stored storeInLog(scope const(char)[] key, long pid, short epoch, int seq, int cnt, scope const(char)[][] blobs) nothrow @trusted
+{
+    import dreads.amqp : Names;
+
+    Stored r;
+    ByteBuffer name, own, rep;
+    name.append("kafka.pid");
+    name.append((cast(const(char)*)&pid)[0 .. pid.sizeof]);
+    name.append(key);
+    // (`blobs` are in what this thread's other connections use as well, and this one waits from here on)
+    auto mine = new const(char)[][](blobs.length + 2);
+    mine[0] = "rpush";
+    mine[1] = key;
+    foreach (b; blobs)
+        own.append(b);
+    size_t at;
+    foreach (i, b; blobs)
+    {
+        mine[i + 2] = cast(const(char)[]) own.data[at .. at + b.length];
+        at += b.length;
+    }
+    auto held = Names(true, cast(const(char)[]) name.data, null); // (the same batch at once on another connection)
+    PidState st = void;
+    r.err = pidCheck(key, pid, epoch, seq, cnt, r.at, st);
+    if (r.err)
+        return r;
+    if (r.at >= 0)
+    {
+        r.again = true;
+        r.at = placeOf(key, pid, r.at);
+        return r;
+    }
+    long len;
+    size_t hops;
+    immutable from = extent(key, len, hops);
+    immutable guess = from + len;
+    r.err = E_CORRUPT;
+    {
+        auto note = PidNote(key, pid, epoch, seq, cnt, guess, st);
+        const(char)[][][2] both = [mine, note.command];
+        if (!gKafkaUnit(both[], rep) || rep.length < 6 || rep.data[0] != '*')
+            return r;
+    }
+    auto d = cast(const(char)[]) rep.data;
+    immutable k = upTo(d, ':');
+    if (k >= d.length || upTo(d, '-') < k) // (the first answer is how many there are now)
+        return r;
+    d = d[k + 1 .. $];
+    immutable n = plainNumber(d[0 .. upTo(d, '\r')]);
+    r.at = (atomicLoad(gKafkaTruncEpoch) ? gone(key) : 0) + n - cast(long) blobs.length;
+    r.err = E_NONE;
+    return r;
+}
+
+/// (raft) The batch of a producer that was to be at `guess` is there or after it: its messages are the first ones of this
+/// producer from there on. -1: nobody knows any more.
+private long placeOf(scope const(char)[] key, long pid, long guess) nothrow @trusted
+{
+    immutable base = gone(key);
+    if (guess < base)
+        return -1;
+    ByteBuffer rep;
+    long found = -1;
+    for (long at = guess - base;;)
+    {
+        immutable got = copiedRecords(key, at, 1024, 1 << 20, true, base, rep, (return scope const(ubyte)[] b) nothrow {
+            if (found < 0 && b.length > 9 && b[0] == KREC_TAG_PID)
+            {
+                long who;
+                foreach (x; b[1 .. 9])
+                    who = who << 8 | x;
+                if (who == pid)
+                    found = base + at;
+            }
+            at++;
+        });
+        if (found >= 0 || got <= 0)
+            return found;
+    }
+}
+
+/// How many messages of the partition were thrown away.
+private long gone(scope const(char)[] key) nothrow
+{
+    long len;
+    size_t hops;
+    return extent(key, len, hops);
 }
 
 private long unixNow() nothrow @trusted
@@ -6116,17 +6400,21 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
                     | (cast(int) records[59] << 8) | records[60];
             }
             long dupBase = -1;
-            PidState pst = void;
-            pst.known = false;
             bool skipStore = false;
-            if (err == E_NONE && bPid >= 0)
+            if (err == E_NONE && bPid >= 0 && bAttrs & 0x10)
             {
-                immutable ie = pidCheck(topic, part, bPid, bEpoch, bSeq, bCount, dupBase, pst);
-                if (ie != E_NONE)
-                    err = ie;
-                else if (dupBase >= 0)
+                // (the transaction begins here only if the batch is going to be stored)
+                PidState pst = void;
+                ByteBuffer pk;
+                partKey(topic, part, pk);
+                err = pidCheck(pk.data.asChars, bPid, bEpoch, bSeq, bCount, dupBase, pst);
+                if (err == E_NONE && dupBase >= 0)
+                {
                     skipStore = true; // exact retry: ack the original offset
-                else if (bAttrs & 0x10)
+                    if (gKafkaUnit !is null)
+                        dupBase = placeOf(pk.data.asChars, bPid, dupBase);
+                }
+                else if (err == E_NONE)
                     err = txnId.length ? txnBegins(txnId, topic, part, bPid, bEpoch) : E_INVALID_RECORD;
             }
             int[1024] invIdx = void; // batch indices of keyless records
@@ -6280,27 +6568,39 @@ private bool handleProduce(ref Rd r, short ver, ref ByteBuffer o) nothrow @trust
                 auto base = blobArena.data;
                 foreach (k; 0 .. nrec)
                     slices[k] = cast(const(char)[]) base[offs[k * 2] .. offs[k * 2] + offs[k * 2 + 1]];
-                immutable newLen = pushRecords(kb.data.asChars, slices[0 .. nrec]);
+                Stored numbered;
+                long newLen;
+                if (bPid >= 0)
+                {
+                    char[8 + KAFKA_MAX_TOPIC + 16] mine = void; // (kb is others' too while this one waits)
+                    immutable kl = kb.length;
+                    mine[0 .. kl] = kb.data.asChars[];
+                    numbered = storeNumbered(mine[0 .. kl], bPid, bEpoch, bSeq, bCount, slices[0 .. nrec]);
+                }
+                else
+                    newLen = pushRecords(kb.data.asChars, slices[0 .. nrec]);
                 if (blobArena.capacity > KAFKA_BUF_KEEP)
                     blobArena.trim(KAFKA_BUF_KEEP); // a 64MB set must not pin
                 if (offs.length > 131072)
                     offs = null; // release the scratch after a large set
                 if (slices.length > 65536)
                     slices = null;
-                if (newLen < 0)
+                if (bPid >= 0)
+                {
+                    err = numbered.err;
+                    if (err == E_NONE)
+                        baseOffset = numbered.at;
+                    if (err == E_NONE && !numbered.again)
+                        atomicOp!"+="(gKafkaProduced, nrec);
+                }
+                else if (newLen < 0)
                     err = E_CORRUPT;
                 else
                 {
                     immutable begins = partBase(topic, part);
                     baseOffset = begins + newLen - cast(long) nrec;
                     uncertain = begins != pbase; // (messages were thrown away meanwhile, before this or after it?)
-                    import core.atomic : atomicOp;
                     atomicOp!"+="(gKafkaProduced, nrec);
-                    // idempotence bookkeeping (post-push: blobArena consumed)
-                    if (bPid >= 0)
-                    {
-                        pidUpdate(topic, part, bPid, bEpoch, bSeq, bCount, baseOffset, pst);
-                    }
                 }
             }
             if (skipStore)

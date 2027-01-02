@@ -569,7 +569,7 @@ private ParseStatus parseQuoted(scope const(ubyte)[] line, ref Arena arena, out 
 /// Decimal digits of `v` written right-aligned into `tmp`; returns the start.
 /// Hand-rolled because every reply carries at least one integer (a bulk length,
 /// an array header, an INCR result) and libc's vfprintf costs ~3% of a GET.
-private size_t formatLong(ref char[20] tmp, long v) @trusted @nogc nothrow pure
+package size_t formatLong(ref char[20] tmp, long v) @trusted @nogc nothrow pure
 {
     size_t i = tmp.length;
     // negate in unsigned space so long.min (no positive twin) is exact
